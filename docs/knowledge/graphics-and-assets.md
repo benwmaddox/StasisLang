@@ -73,3 +73,26 @@ and Android draw them identically.
 let tint: i32 = sprite_tint(255, 200, 120, 255);
 walker.draw_styled(x, y, 96.0, 128.0, 0.0, walking_left, false, tint);
 ```
+
+## Audio readiness
+
+`AudioAsset.load(path)` starts an asynchronous load. Poll `ready()` (or
+`status()` for the full `AssetState`) and `failed()`; there is no blocking wait.
+`AudioVoice.play` and `AudioAsset.play_once` return `false` while the asset is
+still loading, so a sound started once on scene entry can be silently missed.
+For ambient loops, call `play_loop_when_ready` every tick: it starts the loop
+as soon as the asset is ready and does nothing while the voice already plays.
+
+```stasis
+function tick(): i32 {
+    if (in_pond_scene) {
+        pond_voice.play_loop_when_ready(pond_ambience, 0.6, 0.0);
+    } else {
+        pond_voice.stop();
+    }
+    return 0;
+}
+```
+
+For one-shot effects, gate the trigger on `ready()` or load sounds during the
+loading screen (see [loading screens](loading-screens.md)).
