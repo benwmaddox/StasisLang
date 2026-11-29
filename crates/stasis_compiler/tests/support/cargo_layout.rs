@@ -4,6 +4,8 @@ use std::path::PathBuf;
 /// tests from `<profile>/deps`; newer Cargo runs them from
 /// `<profile>/build/<package>/<hash>/out` and uplifts cdylibs into `<profile>`.
 /// Callers search this directory and its parent (the profile directory).
+// Some tests call this only on certain platforms.
+#[allow(dead_code)]
 pub fn cargo_deps_dir() -> PathBuf {
     let executable = std::env::current_exe().expect("test executable");
     let parent = executable.parent().expect("test executable directory");
