@@ -2,16 +2,25 @@
 
 `assets/manifest.json` is the optional authored project contract for asset identity,
 integrity, dynamic asset closure, and build-time raster preparation. Statically
-referenced sprites and fonts do not require a source manifest: Stasis derives their
-canonical paths, formats, dimensions, hashes, deterministic IDs, and stable handles
-from the compiler's reachable asset references and the files themselves. The resolved
-manifest remains in memory until a prepared or published runtime needs a serialized
-package index.
+referenced sprites, fonts, and WAV/MP3 audio do not require a source manifest: Stasis
+derives their canonical paths, formats, dimensions or audio metadata, hashes,
+deterministic IDs, and stable handles from the compiler's reachable asset references
+and the files themselves. The resolved manifest remains in memory until a prepared or
+published runtime needs a serialized package index.
 
-An authored manifest still takes precedence when present. Use one for dynamically
-constructed asset paths, explicit IDs that must remain stable across path renames,
-dependencies, preparation/display policy, or asset metadata that Stasis cannot yet
-infer safely. Audio currently remains in that last category.
+Most games therefore need no manifest and no generator script: load each asset with a
+literal path (`sprite.load_from("assets/art/whale.png", 776, 507)`,
+`sound.load("assets/sfx/splash.mp3")`) and delete `assets/manifest.json`.
+
+Audio inference reads file headers. WAV must be 16-bit PCM mono or stereo (the
+format native hosts decode); its frame count is exact. MP3 (MPEG Layer III) frames are
+counted from their headers, skipping an ID3v2 tag and a Xing/Info frame, so the
+duration can include encoder padding. OGG and M4A are not inferred because native
+hosts do not decode them.
+
+An authored manifest still takes precedence when present, and then lists every asset.
+Use one for dynamically constructed asset paths, explicit IDs that must remain stable
+across path renames, dependencies, preparation/display policy, or OGG/M4A audio.
 
 Version 1 manifests remain valid and package their files unchanged. Version 2 adds optional display and sprite preparation metadata. Sprite-sheet layout metadata is optional and is also accepted by version 1 manifests for backward-compatible asset description.
 
