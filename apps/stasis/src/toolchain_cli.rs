@@ -16174,6 +16174,7 @@ mod tests {
                     replay: None,
                     record_replay: None,
                     audio_device_profile: None,
+                    overwrite: false,
                 },
             },
             Some(root.clone()),
