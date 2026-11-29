@@ -1082,6 +1082,7 @@ fn prepare_embedded_resource_catalog(
             manifest_path,
             dynamic_assets: Default::default(),
             assets: Vec::new(),
+            display: None,
         }
     };
     let (
@@ -3856,6 +3857,7 @@ mod tests {
                 manifest_path: PathBuf::new(),
                 dynamic_assets: Default::default(),
                 assets: Vec::new(),
+                display: None,
             },
             fonts: Vec::new(),
             text_runs: Vec::new(),
@@ -3898,6 +3900,7 @@ mod tests {
                 manifest_path: PathBuf::new(),
                 dynamic_assets: Default::default(),
                 assets: Vec::new(),
+                display: None,
             },
             fonts: Vec::new(),
             text_runs: Vec::new(),
@@ -3926,6 +3929,7 @@ mod tests {
                 manifest_path: PathBuf::new(),
                 dynamic_assets: Default::default(),
                 assets: Vec::new(),
+                display: None,
             },
             fonts: Vec::new(),
             text_runs: Vec::new(),
@@ -3959,6 +3963,7 @@ mod tests {
                 manifest_path: PathBuf::new(),
                 dynamic_assets: Default::default(),
                 assets: Vec::new(),
+                display: None,
             },
             fonts: Vec::new(),
             text_runs: Vec::new(),

@@ -1188,12 +1188,66 @@ pub(crate) fn resolve_snapshot_assets(
     }
 
     let validation = validate_snapshot_assets(project_dir, snapshot, None)?;
-    resolve_project_asset_paths(
+    let mut resolved = resolve_project_asset_paths(
         project_dir,
         &validation.resolved_paths,
         AssetLimits::default(),
     )
-    .map_err(|error| format!("failed to infer mobile AOT assets: {error}"))
+    .map_err(|error| format!("failed to infer mobile AOT assets: {error}"))?;
+    if let Some(display) = project_asset_display(project_dir)? {
+        // The largest constant load size of each path is its prepared size.
+        let mut load_sizes = BTreeMap::<String, (u32, u32)>::new();
+        for reference in &validation.references {
+            if let Some((width, height)) = reference.reference.logical_size {
+                let size = load_sizes
+                    .entry(reference.project_path.clone())
+                    .or_insert((width, height));
+                *size = (size.0.max(width), size.1.max(height));
+            }
+        }
+        let without_size =
+            stasis_assets::prepare_inferred_sprites(&mut resolved, display, &load_sizes);
+        if !without_size.is_empty() {
+            eprintln!(
+                "asset preparation: {} PNG(s) copied unchanged (no constant load size): {}",
+                without_size.len(),
+                without_size.join(", ")
+            );
+        }
+    }
+    Ok(resolved)
+}
+
+/// `stasis.json` `assets.display`: the screen envelope for build-time PNG
+/// preparation of manifest-free projects. Absent means masters ship as-is.
+pub(crate) fn project_asset_display(
+    project_dir: &Path,
+) -> Result<Option<stasis_assets::AssetDisplay>, String> {
+    let path = project_dir.join("stasis.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(None);
+    };
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
+    let Some(display) = manifest
+        .get("assets")
+        .and_then(|assets| assets.get("display"))
+    else {
+        return Ok(None);
+    };
+    let display: stasis_assets::AssetDisplay = serde_json::from_value(display.clone())
+        .map_err(|error| format!("invalid assets.display in {}: {error}", path.display()))?;
+    if display.logical_width == 0
+        || display.logical_height == 0
+        || display.max_physical_width == 0
+        || display.max_physical_height == 0
+    {
+        return Err(format!(
+            "assets.display in {} needs positive logical and maximum physical sizes",
+            path.display()
+        ));
+    }
+    Ok(Some(display))
 }
 
 pub(crate) fn format_asset_diagnostics(diagnostics: &[AssetDiagnostic]) -> String {
@@ -1621,6 +1675,7 @@ mod tests {
         let manifest = ResolvedAssetManifest {
             manifest_path: root.join("assets/manifest.json"),
             dynamic_assets: Default::default(),
+            display: None,
             assets: vec![
                 resolved(&root, "used", "assets/svg/used.svg"),
                 resolved(&root, "unused", "assets/svg/unused.svg"),
@@ -1657,6 +1712,7 @@ mod tests {
         let manifest = ResolvedAssetManifest {
             manifest_path: root.join("assets/manifest.json"),
             dynamic_assets: Default::default(),
+            display: None,
             assets: vec![resolved(&root, "used", "assets/svg/used.svg")],
         };
         let sources = vec![(

@@ -24,6 +24,31 @@ across path renames, dependencies, preparation/display policy, or OGG/M4A audio.
 
 Version 1 manifests remain valid and package their files unchanged. Version 2 adds optional display and sprite preparation metadata. Sprite-sheet layout metadata is optional and is also accepted by version 1 manifests for backward-compatible asset description.
 
+## Build-time PNG preparation without a manifest
+
+A manifest-free project can still shrink oversized PNG masters at build time. Add the
+screen envelope to `stasis.json`:
+
+```json
+"assets": {
+  "display": {
+    "logical_width": 1600,
+    "logical_height": 720,
+    "max_physical_width": 3200,
+    "max_physical_height": 1440,
+    "scale_mode": "fit"
+  }
+}
+```
+
+Each PNG loaded with constant sizes (`sprite.load_from("assets/dog.png", 40, 60)`,
+`image.load(path, w, h)`, or a `SpriteSheet` grid, using integer literals or `i32`
+constants) is prepared exactly like a manifest `prepare` entry with that logical size and
+`max_render_scale` 1.0. When one file is loaded at several sizes, the largest wins. A PNG
+whose load size is computed at runtime is copied unchanged and named in the packaging
+output. Without `assets.display`, masters ship as-is. An authored `assets/manifest.json`
+still takes precedence.
+
 ## Packaged manifest identity
 
 Every staged package that contains `assets/manifest.json` also contains

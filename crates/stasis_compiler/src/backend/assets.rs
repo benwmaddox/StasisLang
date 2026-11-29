@@ -25,6 +25,17 @@ const ASSET_ANNOTATION: &str = "asset_path";
 struct AssetLoader {
     parameter_count: usize,
     path_parameter: usize,
+    size: Option<AssetLoadSize>,
+}
+
+/// Which loader parameters carry a sprite's logical load size. Only the
+/// stdlib sprite loaders define one; packaging uses it to shrink PNG masters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AssetLoadSize {
+    /// `(width, height)` parameter indexes.
+    Extent(usize, usize),
+    /// `(columns, rows, cell_width, cell_height)` parameter indexes.
+    Grid(usize, usize, usize, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +76,9 @@ pub struct AssetReference {
     pub start: usize,
     pub end: usize,
     pub logical_path: Option<String>,
+    /// Logical load size from constant loader arguments (stdlib sprite loads).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logical_size: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -171,6 +185,7 @@ pub(crate) fn collect_asset_loaders(
                 &declaration.name,
                 &declaration.params,
                 &declaration.annotations,
+                trusted_stdlib_loader_file(file),
             )?;
             if metadata.is_empty() {
                 continue;
@@ -216,6 +231,7 @@ pub(crate) fn collect_asset_loaders(
                 &declaration.name,
                 &declaration.params,
                 &declaration.annotations,
+                trusted_stdlib_loader_file(file),
             )?;
             if metadata.is_empty() {
                 continue;
@@ -240,10 +256,42 @@ pub(crate) fn collect_asset_loaders(
     Ok(loaders)
 }
 
+/// Load sizes are read only from the toolchain's own graphics loaders, so a
+/// user `@asset_path` function cannot steer build-time image preparation.
+fn trusted_stdlib_loader_file(file: &SourceFile) -> bool {
+    crate::frontend::module_graph::is_recognized_graphics_implementation_source(
+        &file.path.replace('\\', "/"),
+        &file.content,
+    )
+}
+
+fn stdlib_load_size(params: &[ParsedParam], path_parameter: usize) -> Option<AssetLoadSize> {
+    let position = |name: &str| {
+        params
+            .iter()
+            .position(|parameter| parameter.name == name && parameter.type_name == "i32")
+    };
+    let trailing = params.len().checked_sub(path_parameter + 1)?;
+    match trailing {
+        2 => Some(AssetLoadSize::Extent(
+            position("width")?,
+            position("height")?,
+        )),
+        4 => Some(AssetLoadSize::Grid(
+            position("columns")?,
+            position("rows")?,
+            position("cell_width")?,
+            position("cell_height")?,
+        )),
+        _ => None,
+    }
+}
+
 fn asset_loader_metadata(
     name: &str,
     params: &[ParsedParam],
     annotations: &[ParsedFunctionAnnotation],
+    trusted_stdlib: bool,
 ) -> Result<Vec<AssetLoader>, String> {
     let mut loaders = Vec::new();
     if let Some(index) = legacy_asset_parameter(name) {
@@ -254,6 +302,7 @@ fn asset_loader_metadata(
             loaders.push(AssetLoader {
                 parameter_count: params.len(),
                 path_parameter: index,
+                size: None,
             });
         }
     }
@@ -282,6 +331,9 @@ fn asset_loader_metadata(
         loaders.push(AssetLoader {
             parameter_count: params.len(),
             path_parameter: index,
+            size: trusted_stdlib
+                .then(|| stdlib_load_size(params, index))
+                .flatten(),
         });
     }
     loaders.sort();
@@ -589,21 +641,29 @@ fn discover_function_references(
         }
         let open = index + 1;
         let (arguments, _) = call_argument_ranges(&tokens, open)?;
-        let path_operands = loader_signatures
+        let matching = loader_signatures
             .iter()
             .filter_map(|loader| {
                 if dotted_call && loader.parameter_count == arguments.len() + 1 {
-                    Some(if loader.path_parameter == 0 {
-                        PathOperand::Receiver
-                    } else {
-                        PathOperand::Argument(loader.path_parameter - 1)
-                    })
+                    Some((
+                        if loader.path_parameter == 0 {
+                            PathOperand::Receiver
+                        } else {
+                            PathOperand::Argument(loader.path_parameter - 1)
+                        },
+                        loader.size,
+                        1usize,
+                    ))
                 } else if loader.parameter_count == arguments.len() {
-                    Some(PathOperand::Argument(loader.path_parameter))
+                    Some((PathOperand::Argument(loader.path_parameter), loader.size, 0))
                 } else {
                     None
                 }
             })
+            .collect::<Vec<_>>();
+        let path_operands = matching
+            .iter()
+            .map(|(operand, _, _)| *operand)
             .collect::<BTreeSet<_>>();
         let mut path_operands = path_operands.into_iter();
         let Some(path_operand) = path_operands.next() else {
@@ -643,12 +703,36 @@ fn discover_function_references(
                     })
             })?
         };
+        // A receiver call passes `self` implicitly, shifting explicit arguments.
+        let logical_size = matching.iter().find_map(|(_, size, receiver_shift)| {
+            let size = (*size)?;
+            let argument = |parameter: usize| -> Option<u32> {
+                let range = arguments.get(parameter.checked_sub(*receiver_shift)?)?;
+                let value = static_i32(body[range.clone()].trim(), constants, |name| {
+                    parameter_names.iter().any(|parameter| parameter == name)
+                        || local_declarations.iter().any(|declaration| {
+                            declaration.function_name == function_name
+                                && declaration.name == name
+                                && declaration.visibility_range.contains(&expression_start)
+                        })
+                })?;
+                u32::try_from(value).ok().filter(|value| *value > 0)
+            };
+            match size {
+                AssetLoadSize::Extent(width, height) => Some((argument(width)?, argument(height)?)),
+                AssetLoadSize::Grid(columns, rows, cell_width, cell_height) => Some((
+                    argument(columns)?.checked_mul(argument(cell_width)?)?,
+                    argument(rows)?.checked_mul(argument(cell_height)?)?,
+                )),
+            }
+        });
         out.push(AssetReference {
             api: name.to_string(),
             source_path: source_path.to_string(),
             start: body_offset + start,
             end: body_offset + end,
             logical_path,
+            logical_size,
         });
     }
     Ok(())
@@ -989,6 +1073,33 @@ fn static_string(
     }
 }
 
+/// A positive or zero `i32` from an integer literal or an unshadowed `i32`
+/// constant; anything computed at runtime yields `None`.
+fn static_i32(
+    expression: &str,
+    constants: &BTreeMap<String, ConstantValue>,
+    is_scoped_binding: impl Fn(&str) -> bool,
+) -> Option<i32> {
+    let expression = strip_parenthesized_expression(expression).ok()?;
+    let tokens = lex(expression)
+        .ok()?
+        .into_iter()
+        .filter(|token| token.kind != TokenKind::Eof)
+        .collect::<Vec<_>>();
+    let [token] = tokens.as_slice() else {
+        return None;
+    };
+    let text = &expression[token.start..token.end];
+    match token.kind {
+        TokenKind::Integer => text.replace('_', "").parse::<i32>().ok(),
+        TokenKind::Identifier if !is_scoped_binding(text) => match constants.get(text)? {
+            ConstantValue::I32 { value, .. } => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn strip_parenthesized_expression(mut expression: &str) -> Result<&str, String> {
     loop {
         expression = expression.trim();
@@ -1323,11 +1434,13 @@ mod tests {
                 &declaration.name,
                 &declaration.params,
                 &declaration.annotations,
+                false,
             )
             .expect("loader metadata"),
             vec![AssetLoader {
                 parameter_count: 2,
                 path_parameter: 1,
+                size: None,
             }],
         );
     }
@@ -1504,6 +1617,7 @@ mod tests {
                     &declaration.name,
                     &declaration.params,
                     &declaration.annotations,
+                    false,
                 )
                 .expect("wrapper metadata")
             })
@@ -1514,10 +1628,12 @@ mod tests {
                 vec![AssetLoader {
                     parameter_count: 4,
                     path_parameter: 1,
+                    size: None,
                 },],
                 vec![AssetLoader {
                     parameter_count: 6,
                     path_parameter: 1,
+                    size: None,
                 },],
             ]
         );
@@ -1992,6 +2108,7 @@ function main(): i32 {
             start: 0,
             end: 19,
             logical_path: Some("assets/escape.svg".into()),
+            logical_size: None,
         }];
         let result = validate_asset_references(
             &root,
@@ -2025,6 +2142,7 @@ function main(): i32 {
                 start: 10,
                 end: 20,
                 logical_path: Some("../assets/Svg/hero.svg".into()),
+                logical_size: None,
             },
             AssetReference {
                 api: "load_font".into(),
@@ -2032,6 +2150,7 @@ function main(): i32 {
                 start: 30,
                 end: 34,
                 logical_path: None,
+                logical_size: None,
             },
         ];
         let result = validate_asset_references(
@@ -2073,6 +2192,7 @@ function main(): i32 {
             start,
             end: start + logical_path.len(),
             logical_path: Some(logical_path.into()),
+            logical_size: None,
         };
         let references = vec![
             reference(0, "../../assets/svg/hero.svg"),
@@ -2136,6 +2256,7 @@ function main(): i32 {
             start,
             end: start + logical_path.len(),
             logical_path: Some(logical_path.into()),
+            logical_size: None,
         };
         let result = validate_asset_references(
             &root,
@@ -2168,5 +2289,59 @@ function main(): i32 {
             ]
         );
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn stdlib_sprite_loaders_expose_constant_load_sizes() {
+        let params = |names: &[(&str, &str)]| {
+            names
+                .iter()
+                .map(|(name, type_name)| ParsedParam {
+                    name: name.to_string(),
+                    type_name: type_name.to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let sprite = params(&[
+            ("self", "Sprite"),
+            ("path", "string"),
+            ("width", "i32"),
+            ("height", "i32"),
+        ]);
+        assert_eq!(
+            stdlib_load_size(&sprite, 1),
+            Some(AssetLoadSize::Extent(2, 3))
+        );
+        let sheet = params(&[
+            ("self", "SpriteSheet"),
+            ("path", "string"),
+            ("columns", "i32"),
+            ("rows", "i32"),
+            ("cell_width", "i32"),
+            ("cell_height", "i32"),
+        ]);
+        assert_eq!(
+            stdlib_load_size(&sheet, 1),
+            Some(AssetLoadSize::Grid(2, 3, 4, 5))
+        );
+        let font = params(&[("path", "string"), ("size", "i32")]);
+        assert_eq!(stdlib_load_size(&font, 0), None);
+        let audio = params(&[("self", "AudioAsset"), ("path", "string")]);
+        assert_eq!(stdlib_load_size(&audio, 1), None);
+
+        let constants = BTreeMap::from([(
+            "DOG_W".to_string(),
+            ConstantValue::I32 {
+                value: 40,
+                type_id: crate::frontend::types::TYPE_ID_I32,
+            },
+        )]);
+        assert_eq!(static_i32("40", &constants, |_| false), Some(40));
+        assert_eq!(static_i32("(DOG_W)", &constants, |_| false), Some(40));
+        assert_eq!(
+            static_i32("DOG_W", &constants, |name| name == "DOG_W"),
+            None
+        );
+        assert_eq!(static_i32("w * 2", &constants, |_| false), None);
     }
 }
