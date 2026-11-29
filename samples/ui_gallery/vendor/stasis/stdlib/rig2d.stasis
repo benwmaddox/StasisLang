@@ -28,37 +28,15 @@ struct Rig2D<N: i32> {
 }
 
 function rig2d_wrap(angle: f32): f32 {
-    let turns: i32 = 0;
-    turns.from_f32(angle / 360.0);
-    let result: f32 = 0.0;
-    result.from_i32(turns);
-    result = angle - result * 360.0;
-    if (result >= 180.0) {
-        result = result - 360.0;
-    }
-    if (result < -180.0) {
-        result = result + 360.0;
-    }
-    return result;
+    return math_wrap_degrees(angle);
 }
 
 function rig2d_sin(angle: f32): f32 {
-    let degrees: f32 = rig2d_wrap(angle);
-    if (degrees > 90.0) {
-        degrees = 180.0 - degrees;
-    }
-    if (degrees < -90.0) {
-        degrees = -180.0 - degrees;
-    }
-    let x: f32 = degrees * 0.01745329252;
-    let square: f32 = x * x;
-    return x *(
-        1.0 + square *(-0.1666666667 + square *(0.0083333333 + square *(-0.0001984127 + square *(0.0000027557 - square * 0.00000002505))))
-    );
+    return math_sin_degrees(angle);
 }
 
 function rig2d_cos(angle: f32): f32 {
-    return rig2d_sin(rig2d_wrap(angle) + 90.0);
+    return math_cos_degrees(angle);
 }
 
 function clear(self: Rig2D<N>): void {
