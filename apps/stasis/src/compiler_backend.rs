@@ -3006,9 +3006,22 @@ fn stage_entry_support_files(
     Ok(support)
 }
 
+/// JSON initial value for a declared field default, typed by its storage lane.
+fn packaged_default_value(type_name: &str, bits: u64) -> Option<serde_json::Value> {
+    Some(match type_name {
+        "bool" => serde_json::json!(bits != 0),
+        "i32" => serde_json::json!(bits as u32 as i32),
+        "u8" | "u16" | "u32" => serde_json::json!(bits),
+        "f32" => serde_json::json!(f64::from(f32::from_bits(bits as u32))),
+        "f64" => serde_json::json!(f64::from_bits(bits)),
+        _ => return None,
+    })
+}
+
 fn state_layout_runtime_fields(
     layout: &StateLayout,
     include_bridge_owned: bool,
+    defaults: Option<&ProgramSnapshot>,
 ) -> Result<Vec<PackagedRuntimeField>, String> {
     fn field_width(type_name: &str) -> Result<usize, String> {
         match type_name {
@@ -3045,12 +3058,20 @@ fn state_layout_runtime_fields(
         if !include_bridge_owned && is_bridge_owned(&scalar.path) {
             continue;
         }
-        let initial_value = scalar.path.strip_suffix(".max_length").and_then(|parent| {
-            collection_capacities
-                .get(parent)
-                .map(|capacity| serde_json::json!(capacity))
-        });
         let storage_type_name = scalar.storage_type_name();
+        let initial_value = scalar
+            .path
+            .strip_suffix(".max_length")
+            .and_then(|parent| {
+                collection_capacities
+                    .get(parent)
+                    .map(|capacity| serde_json::json!(capacity))
+            })
+            .or_else(|| {
+                defaults
+                    .and_then(|snapshot| snapshot.state_default_bits(&scalar.path, None))
+                    .and_then(|bits| packaged_default_value(storage_type_name, bits))
+            });
         fields.push(PackagedRuntimeField {
             name: aot_storage_symbol(AotStorageSymbolKind::Scalar, &scalar.path, ""),
             size: field_width(storage_type_name)?,
@@ -3077,6 +3098,19 @@ fn state_layout_runtime_fields(
             let width = field_width(storage_type_name)?;
             let name =
                 aot_storage_symbol(AotStorageSymbolKind::Array, &collection.path, &field.field);
+            // A lane default fills every element, matching JIT and standalone AOT.
+            let initial_value = defaults
+                .and_then(|snapshot| {
+                    snapshot.state_default_bits(&collection.path, Some(&field.field))
+                })
+                .and_then(|bits| packaged_default_value(storage_type_name, bits))
+                .map(|value| {
+                    if array_count > 1 {
+                        serde_json::Value::Array(vec![value; array_count])
+                    } else {
+                        value
+                    }
+                });
             fields.push(PackagedRuntimeField {
                 name,
                 size: width.checked_mul(array_count).ok_or_else(|| {
@@ -3084,7 +3118,7 @@ fn state_layout_runtime_fields(
                 })?,
                 field_type: storage_type_name.to_string(),
                 array_count,
-                initial_value: None,
+                initial_value,
                 collection_path: Some(collection.path.clone()),
                 collection_field: (!field.field.is_empty()).then(|| field.field.clone()),
                 runtime_path: Some(collection.path.clone()),
@@ -3097,8 +3131,9 @@ fn state_layout_runtime_fields(
 fn merge_runtime_fields(
     layout: &StateLayout,
     support_fields: &[PackagedRuntimeField],
+    defaults: Option<&ProgramSnapshot>,
 ) -> Result<Vec<PackagedRuntimeField>, String> {
-    let mut fields = state_layout_runtime_fields(layout, false)?
+    let mut fields = state_layout_runtime_fields(layout, false, defaults)?
         .into_iter()
         .map(|field| (field.name.clone(), field))
         .collect::<BTreeMap<_, _>>();
@@ -3110,6 +3145,7 @@ fn merge_runtime_fields(
 
 pub fn build_aot_direct_storage_source(
     layout: &StateLayout,
+    defaults: Option<&ProgramSnapshot>,
 ) -> Result<(String, Vec<String>), String> {
     let mut source = String::from(
         "#ifndef STASIS_EXPORT\n\
@@ -3121,7 +3157,7 @@ pub fn build_aot_direct_storage_source(
 #endif\n",
     );
     let mut register_lines = Vec::new();
-    for field in state_layout_runtime_fields(layout, true)? {
+    for field in state_layout_runtime_fields(layout, true, defaults)? {
         append_runtime_bridge_field_source(&mut source, &mut register_lines, &field)?;
     }
     Ok((source, register_lines))
@@ -5443,6 +5479,7 @@ fn package_engine_bundle_monolithic_desktop(
         0,
         0,
         replay_state_snapshot.as_ref(),
+        backend.last_program_snapshot.as_ref(),
     )?;
     std::fs::copy(
         aot_root.join("stasis_host_exports.h"),
@@ -5822,7 +5859,11 @@ fn package_engine_bundle_release(
         .as_ref()
         .map(ProgramSnapshot::state_layout)
         .ok_or_else(|| "AOT program snapshot missing during packaging".to_string())?;
-    let runtime_fields = merge_runtime_fields(state_layout, &support.runtime_fields)?;
+    let runtime_fields = merge_runtime_fields(
+        state_layout,
+        &support.runtime_fields,
+        backend.last_program_snapshot.as_ref(),
+    )?;
     let replay_state_snapshot_supported = backend
         .last_program_snapshot
         .as_ref()
@@ -7786,6 +7827,62 @@ mod tests {
     }
 
     #[test]
+    fn packaged_storage_source_applies_struct_field_defaults() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("stasis_packaged_defaults_{stamp}"));
+        let project_dir = temp_root.join("project");
+        fs::create_dir_all(&project_dir).expect("create project root");
+        let source = project_dir.join("main.stasis");
+        fs::write(
+            &source,
+            "struct Tuning { speed: f32 = 0.1; lives: i32 = -3; flag: bool = true; armor: u16 = 513; plain: i32; }\nstruct Unit { hp: i32 = 9; }\nglobal tuning: Tuning;\nglobal units: Unit[3];\nfunction main(): i32 { return tuning.lives + tuning.armor + tuning.plain + units[2].hp; }\nfunction tick(): i32 { return 0; }\nfunction render(): i32 { return 0; }\n",
+        )
+        .expect("write source");
+        let mut backend = IncrementalCompilerBackend::with_aot_config(
+            AotCompileConfig::default(),
+            temp_root.join("artifacts"),
+        );
+        let result = backend.compile(CompileRequest::new(
+            RequestId(17_301),
+            vec![source],
+            TargetMode::AotProd,
+        ));
+        assert_eq!(
+            result.status,
+            CompileStatus::Success,
+            "{:?}",
+            result.diagnostics
+        );
+        let snapshot = backend
+            .last_program_snapshot
+            .clone()
+            .expect("program snapshot");
+        let (with_defaults, _) =
+            build_aot_direct_storage_source(snapshot.state_layout(), Some(&snapshot))
+                .expect("storage with defaults");
+        let (zeroed, _) = build_aot_direct_storage_source(snapshot.state_layout(), None)
+            .expect("storage without defaults");
+        let line = |source: &str, needle: &str| -> String {
+            source
+                .lines()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle} in {source}"))
+                .to_string()
+        };
+        assert!(line(&with_defaults, "tuning__speed").contains("0.10000000149011612f"));
+        assert!(line(&with_defaults, "tuning__lives").contains("= -3;"));
+        assert!(line(&with_defaults, "tuning__flag").contains("= 1;"));
+        assert!(line(&with_defaults, "tuning__armor").contains("{513}"));
+        assert!(line(&with_defaults, "tuning__plain").contains("= 0;"));
+        assert!(line(&with_defaults, "units__hp").contains("{9, 9, 9}"));
+        assert!(line(&zeroed, "tuning__lives").contains("= 0;"));
+        fs::remove_dir_all(&temp_root).ok();
+    }
+
+    #[test]
     fn aot_direct_storage_source_uses_enum_i32_lanes() {
         let layout = StateLayout {
             scalars: vec![stasis_compiler::backend::state_layout::StateScalarLayout {
@@ -7814,7 +7911,7 @@ mod tests {
         };
 
         let (source, register_lines) =
-            build_aot_direct_storage_source(&layout).expect("build enum storage source");
+            build_aot_direct_storage_source(&layout, None).expect("build enum storage source");
 
         assert!(source.contains("STASIS_EXPORT int32_t stasis_state_scalar__game__phase = 0;"));
         assert!(
@@ -7864,7 +7961,7 @@ mod tests {
         };
 
         let (source, register_lines) =
-            build_aot_direct_storage_source(&layout).expect("build length storage source");
+            build_aot_direct_storage_source(&layout, None).expect("build length storage source");
         assert!(
             source.contains("STASIS_EXPORT int32_t stasis_state_scalar__game__walls__length = 0;")
         );
@@ -8968,7 +9065,7 @@ mod tests {
             .map(ProgramSnapshot::state_layout)
             .expect("Brickout AOT snapshot");
         let runtime_fields =
-            merge_runtime_fields(state_layout, &[]).expect("Brickout runtime fields");
+            merge_runtime_fields(state_layout, &[], None).expect("Brickout runtime fields");
         let function_symbols = manifest
             .functions
             .iter()
@@ -9565,7 +9662,7 @@ function render(): i32 {
             .last_program_snapshot
             .as_ref()
             .expect("AOT lifecycle program snapshot");
-        let runtime_fields = merge_runtime_fields(snapshot.state_layout(), &[])
+        let runtime_fields = merge_runtime_fields(snapshot.state_layout(), &[], None)
             .expect("derive AOT lifecycle runtime fields");
         assert!(runtime_fields.iter().any(|field| {
             field.name
@@ -10058,6 +10155,7 @@ function render(): i32 {
                 .expect("program snapshot")
                 .state_layout(),
             &[],
+            backend.last_program_snapshot.as_ref(),
         )
         .expect("derive AOT storage fields");
         let aliases = ["main", "tick", "render"]
@@ -10165,6 +10263,7 @@ function render(): i32 {
                 .expect("program snapshot")
                 .state_layout(),
             &[],
+            backend.last_program_snapshot.as_ref(),
         )
         .expect("derive AOT storage fields");
         let aliases = ["main", "tick", "render"]
