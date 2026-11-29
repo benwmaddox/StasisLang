@@ -637,11 +637,27 @@ fn infer_asset_format(path: &str, absolute_path: &Path) -> Result<AssetFormat, A
                 layout: None,
             })
         }
-        "wav" | "ogg" | "mp3" | "m4a" => Err(manifest_error(
+        "wav" | "mp3" => {
+            let bytes = fs::read(absolute_path).map_err(|error| inference_error(path, error))?;
+            let (encoding, metadata) = if extension == "wav" {
+                (AudioEncoding::Wav, infer_wav_metadata(&bytes))
+            } else {
+                (AudioEncoding::Mp3, infer_mp3_metadata(&bytes))
+            };
+            let (sample_rate, channels, duration_frames) =
+                metadata.map_err(|detail| inference_error(path, detail))?;
+            Ok(AssetFormat::Audio {
+                encoding,
+                sample_rate,
+                channels,
+                duration_frames,
+            })
+        }
+        "ogg" | "m4a" => Err(manifest_error(
             "asset_audio_metadata_requires_manifest",
             None,
             Some(Path::new(path)),
-            "audio sample rate, channels, and duration cannot yet be inferred safely; declare this asset in assets/manifest.json",
+            "OGG and M4A metadata cannot be inferred (native hosts decode only WAV and MP3); convert the file or declare it in assets/manifest.json",
         )),
         _ => Err(manifest_error(
             "asset_format_inference_unsupported",
@@ -659,6 +675,142 @@ fn inference_error(path: &str, error: impl fmt::Display) -> AssetManifestError {
         Some(Path::new(path)),
         error.to_string(),
     )
+}
+
+/// (sample rate, channels, frames) of a WAV file the native runtime can play:
+/// 16-bit PCM, mono or stereo, matching `stasis_audio_assets_load_wav`.
+fn infer_wav_metadata(bytes: &[u8]) -> Result<(u32, u16, u64), String> {
+    let u16_at = |offset: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(
+            bytes.get(offset..offset + 2)?.try_into().ok()?,
+        ))
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
+        return Err("WAV file must start with a RIFF/WAVE header".to_string());
+    }
+    let mut format = None;
+    let mut data_size = None;
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32_at(offset + 4).unwrap_or(0) as usize;
+        let body = offset + 8;
+        if id == b"fmt " {
+            format = Some((
+                u16_at(body).unwrap_or(0),
+                u16_at(body + 2).unwrap_or(0),
+                u32_at(body + 4).unwrap_or(0),
+                u16_at(body + 14).unwrap_or(0),
+            ));
+        } else if id == b"data" {
+            data_size = Some(size.min(bytes.len().saturating_sub(body)));
+        }
+        offset = body.saturating_add(size).saturating_add(size & 1);
+    }
+    let (encoding, channels, sample_rate, bits) =
+        format.ok_or_else(|| "WAV file has no fmt chunk".to_string())?;
+    let data_size = data_size.ok_or_else(|| "WAV file has no data chunk".to_string())?;
+    if encoding != 1 || bits != 16 || !(1..=2).contains(&channels) {
+        return Err(format!(
+            "WAV must be 16-bit PCM mono or stereo (found format {encoding}, {bits}-bit, {channels} channel(s))"
+        ));
+    }
+    let frame_bytes = usize::from(channels) * 2;
+    if data_size == 0 || data_size % frame_bytes != 0 {
+        return Err("WAV data chunk is empty or not a whole number of frames".to_string());
+    }
+    Ok((sample_rate, channels, (data_size / frame_bytes) as u64))
+}
+
+/// (sample rate, channels, frames) of an MPEG Layer III file, counted from its
+/// frame headers. A leading ID3v2 tag and a Xing/Info header frame are skipped;
+/// the duration can include the encoder's padding samples.
+fn infer_mp3_metadata(bytes: &[u8]) -> Result<(u32, u16, u64), String> {
+    const MPEG1_KBPS: [u32; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const MPEG2_KBPS: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let mut offset = 0usize;
+    if bytes.get(0..3) == Some(b"ID3") && bytes.len() >= 10 {
+        let size = bytes[6..10].iter().fold(0usize, |total, byte| {
+            (total << 7) | usize::from(byte & 0x7f)
+        });
+        let footer = if bytes[5] & 0x10 != 0 { 10 } else { 0 };
+        offset = 10 + size + footer;
+    }
+    let mut stream: Option<(u32, u16)> = None;
+    let mut frames = 0u64;
+    let mut first = true;
+    while offset + 4 <= bytes.len() {
+        let header = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        if header >> 21 != 0x7ff {
+            if stream.is_none() {
+                offset += 1;
+                continue;
+            }
+            break;
+        }
+        let version = (header >> 19) & 3;
+        let layer = (header >> 17) & 3;
+        let bitrate_index = ((header >> 12) & 15) as usize;
+        let rate_index = ((header >> 10) & 3) as usize;
+        if version == 1
+            || layer != 1
+            || bitrate_index == 0
+            || bitrate_index == 15
+            || rate_index == 3
+        {
+            if stream.is_none() {
+                offset += 1;
+                continue;
+            }
+            break;
+        }
+        let mpeg1 = version == 3;
+        let base_rate = [44_100u32, 48_000, 32_000][rate_index];
+        let sample_rate = match version {
+            3 => base_rate,
+            2 => base_rate / 2,
+            _ => base_rate / 4,
+        };
+        let channels: u16 = if (header >> 6) & 3 == 3 { 1 } else { 2 };
+        let kbps = if mpeg1 { MPEG1_KBPS } else { MPEG2_KBPS }[bitrate_index];
+        let padding = (header >> 9) & 1;
+        let samples = if mpeg1 { 1152u64 } else { 576 };
+        let length = (if mpeg1 { 144_000 } else { 72_000 } * kbps / sample_rate + padding) as usize;
+        if length < 4 {
+            break;
+        }
+        match stream {
+            None => stream = Some((sample_rate, channels)),
+            Some((rate, _)) if rate != sample_rate => break,
+            _ => {}
+        }
+        let side_info = match (mpeg1, channels) {
+            (true, 1) => 17,
+            (true, _) => 32,
+            (false, 1) => 9,
+            (false, _) => 17,
+        };
+        let tag = bytes.get(offset + 4 + side_info..offset + 8 + side_info);
+        let info_frame = first && matches!(tag, Some(b"Xing") | Some(b"Info"));
+        if !info_frame {
+            frames += samples;
+        }
+        first = false;
+        offset += length;
+    }
+    let (sample_rate, channels) =
+        stream.ok_or_else(|| "no MPEG Layer III audio frames found".to_string())?;
+    if frames == 0 {
+        return Err("MP3 file has no audio frames".to_string());
+    }
+    Ok((sample_rate, channels, frames))
 }
 
 fn infer_svg_dimensions(path: &str, bytes: &[u8]) -> Result<(u32, u32), AssetManifestError> {
@@ -1672,6 +1824,105 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
+    }
+
+    fn wav_bytes(channels: u16, sample_rate: u32, frames: u32, bits: u16) -> Vec<u8> {
+        let data_len = frames * u32::from(channels) * u32::from(bits / 8);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        let block = u32::from(channels) * u32::from(bits / 8);
+        bytes.extend_from_slice(&(sample_rate * block).to_le_bytes());
+        bytes.extend_from_slice(&(block as u16).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(bytes.len() + data_len as usize, 0);
+        bytes
+    }
+
+    /// MPEG1 Layer III, 128 kbps, 44.1 kHz frames (417 bytes without padding).
+    fn mp3_bytes(frames: usize, mono: bool, info_frame: bool) -> Vec<u8> {
+        let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x05hello".to_vec();
+        let mode = if mono { 0xc4 } else { 0x44 };
+        for index in 0..frames {
+            let start = bytes.len();
+            bytes.extend_from_slice(&[0xff, 0xfb, 0x90, mode]);
+            bytes.resize(start + 417, 0);
+            if info_frame && index == 0 {
+                let side_info = if mono { 17 } else { 32 };
+                bytes[start + 4 + side_info..start + 8 + side_info].copy_from_slice(b"Info");
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn audio_metadata_is_inferred_from_wav_and_mp3_headers() {
+        assert_eq!(
+            infer_wav_metadata(&wav_bytes(2, 48_000, 960, 16)),
+            Ok((48_000, 2, 960))
+        );
+        assert_eq!(
+            infer_wav_metadata(&wav_bytes(1, 22_050, 7, 16)),
+            Ok((22_050, 1, 7))
+        );
+        assert!(infer_wav_metadata(&wav_bytes(2, 48_000, 10, 8)).is_err());
+        assert!(infer_wav_metadata(b"not a wav").is_err());
+
+        assert_eq!(
+            infer_mp3_metadata(&mp3_bytes(10, false, false)),
+            Ok((44_100, 2, 11_520))
+        );
+        assert_eq!(
+            infer_mp3_metadata(&mp3_bytes(10, true, true)),
+            Ok((44_100, 1, 10_368))
+        );
+        assert!(infer_mp3_metadata(b"ID3\x04\x00\x00\x00\x00\x00\x00").is_err());
+    }
+
+    #[test]
+    fn literal_audio_paths_need_no_manifest() {
+        let root = project("audio_inference");
+        fs::write(
+            root.join("assets/audio/pond.wav"),
+            wav_bytes(1, 44_100, 441, 16),
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/audio/splash.mp3"),
+            mp3_bytes(3, false, false),
+        )
+        .unwrap();
+        let paths = BTreeSet::from([
+            "assets/audio/pond.wav".to_string(),
+            "assets/audio/splash.mp3".to_string(),
+        ]);
+        let resolved = resolve_project_asset_paths(&root, &paths, AssetLimits::default())
+            .expect("audio inferred without a manifest");
+        let formats: Vec<_> = resolved
+            .assets
+            .iter()
+            .map(|asset| asset.entry.format.clone())
+            .collect();
+        assert!(formats.contains(&AssetFormat::Audio {
+            encoding: AudioEncoding::Wav,
+            sample_rate: 44_100,
+            channels: 1,
+            duration_frames: 441,
+        }));
+        assert!(formats.contains(&AssetFormat::Audio {
+            encoding: AudioEncoding::Mp3,
+            sample_rate: 44_100,
+            channels: 2,
+            duration_frames: 3_456,
+        }));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
