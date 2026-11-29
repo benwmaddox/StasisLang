@@ -336,7 +336,8 @@ public final class StasisPreviewRendererSchemaTest {
             rejectAndRecover(frame, floats, run + field, 1);
         }
         rejectAndRecover(frame, floats, I_SPRITE_BASE, 0);
-        rejectAndRecover(frame, floats, I_SPRITE_BASE + 2, 1);
+        // Bit 0 (whole image) is the only defined instance flag.
+        rejectAndRecover(frame, floats, I_SPRITE_BASE + 2, 3);
         assertFalse(isValidFrame(null, floats));
         frame.limit(FRAME_I32_CAPACITY - 1);
         assertFalse(isValidFrame(frame, floats));
@@ -430,19 +431,25 @@ public final class StasisPreviewRendererSchemaTest {
     }
 
     @Test
-    public void sourceCropMustBeDefaultOrACompletePositiveRectangle() {
+    public void sourceIsTheWholeImageFlagOrAPositiveCrop() {
         IntBuffer frame = validSpriteFrame();
         FloatBuffer floats = validSpriteFloats();
         int base = StasisPreviewRenderer.F_SPRITE_BASE;
+        int flags = StasisPreviewRenderer.I_SPRITE_BASE + 2;
 
         assertTrue(StasisPreviewRenderer.isValidFrame(frame, floats));
         floats.put(base + 4, 3.0f);
-        floats.put(base + 5, 4.0f);
-        assertTrue(StasisPreviewRenderer.isValidFrame(frame, floats));
+        assertFalse(StasisPreviewRenderer.isValidFrame(frame, floats));
+        floats.put(base + 4, 0.0f);
 
+        frame.put(flags, 0);
+        assertFalse(StasisPreviewRenderer.isValidFrame(frame, floats));
         floats.put(base + 6, 5.0f);
         assertFalse(StasisPreviewRenderer.isValidFrame(frame, floats));
         floats.put(base + 7, 6.0f);
+        assertTrue(StasisPreviewRenderer.isValidFrame(frame, floats));
+        floats.put(base + 4, 3.0f);
+        floats.put(base + 5, 4.0f);
         assertTrue(StasisPreviewRenderer.isValidFrame(frame, floats));
         floats.put(base + 6, 0.0f);
         assertFalse(StasisPreviewRenderer.isValidFrame(frame, floats));
@@ -450,6 +457,9 @@ public final class StasisPreviewRendererSchemaTest {
         assertFalse(StasisPreviewRenderer.isValidFrame(frame, floats));
         floats.put(base + 6, 5.0f);
         floats.put(base + 4, -1.0f);
+        assertFalse(StasisPreviewRenderer.isValidFrame(frame, floats));
+        floats.put(base + 4, 3.0f);
+        frame.put(flags, 2);
         assertFalse(StasisPreviewRenderer.isValidFrame(frame, floats));
     }
 
@@ -465,6 +475,7 @@ public final class StasisPreviewRendererSchemaTest {
         IntBuffer frame = renderer.frameI32Bytes().asIntBuffer();
         FloatBuffer floats = renderer.frameF32Bytes().asFloatBuffer();
         putValidSprite(frame, floats);
+        frame.put(StasisPreviewRenderer.I_SPRITE_BASE + 2, 0);
         int base = StasisPreviewRenderer.F_SPRITE_BASE;
         floats.put(base + 4, 9.0f);
         floats.put(base + 5, 0.0f);
@@ -502,6 +513,8 @@ public final class StasisPreviewRendererSchemaTest {
         frame.put(StasisPreviewRenderer.I_VERSION, StasisPreviewRenderer.RENDER_VERSION);
         frame.put(StasisPreviewRenderer.I_SPRITE_COUNT, 1);
         frame.put(StasisPreviewRenderer.I_SPRITE_BASE, 17);
+        frame.put(StasisPreviewRenderer.I_SPRITE_BASE + 2,
+                StasisPreviewRenderer.SPRITE_INSTANCE_FULL_SOURCE);
         int base = StasisPreviewRenderer.F_SPRITE_BASE;
         floats.put(base, 10.0f);
         floats.put(base + 1, 20.0f);

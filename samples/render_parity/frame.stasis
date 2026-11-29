@@ -6,24 +6,7 @@ const PARITY_WINDOW_H: i32 = 360;
 global parity_writer: SpriteRunWriter;
 
 function parity_write_sprite(sprite_ref: SpriteRef, x: f32, y: f32, w: f32, h: f32, rotation: i32, alpha: i32): bool {
-    return parity_writer.write(
-        sprite_ref,
-        -256 + alpha,
-        0,
-        x,
-        y,
-        w,
-        h,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        w * 0.5,
-        h * 0.5,
-        1.0,
-        1.0,
-        i32_to_f32(rotation)
-    );
+    return parity_writer.write_full(sprite_ref, -256 + alpha, x, y, w, h, w * 0.5, h * 0.5, 1.0, 1.0, i32_to_f32(rotation));
 }
 
 function build_parity_frame(canvas_sprite: SpriteRef, opaque_sprite: SpriteRef, translucent_sprite: SpriteRef, font: i32, cached_label: TextRun): void {

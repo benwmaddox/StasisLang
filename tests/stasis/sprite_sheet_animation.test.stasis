@@ -5,6 +5,7 @@ enum SpriteRef {
 }
 
 global test_sheet: SpriteSheet;
+global test_writer: SpriteRunWriter;
 
 test `animation once clamps and reports completion`(): bool {
     if (animation_frame_at(0, 3, 1, ANIMATION_PLAYBACK_MODE.ONCE, 1) != 1) {
@@ -149,4 +150,49 @@ test `scaled frame keeps its alpha-only tint after delegating`(): bool {
     gfx_cmd_begin();
     test_sheet.draw_frame_scaled(0, 1.0, 1.0, 12.0, 10.0, 300, 0);
     return gfx_cmd_i32[GFX_I_SPRITE_BASE + 1] == -1 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 10] == 1.0;
+}
+
+test `whole-image draws carry the full source flag and crops do not`(): bool {
+    gfx_cmd_begin();
+    draw_sprite(SpriteRef.Probe, 2.0, 4.0, 8.0, 6.0, 0, 255);
+    let whole: bool = gfx_cmd_i32[GFX_I_SPRITE_BASE + 2] == SPRITE_FULL_SOURCE;
+    test_sheet.sprite_ref = SpriteRef.Probe;
+    test_sheet.columns = 2;
+    test_sheet.rows = 2;
+    test_sheet.cell_width = 12;
+    test_sheet.cell_height = 10;
+    gfx_cmd_begin();
+    test_sheet.draw_frame(1, 3.0, 5.0, 255, 0);
+    return whole && gfx_cmd_i32[GFX_I_SPRITE_BASE + 2] == 0 && gfx_cmd_sprite_count() == 1;
+}
+
+test `writer rejects a zero-size crop and accepts the explicit whole image`(): bool {
+    gfx_cmd_begin();
+    if (!test_writer.reserve(3, -1, 0, 0, 0, 0, 0)) {
+        return false;
+    }
+    let zero_crop: bool = test_writer.write(SpriteRef.Probe, -1, 0, 1.0, 1.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 0.0);
+    let flagged_crop: bool = test_writer.write(
+        SpriteRef.Probe,
+        -1,
+        SPRITE_FULL_SOURCE,
+        1.0,
+        1.0,
+        4.0,
+        4.0,
+        0.0,
+        0.0,
+        2.0,
+        2.0,
+        2.0,
+        2.0,
+        1.0,
+        1.0,
+        0.0
+    );
+    let unknown_flag: bool = test_writer.write(SpriteRef.Probe, -1, 2, 1.0, 1.0, 4.0, 4.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 0.0);
+    let whole: bool = test_writer.write_full(SpriteRef.Probe, -1, 1.0, 1.0, 4.0, 4.0, 2.0, 2.0, 1.0, 1.0, 0.0);
+    let cropped: bool = test_writer.write(SpriteRef.Probe, -1, 0, 1.0, 1.0, 4.0, 4.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 0.0);
+    let finalized: bool = test_writer.finalize(2);
+    return !zero_crop && !flagged_crop && !unknown_flag && whole && cropped && finalized && gfx_cmd_sprite_count() == 2;
 }

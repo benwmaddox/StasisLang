@@ -186,6 +186,16 @@ int main(void) {
     build_representative_frame(second_i32, second_f32, second_u8);
     second_f32[STASIS_RENDER_F_SPRITE_BASE + 10] = 0.0f;
     CHECK(stasis_render_validate(second_i32, second_f32) == STASIS_RENDER_BAD_SPRITE_INSTANCE);
+    /* Whole image is the explicit flag with an all-zero source; a zero-size
+     * crop without it, or any other flag bit, is invalid. */
+    build_representative_frame(second_i32, second_f32, second_u8);
+    second_i32[STASIS_RENDER_I_SPRITE_BASE + 2] = 1;
+    for (int lane = 4; lane < 8; lane++) second_f32[STASIS_RENDER_F_SPRITE_BASE + lane] = 0.0f;
+    CHECK(stasis_render_validate(second_i32, second_f32) == STASIS_RENDER_VALID);
+    second_i32[STASIS_RENDER_I_SPRITE_BASE + 2] = 0;
+    CHECK(stasis_render_validate(second_i32, second_f32) == STASIS_RENDER_BAD_SPRITE_INSTANCE);
+    second_i32[STASIS_RENDER_I_SPRITE_BASE + 2] = 3;
+    CHECK(stasis_render_validate(second_i32, second_f32) == STASIS_RENDER_BAD_SPRITE_INSTANCE);
 
     build_representative_frame(second_i32, second_f32, second_u8);
     second_i32[STASIS_RENDER_I_CLIP_COUNT] = 1;
