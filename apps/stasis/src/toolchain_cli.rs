@@ -1092,6 +1092,17 @@ struct ProjectManifest {
     libraries: Option<included_libraries::LibrariesManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release: Option<ReleaseProjectManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assets: Option<ProjectAssetsManifest>,
+}
+
+/// `stasis.json` asset settings for manifest-free projects.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ProjectAssetsManifest {
+    /// Screen envelope used to shrink PNG masters to their load size at build time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<stasis_assets::AssetDisplay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1226,6 +1237,7 @@ impl From<LegacyProjectManifest> for ProjectManifest {
             settings: None,
             libraries: None,
             release: None,
+            assets: None,
         }
     }
 }
@@ -1373,6 +1385,7 @@ impl ProjectManifest {
             settings: None,
             libraries: None,
             release: None,
+            assets: None,
         }
     }
 

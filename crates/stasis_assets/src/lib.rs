@@ -183,6 +183,9 @@ pub struct ResolvedAssetManifest {
     pub manifest_path: PathBuf,
     pub dynamic_assets: BTreeSet<String>,
     pub assets: Vec<ResolvedAsset>,
+    /// Display envelope for an inferred (manifest-free) bundle; an authored
+    /// manifest carries its own `display` instead.
+    pub display: Option<AssetDisplay>,
 }
 
 impl ResolvedAssetManifest {
@@ -223,6 +226,7 @@ impl ResolvedAssetManifest {
                 .filter(|asset| retained_ids.contains(&asset.entry.id))
                 .cloned()
                 .collect(),
+            display: self.display.clone(),
         }
     }
 }
@@ -422,6 +426,7 @@ pub fn load_project_asset_manifest(
         manifest_path,
         dynamic_assets,
         assets: resolved,
+        display: None,
     })
 }
 
@@ -560,6 +565,7 @@ pub fn resolve_project_asset_paths(
         manifest_path: root.join(DEFAULT_ASSET_MANIFEST_PATH),
         dynamic_assets: BTreeSet::new(),
         assets,
+        display: None,
     })
 }
 
@@ -1028,6 +1034,41 @@ pub fn write_asset_package_identity(
     Ok(identity)
 }
 
+/// Gives an inferred (manifest-free) bundle build-time PNG preparation: each
+/// PNG sprite with a known logical load size is prepared for `display`, the
+/// way an authored manifest `prepare` entry would be. Returns the PNG paths
+/// left unprepared because no constant load size was found.
+pub fn prepare_inferred_sprites(
+    resolved: &mut ResolvedAssetManifest,
+    display: AssetDisplay,
+    load_sizes: &BTreeMap<String, (u32, u32)>,
+) -> Vec<String> {
+    let mut without_size = Vec::new();
+    for asset in &mut resolved.assets {
+        if !matches!(
+            asset.entry.format,
+            AssetFormat::Sprite {
+                encoding: SpriteEncoding::Png,
+                ..
+            }
+        ) {
+            continue;
+        }
+        match load_sizes.get(&asset.entry.path) {
+            Some(&(width, height)) => {
+                asset.entry.prepare = Some(SpritePreparation {
+                    max_logical_width: width,
+                    max_logical_height: height,
+                    max_render_scale: default_render_scale(),
+                });
+            }
+            None => without_size.push(asset.entry.path.clone()),
+        }
+    }
+    resolved.display = Some(display);
+    without_size
+}
+
 pub fn prepare_asset_bundle(
     resolved: &ResolvedAssetManifest,
     destination_root: impl AsRef<Path>,
@@ -1042,7 +1083,7 @@ pub fn prepare_asset_bundle(
         AssetManifest {
             schema: ASSET_MANIFEST_SCHEMA.to_string(),
             version: ASSET_MANIFEST_VERSION,
-            display: None,
+            display: resolved.display.clone(),
             dynamic_assets: resolved.dynamic_assets.iter().cloned().collect(),
             assets: resolved
                 .assets
@@ -1922,6 +1963,40 @@ mod tests {
             channels: 2,
             duration_frames: 3_456,
         }));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inferred_png_sprites_prepare_from_load_sizes() {
+        let root = project("inferred_prepare");
+        let image = image::RgbaImage::from_pixel(400, 300, image::Rgba([10, 200, 30, 255]));
+        image.save(root.join("assets/images/hero.png")).unwrap();
+        image.save(root.join("assets/images/loose.png")).unwrap();
+        let paths = BTreeSet::from([
+            "assets/images/hero.png".to_string(),
+            "assets/images/loose.png".to_string(),
+        ]);
+        let mut resolved =
+            resolve_project_asset_paths(&root, &paths, AssetLimits::default()).unwrap();
+        let display = AssetDisplay {
+            logical_width: 360,
+            logical_height: 720,
+            max_physical_width: 720,
+            max_physical_height: 1440,
+            scale_mode: AssetScaleMode::Fit,
+        };
+        let sizes = BTreeMap::from([("assets/images/hero.png".to_string(), (40, 30))]);
+        let without_size = prepare_inferred_sprites(&mut resolved, display, &sizes);
+        assert_eq!(without_size, vec!["assets/images/loose.png".to_string()]);
+
+        let output = root.join("out");
+        let summary = prepare_asset_bundle(&resolved, &output, root.join("cache")).unwrap();
+        assert_eq!(summary.resized_assets, 1);
+        // 40x30 logical at a 2x display scale prepares to 80x60.
+        let hero = image::open(output.join("assets/images/hero.png")).unwrap();
+        assert_eq!((hero.width(), hero.height()), (80, 60));
+        let loose = image::open(output.join("assets/images/loose.png")).unwrap();
+        assert_eq!((loose.width(), loose.height()), (400, 300));
         let _ = fs::remove_dir_all(&root);
     }
 
