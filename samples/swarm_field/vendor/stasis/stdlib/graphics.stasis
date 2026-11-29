@@ -317,6 +317,45 @@ function @effects(graphics) write(
     );
 }
 
+// Instance flag for write(): draw the whole image. Pass 0.0 for every source
+// lane with it; without it the source crop must have a positive size.
+const SPRITE_FULL_SOURCE: i32 = 1;
+
+// write() for the whole image: no source crop arguments.
+function @effects(graphics) write_full(
+    self: SpriteRunWriter,
+    sprite_ref: SpriteRef,
+    tint_rgba: i32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    rotation: f32
+): bool {
+    return self.write(
+        sprite_ref,
+        tint_rgba,
+        SPRITE_FULL_SOURCE,
+        x,
+        y,
+        width,
+        height,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        pivot_x,
+        pivot_y,
+        scale_x,
+        scale_y,
+        rotation
+    );
+}
+
 function finalize(self: SpriteRunWriter, actual_count: i32): bool {
     let success: bool = gfx_cmd_sprite_run_finalize(self.token, actual_count);
     if (success) {
@@ -472,7 +511,8 @@ function draw_frame_styled(
         sprite_flip_scale(flip_x),
         sprite_flip_scale(flip_y),
         rotation,
-        tint
+        tint,
+        0
     );
 }
 
@@ -635,7 +675,8 @@ function draw_sprite_styled(sprite_ref: SpriteRef, x: f32, y: f32, w: f32, h: f3
         sprite_flip_scale(flip_x),
         sprite_flip_scale(flip_y),
         rotation,
-        tint
+        tint,
+        SPRITE_FULL_SOURCE
     );
 }
 

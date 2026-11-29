@@ -65,9 +65,13 @@ the reservation, all in the same frame. A failed write must cancel; an
 unfinished reservation aborts the frame construction. Its token is not a
 public command-buffer offset.
 
-`write` takes a destination top-left and size, followed by a source rectangle
-in logical image pixels, then a destination-local pivot, independent x/y
-scales, and clockwise rotation in `f32` degrees. The packed RGBA8 tint is an
+`write` takes a sprite, a tint, instance flags, a destination top-left and
+size, followed by a source rectangle in logical image pixels, then a
+destination-local pivot, independent x/y scales, and clockwise rotation in
+`f32` degrees. The source rectangle must have a positive width and height; a
+zero-size crop is an error and the write returns `false`. To draw the whole
+image, pass the `SPRITE_FULL_SOURCE` instance flag with `0.0` for all four
+source values, or call `write_full`, which takes no source arguments. The packed RGBA8 tint is an
 `i32` bit pattern (`0xRRGGBBAA`); negative values are valid, and `-1` means
 opaque white. The pivot is measured in destination-local units, so its world
 anchor is `(x + pivot_x, y + pivot_y)`. To pin a rig joint `(joint_x, joint_y)`

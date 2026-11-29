@@ -221,10 +221,11 @@ async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered
         const baseF = 80004 + index * 13;
         i32[baseI] = spriteHandles[index] || 1;
         i32[baseI + 1] = 0xffffffb4;
-        i32[baseI + 2] = instanceFlags;
         f32[baseF] = index + 0.5 + (spriteXOffset?.value || 0); f32[baseF + 1] = 2; f32[baseF + 2] = 8; f32[baseF + 3] = 10;
         const dimensions = spriteSizes?.[(spriteHandles[index] || 1) - 1] || spriteSize || imageExtent;
         const partial = spriteUv[0] !== 0 || spriteUv[1] !== 0 || spriteUv[2] !== 1 || spriteUv[3] !== 1;
+        // The whole image is an explicit instance flag with all-zero source lanes.
+        i32[baseI + 2] = partial ? instanceFlags : (instanceFlags | 1);
         f32[baseF + 4] = partial ? spriteUv[0] * dimensions[0] : 0;
         f32[baseF + 5] = partial ? spriteUv[1] * dimensions[1] : 0;
         f32[baseF + 6] = partial ? (spriteUv[2] - spriteUv[0]) * dimensions[0] : 0;
@@ -1454,7 +1455,7 @@ test("reserved run metadata and instance flags reject before replay", async () =
     { runMetadata: [1, 0, 0, 0, 0] },
     { runMetadata: [0, 1, 0, 0, 0] },
     { runMetadata: [0, 0, 0, 1, 0] },
-    { instanceFlags: 1 }
+    { instanceFlags: 2 }
   ]) {
     const runtime = await loadRuntime({ sprites: 2, spriteHandles: [1, 1], ...configuration });
     runtime.frame();

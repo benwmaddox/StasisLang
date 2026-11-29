@@ -364,7 +364,8 @@ typedef struct SpriteEntry SpriteEntry;
 static SpriteEntry* sprite_get(int handle);
 static SpriteEntry* sprite_fallback_get(void);
 static void stasis_gfx_draw_sprite_internal(int handle, float x, float y, float w, float h,
-    float rot_degrees, uint32_t tint_rgba, float src_x, float src_y, float src_w, float src_h,
+    float rot_degrees, uint32_t tint_rgba, int full_source,
+    float src_x, float src_y, float src_w, float src_h,
     float pivot_x, float pivot_y, float scale_x, float scale_y, int do_hash);
 static int sprite_build_into_entry_sized(SpriteEntry* e, const char* path, int max_w, int max_h);
 static void stasis_prepare_frame_sprite_requirements(
@@ -5321,6 +5322,7 @@ static void stasis_draw_ordered_sprite(
         sprite_f32[base_f + 3],
         sprite_f32[base_f + 12],
         (uint32_t)sprite_i32[base_i + 1],
+        sprite_i32[base_i + 2] & STASIS_SPRITE_INSTANCE_FULL_SOURCE,
         sprite_f32[base_f + 4], sprite_f32[base_f + 5],
         sprite_f32[base_f + 6], sprite_f32[base_f + 7],
         sprite_f32[base_f + 8], sprite_f32[base_f + 9],
@@ -6147,7 +6149,8 @@ static int stasis_mixed_add_sprite(
     const float scale_x = cmd_f32[base_f + 10], scale_y = cmd_f32[base_f + 11];
     StasisRasterCrop crop;
     if (w <= 0 || h <= 0 || scale_x == 0 || scale_y == 0 ||
-        !stasis_logical_crop_to_raster(sx, sy, sw, sh,
+        !stasis_logical_crop_to_raster(
+            cmd_i32[base_i + 2] & STASIS_SPRITE_INSTANCE_FULL_SOURCE, sx, sy, sw, sh,
             (float)entry->max_w, (float)entry->max_h,
             (float)entry->w, (float)entry->h, &crop)) return 0;
     float transformed[8];
@@ -8264,7 +8267,7 @@ STASIS_EXPORT void stasis_gfx_release_sprite(int handle) {
  * a: alpha 0-255
  */
 static void stasis_gfx_draw_sprite_internal(int handle, float x, float y, float w, float h,
-                                           float rot_degrees, uint32_t tint_rgba,
+                                           float rot_degrees, uint32_t tint_rgba, int full_source,
                                            float src_x, float src_y, float src_w, float src_h,
                                            float pivot_x, float pivot_y,
                                            float scale_x, float scale_y, int do_hash) {
@@ -8318,7 +8321,7 @@ static void stasis_gfx_draw_sprite_internal(int handle, float x, float y, float 
     }
 
     StasisRasterCrop crop;
-    if (!stasis_logical_crop_to_raster(src_x, src_y, src_w, src_h,
+    if (!stasis_logical_crop_to_raster(full_source, src_x, src_y, src_w, src_h,
             (float)e->max_w, (float)e->max_h, (float)e->w, (float)e->h, &crop)) return;
     const Uint8 tint_r = (Uint8)((tint_rgba >> 24) & 0xffu);
     const Uint8 tint_g = (Uint8)((tint_rgba >> 16) & 0xffu);
@@ -8347,7 +8350,7 @@ STASIS_EXPORT void stasis_gfx_draw_sprite(int handle, float x, float y, float w,
     if (a < 0) a = 0;
     if (a > 255) a = 255;
     stasis_gfx_draw_sprite_internal(handle, x, y, w, h, (float)rot_degrees,
-        0xffffff00u | (uint32_t)a, 0.0f, 0.0f, 0.0f, 0.0f,
+        0xffffff00u | (uint32_t)a, 1, 0.0f, 0.0f, 0.0f, 0.0f,
         w * 0.5f, h * 0.5f, 1.0f, 1.0f, 1);
 }
 
@@ -8368,6 +8371,7 @@ STASIS_EXPORT void stasis_gfx_draw_sprites(const int32_t* cmd_i32, const float* 
             cmd_f32[base_f + 3],
             cmd_f32[base_f + 12],
             (uint32_t)cmd_i32[base_i + 1],
+            cmd_i32[base_i + 2] & STASIS_SPRITE_INSTANCE_FULL_SOURCE,
             cmd_f32[base_f + 4], cmd_f32[base_f + 5],
             cmd_f32[base_f + 6], cmd_f32[base_f + 7],
             cmd_f32[base_f + 8], cmd_f32[base_f + 9],

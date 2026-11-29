@@ -61,6 +61,8 @@ const GFX_MAX_LINES: i32 = 10000;
 const GFX_LINE_STRIDE_F32: i32 = 8;
 const GFX_MAX_SPRITES: i32 = 4096;
 const GFX_SPRITE_STRIDE_I32: i32 = 3; // logical handle, packed RGBA8 tint, feature flags
+// Instance flag: draw the whole image; the source lanes must then be zero.
+const GFX_SPRITE_INSTANCE_FULL_SOURCE: i32 = 1;
 
 // dst x/y/w/h, logical source x/y/w/h, pivot x/y, scale x/y, rotation degrees.
 const GFX_SPRITE_STRIDE_F32: i32 = 13;
@@ -347,15 +349,13 @@ function gfx_cmd_sprite_run_write(
         || gfx_sprite_writer_written < 0
         || gfx_sprite_writer_written >= gfx_sprite_writer_capacity
         || sprite_ref == SpriteRef.Invalid
-        || instance_flags != 0
+        ||(instance_flags != 0 && instance_flags != GFX_SPRITE_INSTANCE_FULL_SOURCE)
         || w <= 0.0
         || h <= 0.0
         || src_x < 0.0
         || src_y < 0.0
-        || src_w < 0.0
-        || src_h < 0.0
-        ||(src_w == 0.0 && src_h != 0.0)
-        ||(src_w != 0.0 && src_h == 0.0)
+        ||(instance_flags == GFX_SPRITE_INSTANCE_FULL_SOURCE &&(src_x != 0.0 || src_y != 0.0 || src_w != 0.0 || src_h != 0.0))
+        ||(instance_flags == 0 &&(src_w <= 0.0 || src_h <= 0.0))
         || scale_x == 0.0
         || scale_y == 0.0
     ) {
@@ -438,7 +438,8 @@ function gfx_cmd_sprite_semantic(
     scale_x: f32,
     scale_y: f32,
     rotation: f32,
-    tint_rgba: i32
+    tint_rgba: i32,
+    instance_flags: i32
 ): void {
     let token: i32 = gfx_cmd_sprite_run_reserve(1, -1, 0, 0, 0, 0, 0);
     if (token == 0) {
@@ -449,7 +450,7 @@ function gfx_cmd_sprite_semantic(
             token,
             sprite_ref,
             tint_rgba,
-            0,
+            instance_flags,
             x,
             y,
             w,
@@ -479,7 +480,24 @@ function gfx_cmd_sprite(sprite_ref: SpriteRef, x: f32, y: f32, w: f32, h: f32, r
     if (alpha > 255) {
         alpha = 255;
     }
-    gfx_cmd_sprite_semantic(sprite_ref, x, y, w, h, 0.0, 0.0, 0.0, 0.0, w * 0.5, h * 0.5, 1.0, 1.0, i32_to_f32(rot_deg), -256 + alpha);
+    gfx_cmd_sprite_semantic(
+        sprite_ref,
+        x,
+        y,
+        w,
+        h,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        w * 0.5,
+        h * 0.5,
+        1.0,
+        1.0,
+        i32_to_f32(rot_deg),
+        -256 + alpha,
+        GFX_SPRITE_INSTANCE_FULL_SOURCE
+    );
 }
 
 function gfx_cmd_text(font: i32, text: utf8[], x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {

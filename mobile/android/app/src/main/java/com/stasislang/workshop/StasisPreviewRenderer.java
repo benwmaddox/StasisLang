@@ -65,6 +65,8 @@ final class StasisPreviewRenderer implements GLSurfaceView.Renderer {
     static final int LINE_F32_STRIDE = GEOMETRY_F32_STRIDE;
     static final int MAX_SPRITES = 4_096;
     static final int SPRITE_I32_STRIDE = 3;
+    /** Sprite instance flag (i32 lane 2): draw the whole image. */
+    static final int SPRITE_INSTANCE_FULL_SOURCE = 1;
     static final int SPRITE_F32_STRIDE = 13;
     static final int MAX_SPRITE_RUNS = 4_096;
     static final int SPRITE_RUN_I32_STRIDE = 8;
@@ -2631,7 +2633,7 @@ final class StasisPreviewRenderer implements GLSurfaceView.Renderer {
         float sourceY = frameF32.get(values + 5);
         float sourceWidth = frameF32.get(values + 6);
         float sourceHeight = frameF32.get(values + 7);
-        if (sourceWidth == 0 && sourceHeight == 0) {
+        if ((frameI32.get(base + 2) & SPRITE_INSTANCE_FULL_SOURCE) != 0) {
             sourceX = 0;
             sourceY = 0;
             sourceWidth = logicalWidth;
@@ -2828,8 +2830,10 @@ final class StasisPreviewRenderer implements GLSurfaceView.Renderer {
         for (int sprite = 0; sprite < spriteCount; sprite += 1) {
             int baseI32 = I_SPRITE_BASE + sprite * SPRITE_I32_STRIDE;
             int baseF32 = F_SPRITE_BASE + sprite * SPRITE_F32_STRIDE;
-            if (values.get(baseI32) == 0 || values.get(baseI32 + 2) != 0
-                    || !isValidSpriteGeometry(floats, baseF32)) return false;
+            int instanceFlags = values.get(baseI32 + 2);
+            if (values.get(baseI32) == 0 || (instanceFlags & ~SPRITE_INSTANCE_FULL_SOURCE) != 0
+                    || !isValidSpriteGeometry(floats, baseF32,
+                            (instanceFlags & SPRITE_INSTANCE_FULL_SOURCE) != 0)) return false;
         }
         for (int text = 0; text < textCount; text += 1) {
             int base = I_TEXT_BASE + text * TEXT_I32_STRIDE;
@@ -2863,7 +2867,7 @@ final class StasisPreviewRenderer implements GLSurfaceView.Renderer {
         return depth == 0;
     }
 
-    static boolean isValidSpriteGeometry(FloatBuffer values, int base) {
+    static boolean isValidSpriteGeometry(FloatBuffer values, int base, boolean fullSource) {
         if (values == null || base < 0 || base > values.capacity() - SPRITE_F32_STRIDE) {
             return false;
         }
@@ -2875,8 +2879,10 @@ final class StasisPreviewRenderer implements GLSurfaceView.Renderer {
         return values.get(base + 2) > 0.0f && values.get(base + 3) > 0.0f
                 && values.get(base + 4) >= 0.0f && values.get(base + 5) >= 0.0f
                 && sourceWidth >= 0.0f && sourceHeight >= 0.0f
-                && ((sourceWidth == 0.0f && sourceHeight == 0.0f)
-                        || (sourceWidth > 0.0f && sourceHeight > 0.0f))
+                && (fullSource
+                        ? values.get(base + 4) == 0.0f && values.get(base + 5) == 0.0f
+                                && sourceWidth == 0.0f && sourceHeight == 0.0f
+                        : sourceWidth > 0.0f && sourceHeight > 0.0f)
                 && values.get(base + 10) != 0.0f && values.get(base + 11) != 0.0f;
     }
 

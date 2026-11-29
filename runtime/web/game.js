@@ -619,6 +619,7 @@
   const GFX_LINE_STRIDE_F32 = GFX_GEOMETRY_STRIDE_F32;
   const GFX_MAX_SPRITES = 4096;
   const GFX_SPRITE_STRIDE_I32 = 3;
+  const GFX_SPRITE_INSTANCE_FULL_SOURCE = 1;
   const GFX_SPRITE_STRIDE_F32 = 13;
   const GFX_MAX_SPRITE_RUNS = 4096;
   const GFX_SPRITE_RUN_STRIDE_I32 = 8;
@@ -4338,13 +4339,18 @@
     for (let sprite = 0; sprite < publishedSprites; sprite += 1) {
       const baseI = GFX_I_SPRITE_BASE + sprite * GFX_SPRITE_STRIDE_I32;
       const baseF = GFX_F_SPRITE_BASE + sprite * GFX_SPRITE_STRIDE_F32;
-      if (i32[baseI] === 0 || i32[baseI + 2] !== 0) return;
+      // Instance flag bit 0 (whole image) is the only defined flag; without it
+      // the source crop must have a positive size.
+      const fullSource = (i32[baseI + 2] & GFX_SPRITE_INSTANCE_FULL_SOURCE) !== 0;
+      if (i32[baseI] === 0 || (i32[baseI + 2] & ~GFX_SPRITE_INSTANCE_FULL_SOURCE) !== 0) return;
       for (let field = 0; field < GFX_SPRITE_STRIDE_F32; field += 1) {
         if (!Number.isFinite(f32[baseF + field])) return;
       }
       if (f32[baseF + 2] <= 0 || f32[baseF + 3] <= 0 || f32[baseF + 4] < 0
           || f32[baseF + 5] < 0 || f32[baseF + 6] < 0 || f32[baseF + 7] < 0
-          || ((f32[baseF + 6] === 0) !== (f32[baseF + 7] === 0))
+          || (fullSource
+            ? (f32[baseF + 4] !== 0 || f32[baseF + 5] !== 0 || f32[baseF + 6] !== 0 || f32[baseF + 7] !== 0)
+            : (f32[baseF + 6] <= 0 || f32[baseF + 7] <= 0))
           || f32[baseF + 10] === 0 || f32[baseF + 11] === 0) return;
     }
     const spriteStride = GFX_SPRITE_STRIDE_F32;
@@ -4401,7 +4407,8 @@
       const y = f32[baseF + 1];
       const width = f32[baseF + 2];
       const height = f32[baseF + 3];
-      const cropRequested = !resource.missing && (f32[baseF + 6] !== 0 || f32[baseF + 7] !== 0);
+      const cropRequested = !resource.missing
+        && (i32[baseI + 2] & GFX_SPRITE_INSTANCE_FULL_SOURCE) === 0;
       const variant = resource.missing
         ? { key: "missing", drawable: resource.drawable, width: 2, height: 2 }
         : spriteVariantFor(resource, cropRequested);

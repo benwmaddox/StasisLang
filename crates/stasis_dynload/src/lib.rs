@@ -9883,6 +9883,8 @@ mod tests {
         i32s[4] = 1;
         i32s[STASIS_RENDER_SPRITE_BASE] = 17;
         i32s[STASIS_RENDER_SPRITE_BASE + 1] = -1;
+        // Whole-image instance flag; the source lanes below are all zero.
+        i32s[STASIS_RENDER_SPRITE_BASE + 2] = 1;
         f32s[4..12].copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 0.5, 0.6, 0.7, 0.8]);
         f32s[STASIS_RENDER_SPRITE_BASE_F32..STASIS_RENDER_SPRITE_BASE_F32 + 13].copy_from_slice(&[
             10.0, 20.0, 30.0, 40.0, 0.0, 0.0, 0.0, 0.0, 15.0, 20.0, 1.0, 1.0, 0.0,

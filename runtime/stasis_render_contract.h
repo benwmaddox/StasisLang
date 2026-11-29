@@ -197,7 +197,9 @@ static inline StasisRenderValidation stasis_render_validate(
             index * STASIS_RENDER_SPRITE_I32_STRIDE;
         const int32_t base_f = STASIS_RENDER_F_SPRITE_BASE +
             index * STASIS_RENDER_SPRITE_F32_STRIDE;
-        if (cmd_i32[base_i + 0] == 0 || cmd_i32[base_i + 2] != 0) {
+        /* Lane 2 holds instance flags; only bit 0 (whole image) is defined. */
+        const int32_t instance_flags = cmd_i32[base_i + 2];
+        if (cmd_i32[base_i + 0] == 0 || (instance_flags & ~1) != 0) {
             return STASIS_RENDER_BAD_SPRITE_INSTANCE;
         }
         for (int32_t field = 0; field < STASIS_RENDER_SPRITE_F32_STRIDE; field++) {
@@ -208,8 +210,10 @@ static inline StasisRenderValidation stasis_render_validate(
         if (cmd_f32[base_f + 2] <= 0.0f || cmd_f32[base_f + 3] <= 0.0f ||
             cmd_f32[base_f + 4] < 0.0f || cmd_f32[base_f + 5] < 0.0f ||
             cmd_f32[base_f + 6] < 0.0f || cmd_f32[base_f + 7] < 0.0f ||
-            ((cmd_f32[base_f + 6] == 0.0f) !=
-             (cmd_f32[base_f + 7] == 0.0f)) ||
+            ((instance_flags & 1)
+                ? (cmd_f32[base_f + 4] != 0.0f || cmd_f32[base_f + 5] != 0.0f ||
+                   cmd_f32[base_f + 6] != 0.0f || cmd_f32[base_f + 7] != 0.0f)
+                : (cmd_f32[base_f + 6] <= 0.0f || cmd_f32[base_f + 7] <= 0.0f)) ||
             cmd_f32[base_f + 10] == 0.0f || cmd_f32[base_f + 11] == 0.0f) {
             return STASIS_RENDER_BAD_SPRITE_INSTANCE;
         }

@@ -18,9 +18,15 @@ typedef struct {
     float h;
 } StasisRasterCrop;
 
+/* Sprite instance flag: draw the whole image (source lanes are all zero). */
+#define STASIS_SPRITE_INSTANCE_FULL_SOURCE 1
+
 /* Source crops are expressed in logical image pixels. Convert both endpoints
- * independently so non-uniform and non-integer raster density is preserved. */
+ * independently so non-uniform and non-integer raster density is preserved.
+ * `full_source` selects the whole image; otherwise a zero-size crop is an
+ * error rather than an implicit whole-image request. */
 static inline int stasis_logical_crop_to_raster(
+    int full_source,
     float src_x, float src_y, float src_w, float src_h,
     float logical_w, float logical_h, float raster_w, float raster_h,
     StasisRasterCrop* out
@@ -30,7 +36,7 @@ static inline int stasis_logical_crop_to_raster(
         logical_w <= 0.0f || logical_h <= 0.0f ||
         raster_w <= 0.0f || raster_h <= 0.0f) return 0;
 
-    if (src_w == 0.0f && src_h == 0.0f) {
+    if (full_source) {
         out->x = 0.0f;
         out->y = 0.0f;
         out->w = raster_w;
