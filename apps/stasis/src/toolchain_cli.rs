@@ -416,6 +416,16 @@ enum ToolchainCommand {
         name: String,
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
+        /// Android application id (default: org.stasis.<name>).
+        #[arg(long, value_name = "ID")]
+        android_id: Option<String>,
+        /// Android screen orientation.
+        #[arg(
+            long,
+            value_name = "ORIENTATION",
+            value_parser = ["unspecified", "sensorLandscape", "sensorPortrait", "fullSensor"]
+        )]
+        orientation: Option<String>,
     },
     /// Initialize a project in an existing directory.
     Init {
@@ -2090,15 +2100,24 @@ fn execute(
     json_output: bool,
 ) -> Result<CommandResult, String> {
     if let ToolchainCommand::Record { args } = &command {
-        let _ = record::validate_args(args)?;
+        // Bounds only: the script length is checked once the script is read.
+        let _ = record::validate_args(args, args.input_script.is_some().then_some(1))?;
     }
     if command_requires_runtime(&command) {
         verify_installed_toolchain_identity()?;
     }
     match command {
-        ToolchainCommand::New { name, dir } => {
-            create_new_project(dir.unwrap_or_else(|| PathBuf::from(&name)), name)
-        }
+        ToolchainCommand::New {
+            name,
+            dir,
+            android_id,
+            orientation,
+        } => create_new_project_with_android(
+            dir.unwrap_or_else(|| PathBuf::from(&name)),
+            name,
+            android_id,
+            orientation,
+        ),
         ToolchainCommand::Init { dir, name } => {
             let root = absolute_path(&dir)?;
             let inferred = root
@@ -2415,21 +2434,52 @@ fn command_requires_runtime(command: &ToolchainCommand) -> bool {
     }
 }
 
+#[cfg(test)]
 fn create_new_project(path: PathBuf, name: String) -> Result<CommandResult, String> {
-    create_project_with_options(path, name, true, true, true)
+    create_new_project_with_android(path, name, None, None)
+}
+
+fn create_new_project_with_android(
+    path: PathBuf,
+    name: String,
+    android_id: Option<String>,
+    orientation: Option<String>,
+) -> Result<CommandResult, String> {
+    if let Some(id) = android_id.as_deref() {
+        validate_android_application_id(id)?;
+    }
+    create_project_with_options(
+        path,
+        name,
+        true,
+        true,
+        Some(NewAndroidOptions {
+            android_id,
+            orientation,
+        }),
+    )
 }
 
 fn create_project(path: PathBuf, name: String) -> Result<CommandResult, String> {
-    create_project_with_options(path, name, false, false, false)
+    create_project_with_options(path, name, false, false, None)
 }
+
+/// Android manifest choices for `stasis new`; `None` fields use defaults.
+struct NewAndroidOptions {
+    android_id: Option<String>,
+    orientation: Option<String>,
+}
+
+const ANDROID_APK_HELPER_PATH: &str = "tools/build-android-apk.ps1";
 
 fn create_project_with_options(
     path: PathBuf,
     name: String,
     initialize_git: bool,
     github_actions: bool,
-    android_defaults: bool,
+    android: Option<NewAndroidOptions>,
 ) -> Result<CommandResult, String> {
+    let android_defaults = android.is_some();
     validate_project_name(&name)?;
     if initialize_git {
         require_git()?;
@@ -2496,6 +2546,7 @@ fn create_project_with_options(
         )?;
     }
     if android_defaults {
+        reserved_paths.push(root.join(ANDROID_APK_HELPER_PATH));
         reserved_paths.extend(
             DEFAULT_ANDROID_LAUNCHER_FILES
                 .iter()
@@ -2547,11 +2598,17 @@ fn create_project_with_options(
     fs::create_dir_all(&assets_directory)
         .map_err(|error| format!("failed to create assets directory: {error}"))?;
     let mut manifest = ProjectManifest::new(name.clone());
-    if android_defaults {
+    if let Some(android) = android.as_ref() {
         manifest.android = Some(AndroidProjectManifest {
-            application_id: default_android_application_id(&name),
+            application_id: android
+                .android_id
+                .clone()
+                .unwrap_or_else(|| default_android_application_id(&name)),
             label: name.clone(),
-            orientation: "unspecified".to_string(),
+            orientation: android
+                .orientation
+                .clone()
+                .unwrap_or_else(|| "unspecified".to_string()),
             version_code: 1,
             version_name: "1.0.0".to_string(),
             launcher_resources: Some(DEFAULT_ANDROID_LAUNCHER_RESOURCE_DIRECTORY.to_string()),
@@ -2636,6 +2693,12 @@ fn create_project_with_options(
     write_new_file(&root.join("assets/manifest.json"), DEFAULT_ASSET_MANIFEST)?;
     if android_defaults {
         write_default_android_launcher_resources(&root)?;
+        fs::create_dir_all(root.join("tools"))
+            .map_err(|error| format!("failed to create tools directory: {error}"))?;
+        write_new_file(
+            &root.join(ANDROID_APK_HELPER_PATH),
+            include_str!("../templates/android/build-android-apk.ps1"),
+        )?;
     }
     write_new_file(
         &root.join("tests/main.test.stasis"),
@@ -12752,6 +12815,41 @@ mod tests {
     }
 
     #[test]
+    fn new_project_accepts_android_id_orientation_and_writes_apk_helper() {
+        let root = temp_dir("new_project_android_options");
+        create_new_project_with_android(
+            root.clone(),
+            "Three Worlds".to_string(),
+            Some("com.example.threeworlds".to_string()),
+            Some("sensorLandscape".to_string()),
+        )
+        .expect("create project with Android options");
+        let manifest: ProjectManifest = serde_json::from_slice(
+            &fs::read(root.join(MANIFEST_NAME)).expect("read generated manifest"),
+        )
+        .expect("parse generated manifest");
+        let android = manifest.android.as_ref().expect("Android settings");
+        assert_eq!(android.application_id, "com.example.threeworlds");
+        assert_eq!(android.orientation, "sensorLandscape");
+        // The helper derives its APK name from stasis.json, so it never carries
+        // another project's name.
+        let helper = fs::read_to_string(root.join(ANDROID_APK_HELPER_PATH)).expect("APK helper");
+        assert!(helper.contains("ConvertFrom-Json") && helper.contains(":app:assembleDebug"));
+        assert!(!helper.to_ascii_lowercase().contains("three"));
+        let _ = fs::remove_dir_all(&root);
+
+        let rejected = temp_dir("new_project_android_bad_id");
+        assert!(create_new_project_with_android(
+            rejected.clone(),
+            "demo".to_string(),
+            Some("not an id".to_string()),
+            None,
+        )
+        .is_err());
+        assert!(!rejected.join(MANIFEST_NAME).exists());
+    }
+
+    #[test]
     fn new_project_has_android_packaging_defaults() {
         let root = temp_dir("new_project_android_defaults");
         create_new_project(root.clone(), "9 lives-game".to_string())
@@ -18541,7 +18639,7 @@ mod tests {
     #[test]
     fn git_only_projects_generate_local_validation_and_activate_hooks() {
         let root = temp_dir("git_only_local_validation");
-        create_project_with_options(root.clone(), "demo".to_string(), true, false, false)
+        create_project_with_options(root.clone(), "demo".to_string(), true, false, None)
             .expect("generate a Git-only project");
 
         for path in [
@@ -18632,7 +18730,7 @@ mod tests {
             fs::write(&conflict, "user-owned file\n").expect("write conflict sentinel");
 
             let error =
-                create_project_with_options(root.clone(), "demo".to_string(), true, false, false)
+                create_project_with_options(root.clone(), "demo".to_string(), true, false, None)
                     .expect_err("reject local validation path conflict");
             assert!(
                 error.contains(relative.rsplit('/').next().unwrap()),
@@ -18664,7 +18762,7 @@ mod tests {
             symlink(&outside, root.join(linked_name)).expect("link generated output directory");
 
             let error =
-                create_project_with_options(root.clone(), "demo".to_string(), true, false, false)
+                create_project_with_options(root.clone(), "demo".to_string(), true, false, None)
                     .expect_err("reject linked generated output directory");
             assert!(
                 error.contains("refusing to generate local validation tools through")
@@ -18709,7 +18807,7 @@ mod tests {
             }
 
             let error =
-                create_project_with_options(root.clone(), "demo".to_string(), true, false, false)
+                create_project_with_options(root.clone(), "demo".to_string(), true, false, None)
                     .expect_err("reject linked generated output directory");
             assert!(
                 error.contains("refusing to generate local validation tools through")
@@ -18783,7 +18881,7 @@ mod tests {
     fn github_actions_templates_are_manual_only_and_match_the_local_first_contract() {
         let root = temp_dir("github_actions_templates");
         let result =
-            create_project_with_options(root.clone(), "demo".to_string(), false, true, false)
+            create_project_with_options(root.clone(), "demo".to_string(), false, true, None)
                 .expect("generate GitHub Actions scaffold");
         assert_eq!(result.data["github_actions"], true);
 

@@ -35,16 +35,20 @@ pub(super) struct RecordArgs {
     #[arg(long, value_name = "FPS")]
     pub(super) fps: u32,
     /// Capture exactly this many committed frames; with --replay this is also the exact simulation tick count.
+    /// Defaults to the final frame of --input-script when one is given.
     #[arg(
         long,
         visible_alias = "ticks",
         conflicts_with = "duration",
-        required_unless_present = "duration"
+        required_unless_present_any = ["duration", "input_script"]
     )]
     pub(super) frames: Option<u64>,
     /// Capture this many whole seconds (frames = duration * fps).
-    #[arg(long, conflicts_with = "frames", required_unless_present = "frames")]
+    #[arg(long, conflicts_with = "frames")]
     pub(super) duration: Option<u64>,
+    /// Replace an existing --output (and --record-replay) after the new capture succeeds.
+    #[arg(long, visible_alias = "force")]
+    pub(super) overwrite: bool,
     /// Apply the existing deterministic pointer input timeline.
     #[arg(long, value_name = "PATH")]
     pub(super) input_script: Option<PathBuf>,
@@ -71,7 +75,17 @@ enum OutputKind {
 }
 
 pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<CommandResult, String> {
-    let frame_count = validate_args(&args)?;
+    let input_script = args
+        .input_script
+        .as_deref()
+        .map(|path| resolve_workspace_path(workspace, path, "input script"))
+        .transpose()?;
+    let script_final_frame = input_script
+        .as_deref()
+        .map(stasis::play_input_script_final_frame)
+        .transpose()?
+        .flatten();
+    let frame_count = validate_args(&args, script_final_frame)?;
     let audio_device_profile = args
         .audio_device_profile
         .as_deref()
@@ -90,9 +104,9 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
             parent.display()
         )
     })?;
-    if output.exists() {
+    if output.exists() && !args.overwrite {
         return Err(format!(
-            "recording output already exists; refusing to replace {}",
+            "recording output already exists: {} (pass --overwrite to replace it)",
             output.display()
         ));
     }
@@ -116,11 +130,6 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
         }
     }
     let entry = resolve_entry(workspace, args.entry.as_deref())?;
-    let input_script = args
-        .input_script
-        .as_deref()
-        .map(|path| resolve_workspace_path(workspace, path, "input script"))
-        .transpose()?;
     let replay_record_output = args
         .record_replay
         .as_deref()
@@ -130,9 +139,9 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
         if replay_output == &output {
             return Err("--record-replay must differ from --output".to_string());
         }
-        if replay_output.exists() {
+        if replay_output.exists() && !args.overwrite {
             return Err(format!(
-                "replay recording already exists; refusing to replace {}",
+                "replay recording already exists: {} (pass --overwrite to replace it)",
                 replay_output.display()
             ));
         }
@@ -226,6 +235,9 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
             project_compilation_configuration(workspace)?,
         )
     };
+    // The run staged its assets privately; leave that directory before removal.
+    let _ = std::env::set_current_dir(&workspace.root);
+    let _ = fs::remove_dir_all(workspace.root.join(stasis::play_asset_staging_dir(true)));
     if let Err(error) = result {
         cleanup_stage(&stage_root);
         return Err(format!(
@@ -278,6 +290,27 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
         }
     }
 
+    // --overwrite moves the previous outputs into the stage only after the new
+    // capture validated, so a failed run keeps them; cleanup discards them.
+    let mut displaced = Vec::new();
+    if args.overwrite {
+        let targets = std::iter::once(&output).chain(replay_record_output.iter());
+        for (index, target) in targets.enumerate() {
+            if !target.exists() {
+                continue;
+            }
+            let aside = stage_root.join(format!("previous-output-{index}"));
+            if let Err(error) = fs::rename(target, &aside) {
+                restore_displaced(&displaced);
+                cleanup_stage(&stage_root);
+                return Err(format!(
+                    "recording could not replace existing {}: {error}",
+                    target.display()
+                ));
+            }
+            displaced.push((aside, target.clone()));
+        }
+    }
     // The stage is complete before this atomic same-volume no-replace rename.
     let publish_result = if output.exists() {
         Err(format!(
@@ -320,6 +353,7 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
         }
     };
     if let Err(error) = publish_result {
+        restore_displaced(&displaced);
         cleanup_stage(&stage_root);
         return Err(error);
     }
@@ -327,6 +361,7 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
         if let Err(error) = stasis_dynload::atomic_rename_no_replace(&staged_replay, replay_output)
         {
             let rollback = rollback_published_output(&output, kind);
+            restore_displaced(&displaced);
             cleanup_stage(&stage_root);
             return Err(format!(
                 "recording replay publication failed for {}: {error}{}",
@@ -500,7 +535,18 @@ fn cleanup_stage(stage_root: &Path) {
     }
 }
 
-pub(super) fn validate_args(args: &RecordArgs) -> Result<u64, String> {
+fn restore_displaced(displaced: &[(PathBuf, PathBuf)]) {
+    for (aside, target) in displaced {
+        if !target.exists() {
+            let _ = fs::rename(aside, target);
+        }
+    }
+}
+
+pub(super) fn validate_args(
+    args: &RecordArgs,
+    script_final_frame: Option<u64>,
+) -> Result<u64, String> {
     if args.width == 0 || args.width > MAX_DIMENSION {
         return Err(format!("--width must be between 1 and {MAX_DIMENSION}"));
     }
@@ -516,8 +562,16 @@ pub(super) fn validate_args(args: &RecordArgs) -> Result<u64, String> {
             .checked_mul(u64::from(args.fps))
             .ok_or_else(|| "--duration * --fps overflows the recording frame count".to_string())?,
         (Some(_), Some(_)) => return Err("--frames cannot be combined with --duration".to_string()),
-        (None, None) => return Err("one of --frames or --duration is required".to_string()),
+        (None, None) => script_final_frame.ok_or_else(|| {
+            "one of --frames or --duration is required (or an --input-script with frames)"
+                .to_string()
+        })?,
     };
+    if let Some(last) = script_final_frame.filter(|last| *last > frames) {
+        return Err(format!(
+            "recording stops at frame {frames} but --input-script ends at frame {last}; pass --frames {last} (or omit --frames to use the script length)"
+        ));
+    }
     if frames == 0 || frames > MAX_FRAMES {
         return Err(format!(
             "recording frame count must be between 1 and {MAX_FRAMES}"
@@ -866,6 +920,7 @@ mod tests {
             replay: None,
             record_replay: None,
             audio_device_profile: None,
+            overwrite: false,
         }
     }
 
@@ -874,20 +929,33 @@ mod tests {
         let mut value = args();
         value.frames = None;
         value.duration = Some(2);
-        assert_eq!(validate_args(&value).expect("duration"), 120);
+        assert_eq!(validate_args(&value, None).expect("duration"), 120);
+    }
+
+    #[test]
+    fn frames_default_to_and_must_reach_the_input_script_length() {
+        let mut value = args();
+        value.frames = None;
+        assert_eq!(validate_args(&value, Some(45)).expect("script length"), 45);
+        assert!(validate_args(&value, None).is_err());
+        value.frames = Some(30);
+        let error = validate_args(&value, Some(45)).expect_err("short capture");
+        assert!(error.contains("frame 30") && error.contains("--frames 45"), "{error}");
+        value.frames = Some(60);
+        assert_eq!(validate_args(&value, Some(45)).expect("longer capture"), 60);
     }
 
     #[test]
     fn invalid_bounds_are_rejected_before_staging() {
         let mut value = args();
         value.width = MAX_DIMENSION + 1;
-        assert!(validate_args(&value).is_err());
+        assert!(validate_args(&value, None).is_err());
         let mut value = args();
         value.fps = MAX_FPS + 1;
-        assert!(validate_args(&value).is_err());
+        assert!(validate_args(&value, None).is_err());
         let mut value = args();
         value.frames = Some(0);
-        assert!(validate_args(&value).is_err());
+        assert!(validate_args(&value, None).is_err());
     }
 
     #[test]
