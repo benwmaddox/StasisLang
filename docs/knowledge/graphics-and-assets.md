@@ -57,3 +57,19 @@ function render(): i32 {
   releasing the old one. Final release invalidates cached text runs.
 - Check `font_status` before publishing text layout. Web font loading and
   metric calibration can be asynchronous.
+
+## Sprite flip and tint
+
+`draw_sprite_styled(sprite_ref, x, y, w, h, rotation, flip_x, flip_y, tint)`,
+`Sprite.draw_styled`, and `SpriteSheet.draw_frame_styled` mirror a sprite inside
+its destination rectangle and multiply every texel by an RGBA tint. Rotation is
+in `f32` clockwise degrees around the rectangle center and applies after the
+flip. Build a tint with `sprite_tint(r, g, b, a)` (0-255 channels, clamped) or
+pass `SPRITE_TINT_NONE`. These write the same canonical sprite command as
+`SpriteRunWriter` (negative scale, packed `0xRRGGBBAA` tint), so desktop, Web,
+and Android draw them identically.
+
+```stasis
+let tint: i32 = sprite_tint(255, 200, 120, 255);
+walker.draw_styled(x, y, 96.0, 128.0, 0.0, walking_left, false, tint);
+```

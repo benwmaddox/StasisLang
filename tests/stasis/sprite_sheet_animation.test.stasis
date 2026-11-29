@@ -108,3 +108,45 @@ test `sprite sheet scaled frame rejects invalid geometry and frames`(): bool {
     test_sheet.draw_frame_scaled(1, 0.0, 0.0, 0.0, 29.0, 255, 0);
     return gfx_cmd_sprite_count() == 0;
 }
+
+test `sprite tint packs clamped channels as 0xRRGGBBAA`(): bool {
+    // 0xFF804020 and 0x10203040 as two's-complement i32 values.
+    return sprite_tint(255, 128, 64, 32) == -8372192 && sprite_tint(16, 32, 48, 64) == 270544960 && sprite_tint(300, -5, 255, 255) == -16711681 && sprite_tint(
+        255,
+        255,
+        255,
+        255
+    ) == SPRITE_TINT_NONE;
+}
+
+test `styled sprite mirrors in place and carries its tint`(): bool {
+    gfx_cmd_begin();
+    draw_sprite_styled(SpriteRef.Probe, 2.0, 4.0, 8.0, 6.0, 12.5, true, false, sprite_tint(255, 0, 0, 128));
+    let mirrored: bool = gfx_cmd_f32[GFX_F_SPRITE_BASE + 0] == 2.0 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 2] == 8.0 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 8] == 4.0 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 10] == -1.0 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 11] == 1.0;
+    let styled: bool = gfx_cmd_f32[GFX_F_SPRITE_BASE + 12] == 12.5 && gfx_cmd_i32[GFX_I_SPRITE_BASE + 1] == sprite_tint(255, 0, 0, 128);
+    return gfx_cmd_sprite_count() == 1 && mirrored && styled;
+}
+
+test `styled sheet frame flips vertically and keeps the frame source`(): bool {
+    test_sheet.sprite_ref = SpriteRef.Probe;
+    test_sheet.columns = 2;
+    test_sheet.rows = 2;
+    test_sheet.cell_width = 12;
+    test_sheet.cell_height = 10;
+    gfx_cmd_begin();
+    test_sheet.draw_frame_styled(3, 7.0, 11.0, 24.0, 20.0, 0.0, false, true, SPRITE_TINT_NONE);
+    let source: bool = gfx_cmd_f32[GFX_F_SPRITE_BASE + 4] == 12.0 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 5] == 10.0 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 6] == 12.0;
+    let flipped: bool = gfx_cmd_f32[GFX_F_SPRITE_BASE + 10] == 1.0 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 11] == -1.0 && gfx_cmd_i32[GFX_I_SPRITE_BASE + 1] == -1;
+    return gfx_cmd_sprite_count() == 1 && source && flipped;
+}
+
+test `scaled frame keeps its alpha-only tint after delegating`(): bool {
+    test_sheet.sprite_ref = SpriteRef.Probe;
+    test_sheet.columns = 2;
+    test_sheet.rows = 2;
+    test_sheet.cell_width = 12;
+    test_sheet.cell_height = 10;
+    gfx_cmd_begin();
+    test_sheet.draw_frame_scaled(0, 1.0, 1.0, 12.0, 10.0, 300, 0);
+    return gfx_cmd_i32[GFX_I_SPRITE_BASE + 1] == -1 && gfx_cmd_f32[GFX_F_SPRITE_BASE + 10] == 1.0;
+}
