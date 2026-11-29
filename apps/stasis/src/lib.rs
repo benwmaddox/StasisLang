@@ -8478,7 +8478,7 @@ function render(): void {{ {draws} return; }}
             );
         }
         let scaled_extent = STASIS_GRAPHICS_SOURCE
-            .find("const int raster_w = stasis_display_sprite_scaled_extent(")
+            .find("stasis_sprite_prepared_extent(max_w, max_h, sampling_multiplier, &raster_w, &raster_h)")
             .expect("physical sprite preparation extent");
         let bounds_check = STASIS_GRAPHICS_SOURCE
             .find("sprite_source_within_limits(path, raster_w, raster_h)")
