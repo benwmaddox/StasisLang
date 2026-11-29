@@ -20,6 +20,7 @@ $name = [string]$manifest.name
 if (-not $name) { throw "stasis.json has no project name" }
 $version = if ($manifest.android -and $manifest.android.version_name) { [string]$manifest.android.version_name } else { "1.0.0" }
 $fileName = ($name.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
+if (-not $fileName) { $fileName = "app" }
 
 $stasis = if ($StasisPath) { [IO.Path]::GetFullPath($StasisPath) } else { (Get-Command stasis).Source }
 $gradle = if ($GradlePath) { [IO.Path]::GetFullPath($GradlePath) } else { (Get-Command gradle).Source }

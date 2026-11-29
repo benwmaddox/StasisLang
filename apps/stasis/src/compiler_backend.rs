@@ -3104,6 +3104,7 @@ fn state_layout_runtime_fields(
                     snapshot.state_default_bits(&collection.path, Some(&field.field))
                 })
                 .and_then(|bits| packaged_default_value(storage_type_name, bits))
+                .filter(|_| array_count > 0)
                 .map(|value| {
                     if array_count > 1 {
                         serde_json::Value::Array(vec![value; array_count])
@@ -3231,7 +3232,8 @@ fn append_runtime_bridge_field_source(
         if !value.is_finite() {
             return Err(format!("packaged data field {field_name} must be finite"));
         }
-        Ok(format!("{value:.17}{suffix}"))
+        // Shortest round-trip exponent form keeps tiny magnitudes exact.
+        Ok(format!("{value:e}{suffix}"))
     }
 
     let runtime_path = field
@@ -7872,7 +7874,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {needle} in {source}"))
                 .to_string()
         };
-        assert!(line(&with_defaults, "tuning__speed").contains("0.10000000149011612f"));
+        assert!(line(&with_defaults, "tuning__speed").contains("1.0000000149011612e-1f"));
         assert!(line(&with_defaults, "tuning__lives").contains("= -3;"));
         assert!(line(&with_defaults, "tuning__flag").contains("= 1;"));
         assert!(line(&with_defaults, "tuning__armor").contains("{513}"));

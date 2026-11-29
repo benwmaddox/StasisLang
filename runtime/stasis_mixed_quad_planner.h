@@ -120,7 +120,7 @@ static inline void stasis_mixed_quad_transform(
  * 1 leaves the quad whole. `edge_a_px`/`edge_b_px` are the physical lengths of
  * two adjacent quad edges and `max_texel` is the largest source texel
  * coordinate the quad samples. */
-#define STASIS_SOFTWARE_QUAD_MAX_SPLITS 16
+#define STASIS_SOFTWARE_QUAD_MAX_SPLITS 32
 static inline int stasis_software_quad_splits(
     float edge_a_px, float edge_b_px, float max_texel
 ) {

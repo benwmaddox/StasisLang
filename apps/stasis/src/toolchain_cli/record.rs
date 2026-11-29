@@ -235,9 +235,25 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
             project_compilation_configuration(workspace)?,
         )
     };
-    // The run staged its assets privately; leave that directory before removal.
+    // The run staged its assets privately; leave that directory before removal,
+    // and sweep day-old staging left by records that crashed.
     let _ = std::env::set_current_dir(&workspace.root);
-    let _ = fs::remove_dir_all(workspace.root.join(stasis::play_asset_staging_dir(true)));
+    let own_staging = workspace.root.join(stasis::play_asset_staging_dir(true));
+    let _ = fs::remove_dir_all(&own_staging);
+    if let Some(Ok(entries)) = own_staging.parent().map(fs::read_dir) {
+        let stale = std::time::Duration::from_secs(24 * 60 * 60);
+        for entry in entries.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > stale);
+            if old {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
     if let Err(error) = result {
         cleanup_stage(&stage_root);
         return Err(format!(
@@ -290,8 +306,8 @@ pub(super) fn execute(workspace: &Workspace, args: RecordArgs) -> Result<Command
         }
     }
 
-    // --overwrite moves the previous outputs into the stage only after the new
-    // capture validated, so a failed run keeps them; cleanup discards them.
+    // --overwrite moves the previous outputs into the stage after frames and audio
+    // validate; a failed publish or encode restores them, and cleanup discards them.
     let mut displaced = Vec::new();
     if args.overwrite {
         let targets = std::iter::once(&output).chain(replay_record_output.iter());
@@ -567,14 +583,14 @@ pub(super) fn validate_args(
                 .to_string()
         })?,
     };
-    if let Some(last) = script_final_frame.filter(|last| *last > frames) {
-        return Err(format!(
-            "recording stops at frame {frames} but --input-script ends at frame {last}; pass --frames {last} (or omit --frames to use the script length)"
-        ));
-    }
     if frames == 0 || frames > MAX_FRAMES {
         return Err(format!(
             "recording frame count must be between 1 and {MAX_FRAMES}"
+        ));
+    }
+    if let Some(last) = script_final_frame.filter(|last| *last > frames) {
+        return Err(format!(
+            "recording stops at frame {frames} but --input-script ends at frame {last}; pass --frames {last} (or omit --frames to use the script length)"
         ));
     }
     Ok(frames)

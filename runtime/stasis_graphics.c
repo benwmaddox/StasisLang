@@ -7683,10 +7683,16 @@ static int stasis_raise_sprite_sampling_requirement(
 ) {
     if (!entry || !entry->path || !isfinite(sampling_multiplier) ||
         sampling_multiplier <= entry->sampling_multiplier) return 1;
-    const int required_w = stasis_display_sprite_scaled_extent(
-        entry->max_w, g_sprite_preparation_scale, sampling_multiplier);
-    const int required_h = stasis_display_sprite_scaled_extent(
-        entry->max_h, g_sprite_preparation_scale, sampling_multiplier);
+    int required_w = 0;
+    int required_h = 0;
+    (void)stasis_sprite_prepared_extent(entry->max_w, entry->max_h,
+        sampling_multiplier, &required_w, &required_h);
+    /* A raster already capped at the prepared-pixel budget cannot grow:
+     * record the multiplier instead of rebuilding the same size. */
+    if (!entry->needs_reraster && entry->w == required_w && entry->h == required_h) {
+        entry->sampling_multiplier = sampling_multiplier;
+        return 1;
+    }
     if (entry->failed_required_w == required_w &&
         entry->failed_required_h == required_h) return 0;
     const double previous_sampling_multiplier = entry->sampling_multiplier;
@@ -8289,12 +8295,11 @@ static void stasis_gfx_draw_sprite_internal(int handle, float x, float y, float 
      * Sprites are baked at their load-time max size (max_w/max_h) and drawn scaled.
      */
     if (e->needs_reraster && e->path) {
-        const int required_w = stasis_display_sprite_scaled_extent(
-            e->max_w, g_sprite_preparation_scale,
-            e->sampling_multiplier >= 1.0 ? e->sampling_multiplier : 1.0);
-        const int required_h = stasis_display_sprite_scaled_extent(
-            e->max_h, g_sprite_preparation_scale,
-            e->sampling_multiplier >= 1.0 ? e->sampling_multiplier : 1.0);
+        int required_w = 0;
+        int required_h = 0;
+        (void)stasis_sprite_prepared_extent(e->max_w, e->max_h,
+            e->sampling_multiplier >= 1.0 ? e->sampling_multiplier : 1.0,
+            &required_w, &required_h);
         if (e->failed_required_w != required_w || e->failed_required_h != required_h) {
             if (!sprite_build_into_entry_sized(e, e->path, e->max_w, e->max_h)) {
                 e->failed_required_w = required_w;

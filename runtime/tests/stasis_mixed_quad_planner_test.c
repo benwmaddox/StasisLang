@@ -71,6 +71,8 @@ int main(void) {
         const double piece = 4.0 * (1520.0 / splits) * (994.0 / splits) * (texel + 1.0);
         CHECK(splits >= 1 && piece <= 1073741823.0);
     }
+    /* A 4000 px rotated quad sampling near texel 8192 needs 23 splits. */
+    CHECK(stasis_software_quad_splits(4000, 4000, 8192) == 23);
     CHECK(stasis_software_quad_splits(NAN, 10, 10) == 1);
     CHECK(stasis_software_quad_splits(100000, 100000, 4096) == STASIS_SOFTWARE_QUAD_MAX_SPLITS);
 
