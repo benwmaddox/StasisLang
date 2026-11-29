@@ -96,6 +96,8 @@ pub struct SpriteSheetLayout {
 }
 
 pub const MAX_SPRITE_SHEET_AXIS: u32 = 256;
+/// Largest logical sprite (width * height) any Stasis host can load.
+pub const MAX_SPRITE_LOGICAL_PIXELS: u64 = 16 * 1024 * 1024;
 
 fn default_render_scale() -> f64 {
     1.0
@@ -1317,6 +1319,19 @@ fn validate_entry(entry: &AssetEntry) -> Result<(), AssetManifestError> {
                     "sprite dimensions must be within 1..=16384",
                 ));
             }
+            // Mirrors the runtime's STASIS_GFX_MAX_SPRITE_PIXELS default. Larger
+            // density-scaled rasters are downscaled at load; this logical size
+            // could never load on any host.
+            if u64::from(width) * u64::from(height) > MAX_SPRITE_LOGICAL_PIXELS {
+                return Err(entry_error(
+                    "asset_sprite_pixels_exceeded",
+                    entry,
+                    format!(
+                        "sprite is {width}x{height} ({} pixels); the limit is {MAX_SPRITE_LOGICAL_PIXELS} pixels (for example 4096x4096). Split it or declare a smaller logical size",
+                        u64::from(width) * u64::from(height)
+                    ),
+                ));
+            }
             if let Some(layout) = layout {
                 if layout.columns == 0
                     || layout.rows == 0
@@ -1657,6 +1672,26 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn oversized_logical_sprite_is_rejected_at_manifest_load() {
+        let root = project("sprite_pixels");
+        let bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8192\" height=\"4096\"></svg>\n";
+        fs::write(root.join("assets/images/huge.svg"), bytes).unwrap();
+        let mut huge = svg_sprite("huge", "assets/images/huge.svg", bytes);
+        huge.format = AssetFormat::Sprite {
+            encoding: SpriteEncoding::Svg,
+            width: 8192,
+            height: 4096,
+            layout: None,
+        };
+        write_manifest(&root, vec![huge]);
+        let error = load_project_asset_manifest(&root, AssetLimits::default())
+            .expect_err("33M-pixel sprite cannot load on any host");
+        assert_eq!(error.code, "asset_sprite_pixels_exceeded");
+        assert!(error.to_string().contains("8192x4096"), "{error}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

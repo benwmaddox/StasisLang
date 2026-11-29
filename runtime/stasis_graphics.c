@@ -2681,8 +2681,7 @@ static int parse_env_i32(const char* name, int fallback, int min_value, int max_
     return (int)parsed;
 }
 
-static int sprite_source_within_limits(const char* resolved_path, int max_w, int max_h) {
-    if (!resolved_path || !resolved_path[0] || max_w <= 0 || max_h <= 0) return 0;
+static void stasis_sprite_limits_init(void) {
     if (g_sprite_max_dimension < 0) {
         g_sprite_max_dimension = parse_env_i32(
             "STASIS_GFX_MAX_SPRITE_DIMENSION", 16384, 1, 65536);
@@ -2691,6 +2690,24 @@ static int sprite_source_within_limits(const char* resolved_path, int max_w, int
         g_sprite_max_file_bytes = parse_env_i32(
             "STASIS_GFX_MAX_SPRITE_FILE_BYTES", 64 * 1024 * 1024, 1, INT_MAX);
     }
+}
+
+/* Density-scaled raster for a sprite, shrunk to the prepared-pixel budget. */
+static int stasis_sprite_prepared_extent(
+    int max_w, int max_h, double sampling_multiplier, int* raster_w, int* raster_h
+) {
+    stasis_sprite_limits_init();
+    *raster_w = stasis_display_sprite_scaled_extent(
+        max_w, g_sprite_preparation_scale, sampling_multiplier);
+    *raster_h = stasis_display_sprite_scaled_extent(
+        max_h, g_sprite_preparation_scale, sampling_multiplier);
+    return stasis_display_fit_sprite_raster(raster_w, raster_h,
+        g_sprite_max_dimension, (int64_t)g_sprite_max_pixels);
+}
+
+static int sprite_source_within_limits(const char* resolved_path, int max_w, int max_h) {
+    if (!resolved_path || !resolved_path[0] || max_w <= 0 || max_h <= 0) return 0;
+    stasis_sprite_limits_init();
     if (max_w > g_sprite_max_dimension || max_h > g_sprite_max_dimension) {
         SDL_Log("gfx_load_sprite: sprite_dimensions_exceeded requested=%dx%d limit=%d",
                 max_w, max_h, g_sprite_max_dimension);
@@ -3207,12 +3224,12 @@ static int stasis_asset_task_request(
         ? atlas_policy : stasis_sprite_atlas_policy_v3_standalone();
     const double sampling_multiplier = kind == STASIS_ASSET_KIND_SPRITE
         ? stasis_cached_sprite_sampling_multiplier(resolved, max_w, max_h) : 1.0;
-    task->raster_w = kind == STASIS_ASSET_KIND_SPRITE
-        ? stasis_display_sprite_scaled_extent(
-            max_w, g_sprite_preparation_scale, sampling_multiplier) : 0;
-    task->raster_h = kind == STASIS_ASSET_KIND_SPRITE
-        ? stasis_display_sprite_scaled_extent(
-            max_h, g_sprite_preparation_scale, sampling_multiplier) : 0;
+    task->raster_w = 0;
+    task->raster_h = 0;
+    if (kind == STASIS_ASSET_KIND_SPRITE) {
+        (void)stasis_sprite_prepared_extent(max_w, max_h, sampling_multiplier,
+            &task->raster_w, &task->raster_h);
+    }
     task->normalized_path_hash = kind == STASIS_ASSET_KIND_SPRITE
         ? stasis_sprite_normalized_path_hash(path, resolved) : 0;
     memcpy(task->path, resolved, strlen(resolved) + 1);
@@ -7600,10 +7617,18 @@ static int sprite_publish_pixels_into_entry(
 static int sprite_build_into_entry_sized(SpriteEntry* e, const char* path, int max_w, int max_h) {
     const double sampling_multiplier =
         e && e->sampling_multiplier >= 1.0 ? e->sampling_multiplier : 1.0;
-    const int raster_w = stasis_display_sprite_scaled_extent(
-        max_w, g_sprite_preparation_scale, sampling_multiplier);
-    const int raster_h = stasis_display_sprite_scaled_extent(
-        max_h, g_sprite_preparation_scale, sampling_multiplier);
+    /* The logical size must fit the limits; only the density-scaled raster is
+     * shrunk to the prepared-pixel budget (the sprite draws slightly softer). */
+    if (!sprite_source_within_limits(path, max_w, max_h)) {
+        return 0;
+    }
+    int raster_w = 0;
+    int raster_h = 0;
+    if (stasis_sprite_prepared_extent(max_w, max_h, sampling_multiplier, &raster_w, &raster_h)) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+            "Stasis sprite downscaled to the prepared-pixel budget: path=%s logical=%dx%d prepared=%dx%d limit_pixels=%d",
+            path, max_w, max_h, raster_w, raster_h, g_sprite_max_pixels);
+    }
     if (!sprite_source_within_limits(path, raster_w, raster_h)) {
         return 0;
     }
@@ -7827,10 +7852,10 @@ STASIS_EXPORT int stasis_gfx_load_sprite(const char* path, int max_w, int max_h)
         }
         const double cached_sampling_multiplier = cached->sampling_multiplier >= 1.0
             ? cached->sampling_multiplier : 1.0;
-        const int cached_raster_w = stasis_display_sprite_scaled_extent(
-            max_w, g_sprite_preparation_scale, cached_sampling_multiplier);
-        const int cached_raster_h = stasis_display_sprite_scaled_extent(
-            max_h, g_sprite_preparation_scale, cached_sampling_multiplier);
+        int cached_raster_w = 0;
+        int cached_raster_h = 0;
+        (void)stasis_sprite_prepared_extent(max_w, max_h, cached_sampling_multiplier,
+            &cached_raster_w, &cached_raster_h);
         if (cached->w != cached_raster_w || cached->h != cached_raster_h) {
             cached->needs_reraster = 1;
         }
@@ -8066,10 +8091,10 @@ STASIS_EXPORT int stasis_asset_task_poll(int task_id) {
     if (task->kind == STASIS_ASSET_KIND_SPRITE) {
         const double sampling_multiplier = stasis_cached_sprite_sampling_multiplier(
             task->path, task->max_w, task->max_h);
-        int current_raster_w = stasis_display_sprite_scaled_extent(
-            task->max_w, g_sprite_preparation_scale, sampling_multiplier);
-        int current_raster_h = stasis_display_sprite_scaled_extent(
-            task->max_h, g_sprite_preparation_scale, sampling_multiplier);
+        int current_raster_w = 0;
+        int current_raster_h = 0;
+        (void)stasis_sprite_prepared_extent(task->max_w, task->max_h, sampling_multiplier,
+            &current_raster_w, &current_raster_h);
         if (task->raster_w != current_raster_w || task->raster_h != current_raster_h) {
             free(task->pixels);
             task->pixels = NULL;
