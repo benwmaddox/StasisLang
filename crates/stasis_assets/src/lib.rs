@@ -1677,7 +1677,8 @@ mod tests {
     #[test]
     fn oversized_logical_sprite_is_rejected_at_manifest_load() {
         let root = project("sprite_pixels");
-        let bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8192\" height=\"4096\"></svg>\n";
+        let bytes =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8192\" height=\"4096\"></svg>\n";
         fs::write(root.join("assets/images/huge.svg"), bytes).unwrap();
         let mut huge = svg_sprite("huge", "assets/images/huge.svg", bytes);
         huge.format = AssetFormat::Sprite {

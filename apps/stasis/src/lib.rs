@@ -3805,7 +3805,8 @@ fn run_play_in_process_inner(
 
     let asset_source_dir = resolve_play_asset_source_dir(&root_path, &watch_dir_abs);
     let asset_staging_dir = play_asset_staging_dir(capture.is_some());
-    let asset_working_dir = prepare_play_asset_working_dir_in(&asset_source_dir, &asset_staging_dir)?;
+    let asset_working_dir =
+        prepare_play_asset_working_dir_in(&asset_source_dir, &asset_staging_dir)?;
     let prepared_asset_root =
         prepared_play_asset_root(&project_root, &asset_working_dir, &asset_staging_dir);
     std::env::set_current_dir(&asset_working_dir).map_err(|error| {

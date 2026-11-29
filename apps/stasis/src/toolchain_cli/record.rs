@@ -940,7 +940,10 @@ mod tests {
         assert!(validate_args(&value, None).is_err());
         value.frames = Some(30);
         let error = validate_args(&value, Some(45)).expect_err("short capture");
-        assert!(error.contains("frame 30") && error.contains("--frames 45"), "{error}");
+        assert!(
+            error.contains("frame 30") && error.contains("--frames 45"),
+            "{error}"
+        );
         value.frames = Some(60);
         assert_eq!(validate_args(&value, Some(45)).expect("longer capture"), 60);
     }
