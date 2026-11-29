@@ -491,4 +491,32 @@ static int stasis_display_font_atlas_next_extent(int atlas_extent) {
     return next_extent;
 }
 
+/* Shrinks a density-scaled sprite raster, keeping its aspect, until it fits
+ * the prepared-pixel and edge budgets. A large background on a dense display
+ * then loads slightly softer instead of failing to load at all. Returns 1 when
+ * the extent changed. */
+static int stasis_display_fit_sprite_raster(
+    int* width, int* height, int max_dimension, int64_t max_pixels
+) {
+    if (!width || !height || *width <= 0 || *height <= 0 ||
+        max_dimension <= 0 || max_pixels <= 0) return 0;
+    const int64_t w = *width;
+    const int64_t h = *height;
+    if (w <= max_dimension && h <= max_dimension && w * h <= max_pixels) return 0;
+    double factor = sqrt((double)max_pixels / ((double)w * (double)h));
+    if ((double)max_dimension / (double)w < factor) factor = (double)max_dimension / (double)w;
+    if ((double)max_dimension / (double)h < factor) factor = (double)max_dimension / (double)h;
+    int64_t fitted_w = (int64_t)floor((double)w * factor);
+    int64_t fitted_h = (int64_t)floor((double)h * factor);
+    if (fitted_w < 1) fitted_w = 1;
+    if (fitted_h < 1) fitted_h = 1;
+    while (fitted_w * fitted_h > max_pixels && (fitted_w > 1 || fitted_h > 1)) {
+        if (fitted_w >= fitted_h && fitted_w > 1) fitted_w--;
+        else fitted_h--;
+    }
+    *width = (int)fitted_w;
+    *height = (int)fitted_h;
+    return 1;
+}
+
 #endif

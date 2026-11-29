@@ -660,6 +660,17 @@ impl ProgramSnapshot {
     ) -> &crate::backend::state_initialization::StateInitializationPlan {
         &self.analysis.initialization_plan
     }
+    /// Canonical bits of a declared field default for packaged state storage.
+    /// `lane` selects a collection lane; `None` addresses a scalar state path.
+    /// Floats keep their IEEE-754 bit pattern; integers use their storage width.
+    pub fn state_default_bits(&self, path: &str, lane: Option<&str>) -> Option<u64> {
+        let plan = self.state_initialization_plan();
+        match lane {
+            Some(lane) => plan.collection_lane_default(path, lane),
+            None => plan.scalar_default(path),
+        }
+        .map(|default| default.bits)
+    }
     pub fn functions(&self) -> &[ProgramFunction] {
         &self.functions
     }

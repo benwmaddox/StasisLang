@@ -2831,7 +2831,26 @@ fn resolve_play_watch_dir(watch_file: &Path, watch_dir: Option<&Path>) -> PathBu
     PathBuf::from(".")
 }
 
+/// Project-relative staging root for prepared play assets. Interactive play
+/// shares one root; each `record` process stages privately so captures can run
+/// beside play, packaging, or other records without clearing their assets.
+pub fn play_asset_staging_dir(capture: bool) -> PathBuf {
+    if capture {
+        PathBuf::from(".stasis_cache/record-assets").join(std::process::id().to_string())
+    } else {
+        PathBuf::from(".stasis_cache/play-assets")
+    }
+}
+
+#[cfg(test)]
 fn prepare_play_asset_working_dir(watch_dir: &Path) -> Result<PathBuf, String> {
+    prepare_play_asset_working_dir_in(watch_dir, &play_asset_staging_dir(false))
+}
+
+fn prepare_play_asset_working_dir_in(
+    watch_dir: &Path,
+    staging_dir: &Path,
+) -> Result<PathBuf, String> {
     let Some(project_root) = watch_dir
         .ancestors()
         .find(|ancestor| ancestor.join(DEFAULT_ASSET_MANIFEST_PATH).is_file())
@@ -2845,7 +2864,7 @@ fn prepare_play_asset_working_dir(watch_dir: &Path) -> Result<PathBuf, String> {
             project_root.display()
         )
     })?;
-    let prepared_root = project_root.join(".stasis_cache/play-assets");
+    let prepared_root = project_root.join(staging_dir);
     if prepared_root.exists() {
         fs::remove_dir_all(&prepared_root).map_err(|error| {
             format!(
@@ -2872,8 +2891,12 @@ fn prepare_play_asset_working_dir(watch_dir: &Path) -> Result<PathBuf, String> {
     Ok(prepared_watch_dir)
 }
 
-fn prepared_play_asset_root(project_root: &Path, asset_working_dir: &Path) -> Option<PathBuf> {
-    let prepared_root = project_root.join(".stasis_cache/play-assets");
+fn prepared_play_asset_root(
+    project_root: &Path,
+    asset_working_dir: &Path,
+    staging_dir: &Path,
+) -> Option<PathBuf> {
+    let prepared_root = project_root.join(staging_dir);
     asset_working_dir
         .starts_with(&prepared_root)
         .then_some(prepared_root)
@@ -3146,6 +3169,13 @@ fn load_play_input_script(path: &Path, launch_dir: &Path) -> Result<PlayInputTim
     validate_play_input_script(document)
 }
 
+/// The last scripted frame of an input script, or `None` when it has no frames.
+pub fn play_input_script_final_frame(path: &Path) -> Result<Option<u64>, String> {
+    let launch_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let timeline = load_play_input_script(path, launch_dir)?;
+    Ok(timeline.frames.last().map(|frame| frame.frame))
+}
+
 fn validate_play_input_script_size(byte_len: u64) -> Result<(), String> {
     if byte_len > PLAY_INPUT_MAX_FILE_BYTES {
         return Err(format!(
@@ -3160,12 +3190,15 @@ fn validate_play_input_script_ticks(
     timeline: &PlayInputTimeline,
 ) -> Result<(), String> {
     if let Some(limit) = max_ticks {
-        if timeline
+        if let Some(last) = timeline
             .frames
             .last()
-            .is_some_and(|frame| frame.frame > limit)
+            .map(|frame| frame.frame)
+            .filter(|last| *last > limit)
         {
-            return Err("max_ticks must reach the final input-script frame".to_string());
+            return Err(format!(
+                "max_ticks {limit} must reach the final input-script frame {last}"
+            ));
         }
     }
     Ok(())
@@ -3771,8 +3804,11 @@ fn run_play_in_process_inner(
     };
 
     let asset_source_dir = resolve_play_asset_source_dir(&root_path, &watch_dir_abs);
-    let asset_working_dir = prepare_play_asset_working_dir(&asset_source_dir)?;
-    let prepared_asset_root = prepared_play_asset_root(&project_root, &asset_working_dir);
+    let asset_staging_dir = play_asset_staging_dir(capture.is_some());
+    let asset_working_dir =
+        prepare_play_asset_working_dir_in(&asset_source_dir, &asset_staging_dir)?;
+    let prepared_asset_root =
+        prepared_play_asset_root(&project_root, &asset_working_dir, &asset_staging_dir);
     std::env::set_current_dir(&asset_working_dir).map_err(|error| {
         format!(
             "failed to set current directory to {}: {error}",
@@ -4325,7 +4361,8 @@ fn run_play_in_process_inner(
                 }
             }
         }
-        if ignored_changes > 0 && !needs_recompile {
+        // Captures write their own frames beside the workspace; stay quiet.
+        if ignored_changes > 0 && !needs_recompile && capture.is_none() {
             println!("[watch] ignored {ignored_changes} change(s) (not in dependency graph)");
         }
         if needs_recompile {
@@ -8441,7 +8478,7 @@ function render(): void {{ {draws} return; }}
             );
         }
         let scaled_extent = STASIS_GRAPHICS_SOURCE
-            .find("const int raster_w = stasis_display_sprite_scaled_extent(")
+            .find("stasis_sprite_prepared_extent(max_w, max_h, sampling_multiplier, &raster_w, &raster_h)")
             .expect("physical sprite preparation extent");
         let bounds_check = STASIS_GRAPHICS_SOURCE
             .find("sprite_source_within_limits(path, raster_w, raster_h)")
@@ -10307,6 +10344,19 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
         .expect("write manifest");
 
         let working_dir = prepare_play_asset_working_dir(&source_dir).expect("prepare play assets");
+
+        // A record stages privately; preparing it must not clear play's staging.
+        let record_staging = play_asset_staging_dir(true);
+        let record_dir = prepare_play_asset_working_dir_in(&source_dir, &record_staging)
+            .expect("prepare record assets");
+        assert_ne!(record_dir, working_dir);
+        assert!(record_dir.starts_with(root.join(".stasis_cache/record-assets")));
+        assert!(working_dir.join("../assets/fonts/ui.ttf").is_file());
+        assert!(record_dir.join("../assets/fonts/ui.ttf").is_file());
+        assert_eq!(
+            prepared_play_asset_root(&root, &record_dir, &record_staging),
+            Some(root.join(&record_staging))
+        );
 
         assert_eq!(working_dir, root.join(".stasis_cache/play-assets/src"));
         assert_eq!(

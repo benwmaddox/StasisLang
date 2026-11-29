@@ -3,7 +3,7 @@ use crate::compiler_backend::{
     append_replay_state_snapshot_bridge_source, replay_snapshot_bridge_can_emit,
 };
 use stasis_assets::{load_project_asset_manifest, AssetFormat, AssetLimits, ResolvedAssetManifest};
-use stasis_compiler::backend::program_snapshot::ProgramReplayStateSnapshot;
+use stasis_compiler::backend::program_snapshot::{ProgramReplayStateSnapshot, ProgramSnapshot};
 use stasis_compiler::backend::state_layout::StateLayout;
 use std::fs;
 use std::path::Path;
@@ -43,6 +43,7 @@ pub fn write_mobile_aot_bindings_source_with_profile(
         profile_warmup_frames,
         profile_sample_frames,
         None,
+        None,
     )
 }
 
@@ -55,6 +56,7 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_snapshot(
     profile_warmup_frames: u32,
     profile_sample_frames: u32,
     replay_state_snapshot: Option<&ProgramReplayStateSnapshot>,
+    state_defaults: Option<&ProgramSnapshot>,
 ) -> Result<(), String> {
     let assets = load_project_asset_manifest(project_dir, AssetLimits::default())
         .map_err(|error| format!("failed to resolve mobile AOT assets: {error}"))?;
@@ -67,6 +69,7 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_snapshot(
         profile_warmup_frames,
         profile_sample_frames,
         replay_state_snapshot,
+        state_defaults,
     )
 }
 
@@ -88,9 +91,12 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets(
         profile_warmup_frames,
         profile_sample_frames,
         None,
+        None,
     )
 }
 
+/// `state_defaults` supplies declared struct field defaults for the generated
+/// storage; without it every state slot starts zeroed.
 pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
     manifest: &serde_json::Value,
     state_layout: &StateLayout,
@@ -100,6 +106,7 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
     profile_warmup_frames: u32,
     profile_sample_frames: u32,
     replay_state_snapshot: Option<&ProgramReplayStateSnapshot>,
+    state_defaults: Option<&ProgramSnapshot>,
 ) -> Result<(), String> {
     let functions = manifest
         .get("functions")
@@ -116,7 +123,7 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
 #if defined(_WIN32)\n#define STASIS_EXPORT __declspec(dllexport)\n#else\n#define STASIS_EXPORT __attribute__((visibility(\"default\")))\n#endif\n\n",
     );
     let (direct_storage_source, direct_storage_register_lines) =
-        build_aot_direct_storage_source(state_layout)?;
+        build_aot_direct_storage_source(state_layout, state_defaults)?;
     out.push_str(&direct_storage_source);
     if let Some(snapshot) =
         replay_state_snapshot.filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot))

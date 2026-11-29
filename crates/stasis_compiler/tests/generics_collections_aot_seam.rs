@@ -1,3 +1,6 @@
+#[path = "support/cargo_layout.rs"]
+mod cargo_layout;
+
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use stasis_compiler::backend::{aot::AotProcess, jit::JitProcess};
@@ -102,11 +105,7 @@ fn configured_aot() -> AotProcess {
 }
 
 fn dynload_artifacts() -> (PathBuf, PathBuf) {
-    let deps = std::env::current_exe()
-        .expect("test executable")
-        .parent()
-        .expect("Cargo deps directory")
-        .to_path_buf();
+    let deps = cargo_layout::cargo_deps_dir();
     let profile = deps
         .parent()
         .expect("Cargo profile directory")

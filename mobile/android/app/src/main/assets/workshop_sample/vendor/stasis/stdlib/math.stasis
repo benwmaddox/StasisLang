@@ -665,3 +665,107 @@ function math_acos_degrees(value: f32): f32 {
     }
     return math_atan2_degrees(math_sqrt(1.0 - value * value), value);
 }
+
+// Wrap a finite angle into [-180, 180) clockwise screen degrees.
+function math_wrap_degrees(angle: f32): f32 {
+    let turns: i32 = 0;
+    turns.from_f32(angle / 360.0);
+    let result: f32 = 0.0;
+    result.from_i32(turns);
+    result = angle - result * 360.0;
+    if (result >= 180.0) {
+        result = result - 360.0;
+    }
+    if (result < -180.0) {
+        result = result + 360.0;
+    }
+    return result;
+}
+
+// Sine of an angle in degrees (no radians), matching math_atan2_degrees.
+function math_sin_degrees(angle: f32): f32 {
+    let degrees: f32 = math_wrap_degrees(angle);
+    if (degrees > 90.0) {
+        degrees = 180.0 - degrees;
+    }
+    if (degrees < -90.0) {
+        degrees = -180.0 - degrees;
+    }
+    let x: f32 = degrees * 0.01745329252;
+    let square: f32 = x * x;
+    return x *(
+        1.0 + square *(-0.1666666667 + square *(0.0083333333 + square *(-0.0001984127 + square *(0.0000027557 - square * 0.00000002505))))
+    );
+}
+
+function math_cos_degrees(angle: f32): f32 {
+    return math_sin_degrees(math_wrap_degrees(angle) + 90.0);
+}
+
+// Deterministic seeded random numbers (xorshift32). The same seed produces the
+// same sequence on every host; keep one Random per independent stream.
+struct Random {
+    state: u32;
+}
+
+function seed(self: Random, value: i32): void {
+    // Map every i32 to a distinct u32 without relying on negative conversion.
+    let magnitude: i32 = value;
+    let mixed: u32 = 0;
+    if (value < 0) {
+        magnitude = -(value + 1);
+        mixed = 2147483648;
+    }
+    let low_bits: u32 = magnitude;
+    mixed =(mixed | low_bits) ^ 2654435769;
+    if (mixed == 0) {
+        mixed = 2463534242;
+    }
+    self.state = mixed;
+}
+
+// Next raw 32-bit value. An unseeded Random behaves as if seeded with 0.
+function next_u32(self: Random): u32 {
+    let x: u32 = self.state;
+    if (x == 0) {
+        x = 2654435769;
+    }
+    x = x ^ (x << 13);
+    x = x ^ (x >> 17);
+    x = x ^ (x << 5);
+    self.state = x;
+    return x;
+}
+
+// Uniform integer in [low, high_exclusive); returns low when the range is
+// empty. Ranges wider than 2147483647 are clamped to that width.
+function next_int(self: Random, low: i32, high_exclusive: i32): i32 {
+    if (high_exclusive <= low) {
+        return low;
+    }
+    let width: i32 = 2147483647;
+    if (low >= 0 || high_exclusive <= low + 2147483647) {
+        width = high_exclusive - low;
+    }
+    let span: u32 = width;
+    let pick: u32 = self.next_u32() % span;
+    let offset: i32 = pick;
+    return low + offset;
+}
+
+// Uniform float in [0, 1) with 24 bits of precision.
+function next_unit(self: Random): f32 {
+    let bits: u32 = self.next_u32() >> 8;
+    let whole: i32 = bits;
+    return i32_to_f32(whole) / 16777216.0;
+}
+
+// Uniform float in [low, high).
+function next_float(self: Random, low: f32, high: f32): f32 {
+    return low +(high - low) * self.next_unit();
+}
+
+// True with the given probability in [0, 1].
+function chance(self: Random, probability: f32): bool {
+    return self.next_unit() < probability;
+}

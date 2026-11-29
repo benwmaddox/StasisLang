@@ -1,5 +1,10 @@
 import "../../src/stdlib/math.stasis";
 
+global rng_first: Random;
+global rng_second: Random;
+global rng_other: Random;
+global rng_range: Random;
+
 function math_test_near(actual: f32, expected: f32, tolerance: f32): bool {
     return math_abs(actual - expected) <= tolerance;
 }
@@ -427,4 +432,56 @@ test `f32 and f64 power floor ceil round min max and clamp are available`(): boo
     ) == three64 && 1.0 / math_min(positive_zero64, negative_zero64) < 0.0 && 1.0 / math_max(positive_zero64, negative_zero64) > 0.0 && math_floor(
         precision_boundary64
     ) == precision_boundary64;
+}
+
+test `degree sine and cosine match reference values and wrap whole turns`(): bool {
+    return math_test_near(math_sin_degrees(0.0), 0.0, 0.00001) && math_test_near(math_sin_degrees(30.0), 0.5, 0.0001) && math_test_near(
+        math_sin_degrees(90.0),
+        1.0,
+        0.0001
+    ) && math_test_near(math_sin_degrees(-90.0), -1.0, 0.0001) && math_test_near(math_sin_degrees(210.0), -0.5, 0.0001) && math_test_near(
+        math_cos_degrees(60.0),
+        0.5,
+        0.0001
+    ) && math_test_near(math_cos_degrees(180.0), -1.0, 0.0001) && math_test_near(math_sin_degrees(750.0), 0.5, 0.0001) && math_test_near(
+        math_cos_degrees(-720.0),
+        1.0,
+        0.0001
+    );
+}
+
+test `seeded random repeats its sequence and different seeds diverge`(): bool {
+    rng_first.seed(42);
+    rng_second.seed(42);
+    rng_other.seed(-42);
+    let a: u32 = rng_first.next_u32();
+    let b: u32 = rng_first.next_u32();
+    let same: bool = a == rng_second.next_u32() && b == rng_second.next_u32();
+    let diverged: bool = a != rng_other.next_u32();
+    // xorshift32 of (42 ^ 0x9E3779B9) is a fixed cross-host reference value.
+    return same && diverged && a != b && a == 1369506609;
+}
+
+test `random ranges stay inside their bounds and cover both ends`(): bool {
+    rng_range.seed(7);
+    let low_seen: bool = false;
+    let high_seen: bool = false;
+    let inside: bool = true;
+    for (let i: i32 = 0; i < 400; i += 1) {
+        let value: i32 = rng_range.next_int(-3, 4);
+        if (value < -3 || value >= 4) {
+            inside = false;
+        }
+        if (value == -3) {
+            low_seen = true;
+        }
+        if (value == 3) {
+            high_seen = true;
+        }
+        let unit: f32 = rng_range.next_float(2.0, 5.0);
+        if (unit < 2.0 || unit >= 5.0) {
+            inside = false;
+        }
+    }
+    return inside && low_seen && high_seen && rng_range.next_int(5, 5) == 5;
 }

@@ -417,7 +417,28 @@ static void test_sprite_preparation_uses_physical_axis_and_instance_transform(vo
     CHECK(stasis_display_sprite_scaled_extent(10, scale, 1.0) == 10);
 }
 
+static void test_oversized_sprite_raster_fits_budget(void) {
+    int w = 1024;
+    int h = 512;
+    CHECK(!stasis_display_fit_sprite_raster(&w, &h, 16384, 16777216));
+    CHECK(w == 1024 && h == 512);
+
+    /* A 2400x900 background prepared at 3x is 7200x2700 (19.4M pixels). */
+    w = 7200;
+    h = 2700;
+    CHECK(stasis_display_fit_sprite_raster(&w, &h, 16384, 16777216));
+    CHECK((int64_t)w * h <= 16777216);
+    CHECK(w > 6600 && h > 2470);
+    CHECK(fabs((double)w / h - 7200.0 / 2700.0) < 0.01);
+
+    w = 40000;
+    h = 10;
+    CHECK(stasis_display_fit_sprite_raster(&w, &h, 16384, 16777216));
+    CHECK(w <= 16384 && h >= 1);
+}
+
 int main(void) {
+    test_oversized_sprite_raster_fits_budget();
     test_phone_scale_preserves_logical_canvas();
     test_wide_game_uses_maximal_centered_surface();
     test_mobile_safe_fit_uses_usable_surface_and_pointer_edges();

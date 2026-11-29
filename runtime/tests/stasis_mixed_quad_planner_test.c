@@ -61,10 +61,26 @@ int main(void) {
     CHECK(fabsf(crop.w - 15.0f) < 0.001f);
     CHECK(fabsf(crop.h - 20.0f) < 0.001f);
 
+    /* Small sprites stay one quad; a 760x497 sprite sampled near texel 1300
+     * overflows SDL's 32-bit triangle math and must split until each piece
+     * fits, including the worst case at the edge of a 4096 atlas page. */
+    CHECK(stasis_software_quad_splits(64, 64, 2000) == 1);
+    CHECK(stasis_software_quad_splits(760, 497, 1300) == 2);
+    for (float texel = 0; texel <= 4096; texel += 512) {
+        const int splits = stasis_software_quad_splits(1520, 994, texel);
+        const double piece = 4.0 * (1520.0 / splits) * (994.0 / splits) * (texel + 1.0);
+        CHECK(splits >= 1 && piece <= 1073741823.0);
+    }
+    /* A 4000 px rotated quad sampling near texel 8192 needs 23 splits. */
+    CHECK(stasis_software_quad_splits(4000, 4000, 8192) == 23);
+    CHECK(stasis_software_quad_splits(NAN, 10, 10) == 1);
+    CHECK(stasis_software_quad_splits(100000, 100000, 4096) == STASIS_SOFTWARE_QUAD_MAX_SPLITS);
+
     CHECK(!stasis_logical_crop_to_raster(1, 0, 0, 0, 80, 30, 120, 100, &crop));
     CHECK(!stasis_logical_crop_to_raster(0, 0, 10, 0, 80, 30, 120, 100, &crop));
     CHECK(!stasis_logical_crop_to_raster(71, 24, 10, 6, 80, 30, 120, 100, &crop));
     CHECK(!stasis_logical_crop_to_raster(NAN, 0, 10, 10, 80, 30, 120, 100, &crop));
     CHECK(!stasis_logical_crop_to_raster(0, 0, 10, 10, 0, 30, 120, 100, &crop));
+
     return 0;
 }

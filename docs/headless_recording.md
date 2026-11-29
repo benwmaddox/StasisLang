@@ -20,6 +20,34 @@ count. PNG output needs no FFmpeg, accepts odd dimensions, and refuses to
 replace an existing destination. Its JSON receipt reports `format: "png"`;
 `frames` is the number of ticks executed, not the number of output files.
 
+## Screen shape
+
+A recording emulates a device whose whole screen is the output. The host
+reports `--width` x `--height` as the available screen size
+(`display.available_width/height` in `HostFrame`) and the whole output as the
+safe area, so a game that sizes its canvas from the screen sees the shape you
+record. For example, `--width 2400 --height 1080` captures a 20:9 landscape
+phone and `--width 1080 --height 2400` a portrait one; there is no hidden
+desktop-sized screen. Safe-area insets (notches, gesture bars) are not emulated
+yet; recordings report an inset-free screen.
+
+## Existing output, frame count, and console noise
+
+`record` refuses to replace an existing `--output` (or `--record-replay`)
+unless you pass `--overwrite` (alias `--force`). The previous output is moved
+aside only after the new capture validates, so a failed run keeps it.
+
+With `--input-script`, `--frames` defaults to the script's last frame. An
+explicit `--frames` (or `--duration`) that ends before the script's last frame
+is rejected with the count to pass. Recording does not print `[watch] ignored`
+lines for its own frame writes.
+
+Each `record` process stages project assets in its own
+`.stasis_cache/record-assets/<pid>` directory and removes it when done, so
+records can run beside `play`, packaging, or other records without clearing
+each other's prepared assets. Interactive `play` keeps the shared
+`.stasis_cache/play-assets` directory, so run only one `play` per project.
+
 ## PNG sequence
 
 Capture a PNG sequence:

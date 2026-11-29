@@ -3541,15 +3541,25 @@ fn locate_stasis_executable_from(current: &Path) -> Option<PathBuf> {
     if sibling.is_file() {
         return Some(sibling);
     }
-    let Some(debug_directory) = current.parent().and_then(Path::parent) else {
-        return None;
-    };
-    let candidate = debug_directory.join(if cfg!(windows) {
-        "stasis.exe"
-    } else {
-        "stasis"
-    });
-    candidate.is_file().then_some(candidate)
+    // Older Cargo runs tests from <profile>/deps; Cargo 1.100 runs them from
+    // <profile>/build/<package>/<hash>/out. The CLI is uplifted to <profile>.
+    let new_layout_profile = current
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent);
+    let old_layout_profile = current.parent().and_then(Path::parent);
+    [old_layout_profile, new_layout_profile]
+        .into_iter()
+        .flatten()
+        .map(|profile| {
+            profile.join(if cfg!(windows) {
+                "stasis.exe"
+            } else {
+                "stasis"
+            })
+        })
+        .find(|candidate| candidate.is_file())
 }
 
 fn run_staged_test_process(
@@ -5267,7 +5277,22 @@ mod tests {
             "stasis-gauntlet-fixed"
         });
 
-        assert_eq!(locate_stasis_executable_from(&renamed), Some(sibling));
+        assert_eq!(
+            locate_stasis_executable_from(&renamed),
+            Some(sibling.clone())
+        );
+
+        // Cargo 1.100 runs test binaries from <profile>/build/<pkg>/<hash>/out.
+        let out = root
+            .join("build")
+            .join("stasis")
+            .join("0123abcd")
+            .join("out");
+        fs::create_dir_all(&out).expect("new-layout test directory");
+        assert_eq!(
+            locate_stasis_executable_from(&out.join("stasis-0123abcd")),
+            Some(sibling)
+        );
         fs::remove_dir_all(root).ok();
     }
 

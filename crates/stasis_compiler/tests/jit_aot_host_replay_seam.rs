@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "support/cargo_layout.rs"]
+mod cargo_layout;
+
 use serde::Serialize;
 use serde_json::json;
 use stasis_compiler::backend::aot::AotProcess;
@@ -128,11 +131,7 @@ fn read_jit_records(process: &JitProcess) -> Vec<TickRecord> {
 }
 
 fn ensure_dynload_artifacts() -> (PathBuf, PathBuf) {
-    let deps_dir = std::env::current_exe()
-        .expect("current test executable")
-        .parent()
-        .expect("Cargo deps directory")
-        .to_path_buf();
+    let deps_dir = cargo_layout::cargo_deps_dir();
     let find = || {
         [
             &deps_dir,

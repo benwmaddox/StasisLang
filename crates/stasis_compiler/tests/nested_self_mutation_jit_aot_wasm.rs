@@ -1,3 +1,6 @@
+#[path = "support/cargo_layout.rs"]
+mod cargo_layout;
+
 use stasis_compiler::backend::{aot::AotProcess, jit::JitProcess, wasm::WasmProcess};
 #[cfg(windows)]
 use stasis_jit::{AotLinkConfig, AotTarget};
@@ -32,11 +35,7 @@ fn run_linked_aot(aot: &AotProcess) -> Option<i32> {
         std::process::id()
     ));
     fs::create_dir_all(&directory).expect("create AOT directory");
-    let deps = std::env::current_exe()
-        .expect("test executable")
-        .parent()
-        .expect("Cargo deps directory")
-        .to_path_buf();
+    let deps = cargo_layout::cargo_deps_dir();
     let (import, runtime) = [&deps, deps.parent().expect("Cargo profile directory")]
         .into_iter()
         .find_map(|candidate| {

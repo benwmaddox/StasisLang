@@ -1,0 +1,20 @@
+import "../../src/stdlib/audio.stasis";
+
+global ambience: AudioAsset;
+global ambience_voice: AudioVoice;
+
+test `looping voice waits for an unloaded asset without starting`(): bool {
+    ambience.handle = 0;
+    ambience.request = 0;
+    ambience.state = AssetState.Loading;
+    let started: bool = ambience_voice.play_loop_when_ready(ambience, 1.0, 0.0);
+    return !started && ambience_voice.handle == 0 && !ambience.ready() && !ambience.failed();
+}
+
+test `looping voice stays idle while its asset failed`(): bool {
+    ambience.handle = 0;
+    ambience.request = 0;
+    ambience.state = AssetState.Failed;
+    let started: bool = ambience_voice.play_loop_when_ready(ambience, 1.0, 0.0);
+    return !started && ambience_voice.handle == 0 && ambience.failed();
+}

@@ -24,6 +24,20 @@ function play(self: AudioVoice, asset: AudioAsset, loop: bool, volume: f32, pan:
     return self.handle > 0;
 }
 
+// Call every tick to start a looping sound as soon as its asset finishes
+// loading; once playing it leaves the voice alone. play() returns false while
+// an asset is still loading, so a single call on scene entry can miss. Returns
+// true while the loop plays; check asset.failed() to stop waiting.
+function play_loop_when_ready(self: AudioVoice, asset: AudioAsset, volume: f32, pan: f32): bool {
+    if (self.playing()) {
+        return true;
+    }
+    if (!asset.ready()) {
+        return false;
+    }
+    return self.play(asset, true, volume, pan);
+}
+
 function stop(self: AudioVoice): void {
     if (self.handle > 0) {
         audio_stop_raw(self.handle);
