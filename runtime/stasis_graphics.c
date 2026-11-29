@@ -999,7 +999,13 @@ static void stasis_query_available_presentation(
     int fallback_w, int fallback_h, int* width, int* height) {
     int available_w = 0;
     int available_h = 0;
-    if (SDL_WasInit(SDL_INIT_VIDEO) != 0) {
+    if (g_recording_presentation && g_recording_width > 0 && g_recording_height > 0) {
+        /* A recording emulates a device whose whole screen is the output, so
+         * --width/--height choose the screen shape (e.g. 2400x1080 for 20:9)
+         * instead of the hidden display's arbitrary desktop bounds. */
+        available_w = g_recording_width;
+        available_h = g_recording_height;
+    } else if (SDL_WasInit(SDL_INIT_VIDEO) != 0) {
         const SDL_DisplayID window_display =
             g_window ? SDL_GetDisplayForWindow(g_window) : 0;
         const SDL_DisplayID display = stasis_select_presentation_display(
@@ -1038,6 +1044,8 @@ static StasisDisplayViewport stasis_query_safe_native_viewport(void) {
 #endif
 
 #if !defined(__ANDROID__) && !defined(STASIS_PLATFORM_IOS)
+    /* A recording's hidden window is the emulated screen: no system UI. */
+    if (g_recording_presentation) return safe;
     /* Desktop work-area bounds still protect windows overlapping system UI. */
     const SDL_DisplayID display = SDL_GetDisplayForWindow(g_window);
     SDL_Rect usable;
