@@ -1,3 +1,6 @@
+#[path = "support/cargo_layout.rs"]
+mod cargo_layout;
+
 use stasis_compiler::backend::aot::AotProcess;
 use stasis_compiler::backend::jit::JitProcess;
 use stasis_compiler::backend::wasm::WasmProcess;
@@ -169,11 +172,7 @@ fn linker_path() -> PathBuf {
 
 #[cfg(windows)]
 fn dynload_artifacts() -> (PathBuf, PathBuf) {
-    let deps = std::env::current_exe()
-        .expect("test executable")
-        .parent()
-        .expect("Cargo deps directory")
-        .to_path_buf();
+    let deps = cargo_layout::cargo_deps_dir();
     let artifacts = [&deps, deps.parent().expect("Cargo profile directory")]
         .into_iter()
         .find_map(|directory| {
