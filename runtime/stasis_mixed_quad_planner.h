@@ -112,4 +112,25 @@ static inline void stasis_mixed_quad_transform(
     }
 }
 
+/* SDL's software triangle rasterizer multiplies each triangle's fixed-point
+ * area (FP_BITS=1, so 4x the parallelogram area in pixels) by a source texel
+ * coordinate in 32-bit ints and silently drops a triangle that overflows. That
+ * cut a whole triangle off large rotated sprites in `stasis record`. Return the
+ * per-side split count that keeps every sub-triangle within half that range:
+ * 1 leaves the quad whole. `edge_a_px`/`edge_b_px` are the physical lengths of
+ * two adjacent quad edges and `max_texel` is the largest source texel
+ * coordinate the quad samples. */
+#define STASIS_SOFTWARE_QUAD_MAX_SPLITS 16
+static inline int stasis_software_quad_splits(
+    float edge_a_px, float edge_b_px, float max_texel
+) {
+    if (!isfinite(edge_a_px) || !isfinite(edge_b_px) || !isfinite(max_texel)) return 1;
+    const double budget = 1073741823.0; /* INT_MAX / 2 */
+    const double cost = 4.0 * fabs((double)edge_a_px) * fabs((double)edge_b_px) *
+        (fabs((double)max_texel) + 1.0);
+    if (cost <= budget) return 1;
+    const int splits = (int)ceil(sqrt(cost / budget));
+    return splits > STASIS_SOFTWARE_QUAD_MAX_SPLITS ? STASIS_SOFTWARE_QUAD_MAX_SPLITS : splits;
+}
+
 #endif

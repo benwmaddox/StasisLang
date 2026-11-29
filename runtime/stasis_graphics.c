@@ -184,6 +184,8 @@ static char g_runtime_error[512];
 static SDL_Window* g_window = NULL;
 static int g_adapter_window_was_unavailable = 0;
 static SDL_Renderer* g_renderer = NULL;
+/* SDL's software rasterizer needs large rotated quads split (see planner). */
+static int g_renderer_is_software = 0;
 #if defined(__ANDROID__) || defined(STASIS_PLATFORM_IOS)
 #define STASIS_MOBILE_SAFE_TARGET_MAX_BYTES (64u * 1024u * 1024u)
 static SDL_Texture* g_mobile_safe_target = NULL;
@@ -3927,6 +3929,8 @@ STASIS_EXPORT int stasis_init_window(int width, int height, const char* title) {
     SDL_SetRenderLogicalPresentation(
         g_renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
     const char* renderer_name = SDL_GetRendererName(g_renderer);
+    g_renderer_is_software = renderer_name &&
+        strcmp(renderer_name, SDL_SOFTWARE_RENDERER) == 0;
     SDL_Log("Stasis graphics initialized (SDL renderer): %dx%d name=%s",
         width, height, renderer_name ? renderer_name : "?");
 
@@ -6071,8 +6075,40 @@ static void stasis_mixed_add_rect(const float* cmd_f32, int index, int quad, int
         quad, points, color, white_u, white_v, white_u, white_v);
 }
 
+/* Logical-to-physical scale of the active logical presentation. */
+static float stasis_software_presentation_scale(void) {
+    SDL_FRect rect;
+    if (!g_renderer || g_window_width <= 0 || g_window_height <= 0 ||
+        !SDL_GetRenderLogicalPresentationRect(g_renderer, &rect)) return 1.0f;
+    const float sx = rect.w / (float)g_window_width;
+    const float sy = rect.h / (float)g_window_height;
+    const float scale = sx > sy ? sx : sy;
+    return scale > 0.0f && isfinite(scale) ? scale : 1.0f;
+}
+
+/* Quads one sprite needs: 1 except for large quads on the software renderer. */
+static int stasis_mixed_sprite_splits(
+    const float points[8], float max_texel
+) {
+    if (!g_renderer_is_software) return 1;
+    /* Axis-aligned quads take SDL's rectangle blit path, which neither
+     * overflows nor tolerates splitting (rounded pieces leave seams). */
+    const int axis_aligned =
+        (points[1] == points[3] && points[0] == points[6]) ||
+        (points[0] == points[2] && points[1] == points[7]);
+    if (axis_aligned) return 1;
+    const float scale = stasis_software_presentation_scale();
+    const float edge_a = hypotf(points[2] - points[0], points[3] - points[1]) * scale;
+    const float edge_b = hypotf(points[6] - points[0], points[7] - points[1]) * scale;
+    return stasis_software_quad_splits(edge_a, edge_b, max_texel);
+}
+
+/* Writes a sprite as splits x splits sub-quads starting at `quad`. The
+ * transform is affine, so interpolating corners and UVs is exact and shared
+ * edges reuse identical vertices (no seams). Returns quads written. */
 static int stasis_mixed_add_sprite(
-    const int32_t* cmd_i32, const float* cmd_f32, int index, int quad, SpriteEntry* entry
+    const int32_t* cmd_i32, const float* cmd_f32, int index, int quad, SpriteEntry* entry,
+    int capacity
 ) {
     const int base_i = STASIS_RENDER_I_SPRITE_BASE +
         index * STASIS_RENDER_SPRITE_I32_STRIDE;
@@ -6102,12 +6138,40 @@ static int stasis_mixed_add_sprite(
         (float)((tint >> 16) & 255u) / 255.0f,
         (float)((tint >> 8) & 255u) / 255.0f, (float)(tint & 255u) / 255.0f};
     const StasisSdlAtlasPage* page = &g_sprite_atlas_pages[entry->page_index];
-    stasis_mixed_set_quad(quad, points, color,
-        (entry->atlas_x + crop.x) / page->width,
-        (entry->atlas_y + crop.y) / page->height,
-        (entry->atlas_x + crop.x + crop.w) / page->width,
-        (entry->atlas_y + crop.y + crop.h) / page->height);
-    return 1;
+    const float u0 = (entry->atlas_x + crop.x) / page->width;
+    const float v0 = (entry->atlas_y + crop.y) / page->height;
+    const float u1 = (entry->atlas_x + crop.x + crop.w) / page->width;
+    const float v1 = (entry->atlas_y + crop.y + crop.h) / page->height;
+    const float far_x = entry->atlas_x + crop.x + crop.w;
+    const float far_y = entry->atlas_y + crop.y + crop.h;
+    const int splits = stasis_mixed_sprite_splits(
+        transformed, far_x > far_y ? far_x : far_y);
+    if (splits <= 1) {
+        stasis_mixed_set_quad(quad, points, color, u0, v0, u1, v1);
+        return 1;
+    }
+    if (splits * splits > capacity) return -splits * splits;
+    const float ax = points[1].x - points[0].x, ay = points[1].y - points[0].y;
+    const float bx = points[3].x - points[0].x, by = points[3].y - points[0].y;
+    int written = 0;
+    for (int row = 0; row < splits; row++) {
+        const float t0 = (float)row / (float)splits;
+        const float t1 = (float)(row + 1) / (float)splits;
+        for (int column = 0; column < splits; column++) {
+            const float s0 = (float)column / (float)splits;
+            const float s1 = (float)(column + 1) / (float)splits;
+            const SDL_FPoint piece[4] = {
+                {points[0].x + ax * s0 + bx * t0, points[0].y + ay * s0 + by * t0},
+                {points[0].x + ax * s1 + bx * t0, points[0].y + ay * s1 + by * t0},
+                {points[0].x + ax * s1 + bx * t1, points[0].y + ay * s1 + by * t1},
+                {points[0].x + ax * s0 + bx * t1, points[0].y + ay * s0 + by * t1}};
+            stasis_mixed_set_quad(quad + written, piece, color,
+                u0 + (u1 - u0) * s0, v0 + (v1 - v0) * t0,
+                u0 + (u1 - u0) * s1, v0 + (v1 - v0) * t1);
+            written++;
+        }
+    }
+    return written;
 }
 
 
@@ -6162,7 +6226,16 @@ static int stasis_draw_mixed_order_span(
                     g_native_page_transitions++;
                 }
                 page_index = entry->page_index;
-                if (stasis_mixed_add_sprite(cmd_i32, cmd_f32, first + offset, quad_count, entry)) quad_count++;
+                int added = stasis_mixed_add_sprite(cmd_i32, cmd_f32, first + offset, quad_count,
+                    entry, STASIS_MIXED_GEOMETRY_BATCH_QUADS - quad_count);
+                if (added < 0) {
+                    /* Not enough batch room for the split pieces: flush first. */
+                    stasis_submit_mixed_geometry(g_sprite_atlas_pages[page_index].texture, quad_count);
+                    quad_count = 0;
+                    added = stasis_mixed_add_sprite(cmd_i32, cmd_f32, first + offset, 0,
+                        entry, STASIS_MIXED_GEOMETRY_BATCH_QUADS);
+                }
+                if (added > 0) quad_count += added;
                 if (quad_count == STASIS_MIXED_GEOMETRY_BATCH_QUADS) {
                     stasis_submit_mixed_geometry(g_sprite_atlas_pages[page_index].texture, quad_count);
                     quad_count = 0;
