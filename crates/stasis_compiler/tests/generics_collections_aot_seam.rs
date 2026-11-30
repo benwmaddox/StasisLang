@@ -412,12 +412,18 @@ fn shared_generics_oracle_matches_jit_and_linked_native_aot_with_isolated_bounds
     let bounds_clif = jit
         .clif_for_function_name("oracle_read_bound")
         .expect("oracle_read_bound CLIF");
-    for instruction in ["iconst.i32 2", "icmp_imm sge", "icmp ult", "trapz"] {
+    // The view's length comes from its collection descriptor, and one unsigned
+    // comparison rejects both negative and too-large indexes.
+    for instruction in ["icmp ult", "trapz"] {
         assert!(
             bounds_clif.contains(instruction),
             "array-view bounds lowering omitted {instruction}:\n{bounds_clif}"
         );
     }
+    assert!(
+        !bounds_clif.contains("call fn"),
+        "array-view bounds must not look its length up at run time:\n{bounds_clif}"
+    );
     let jit_main = jit
         .execute_i32_noarg_by_name("main")
         .expect("execute JIT main");
