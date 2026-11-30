@@ -3000,26 +3000,59 @@ mod tests {
     const RENDER_TRACE_FIXTURE: &str =
         include_str!("../../../../samples/render_parity/trace.stasis");
 
+    /// The Cargo profile directory (`<target>/debug` or `<target>/release`) for
+    /// a test executable's directory. Older Cargo runs tests from
+    /// `<profile>/deps`; Cargo 1.100 runs them from
+    /// `<profile>/build/<package>/<hash>/out` (see tests/support/cargo_layout.rs).
+    #[cfg(windows)]
+    fn cargo_profile_dir(executable_dir: &Path) -> PathBuf {
+        if executable_dir
+            .file_name()
+            .is_some_and(|name| name == "deps")
+        {
+            return executable_dir
+                .parent()
+                .expect("Cargo profile directory")
+                .to_path_buf();
+        }
+        executable_dir
+            .ancestors()
+            .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+            .and_then(Path::parent)
+            .expect("Cargo profile directory above the build directory")
+            .to_path_buf()
+    }
+
     #[cfg(windows)]
     fn ensure_test_dynload_artifacts(deps_dir: &Path) -> (PathBuf, PathBuf) {
+        let profile_dir = cargo_profile_dir(deps_dir);
         let find_artifacts = || {
-            [
-                deps_dir,
-                deps_dir.parent().expect("Cargo profile directory"),
-            ]
-            .into_iter()
-            .find_map(|directory| {
-                let import_library = directory.join("stasis_dynload.dll.lib");
-                let runtime_dll = directory.join("stasis_dynload.dll");
-                (import_library.is_file() && runtime_dll.is_file())
-                    .then_some((import_library, runtime_dll))
-            })
+            // Cargo 1.100 leaves a dependency's library in its own build directory.
+            let dependency_outputs =
+                std::fs::read_dir(profile_dir.join("build").join("stasis_dynload"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path().join("out"));
+            [deps_dir.to_path_buf(), profile_dir.clone()]
+                .into_iter()
+                .chain(dependency_outputs)
+                .filter_map(|directory| {
+                    let import_library = directory.join("stasis_dynload.dll.lib");
+                    let runtime_dll = directory.join("stasis_dynload.dll");
+                    let modified = fs::metadata(&runtime_dll).ok()?.modified().ok()?;
+                    import_library
+                        .is_file()
+                        .then_some((modified, (import_library, runtime_dll)))
+                })
+                .max_by_key(|(modified, _)| *modified)
+                .map(|(_, artifacts)| artifacts)
         };
         if let Some(artifacts) = find_artifacts() {
             return artifacts;
         }
 
-        let profile_dir = deps_dir.parent().expect("Cargo profile directory");
+        let profile_dir = profile_dir.as_path();
         let target_dir = profile_dir.parent().expect("Cargo target directory");
         let mut command = Command::new("cargo");
         command.arg("build").arg("-p").arg("stasis_dynload");
