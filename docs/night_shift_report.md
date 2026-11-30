@@ -1,38 +1,5 @@
 # Night Shift Report
 
-## 2026-11-29 - asset_folder AssetPaths constants (Maddox 217cc5fe)
-
-Games can name a folder of assets in source
-(`const S: AssetPaths = asset_folder("assets/s", "*.png")`) and choose one at
-runtime with `S.path(i)`; `S.count()` is a constant. The folder is listed once
-per analysis and folded into the declaring file's hash. Every backend registers
-all listed paths, an out-of-range index traps, and asset discovery emits one
-reference per file. Evidence: `asset_folder_jit_aot_wasm` (JIT, linked AOT,
-Node Wasm, both traps, JIT add/remove reload), `asset_folder_compiler`, asset
-discovery and packaging tests, and a `stasis record` / `package --target web`
-run of a scratch game.
-
-Persona gate: Language Designer, Compiler Architect, Runtime Engineer, Code
-Expert, and Human Advocate GREEN; Performance Expert GREEN with one note: JIT
-and AOT select among N handles with a linear chain (N <= 1024), Wasm uses
-`br_table`.
-
-Open: the browser playground supplies no asset listing; watch mode needs a
-source save after files are added or removed. Found and not changed: web
-packaging rejects `print_string` of a non-literal string, and the `stasis new`
-template has no `on_code_swap`, which `stasis record` requires.
-
-Theory gained: a constant's value reaches warm JIT patching only through the
-HIR facts a function carries, so a folded `count()` must stay a resolved
-constant with its own identity rather than a bare integer; the add/remove
-reload test shows it, and any future compile-time query over external input
-will need the same.
-
-Good: probing the current tree first showed the flat constant was silently
-dropped. Bad: the first editor analyses had no project root and would have
-failed on these projects. Adjustment: when a feature needs compiler
-configuration, enumerate every non-test `Compiler::new()` caller up front.
-
 ## 2026-10-24 - Maddox #277 ordinary-shell Windows validation
 
 The canonical `tools/validate_repo.sh` now prepares Windows validation when
@@ -2101,3 +2068,44 @@ Visual evidence: inspected
 and decoded frames from
 `D:/code/.automation-evidence/nightly-20261031-864-device/task864_touch_witness_current13_final.mp4`.
 The individual frames show the mirror/no-pair case, the two-contact pinch, and the completed state.
+
+## 2026-11-29 - asset_folder AssetPaths constants (Maddox 217cc5fe)
+
+Games can name a folder of assets in source
+(`const S: AssetPaths = asset_folder("assets/s", "*.png")`) and choose one at
+runtime with `S.path(i)`; `S.count()` is a constant. The folder is listed once
+per analysis and folded into the declaring file's hash. Every backend registers
+all listed paths, an out-of-range index traps, and asset discovery emits one
+reference per file. Evidence: `asset_folder_jit_aot_wasm` (JIT, linked AOT,
+Node Wasm, both traps, JIT add/remove reload), `asset_folder_compiler`, asset
+discovery and packaging tests, and a `stasis record` / `package --target web`
+run of a scratch game.
+
+Persona gate: Language Designer, Compiler Architect, Runtime Engineer, Code
+Expert, and Human Advocate GREEN; Performance Expert GREEN with one note: JIT
+and AOT select among N handles with a linear chain (N <= 1024), Wasm uses
+`br_table`.
+
+Open: the browser playground supplies no asset listing; watch mode needs a
+source save after files are added or removed. Found and not changed: web
+packaging rejects `print_string` of a non-literal string, and the `stasis new`
+template has no `on_code_swap`, which `stasis record` requires.
+
+Theory gained: a constant's value reaches warm JIT patching only through the
+HIR facts a function carries, so a folded `count()` must stay a resolved
+constant with its own identity rather than a bare integer; the add/remove
+reload test shows it, and any future compile-time query over external input
+will need the same.
+
+Good: probing the current tree first showed the flat constant was silently
+dropped. Bad: the first editor analyses had no project root and would have
+failed on these projects. Adjustment: when a feature needs compiler
+configuration, enumerate every non-test `Compiler::new()` caller up front.
+
+Visual evidence: inspected `D:/code/_scratch_twf/asset_folder_t2.png` (three
+stickers loaded through `path(i)` in sorted order, square selected),
+`D:/code/_scratch_twf/asset_folder_t10.png` (triangle selected, so the runtime
+index changed), and three decoded frames of
+`D:/code/_scratch_twf/asset_folder_cycle.mp4` in
+`D:/code/_scratch_twf/asset_folder_cycle_sheet.png` (selection cycles square,
+circle, triangle). Per-persona results are in PR #948.
