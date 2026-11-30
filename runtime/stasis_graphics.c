@@ -279,6 +279,9 @@ static uint64_t g_perf_pending_guest_render_us = 0;
 static uint64_t g_perf_render_started_counter = 0;
 static SDL_SpinLock g_perf_metrics_lock;
 static StasisPerformanceMetrics g_perf_latest_metrics;
+/* The HUD's own copy of the last published sample. The profiler re-arms
+ * g_perf_latest_metrics before every submission; the HUD must not blank with it. */
+static StasisPerformanceMetrics g_perf_hud_metrics;
 static uint32_t g_perf_pending_lines = STASIS_PERF_UNAVAILABLE;
 static uint32_t g_perf_pending_rectangles = STASIS_PERF_UNAVAILABLE;
 static uint32_t g_perf_pending_sprites = STASIS_PERF_UNAVAILABLE;
@@ -348,6 +351,7 @@ STASIS_EXPORT int stasis_should_quit(void);
 STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32);
 STASIS_EXPORT int stasis_host_performance_metrics_enabled(void);
 STASIS_EXPORT void stasis_host_set_performance_metrics_enabled(int enabled);
+static void stasis_perf_reset_hud(void);
 STASIS_EXPORT int stasis_set_fullscreen(int fullscreen);
 STASIS_EXPORT void stasis_gfx_draw_sprite(int handle, float x, float y, float w, float h, int rot_degrees, int a);
 STASIS_EXPORT void stasis_gfx_release_sprite(int handle);
@@ -1492,9 +1496,7 @@ static void stasis_pump_events(void) {
                 }
                 if (event.key.key == SDLK_F3 && !event.key.repeat) {
                     g_force_debug_overlay = !g_force_debug_overlay;
-                    g_perf_sample_count = 0;
-                    g_perf_sample_next = 0;
-                    g_perf_render_started_counter = 0;
+                    stasis_perf_reset_hud();
                     stasis_host_set_performance_metrics_enabled(
                         g_force_debug_overlay ? 1 : 0);
                     SDL_Log("performance HUD %s (F3 toggles)", g_force_debug_overlay ? "on" : "off");
@@ -1602,9 +1604,7 @@ static void stasis_pump_events(void) {
                     if (stasis_ios_active_finger_count() >= 3 && !g_ios_three_finger_latched) {
                         g_ios_three_finger_latched = true;
                         g_force_debug_overlay = !g_force_debug_overlay;
-                        g_perf_sample_count = 0;
-                        g_perf_sample_next = 0;
-                        g_perf_render_started_counter = 0;
+                        stasis_perf_reset_hud();
                         stasis_host_set_performance_metrics_enabled(
                             g_force_debug_overlay ? 1 : 0);
                     }
@@ -1840,33 +1840,50 @@ STASIS_EXPORT int stasis_host_performance_metrics_enabled(void)
         : 0;
 }
 
+static void stasis_perf_reset_metrics(StasisPerformanceMetrics* metrics)
+{
+    memset(metrics, 0, sizeof(*metrics));
+    metrics->version = STASIS_PERF_METRICS_VERSION;
+    metrics->size = (uint32_t)sizeof(*metrics);
+    metrics->tick_us = STASIS_PERF_UNAVAILABLE;
+    metrics->guest_render_us = STASIS_PERF_UNAVAILABLE;
+    metrics->host_replay_us = STASIS_PERF_UNAVAILABLE;
+    metrics->render_prep_us = STASIS_PERF_UNAVAILABLE;
+    metrics->gpu_submit_us = STASIS_PERF_UNAVAILABLE;
+    metrics->gpu_execution_us = STASIS_PERF_UNAVAILABLE;
+    metrics->frame_work_us = STASIS_PERF_UNAVAILABLE;
+    metrics->present_wait_us = STASIS_PERF_UNAVAILABLE;
+    metrics->commands = STASIS_PERF_UNAVAILABLE;
+    metrics->lines = STASIS_PERF_UNAVAILABLE;
+    metrics->rectangles = STASIS_PERF_UNAVAILABLE;
+    metrics->sprites = STASIS_PERF_UNAVAILABLE;
+    metrics->text = STASIS_PERF_UNAVAILABLE;
+    metrics->instances = STASIS_PERF_UNAVAILABLE;
+    metrics->batches = STASIS_PERF_UNAVAILABLE;
+    metrics->draw_calls = STASIS_PERF_UNAVAILABLE;
+    metrics->texture_switches = STASIS_PERF_UNAVAILABLE;
+    metrics->uploaded_bytes = STASIS_PERF_UNAVAILABLE;
+    snprintf(metrics->backend, sizeof(metrics->backend), "%s", "SDL");
+}
+
+/* Clears only the profiler-facing snapshot, so a sample read after a re-arm is
+ * never one published before it. The HUD keeps its last published sample. */
 STASIS_EXPORT void stasis_host_set_performance_metrics_enabled(int enabled)
 {
     SDL_SetAtomicInt(&g_performance_metrics_requested, enabled != 0);
     SDL_LockSpinlock(&g_perf_metrics_lock);
-    memset(&g_perf_latest_metrics, 0, sizeof(g_perf_latest_metrics));
-    g_perf_latest_metrics.version = STASIS_PERF_METRICS_VERSION;
-    g_perf_latest_metrics.size = (uint32_t)sizeof(g_perf_latest_metrics);
-    g_perf_latest_metrics.tick_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.guest_render_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.host_replay_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.render_prep_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.gpu_submit_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.gpu_execution_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.frame_work_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.present_wait_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.commands = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.lines = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.rectangles = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.sprites = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.text = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.instances = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.batches = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.draw_calls = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.texture_switches = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.uploaded_bytes = STASIS_PERF_UNAVAILABLE;
-    snprintf(g_perf_latest_metrics.backend, sizeof(g_perf_latest_metrics.backend), "%s",
-        "SDL");
+    stasis_perf_reset_metrics(&g_perf_latest_metrics);
+    SDL_UnlockSpinlock(&g_perf_metrics_lock);
+}
+
+/* A HUD toggle starts a new viewing session: drop the samples it displayed. */
+static void stasis_perf_reset_hud(void)
+{
+    g_perf_sample_count = 0;
+    g_perf_sample_next = 0;
+    g_perf_render_started_counter = 0;
+    SDL_LockSpinlock(&g_perf_metrics_lock);
+    stasis_perf_reset_metrics(&g_perf_hud_metrics);
     SDL_UnlockSpinlock(&g_perf_metrics_lock);
 }
 
@@ -4671,6 +4688,7 @@ static void stasis_perf_finish_render_sample(uint64_t host_replay_us,
         "SDL");
     SDL_LockSpinlock(&g_perf_metrics_lock);
     g_perf_latest_metrics = sample->metrics;
+    g_perf_hud_metrics = sample->metrics;
     SDL_UnlockSpinlock(&g_perf_metrics_lock);
     g_perf_sample_next = (g_perf_sample_next + 1) % STASIS_PERF_SAMPLE_CAPACITY;
     if (g_perf_sample_count < STASIS_PERF_SAMPLE_CAPACITY) {
@@ -4683,7 +4701,7 @@ static void stasis_perf_latest_snapshot(StasisPerformanceMetrics* output,
                                          uint32_t* worst_frame_work_us) {
     if (!output) return;
     SDL_LockSpinlock(&g_perf_metrics_lock);
-    *output = g_perf_latest_metrics;
+    *output = g_perf_hud_metrics;
     SDL_UnlockSpinlock(&g_perf_metrics_lock);
     uint32_t worst = output->frame_work_us;
     const uint64_t now = SDL_GetPerformanceCounter();

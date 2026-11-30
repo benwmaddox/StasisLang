@@ -2109,3 +2109,39 @@ index changed), and three decoded frames of
 `D:/code/_scratch_twf/asset_folder_cycle.mp4` in
 `D:/code/_scratch_twf/asset_folder_cycle_sheet.png` (selection cycles square,
 circle, triangle). Per-persona results are in PR #948.
+
+## 2026-11-30 - desktop F3 HUD kept its numbers during `--profile-functions`
+
+With F3 on, `stasis play --profile-functions ... --profile-warmup N` showed the
+full HUD for N frames and then only the backend line. The profiler re-arms
+`stasis_host_set_performance_metrics_enabled` before every submission so an
+exported sample is never stale; that reset the one snapshot the HUD also drew
+from, and the HUD draws before the frame's new sample is published. The HUD
+now draws from its own copy of the last published sample, cleared only by a
+HUD toggle. The profiler-facing snapshot and its reset are unchanged.
+
+Tests: `performance_hud_keeps_its_lines_while_the_profiler_rearms_every_frame`
+in `apps/stasis/tests/desktop_render_recovery_seam.rs` failed on the unfixed
+runtime (text pixels per HUD line `[176, 0, 0, 0, 0]` on the first re-armed
+frame) and passes on the fixed one; it also asserts the re-arm still returns an
+unavailable sample and the post-submit sample is that frame's. The two
+poison-runtime tests in that file were not run locally (no poison DLL built).
+`cargo test -p stasis --lib profile` (14) and `--bin stasis profile` (4) pass.
+
+Theory gained: the snapshot getter is a freshness contract for the profiler,
+while the HUD is a display of the last completed frame; one buffer cannot
+serve both once the reader re-arms every frame. Prediction: any other
+per-frame caller of the enable toggle (for example a mobile shell polling
+metrics) would have blanked the HUD the same way and no longer does.
+
+Good: the existing seam harness already had F3 injection and screenshots, so
+the check exercises the real overlay. Bad: the first pixel check assumed white
+text and missed that a slow screenshot frame turns the HUD purple.
+Adjustment: HUD pixel checks must accept every budget color.
+
+Visual evidence: inspected `target/hud-play/baseline-plain.png` (plain play,
+five HUD lines), `target/hud-play/baseline-profile.png` (unfixed profiled play
+at frame 420 after a 120-frame warmup, only `SDL  [F3]`), and
+`target/hud-play/fixed-profile.png` (fixed runtime, same run, five lines), all
+from `stasis play samples/render_parity/main.stasis` with F3 posted to the
+window. Local captures, not committed.
