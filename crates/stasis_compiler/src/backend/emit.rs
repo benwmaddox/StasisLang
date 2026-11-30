@@ -932,6 +932,18 @@ pub(crate) struct StructViewBinding {
     pub(crate) bounds_proven: bool,
 }
 
+/// Float built-ins that lower to a single machine instruction: the operand
+/// lane and the argument count. `f32_sqrt` predates this table.
+fn float_instruction_intrinsic(target: &str) -> Option<(TypeId, usize)> {
+    match target {
+        "f32_abs" => Some((TYPE_ID_F32, 1)),
+        "f64_abs" | "f64_sqrt" => Some((TYPE_ID_F64, 1)),
+        "f32_min" | "f32_max" => Some((TYPE_ID_F32, 2)),
+        "f64_min" | "f64_max" => Some((TYPE_ID_F64, 2)),
+        _ => None,
+    }
+}
+
 /// Compile-time names the range pass may read: i32 constants and the fixed
 /// `max_length` of a statically named collection.
 fn range_named_value(
@@ -12829,6 +12841,32 @@ pub(crate) fn emit_simple_expression(
                 return Ok(ValueBinding {
                     value: builder.ins().sqrt(arg_values[0]),
                     type_id: TYPE_ID_F32,
+                });
+            }
+            if let Some((lane, arity)) = float_instruction_intrinsic(target) {
+                if arg_values.len() != arity {
+                    return Err(format!(
+                        "math intrinsic '{target}' expects {arity} argument(s), found {}",
+                        arg_values.len()
+                    ));
+                }
+                if let Some(found) = arg_types.iter().copied().find(|found| *found != lane) {
+                    return Err(format!(
+                        "math intrinsic '{target}' requires type {lane} arguments, found type {found}"
+                    ));
+                }
+                // Each is one IEEE 754 operation: `abs` clears the sign bit, `sqrt`
+                // is correctly rounded, and `min`/`max` return NaN for a NaN
+                // operand and order negative zero below positive zero.
+                let value = match &target[4..] {
+                    "abs" => builder.ins().fabs(arg_values[0]),
+                    "sqrt" => builder.ins().sqrt(arg_values[0]),
+                    "min" => builder.ins().fmin(arg_values[0], arg_values[1]),
+                    _ => builder.ins().fmax(arg_values[0], arg_values[1]),
+                };
+                return Ok(ValueBinding {
+                    value,
+                    type_id: lane,
                 });
             }
             if target == "f32_to_bits" {

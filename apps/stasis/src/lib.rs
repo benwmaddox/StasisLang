@@ -8033,7 +8033,7 @@ function render(): void {{ {draws} return; }}
                 && STASIS_WINDOW_REQUEST_STDLIB
                     .contains("function host_request_canvas(width: i32, height: i32): void")
                 && STASIS_GRAPHICS_STDLIB
-                    .contains("function set_canvas_size(width: i32, height: i32): void")
+                    .contains("function @inline set_canvas_size(width: i32, height: i32): void")
         );
         let apply_start = STASIS_GRAPHICS_SOURCE
             .find("else if ((flags & HOST_REQ_FLAG_CANVAS) != 0)")

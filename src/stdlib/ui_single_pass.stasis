@@ -270,19 +270,19 @@ function ui_scope_begin(kind: UiScopeKind, direction: UiStackDirection, x: f32, 
     ui_set_rect(x, y, w, h);
 }
 
-function ui_vstack_begin(x: f32, y: f32, w: f32, h: f32, spacing: f32, direction: UiStackDirection): void {
+function @inline ui_vstack_begin(x: f32, y: f32, w: f32, h: f32, spacing: f32, direction: UiStackDirection): void {
     ui_scope_begin(UiScopeKind.Vertical, direction, x, y, w, h, spacing);
 }
 
-function ui_hstack_begin(x: f32, y: f32, w: f32, h: f32, spacing: f32, direction: UiStackDirection): void {
+function @inline ui_hstack_begin(x: f32, y: f32, w: f32, h: f32, spacing: f32, direction: UiStackDirection): void {
     ui_scope_begin(UiScopeKind.Horizontal, direction, x, y, w, h, spacing);
 }
 
-function ui_vstack_begin_current(spacing: f32, direction: UiStackDirection): void {
+function @inline ui_vstack_begin_current(spacing: f32, direction: UiStackDirection): void {
     ui_vstack_begin(ui_current_x(), ui_current_y(), ui_current_width(), ui_current_height(), spacing, direction);
 }
 
-function ui_hstack_begin_current(spacing: f32, direction: UiStackDirection): void {
+function @inline ui_hstack_begin_current(spacing: f32, direction: UiStackDirection): void {
     ui_hstack_begin(ui_current_x(), ui_current_y(), ui_current_width(), ui_current_height(), spacing, direction);
 }
 
@@ -411,27 +411,27 @@ function ui_scope_end(): void {
     ui_stack_depth = depth;
 }
 
-function ui_vstack_next_fixed(extent: f32): void {
+function @inline ui_vstack_next_fixed(extent: f32): void {
     ui_scope_next_fixed(extent);
 }
 
-function ui_hstack_next_fixed(extent: f32): void {
+function @inline ui_hstack_next_fixed(extent: f32): void {
     ui_scope_next_fixed(extent);
 }
 
-function ui_vstack_next_rest(): void {
+function @inline ui_vstack_next_rest(): void {
     ui_scope_next_rest();
 }
 
-function ui_hstack_next_rest(): void {
+function @inline ui_hstack_next_rest(): void {
     ui_scope_next_rest();
 }
 
-function ui_vstack_end(): void {
+function @inline ui_vstack_end(): void {
     ui_scope_end();
 }
 
-function ui_hstack_end(): void {
+function @inline ui_hstack_end(): void {
     ui_scope_end();
 }
 
@@ -451,7 +451,7 @@ function ui_inset(x: f32, y: f32, w: f32, h: f32, pad_left: f32, pad_top: f32, p
     ui_set_rect(next_x, next_y, next_w, next_h);
 }
 
-function ui_inset_current(pad_left: f32, pad_top: f32, pad_right: f32, pad_bottom: f32): void {
+function @inline ui_inset_current(pad_left: f32, pad_top: f32, pad_right: f32, pad_bottom: f32): void {
     ui_inset(ui_current_x(), ui_current_y(), ui_current_width(), ui_current_height(), pad_left, pad_top, pad_right, pad_bottom);
 }
 
@@ -469,7 +469,7 @@ function ui_anchor(x: f32, y: f32, w: f32, h: f32, child_w: f32, child_h: f32, h
     ui_set_rect(ui_place_x(x, w, safe_w, horizontal), ui_place_y(y, h, safe_h, vertical), safe_w, safe_h);
 }
 
-function ui_anchor_current(child_w: f32, child_h: f32, horizontal: UiHorizontal, vertical: UiVertical): void {
+function @inline ui_anchor_current(child_w: f32, child_h: f32, horizontal: UiHorizontal, vertical: UiVertical): void {
     ui_anchor(ui_rect_x, ui_rect_y, ui_rect_w, ui_rect_h, child_w, child_h, horizontal, vertical);
 }
 
@@ -477,7 +477,7 @@ function @inline ui_contains(x: f32, y: f32, w: f32, h: f32, point_x: f32, point
     return point_x >= x && point_x < x + w && point_y >= y && point_y < y + h;
 }
 
-function ui_current_contains(point_x: f32, point_y: f32): bool {
+function @inline ui_current_contains(point_x: f32, point_y: f32): bool {
     return ui_contains(ui_rect_x, ui_rect_y, ui_rect_w, ui_rect_h, point_x, point_y);
 }
 
@@ -533,7 +533,7 @@ function ui_viewport_fit(x: f32, y: f32, w: f32, h: f32, content_w: f32, content
     ui_set_rect(x +(w - fitted_w) * 0.5, y +(h - fitted_h) * 0.5, fitted_w, fitted_h);
 }
 
-function ui_viewport_contains(point_x: f32, point_y: f32): bool {
+function @inline ui_viewport_contains(point_x: f32, point_y: f32): bool {
     return ui_current_contains(point_x, point_y);
 }
 
@@ -619,7 +619,7 @@ function ui_tap(layer_id: i32, id: i32, x: f32, y: f32, w: f32, h: f32): bool {
     return false;
 }
 
-function ui_tap_current(layer_id: i32, id: i32): bool {
+function @inline ui_tap_current(layer_id: i32, id: i32): bool {
     return ui_tap(layer_id, id, ui_current_x(), ui_current_y(), ui_current_width(), ui_current_height());
 }
 
@@ -699,15 +699,15 @@ function ui_scroll_offset(): f32 {
     return ui_scroll_offsets[ui_scroll_current_slot];
 }
 
-function ui_scroll_max_offset(): f32 {
+function @inline ui_scroll_max_offset(): f32 {
     return ui_scroll_current_max_offset;
 }
 
-function ui_scroll_content_y(screen_y: f32): f32 {
+function @inline ui_scroll_content_y(screen_y: f32): f32 {
     return screen_y - ui_scroll_offset();
 }
 
-function ui_scroll_item_y(index: i32, row_h: f32, spacing: f32): f32 {
+function @inline ui_scroll_item_y(index: i32, row_h: f32, spacing: f32): f32 {
     return ui_scroll_current_y + i32_to_f32(index) *(row_h + spacing) - ui_scroll_offset();
 }
 

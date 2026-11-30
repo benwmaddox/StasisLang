@@ -7233,6 +7233,13 @@ fn is_inline_intrinsic(target: &str) -> bool {
         "i32_to_f32"
             | "f32_to_i32"
             | "f32_sqrt"
+            | "f32_abs"
+            | "f32_min"
+            | "f32_max"
+            | "f64_sqrt"
+            | "f64_abs"
+            | "f64_min"
+            | "f64_max"
             | "f32_to_bits"
             | "fixed32_from_i32"
             | "fixed32_to_i32"
@@ -7288,7 +7295,16 @@ fn encode_inline_intrinsic(
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<TypeId, String> {
-    let expected = if matches!(target, "fixed32_mul" | "fixed32_div" | "fixed32_from_ratio") {
+    let expected = if matches!(
+        target,
+        "fixed32_mul"
+            | "fixed32_div"
+            | "fixed32_from_ratio"
+            | "f32_min"
+            | "f32_max"
+            | "f64_min"
+            | "f64_max"
+    ) {
         2
     } else {
         1
@@ -7317,6 +7333,25 @@ fn encode_inline_intrinsic(
             require_same_type(TYPE_ID_F32, actual, "intrinsic argument")?;
             out.push(0x91);
             Ok(TYPE_ID_F32)
+        }
+        "f32_abs" | "f32_min" | "f32_max" | "f64_sqrt" | "f64_abs" | "f64_min" | "f64_max" => {
+            // The Wasm instruction for each has the same IEEE 754 result as
+            // the native one: NaN-propagating min/max that order -0 below +0.
+            let (lane, opcode) = match target {
+                "f32_abs" => (TYPE_ID_F32, 0x8b),
+                "f32_min" => (TYPE_ID_F32, 0x96),
+                "f32_max" => (TYPE_ID_F32, 0x97),
+                "f64_abs" => (TYPE_ID_F64, 0x99),
+                "f64_sqrt" => (TYPE_ID_F64, 0x9f),
+                "f64_min" => (TYPE_ID_F64, 0xa4),
+                _ => (TYPE_ID_F64, 0xa5),
+            };
+            for argument in args {
+                let actual = encode_expr_as(argument, Some(lane), context, out)?;
+                require_same_type(lane, actual, "intrinsic argument")?;
+            }
+            out.push(opcode);
+            Ok(lane)
         }
         "f32_to_bits" => {
             let actual = encode_expr_as(&args[0], Some(TYPE_ID_F32), context, out)?;
