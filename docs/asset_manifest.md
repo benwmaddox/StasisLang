@@ -24,6 +24,26 @@ across path renames, dependencies, preparation/display policy, or OGG/M4A audio.
 
 Version 1 manifests remain valid and package their files unchanged. Version 2 adds optional display and sprite preparation metadata. Sprite-sheet layout metadata is optional and is also accepted by version 1 manifests for backward-compatible asset description.
 
+## Asset folders chosen at runtime
+
+Declare the folder in source (spec section 6.7) instead of listing files in a manifest:
+
+```stasis
+const STICKERS: AssetPaths = asset_folder("assets/stickers", "*.png");
+stickers[i].load_from(STICKERS.path(i), 128, 128);
+```
+
+When `X.path(index)` is itself the path argument of an asset loader (including a wrapper
+annotated `@asset_path`), every file in the folder is a static reference of that load, and
+its constant load size applies to each file. Without a manifest the package therefore
+contains exactly those files (plus other referenced assets). With a manifest, every file in
+the folder must be a declared asset, and no `dynamic_assets` list is needed for them.
+
+Storing the path in a local, global, or helper parameter first makes the load dynamic
+again, with the usual `dynamic_assets` requirement. `count()` alone references nothing.
+Static analyses that need one known path, such as hot-render sprite budgets, treat
+`path(index)` as a dynamic path.
+
 ## Build-time PNG preparation without a manifest
 
 A manifest-free project can still shrink oversized PNG masters at build time. Add the
@@ -173,7 +193,7 @@ when a manifest exists, must name a declared entry. Release outputs retain only 
 paths plus transitive manifest dependencies. Test roots use the same rules; test-only and
 unreachable production modules do not enlarge a release package.
 
-A dynamically constructed loader argument is rejected unless the manifest supplies a bounded
+A dynamically constructed loader argument (other than `AssetPaths.path(index)`) is rejected unless the manifest supplies a bounded
 `dynamic_assets` list. Every list item must be the exact `assets/...` path of a declared entry.
 When a reachable dynamic loader is present, those entries form its conservative package set.
 This is intentionally a bounded escape hatch, not unrestricted runtime filesystem discovery.
