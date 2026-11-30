@@ -807,8 +807,12 @@ globals, arrays, and extern signatures cannot have that type, and the constant
 cannot be used except as the receiver of `count` and `path`.
 
 Adding, removing, or renaming a matching file changes the program on the next
-compile. Watch mode does not start a compile for a file that no source
-references yet; save a source file after adding assets. See
+compile. Watch mode does not start a compile when files are added to, removed
+from, or renamed in a listed folder (a removed file is only dropped from the
+staged assets); save a source file afterwards. Changing the contents of a listed
+file reloads it like any other asset. `count()` cannot size an array, so declare
+arrays with room for the folder: an index past the array is the usual bounds
+trap. See
 `docs/asset_manifest.md` for packaging.
 
 ## 7. Functions and Calls
