@@ -3158,10 +3158,105 @@ pub fn build_aot_direct_storage_source(
 #endif\n",
     );
     let mut register_lines = Vec::new();
+    // Struct state lives in one block per instance (docs/state_blocks.md); the
+    // compiled code addresses fields inside it, so its fields register there.
+    let blocks = match defaults {
+        Some(snapshot) => snapshot.state_blocks()?,
+        None => Vec::new(),
+    };
+    if !blocks.is_empty() {
+        source.push_str(
+            "#ifndef STASIS_ALIGN8\n\
+#if defined(_MSC_VER) && !defined(__clang__)\n\
+#define STASIS_ALIGN8 __declspec(align(8))\n\
+#else\n\
+#define STASIS_ALIGN8 __attribute__((aligned(8)))\n\
+#endif\n\
+#endif\n",
+        );
+    }
+    let mut covered = BTreeMap::new();
+    for block in &blocks {
+        let bytes = block
+            .bytes
+            .iter()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        source.push_str(&format!(
+            "STASIS_EXPORT STASIS_ALIGN8 uint8_t {}[{}] = {{{bytes}}};\n",
+            block.symbol,
+            block.bytes.len().max(1),
+        ));
+        for field in &block.fields {
+            let key = match field.field.as_deref() {
+                None | Some("") => (crate::hash_global_path(&field.path), 0),
+                Some(lane) => (
+                    crate::hash_global_path(&field.path),
+                    crate::hash_global_path(lane),
+                ),
+            };
+            covered.insert(key, (block.symbol.clone(), field.offset));
+        }
+    }
     for field in state_layout_runtime_fields(layout, true, defaults)? {
+        if let Some((symbol, offset)) = covered.get(&runtime_bridge_field_key(&field)) {
+            register_lines.push(block_field_register_line(&field, symbol, *offset)?);
+            continue;
+        }
         append_runtime_bridge_field_source(&mut source, &mut register_lines, &field)?;
     }
     Ok((source, register_lines))
+}
+
+/// The registry key a generated field registers under: `(path hash, 0)` for a
+/// scalar or plain array, `(collection hash, field hash)` for a lane.
+fn runtime_bridge_field_key(field: &PackagedRuntimeField) -> (i32, i32) {
+    let runtime_path = field
+        .runtime_path
+        .clone()
+        .unwrap_or_else(|| field.name.replace("__", "."));
+    match (&field.collection_path, &field.collection_field) {
+        (Some(collection), Some(lane)) if !lane.is_empty() => (
+            crate::hash_global_path(collection),
+            crate::hash_global_path(lane),
+        ),
+        (Some(collection), _) => (crate::hash_global_path(collection), 0),
+        (None, _) => (crate::hash_global_path(&runtime_path), 0),
+    }
+}
+
+/// Registers a field stored `offset` bytes into a state block's C array.
+fn block_field_register_line(
+    field: &PackagedRuntimeField,
+    block: &str,
+    offset: usize,
+) -> Result<String, String> {
+    let (lane, c_type) = match field.field_type.as_str() {
+        "u8" => ("u8", "uint8_t"),
+        "u16" => ("u16", "uint16_t"),
+        "u32" | "bool" | "i32" => ("i32", "int32_t"),
+        "f32" => ("f32", "float"),
+        "f64" => ("f64", "double"),
+        other => {
+            return Err(format!(
+                "state block field {} has unsupported storage type '{other}'",
+                field.name
+            ))
+        }
+    };
+    let (path_hash, field_hash) = runtime_bridge_field_key(field);
+    let pointer = format!("({c_type}*)({block} + {offset})");
+    let is_array = field.collection_path.is_some() || field.array_count > 1;
+    Ok(if is_array || matches!(lane, "u8" | "u16") {
+        // u8 and u16 scalars are one-element arrays, as in the JIT registry.
+        format!(
+            "stasis_jit_register_global_{lane}_array({path_hash}, {field_hash}, {pointer}, {len});",
+            len = field.array_count.max(1)
+        )
+    } else {
+        format!("stasis_jit_register_global_{lane}_ptr({path_hash}, {pointer});")
+    })
 }
 
 fn append_runtime_bridge_field_source(

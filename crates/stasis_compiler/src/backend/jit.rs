@@ -3427,7 +3427,6 @@ fn provision_jit_state_blocks(
     type_table: &TypeTable,
     initialization: Option<&StateInitializationPlan>,
 ) -> Result<Vec<(crate::backend::state_blocks::InstanceBlockPlan, usize)>, String> {
-    use crate::backend::state_blocks::LeafDefault;
     let plans = crate::backend::state_blocks::plan_instance_blocks(
         &analysis.global_path_types,
         &analysis.collection_infos,
@@ -3438,32 +3437,14 @@ fn provision_jit_state_blocks(
     for plan in plans {
         let base = stasis_dynload::reserve_state_block(plan.key, plan.bytes);
         if let Some(initialization) = initialization {
-            let mut bytes = vec![0u8; plan.bytes];
-            for leaf in &plan.leaves {
-                let (default, described) = match &leaf.default {
-                    LeafDefault::Scalar(path) => (
-                        initialization.scalar_default(path),
-                        format!("scalar path '{path}'"),
-                    ),
-                    LeafDefault::Lane { collection, field } => (
-                        initialization.collection_lane_default(collection, field),
-                        format!("array lane '{collection}.{field}'"),
-                    ),
-                };
-                let Some(default) = default else {
-                    continue;
-                };
-                let bits =
-                    checked_initialization_default_bits(default, leaf.field.kind, &described)?;
-                let value = &bits.to_le_bytes()[..leaf.width];
-                for index in 0..leaf.count {
-                    let start = leaf.field.offset + index * leaf.width;
-                    bytes
-                        .get_mut(start..start + leaf.width)
-                        .ok_or_else(|| format!("{described} lies outside its state block"))?
-                        .copy_from_slice(value);
-                }
-            }
+            let bytes = plan.initial_bytes(initialization, |leaf, default, described| {
+                let bits = checked_initialization_default_bits(
+                    default,
+                    leaf.field.kind,
+                    &format!("'{described}'"),
+                )?;
+                Ok(bits.to_le_bytes()[..leaf.width].to_vec())
+            })?;
             let fields = plan
                 .leaves
                 .iter()

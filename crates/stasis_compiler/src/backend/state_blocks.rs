@@ -326,6 +326,65 @@ pub(crate) struct InstanceBlockPlan {
     pub(crate) leaves: Vec<BlockLeaf>,
 }
 
+impl InstanceBlockPlan {
+    /// The AOT data symbol holding this block.
+    pub(crate) fn symbol(&self) -> String {
+        format!("stasis_state_block_{:08x}_{:016x}", self.key.0 as u32, self.key.1)
+    }
+
+    /// The block's bytes before any code runs: every field's default, repeated
+    /// over its values. `value_bytes` turns a default into one value's bytes.
+    pub(crate) fn initial_bytes(
+        &self,
+        plan: &crate::backend::state_initialization::StateInitializationPlan,
+        mut value_bytes: impl FnMut(
+            &BlockLeaf,
+            &crate::backend::state_initialization::TypedScalarDefault,
+            &str,
+        ) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0u8; self.bytes];
+        for leaf in &self.leaves {
+            let (default, described) = match &leaf.default {
+                LeafDefault::Scalar(path) => (plan.scalar_default(path), path.clone()),
+                LeafDefault::Lane { collection, field } => (
+                    plan.collection_lane_default(collection, field),
+                    format!("{collection}.{field}"),
+                ),
+            };
+            let Some(default) = default else {
+                continue;
+            };
+            let value = value_bytes(leaf, default, &described)?;
+            if value.len() != leaf.width {
+                return Err(format!("default for '{described}' has the wrong width"));
+            }
+            for index in 0..leaf.count {
+                let start = leaf.field.offset + index * leaf.width;
+                bytes
+                    .get_mut(start..start + leaf.width)
+                    .ok_or_else(|| format!("'{described}' lies outside its state block"))?
+                    .copy_from_slice(&value);
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+/// Every leaf's binding key in `DirectStorageBindings`, with its block and offset.
+pub(crate) fn block_binding_keys(
+    plans: &[InstanceBlockPlan],
+) -> Vec<(LeafDefault, &InstanceBlockPlan, usize)> {
+    plans
+        .iter()
+        .flat_map(|plan| {
+            plan.leaves
+                .iter()
+                .map(move |leaf| (leaf.default.clone(), plan, leaf.field.offset))
+        })
+        .collect()
+}
+
 fn storage_kind(element: TypeId) -> (stasis_dynload::JitStorageKind, usize) {
     use stasis_dynload::JitStorageKind;
     match element {

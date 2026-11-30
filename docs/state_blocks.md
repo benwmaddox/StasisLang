@@ -86,8 +86,11 @@ is no hashed fallback.
    activates it with defaults when the generation goes live. A fresh block takes over each field's
    current values, so growth keeps the old rows. Snapshot and rollback copy whole blocks.
    Activation checks that every block field's registry entry and slot point into the block.
-2. AOT blocks: one data object per instance in standalone executables, and one block per instance
-   in the generated C storage for bundle and Android builds.
+2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<hash>_<digest>`) holding
+   the defaults at their offsets. A covered field binds to `block symbol + offset`, and startup
+   registration records it there. Standalone executables define the blocks in their storage
+   object. Bundle and Android builds define them in the generated C storage, from
+   `ProgramSnapshot::state_blocks()`, with the same bytes.
 3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
    removed. Host-bound externs look the instance's path hash up from the base address.
 4. Array parameters as `{data, len}`: numeric arrays first, then text arrays once text headers
