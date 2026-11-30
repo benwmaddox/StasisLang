@@ -675,6 +675,7 @@ impl ProgramSnapshot {
         &self.module_graph
     }
     /// Every state block, as AOT storage must define it.
+    #[cfg(feature = "native")]
     pub fn state_blocks(&self) -> Result<Vec<StateBlockExport>, String> {
         use crate::backend::state_blocks::LeafDefault;
         crate::backend::state_blocks::plan_instance_blocks(

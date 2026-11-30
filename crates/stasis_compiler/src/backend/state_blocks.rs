@@ -301,6 +301,7 @@ fn plan_struct(
     Ok(type_id)
 }
 
+#[cfg(feature = "native")]
 /// Where a block field's default comes from in the state initialization plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeafDefault {
@@ -308,6 +309,7 @@ pub(crate) enum LeafDefault {
     Lane { collection: String, field: String },
 }
 
+#[cfg(feature = "native")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockLeaf {
     pub(crate) field: stasis_dynload::StateBlockField,
@@ -317,6 +319,7 @@ pub(crate) struct BlockLeaf {
     pub(crate) width: usize,
 }
 
+#[cfg(feature = "native")]
 /// One root instance's block: a global struct (N = 1) or global array of structs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InstanceBlockPlan {
@@ -326,6 +329,7 @@ pub(crate) struct InstanceBlockPlan {
     pub(crate) leaves: Vec<BlockLeaf>,
 }
 
+#[cfg(feature = "native")]
 impl InstanceBlockPlan {
     /// The AOT data symbol holding this block.
     pub(crate) fn symbol(&self) -> String {
@@ -375,6 +379,7 @@ impl InstanceBlockPlan {
 }
 
 /// Every leaf's binding key in `DirectStorageBindings`, with its block and offset.
+#[cfg(feature = "native")]
 pub(crate) fn block_binding_keys(
     plans: &[InstanceBlockPlan],
 ) -> Vec<(LeafDefault, &InstanceBlockPlan, usize)> {
@@ -388,6 +393,7 @@ pub(crate) fn block_binding_keys(
         .collect()
 }
 
+#[cfg(feature = "native")]
 fn storage_kind(element: TypeId) -> (stasis_dynload::JitStorageKind, usize) {
     use stasis_dynload::JitStorageKind;
     match element {
@@ -399,6 +405,7 @@ fn storage_kind(element: TypeId) -> (stasis_dynload::JitStorageKind, usize) {
     }
 }
 
+#[cfg(feature = "native")]
 fn fnv(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
         *hash ^= u64::from(*byte);
@@ -406,6 +413,7 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
+#[cfg(feature = "native")]
 /// Plans a block for every root struct instance and struct collection whose type
 /// has a block layout. Field keys match the per-field registry keys, so the
 /// registry and slots can point into the block.

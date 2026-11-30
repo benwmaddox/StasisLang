@@ -291,13 +291,14 @@ jobs:
       - name: Build Stasis provenance test harness
         # Compile the full main test target once so the slow provenance test does not recompile it.
         timeout-minutes: 15
-        run: python tools/cargo_cache.py run -- cargo test -p stasis --bin stasis --no-run
+        # Cargo's JSON output names the test executable; its directory layout differs between releases.
+        run: python tools/cargo_cache.py run -- cargo test -p stasis --bin stasis --no-run --message-format=json > stasis-test-build.json
 
       - name: Stage Stasis provenance test harness
         shell: bash
         run: |
           set -euo pipefail
-          test_binary="$(find build/codex-cargo-target/debug/deps -maxdepth 1 -type f -name 'stasis-*' -executable -print -quit)"
+          test_binary="$(python -c 'import json, sys; print(next(m["executable"] for m in (json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]))' stasis-test-build.json)"
           test -n "$test_binary"
           mkdir -p target/pr-ci-stasis
           cp "$test_binary" target/pr-ci-stasis/provenance-test-harness
@@ -1003,6 +1004,13 @@ jobs:
     steps:
       - name: Checkout Stasis
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Java
+        # Gradle 8.x cannot run on the runner's newer default JDK (class file 69).
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
