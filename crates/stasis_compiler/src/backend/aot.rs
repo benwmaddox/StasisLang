@@ -3237,7 +3237,8 @@ mod tests {
                 expected_collection_max_lengths: &[("enemies", 3)],
                 expected_clif_markers: &[
                     ("main", &["call"]),
-                    ("mutate", &["call", "iadd"]),
+                    // Struct-array parameters read their collection descriptor; no runtime call.
+                    ("mutate", &["load.i64", "iadd"]),
                 ],
             },
             ParityCorpusCase {
@@ -3247,7 +3248,8 @@ mod tests {
                 expected_extern_symbols: &[],
                 expected_string_literals: &[],
                 expected_collection_max_lengths: &[("items", 1)],
-                expected_clif_markers: &[("main", &["call"]), ("leaf", &["call"])],
+                // leaf reads its field through the view's descriptor, without a call.
+                expected_clif_markers: &[("main", &["call"]), ("leaf", &["load.i64"])],
             },
         ]
     }
