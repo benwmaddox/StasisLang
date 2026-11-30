@@ -81,6 +81,38 @@ function main(): i32 {
     if (math_sqrt(wide_zero - wide_infinity) != wide_zero) { return 35; }
     let root_nan: f64 = math_sqrt(wide_nan);
     if (root_nan == root_nan) { return 36; }
+
+    let half: f32 = 0.5;
+    let two: f32 = 2.0;
+    let two_and_half: f32 = 2.5;
+    let minus_half: f32 = zero - half;
+    let minus_two: f32 = zero - two;
+    let minus_three: f32 = zero - three;
+    let minus_two_and_half: f32 = zero - two_and_half;
+    if (math_floor(two_and_half) != two) { return 40; }
+    if (math_floor(minus_two_and_half) != minus_three) { return 41; }
+    if (math_ceil(two_and_half) != three) { return 42; }
+    if (math_ceil(minus_two_and_half) != minus_two) { return 43; }
+    if (f32_to_bits(math_floor(negative_zero)) != sign_bit) { return 44; }
+    if (f32_to_bits(math_ceil(minus_half)) != sign_bit) { return 45; }
+    let floor_nan: f32 = math_floor(nan);
+    if (floor_nan == floor_nan) { return 46; }
+    if (math_round(two_and_half) != three) { return 47; }
+    if (math_round(minus_two_and_half) != minus_two) { return 48; }
+
+    let wide_half: f64 = wide_one / wide_two;
+    let wide_two_and_half: f64 = wide_two + wide_half;
+    let wide_three: f64 = wide_two + wide_one;
+    if (math_floor(wide_two_and_half) != wide_two) { return 50; }
+    if (math_ceil(wide_two_and_half) != wide_three) { return 51; }
+    if (math_floor(wide_zero - wide_two_and_half) != wide_zero - wide_three) { return 52; }
+    if (math_ceil(wide_zero - wide_two_and_half) != wide_zero - wide_two) { return 53; }
+    if (math_floor(wide_infinity) != wide_infinity) { return 54; }
+    if (wide_one / math_ceil(wide_zero - wide_half) > wide_zero) { return 55; }
+    let large: f64 = 4503599627370497.0;
+    if (math_floor(large) != large) { return 56; }
+    let wide_floor_nan: f64 = math_ceil(wide_nan);
+    if (wide_floor_nan == wide_floor_nan) { return 57; }
     return 0;
 }
 "#;
@@ -90,8 +122,9 @@ function pick(a: f32, b: f32, c: f64): f64 {
     let low: f32 = f32_min(a, b);
     let high: f32 = f32_max(a, b);
     let size: f32 = f32_abs(low - high);
-    let wide: f64 = f64_sqrt(f64_abs(c));
-    if (size > 0.0) {
+    let wide: f64 = f64_ceil(f64_floor(f64_sqrt(f64_abs(c))));
+    let rounded: f32 = f32_floor(f32_ceil(low));
+    if (size > rounded) {
         return f64_max(wide, f64_min(c, wide));
     }
     return wide;
@@ -152,7 +185,7 @@ fn math_instruction_intrinsics_lower_to_single_instructions() {
     jit.upsert_file("main.stasis", DIRECT_SOURCE);
     jit.compile().expect("compile direct intrinsic calls");
     let clif = jit.clif_for_function_name("pick").expect("pick CLIF");
-    for instruction in ["fmin", "fmax", "fabs", "sqrt"] {
+    for instruction in ["fmin", "fmax", "fabs", "sqrt", "floor", "ceil"] {
         assert!(
             clif.contains(instruction),
             "missing {instruction} in:\n{clif}"

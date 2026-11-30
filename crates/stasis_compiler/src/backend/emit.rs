@@ -1020,8 +1020,8 @@ pub(crate) struct StructViewBinding {
 /// lane and the argument count. `f32_sqrt` predates this table.
 fn float_instruction_intrinsic(target: &str) -> Option<(TypeId, usize)> {
     match target {
-        "f32_abs" => Some((TYPE_ID_F32, 1)),
-        "f64_abs" | "f64_sqrt" => Some((TYPE_ID_F64, 1)),
+        "f32_abs" | "f32_floor" | "f32_ceil" => Some((TYPE_ID_F32, 1)),
+        "f64_abs" | "f64_sqrt" | "f64_floor" | "f64_ceil" => Some((TYPE_ID_F64, 1)),
         "f32_min" | "f32_max" => Some((TYPE_ID_F32, 2)),
         "f64_min" | "f64_max" => Some((TYPE_ID_F64, 2)),
         _ => None,
@@ -12945,6 +12945,9 @@ pub(crate) fn emit_simple_expression(
                 let value = match &target[4..] {
                     "abs" => builder.ins().fabs(arg_values[0]),
                     "sqrt" => builder.ins().sqrt(arg_values[0]),
+                    // Unchanged for NaN, infinities and signed zero.
+                    "floor" => builder.ins().floor(arg_values[0]),
+                    "ceil" => builder.ins().ceil(arg_values[0]),
                     "min" => builder.ins().fmin(arg_values[0], arg_values[1]),
                     _ => builder.ins().fmax(arg_values[0], arg_values[1]),
                 };

@@ -15,3 +15,19 @@ publish `collectionViewAbiVersion`, modules export
 match its runtime before calling guest code. This deliberate fail-fast check means
 an older module, package config, or JavaScript host must be rebuilt as one unit;
 mixed v1/v2 artifacts are unsupported.
+
+## CPU requirements of ahead-of-time builds
+
+Ahead-of-time builds for x86-64 (desktop release builds and the Android x86-64 target) use a fixed
+instruction-set level: the x86-64 baseline plus SSE3, SSSE3 and SSE4.1. That means Intel CPUs from
+2008 (Penryn and later) and AMD CPUs from 2011 (Bulldozer and later). The level is set by the
+compiler (`AOT_X86_64_FEATURES`), not detected from the machine that runs the build, so the same
+source produces the same requirement everywhere.
+
+On desktop, the runtime checks for SSE4.1 when the program registers its state or string literals,
+before any guest code runs, and stops with a message on stderr if the CPU lacks it. A program with
+no global state and no string literals makes no such call and is not checked. The Android x86-64
+ABI already guarantees a higher level, so that target has no check.
+
+ARM64 builds use the base ARMv8-A instruction set. The development JIT compiles for the machine it
+runs on and is not covered by this section.
