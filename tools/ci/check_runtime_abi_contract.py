@@ -780,7 +780,8 @@ def check(root: Path = ROOT, overlays: dict[Path, str] | None = None) -> tuple[l
         "sprite_run.i32_base": r"sprite_run_i32_base\s*=\s*STASIS_RENDER_I_SPRITE_RUN_BASE",
         "sprite.handle": r"expected_i32\s*\[\s*sprite_i32_base\s*\+\s*0\s*\]\s*=\s*sprite_handle",
         "sprite.tint": r"expected_i32\s*\[\s*sprite_i32_base\s*\+\s*1\s*\]\s*=\s*-1",
-        "sprite.clip": r"expected_i32\s*\[\s*sprite_i32_base\s*\+\s*2\s*\]\s*=\s*0",
+        # Lane 2 holds instance flags; bit 0 marks a whole-image draw.
+        "sprite.instance_flags": r"expected_i32\s*\[\s*sprite_i32_base\s*\+\s*2\s*\]\s*=\s*1\s*;",
         "sprite_run.first": r"expected_i32\s*\[\s*sprite_run_i32_base\s*\+\s*0\s*\]\s*=\s*0",
         "sprite_run.members": r"expected_i32\s*\[\s*sprite_run_i32_base\s*\+\s*1\s*\]\s*=\s*1",
         "sprite_run.clip": r"expected_i32\s*\[\s*sprite_run_i32_base\s*\+\s*2\s*\]\s*=\s*STASIS_RENDER_SPRITE_CLIP_ORDERED",

@@ -92,7 +92,8 @@ static uint32_t it015_expected_frame_trace(
     const int32_t sprite_run_i32_base = STASIS_RENDER_I_SPRITE_RUN_BASE;
     expected_i32[sprite_i32_base + 0] = sprite_handle;
     expected_i32[sprite_i32_base + 1] = -1;
-    expected_i32[sprite_i32_base + 2] = 0;
+    /* Instance flags: bit 0 marks a whole-image draw (zero source rect). */
+    expected_i32[sprite_i32_base + 2] = 1;
     expected_i32[sprite_run_i32_base + 0] = 0;
     expected_i32[sprite_run_i32_base + 1] = 1;
     expected_i32[sprite_run_i32_base + 2] = STASIS_RENDER_SPRITE_CLIP_ORDERED;
