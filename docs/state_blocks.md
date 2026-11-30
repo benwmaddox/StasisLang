@@ -90,7 +90,8 @@ is no hashed fallback.
    the defaults at their offsets. A covered field binds to `block symbol + offset`, and startup
    registration records it there. Standalone executables define the blocks in their storage
    object. Bundle and Android builds define them in the generated C storage, from
-   `ProgramSnapshot::state_blocks()`, with the same bytes.
+   `ProgramSnapshot::state_blocks()`, with the same bytes. The replay snapshot bridge reads and
+   writes a block-held field at its place inside the block.
 3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
    removed. Host-bound externs look the instance's path hash up from the base address.
 4. Array parameters as `{data, len}`: numeric arrays first, then text arrays once text headers

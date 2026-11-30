@@ -1367,7 +1367,12 @@ pub(crate) fn aot_state_block_bytes(
     let storage_names: BTreeMap<(String, String), &str> = layout
         .scalars
         .iter()
-        .map(|scalar| ((scalar.path.clone(), String::new()), scalar.storage_type_name()))
+        .map(|scalar| {
+            (
+                (scalar.path.clone(), String::new()),
+                scalar.storage_type_name(),
+            )
+        })
         .chain(layout.collections.iter().flat_map(|collection| {
             collection.fields.iter().map(|field| {
                 (
@@ -1447,7 +1452,10 @@ fn bind_aot_fields_to_blocks(
         match default {
             LeafDefault::Scalar(path) => {
                 let slot = bindings.scalars.get_mut(&path).ok_or_else(|| {
-                    format!("state block for '{}' has no storage for '{path}'", plan.path)
+                    format!(
+                        "state block for '{}' has no storage for '{path}'",
+                        plan.path
+                    )
                 })?;
                 *slot = binding;
             }
@@ -2324,9 +2332,10 @@ mod tests {
             plan.leaves.iter().find_map(|leaf| {
                 let matches = match &leaf.default {
                     LeafDefault::Scalar(scalar) => field.is_empty() && scalar == path,
-                    LeafDefault::Lane { collection, field: lane } => {
-                        collection == path && lane == field
-                    }
+                    LeafDefault::Lane {
+                        collection,
+                        field: lane,
+                    } => collection == path && lane == field,
                 };
                 matches.then(|| (plan.symbol(), plan.bytes, leaf.field.offset))
             })

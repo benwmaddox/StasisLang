@@ -8,7 +8,7 @@ use stasis_dynload::{
     register_global_u8_array, AotProbeSession, AotProbeStorageDescriptor, AotProbeStorageKind,
 };
 use stasis_jit::{link_objects_to_dynamic_library, AotLinkConfig, AotTarget};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -170,14 +170,44 @@ fn aot_storage_kind(storage_type: &str) -> AotProbeStorageKind {
     }
 }
 
+/// Struct fields live in one state block per instance: (path, field) -> place.
+fn state_block_places(process: &AotProcess) -> BTreeMap<(String, String), (String, usize)> {
+    let mut places = BTreeMap::new();
+    for block in process
+        .program_snapshot()
+        .expect("program snapshot")
+        .state_blocks()
+        .expect("state blocks")
+    {
+        for field in block.fields {
+            places.insert(
+                (field.path, field.field.unwrap_or_default()),
+                (block.symbol.clone(), field.offset),
+            );
+        }
+    }
+    places
+}
+
 fn aot_storage_descriptors(process: &AotProcess) -> Vec<AotProbeStorageDescriptor> {
     let layout = process.state_layout();
+    let places = state_block_places(process);
+    let placed = |descriptor: AotProbeStorageDescriptor, path: &str, field: &str| match places
+        .get(&(path.to_string(), field.to_string()))
+    {
+        Some((block, offset)) => descriptor.in_block(block, *offset),
+        None => descriptor,
+    };
     let mut descriptors = Vec::new();
     for scalar in &layout.scalars {
-        descriptors.push(AotProbeStorageDescriptor::scalar(
-            aot_storage_symbol(AotStorageSymbolKind::Scalar, &scalar.path, ""),
-            global_path_hash(&scalar.path),
-            aot_storage_kind(scalar.storage_type_name()),
+        descriptors.push(placed(
+            AotProbeStorageDescriptor::scalar(
+                aot_storage_symbol(AotStorageSymbolKind::Scalar, &scalar.path, ""),
+                global_path_hash(&scalar.path),
+                aot_storage_kind(scalar.storage_type_name()),
+            ),
+            &scalar.path,
+            "",
         ));
     }
     for collection in &layout.collections {
@@ -191,12 +221,16 @@ fn aot_storage_descriptors(process: &AotProcess) -> Vec<AotProbeStorageDescripto
             } else {
                 global_path_hash(&field.field)
             };
-            descriptors.push(AotProbeStorageDescriptor::array(
-                aot_storage_symbol(AotStorageSymbolKind::Array, &collection.path, &field.field),
-                collection_hash,
-                field_hash,
-                aot_storage_kind(field.storage_type_name()),
-                len,
+            descriptors.push(placed(
+                AotProbeStorageDescriptor::array(
+                    aot_storage_symbol(AotStorageSymbolKind::Array, &collection.path, &field.field),
+                    collection_hash,
+                    field_hash,
+                    aot_storage_kind(field.storage_type_name()),
+                    len,
+                ),
+                &collection.path,
+                &field.field,
             ));
         }
     }
@@ -210,9 +244,9 @@ fn aot_storage_exports(process: &AotProcess) -> Vec<String> {
     }
     for descriptor in aot_storage_descriptors(process) {
         match descriptor {
-            AotProbeStorageDescriptor::Scalar { symbol, .. }
-            | AotProbeStorageDescriptor::Array { symbol, .. } => {
-                exports.insert(symbol);
+            AotProbeStorageDescriptor::Scalar { symbol, place, .. }
+            | AotProbeStorageDescriptor::Array { symbol, place, .. } => {
+                exports.insert(place.map_or(symbol, |(block, _)| block));
             }
         }
     }
@@ -322,10 +356,11 @@ fn assert_final_packet(i32s: &[i32], f32s: &[f32], u8s: &[u8]) {
             0,
             303,
             -66,
-            0,
+            // Whole-image draws carry GFX_SPRITE_INSTANCE_FULL_SOURCE.
+            1,
             404,
             -239,
-            0,
+            1,
         ]
     );
     assert_eq!(

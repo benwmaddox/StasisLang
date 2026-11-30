@@ -329,7 +329,10 @@ pub(crate) struct InstanceBlockPlan {
 impl InstanceBlockPlan {
     /// The AOT data symbol holding this block.
     pub(crate) fn symbol(&self) -> String {
-        format!("stasis_state_block_{:08x}_{:016x}", self.key.0 as u32, self.key.1)
+        format!(
+            "stasis_state_block_{:08x}_{:016x}",
+            self.key.0 as u32, self.key.1
+        )
     }
 
     /// The block's bytes before any code runs: every field's default, repeated

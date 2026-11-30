@@ -3164,6 +3164,24 @@ pub fn build_aot_direct_storage_source(
         Some(snapshot) => snapshot.state_blocks()?,
         None => Vec::new(),
     };
+    let covered = append_state_block_definitions(&mut source, &blocks);
+    append_runtime_fields_with_blocks(
+        &mut source,
+        &mut register_lines,
+        &state_layout_runtime_fields(layout, true, defaults)?,
+        &covered,
+    )?;
+    Ok((source, register_lines))
+}
+
+/// Registry key -> (block symbol, byte offset) for every field a block holds.
+pub(crate) type StateBlockPlaces = BTreeMap<(i32, i32), (String, usize)>;
+
+/// Defines each state block as one aligned C byte array.
+fn append_state_block_definitions(
+    source: &mut String,
+    blocks: &[stasis_compiler::backend::program_snapshot::StateBlockExport],
+) -> StateBlockPlaces {
     if !blocks.is_empty() {
         source.push_str(
             "#ifndef STASIS_ALIGN8\n\
@@ -3175,8 +3193,7 @@ pub fn build_aot_direct_storage_source(
 #endif\n",
         );
     }
-    let mut covered = BTreeMap::new();
-    for block in &blocks {
+    for block in blocks {
         let bytes = block
             .bytes
             .iter()
@@ -3188,6 +3205,16 @@ pub fn build_aot_direct_storage_source(
             block.symbol,
             block.bytes.len().max(1),
         ));
+    }
+    state_block_places(blocks)
+}
+
+/// Where each block-held field lives: registry key -> (block symbol, offset).
+pub(crate) fn state_block_places(
+    blocks: &[stasis_compiler::backend::program_snapshot::StateBlockExport],
+) -> StateBlockPlaces {
+    let mut covered = BTreeMap::new();
+    for block in blocks {
         for field in &block.fields {
             let key = match field.field.as_deref() {
                 None | Some("") => (crate::hash_global_path(&field.path), 0),
@@ -3199,14 +3226,24 @@ pub fn build_aot_direct_storage_source(
             covered.insert(key, (block.symbol.clone(), field.offset));
         }
     }
-    for field in state_layout_runtime_fields(layout, true, defaults)? {
-        if let Some((symbol, offset)) = covered.get(&runtime_bridge_field_key(&field)) {
-            register_lines.push(block_field_register_line(&field, symbol, *offset)?);
+    covered
+}
+
+/// Emits storage for each field; a block-held field registers inside its block.
+fn append_runtime_fields_with_blocks(
+    source: &mut String,
+    register_lines: &mut Vec<String>,
+    fields: &[PackagedRuntimeField],
+    covered: &StateBlockPlaces,
+) -> Result<(), String> {
+    for field in fields {
+        if let Some((symbol, offset)) = covered.get(&runtime_bridge_field_key(field)) {
+            register_lines.push(block_field_register_line(field, symbol, *offset)?);
             continue;
         }
-        append_runtime_bridge_field_source(&mut source, &mut register_lines, &field)?;
+        append_runtime_bridge_field_source(source, register_lines, field)?;
     }
-    Ok((source, register_lines))
+    Ok(())
 }
 
 /// The registry key a generated field registers under: `(path hash, 0)` for a
@@ -3734,9 +3771,12 @@ pub fn replay_snapshot_bridge_can_emit(snapshot: &ProgramReplayStateSnapshot) ->
     expected_offset == snapshot.required_bytes
 }
 
+/// `blocks` names the state blocks already defined earlier in the same C
+/// source; a field held in one is read and written at its place in the block.
 pub(crate) fn append_replay_state_snapshot_bridge_source(
     source: &mut String,
     snapshot: &ProgramReplayStateSnapshot,
+    blocks: &StateBlockPlaces,
 ) -> Result<(), String> {
     if !replay_snapshot_bridge_can_emit(snapshot) {
         return Err(
@@ -3834,7 +3874,26 @@ pub(crate) fn append_replay_state_snapshot_bridge_source(
                 "replay state snapshot contains duplicate storage symbol '{symbol}'"
             ));
         }
-        if entry.kind == "scalar" {
+        let key = (
+            crate::hash_global_path(&entry.path),
+            if entry.field.is_empty() {
+                0
+            } else {
+                crate::hash_global_path(&entry.field)
+            },
+        );
+        if let Some((block, offset)) = blocks.get(&key) {
+            // The name stands for the field's place inside its state block.
+            if entry.kind == "scalar" {
+                source.push_str(&format!(
+                    "#define {symbol} (*({c_type} *)({block} + {offset}))\n"
+                ));
+            } else {
+                source.push_str(&format!(
+                    "#define {symbol} (({c_type} *)({block} + {offset}))\n"
+                ));
+            }
+        } else if entry.kind == "scalar" {
             source.push_str(&format!("STASIS_EXPORT extern {c_type} {symbol};\n"));
         } else {
             source.push_str(&format!("STASIS_EXPORT extern {c_type} {symbol}[];\n"));
@@ -4080,6 +4139,7 @@ fn build_engine_bundle_runtime_bridge_source(
         render_alias,
         string_literals,
         None,
+        &[],
     )
 }
 
@@ -4091,6 +4151,7 @@ fn build_engine_bundle_runtime_bridge_source_with_snapshot(
     render_alias: Option<&PackagedRenderAlias>,
     string_literals: &[EngineBundleManifestStringLiteralRow],
     replay_state_snapshot: Option<&ProgramReplayStateSnapshot>,
+    state_blocks: &[stasis_compiler::backend::program_snapshot::StateBlockExport],
 ) -> Result<String, String> {
     let host_i32_hash = crate::hash_global_path("host_i32");
     let host_f32_hash = crate::hash_global_path("host_f32");
@@ -4124,10 +4185,11 @@ typedef unsigned long long uintptr_t;\n\
 #define STASIS_EXPORT __attribute__((visibility(\"default\")))\n\
 #endif\n",
     );
+    let covered = append_state_block_definitions(&mut source, state_blocks);
     if let Some(snapshot) =
         replay_state_snapshot.filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot))
     {
-        append_replay_state_snapshot_bridge_source(&mut source, snapshot)?;
+        append_replay_state_snapshot_bridge_source(&mut source, snapshot, &covered)?;
     }
     source.push_str(
         "void stasis_jit_register_global_i32_ptr(int32_t path_hash, int32_t* ptr);\n\
@@ -4262,9 +4324,7 @@ STASIS_EXPORT int32_t host_req_window_h_px = 0;\n",
         ),
     ];
 
-    for field in runtime_fields {
-        append_runtime_bridge_field_source(&mut source, &mut register_lines, field)?;
-    }
+    append_runtime_fields_with_blocks(&mut source, &mut register_lines, runtime_fields, &covered)?;
     register_lines.push("stasis_jit_clear_string_literal_table();".to_string());
     for literal in string_literals {
         register_lines.push(format!(
@@ -4403,6 +4463,10 @@ fn emit_engine_bundle_runtime_bridge_object(
         })
         .cloned()
         .collect();
+    let state_blocks = match backend.last_program_snapshot.as_ref() {
+        Some(snapshot) => snapshot.state_blocks()?,
+        None => Vec::new(),
+    };
     let mut source = build_engine_bundle_runtime_bridge_source_with_snapshot(
         &backend.aot_compile_config.target,
         runtime_fields,
@@ -4414,6 +4478,7 @@ fn emit_engine_bundle_runtime_bridge_object(
             .as_ref()
             .map(|compatibility| &compatibility.state_snapshot)
             .filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot)),
+        &state_blocks,
     )?;
     if let Some(exports) = host_exports {
         source.push_str(&exports.c_wrappers()?);
@@ -5576,7 +5641,10 @@ fn package_engine_bundle_monolithic_desktop(
         0,
         0,
         replay_state_snapshot.as_ref(),
-        backend.last_program_snapshot.as_ref(),
+        backend
+            .last_program_snapshot
+            .as_ref()
+            .ok_or_else(|| "published AOT bindings require a program snapshot".to_string())?,
     )?;
     std::fs::copy(
         aot_root.join("stasis_host_exports.h"),
@@ -7957,25 +8025,50 @@ mod tests {
             .last_program_snapshot
             .clone()
             .expect("program snapshot");
-        let (with_defaults, _) =
+        let (with_defaults, register_lines) =
             build_aot_direct_storage_source(snapshot.state_layout(), Some(&snapshot))
                 .expect("storage with defaults");
         let (zeroed, _) = build_aot_direct_storage_source(snapshot.state_layout(), None)
             .expect("storage without defaults");
-        let line = |source: &str, needle: &str| -> String {
-            source
-                .lines()
-                .find(|line| line.contains(needle))
-                .unwrap_or_else(|| panic!("missing {needle} in {source}"))
-                .to_string()
+        // Struct fields live in one state block per instance; each default is
+        // written into the block's initial bytes at the field's offset.
+        let blocks = snapshot.state_blocks().expect("state blocks");
+        let place = |path: &str, field: Option<&str>| {
+            blocks
+                .iter()
+                .find_map(|block| {
+                    block
+                        .fields
+                        .iter()
+                        .find(|place| place.path == path && place.field.as_deref() == field)
+                        .map(|place| (block, place.offset))
+                })
+                .unwrap_or_else(|| panic!("no state block holds {path}"))
         };
-        assert!(line(&with_defaults, "tuning__speed").contains("1.0000000149011612e-1f"));
-        assert!(line(&with_defaults, "tuning__lives").contains("= -3;"));
-        assert!(line(&with_defaults, "tuning__flag").contains("= 1;"));
-        assert!(line(&with_defaults, "tuning__armor").contains("{513}"));
-        assert!(line(&with_defaults, "tuning__plain").contains("= 0;"));
-        assert!(line(&with_defaults, "units__hp").contains("{9, 9, 9}"));
-        assert!(line(&zeroed, "tuning__lives").contains("= 0;"));
+        let bytes = |path: &str, field: Option<&str>, len: usize| {
+            let (block, offset) = place(path, field);
+            block.bytes[offset..offset + len].to_vec()
+        };
+        assert_eq!(bytes("tuning.speed", None, 4), 0.1f32.to_le_bytes());
+        assert_eq!(bytes("tuning.lives", None, 4), (-3i32).to_le_bytes());
+        assert_eq!(bytes("tuning.flag", None, 4), 1i32.to_le_bytes());
+        assert_eq!(bytes("tuning.armor", None, 2), 513u16.to_le_bytes());
+        assert_eq!(bytes("tuning.plain", None, 4), 0i32.to_le_bytes());
+        assert_eq!(
+            bytes("units", Some("hp"), 12),
+            [9i32.to_le_bytes(), 9i32.to_le_bytes(), 9i32.to_le_bytes()].concat()
+        );
+        let (tuning, lives_offset) = place("tuning.lives", None);
+        assert!(with_defaults.contains(&format!(
+            "STASIS_ALIGN8 uint8_t {}[{}]",
+            tuning.symbol,
+            tuning.bytes.len()
+        )));
+        assert!(!with_defaults.contains("stasis_state_scalar__tuning__lives"));
+        assert!(register_lines
+            .iter()
+            .any(|line| line.contains(&format!("(int32_t*)({} + {lives_offset})", tuning.symbol))));
+        assert!(zeroed.contains("stasis_state_scalar__tuning__lives = 0;"));
         fs::remove_dir_all(&temp_root).ok();
     }
 
@@ -8200,6 +8293,7 @@ mod tests {
             None,
             &[],
             Some(&snapshot),
+            &[],
         )
         .expect("build replay snapshot bridge");
 
@@ -8252,6 +8346,7 @@ mod tests {
             None,
             &[],
             Some(&large_snapshot),
+            &[],
         )
         .expect("build large replay snapshot bridge");
         assert!(large_source.contains("index < 40000u"));
@@ -8308,6 +8403,7 @@ mod tests {
             None,
             &[],
             Some(&empty_snapshot),
+            &[],
         )
         .expect("build empty replay snapshot bridge");
         assert!(empty_source.contains("return 0;\n}\n"));
@@ -8356,6 +8452,7 @@ mod tests {
             None,
             &[],
             Some(&snapshot),
+            &[],
         )
         .expect("build integer-only replay snapshot bridge");
         assert!(source.contains("STASIS_EXPORT extern int32_t stasis_state_scalar__signed;"));

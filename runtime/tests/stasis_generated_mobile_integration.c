@@ -21,8 +21,6 @@ extern int32_t stasis_mobile_tick_entry(void);
 extern int32_t stasis_mobile_render_entry(void);
 extern int32_t stasis_state_scalar__fixed_walls__length;
 extern int32_t stasis_state_scalar__generic_walls__runs__length;
-extern int32_t stasis_state_array__fixed_walls__length[];
-extern int32_t stasis_state_array__generic_walls__runs__length[];
 
 static int32_t submitted_frames;
 static int32_t rejected_frames;
@@ -330,8 +328,9 @@ int main(void) {
     stasis_state_scalar__generic_walls__runs__length = 202;
     CHECK(stasis_state_scalar__fixed_walls__length == 101);
     CHECK(stasis_state_scalar__generic_walls__runs__length == 202);
-    CHECK(stasis_state_array__fixed_walls__length[0] == 3);
-    CHECK(stasis_state_array__generic_walls__runs__length[0] == 4);
+    /* A struct field named `length` lives in its collection's state block. */
+    CHECK(stasis_jit_global_i32_array_load(hash_path("fixed_walls"), hash_path("length"), 0) == 3);
+    CHECK(stasis_jit_global_i32_array_load(hash_path("generic_walls.runs"), hash_path("length"), 0) == 4);
     CHECK(stasis_jit_global_i32_load(hash_path("fixed_walls.max_length")) == 2);
     CHECK(stasis_jit_global_i32_load(hash_path("generic_walls.runs.max_length")) == 2);
     stasis_mobile_runtime_set_paused(1);
