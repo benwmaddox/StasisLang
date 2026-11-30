@@ -462,7 +462,11 @@ fn performance_hud_keeps_its_lines_while_the_profiler_rearms_every_frame() {
         native.screenshot(&profiled_screenshot);
         submit("a profiled HUD frame");
         let fresh = native.metrics();
-        assert_eq!(fresh.tick_us, 333 + frame, "profiler reads this frame's sample");
+        assert_eq!(
+            fresh.tick_us,
+            333 + frame,
+            "profiler reads this frame's sample"
+        );
         assert_eq!(fresh.guest_render_us, 444);
         profiled_lines = hud_text_pixels_by_line(&profiled_screenshot);
         assert!(
