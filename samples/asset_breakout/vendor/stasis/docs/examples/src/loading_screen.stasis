@@ -20,6 +20,9 @@ struct LoadingGate {
 global gate: LoadingGate;
 global loading_tick: i32;
 global hero: ImageAsset;
+global pond_voice: AudioVoice;
+global pond_ambience: AudioAsset;
+global in_pond_scene: bool;
 global music: AudioAsset;
 global music_voice: AudioVoice;
 global level_number: i32;
@@ -143,4 +146,13 @@ function render(): i32 {
 
 function on_code_swap(): void {
     return;
+}
+
+// Ambient loops (graphics-and-assets.md).
+function update_pond_audio(): void {
+    if (in_pond_scene) {
+        pond_voice.play_loop_when_ready(pond_ambience, 0.6, 0.0);
+    } else {
+        pond_voice.stop();
+    }
 }

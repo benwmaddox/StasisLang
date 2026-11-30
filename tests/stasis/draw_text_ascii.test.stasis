@@ -1,0 +1,38 @@
+import "../../src/stdlib/graphics.stasis";
+
+global label: ascii[32];
+
+// The text command's byte range in the frame's text buffer must hold `expected`.
+function text_bytes_match(command: i32, expected: ascii[]): bool {
+    let base: i32 = GFX_I_TEXT_BASE + command * GFX_TEXT_STRIDE_I32;
+    let offset: i32 = gfx_cmd_i32[base + 1];
+    let byte_len: i32 = gfx_cmd_i32[base + 2];
+    if (byte_len != expected.length()) {
+        return false;
+    }
+    for (let i: i32 = 0; i < byte_len; i += 1) {
+        if (gfx_cmd_u8[offset + i] != expected.get(i)) {
+            return false;
+        }
+    }
+    return gfx_cmd_u8[offset + byte_len] == 0;
+}
+
+test `ascii text draws its bytes unchanged`(): bool {
+    gfx_cmd_begin();
+    label.clear();
+    label.append("Wave ");
+    label.append_i32(12);
+    draw_text(3, label, 4.0, 5.0, 1.0, 0.5, 0.25, 1.0);
+    return gfx_cmd_i32[GFX_I_TEXT_COUNT] == 1 && gfx_cmd_i32[GFX_I_TEXT_BASE] == 3 && text_bytes_match(0, "Wave 12") && gfx_cmd_f32[GFX_F_TEXT_BASE] == 4.0 && gfx_cmd_f32[GFX_F_TEXT_BASE + 3] == 0.5;
+}
+
+test `string literals and ascii labels share one text buffer`(): bool {
+    gfx_cmd_begin();
+    draw_text(1, "Hi", 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+    label.clear();
+    label.append("x");
+    label.append_i32(3);
+    draw_text(2, label, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+    return gfx_cmd_i32[GFX_I_TEXT_COUNT] == 2 && text_bytes_match(0, "Hi") && text_bytes_match(1, "x3") && gfx_cmd_i32[GFX_I_TEXT_BYTES_USED] == 6;
+}
