@@ -164,6 +164,47 @@ fn math_instruction_intrinsics_lower_to_single_instructions() {
     );
 }
 
+/// A one-expression `@inline` function whose call converts between a narrow
+/// unsigned lane and `i32` must keep that conversion in every backend.
+const WIDENING_SOURCE: &str = r#"
+global bytes: u8[4];
+
+function @inline widen(value: u8): i32 {
+    return value;
+}
+
+function main(): i32 {
+    bytes[1] = 3;
+    let total: i32 = 800;
+    if (widen(bytes[1]) == total / 256) {
+        return 0;
+    }
+    return 1;
+}
+"#;
+
+#[test]
+fn inline_function_keeps_the_conversion_its_call_performs() {
+    let roots = vec!["main".to_string()];
+    let mut jit = JitProcess::new();
+    jit.set_required_emit_roots(&roots);
+    jit.upsert_file("main.stasis", WIDENING_SOURCE);
+    jit.compile().expect("compile widening fixture in JIT");
+    assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(0));
+
+    let mut wasm = WasmProcess::new();
+    wasm.set_required_emit_roots(&roots);
+    wasm.upsert_file("main.stasis", WIDENING_SOURCE);
+    wasm.compile()
+        .expect("compile widening fixture in WebAssembly");
+
+    let mut aot = AotProcess::new();
+    aot.set_required_emit_roots(&roots);
+    aot.upsert_file("main.stasis", WIDENING_SOURCE);
+    aot.compile()
+        .expect("compile widening fixture in native AOT");
+}
+
 #[test]
 fn math_instruction_intrinsics_reject_wrong_lanes_and_counts() {
     for (source, expected) in [
