@@ -309,6 +309,7 @@ fn packaged_mobile_assets_reach_real_native_hosts_from_linked_aot() {
     write_mobile_aot_bindings_source(
         &engine_manifest,
         &process.state_layout(),
+        process.program_snapshot().expect("program snapshot"),
         &project,
         &bindings,
     )
