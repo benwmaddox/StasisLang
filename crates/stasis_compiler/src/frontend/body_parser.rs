@@ -1,3 +1,4 @@
+use crate::backend::compile_analysis::{StructLiteralCatalog, StructLiteralFieldKind};
 use crate::frontend::types::TypeTable;
 use crate::ir::hir::{
     eval_const_i64, AssignOp, AssignTarget, ComparisonOp, ConversionKind, DebugStatement,
@@ -7,14 +8,16 @@ use crate::ir::hir::{
 pub(crate) fn parse_simple_statements_with_debug(
     block_text: &str,
     type_table: &mut TypeTable,
+    literals: &StructLiteralCatalog,
 ) -> Result<ParsedSimpleStatements, String> {
-    parse_simple_statements_with_debug_at(block_text, type_table, 0)
+    parse_simple_statements_with_debug_at(block_text, type_table, 0, literals)
 }
 
 fn parse_simple_statements_with_debug_at(
     block_text: &str,
     type_table: &mut TypeTable,
     block_offset: usize,
+    literals: &StructLiteralCatalog,
 ) -> Result<ParsedSimpleStatements, String> {
     let leading = block_text.len() - block_text.trim_start().len();
     let trimmed = block_text.trim();
@@ -39,6 +42,7 @@ fn parse_simple_statements_with_debug_at(
             let semicolon = find_statement_terminator(inner, cursor)?;
             let statement_text = inner[let_start..semicolon].trim();
             let statement_offset = inner_offset.saturating_add(slice_offset(inner, statement_text));
+            reject_struct_literal(statement_text)?;
             let statement = parse_let_statement_at(statement_text, type_table, statement_offset)?;
             statements.push(statement);
             debug_statements.push(debug_statement(inner_offset, let_start, Vec::new())?);
@@ -50,6 +54,7 @@ fn parse_simple_statements_with_debug_at(
             let semicolon = find_statement_terminator(inner, cursor)?;
             let statement_text = inner[return_start..semicolon].trim();
             let statement_offset = inner_offset.saturating_add(slice_offset(inner, statement_text));
+            reject_struct_literal(statement_text)?;
             let statement = parse_return_statement_at(statement_text, statement_offset)?;
             statements.push(statement);
             debug_statements.push(debug_statement(inner_offset, return_start, Vec::new())?);
@@ -68,7 +73,7 @@ fn parse_simple_statements_with_debug_at(
         }
         if starts_with_keyword(inner, cursor, "for") {
             let (statement, debug, next_cursor) =
-                parse_for_statement_at(inner, cursor, type_table, inner_offset)?;
+                parse_for_statement_at(inner, cursor, type_table, inner_offset, literals)?;
             statements.push(statement);
             debug_statements.push(debug);
             cursor = next_cursor;
@@ -76,7 +81,7 @@ fn parse_simple_statements_with_debug_at(
         }
         if starts_with_keyword(inner, cursor, "foreach") {
             let (statement, debug, next_cursor) =
-                parse_foreach_statement_at(inner, cursor, type_table, inner_offset)?;
+                parse_foreach_statement_at(inner, cursor, type_table, inner_offset, literals)?;
             statements.push(statement);
             debug_statements.push(debug);
             cursor = next_cursor;
@@ -84,7 +89,7 @@ fn parse_simple_statements_with_debug_at(
         }
         if starts_with_keyword(inner, cursor, "if") {
             let (statement, debug, next_cursor) =
-                parse_if_statement_at(inner, cursor, type_table, inner_offset)?;
+                parse_if_statement_at(inner, cursor, type_table, inner_offset, literals)?;
             statements.push(statement);
             debug_statements.push(debug);
             cursor = next_cursor;
@@ -101,6 +106,7 @@ fn parse_simple_statements_with_debug_at(
             let semicolon = find_statement_terminator(inner, cursor)?;
             let statement_text = inner[start..semicolon].trim();
             let statement_offset = inner_offset.saturating_add(slice_offset(inner, statement_text));
+            reject_struct_literal(statement_text)?;
             let statement = parse_from_conversion_statement_at(statement_text, statement_offset)?;
             statements.push(statement);
             debug_statements.push(debug_statement(inner_offset, start, Vec::new())?);
@@ -112,6 +118,19 @@ fn parse_simple_statements_with_debug_at(
             let semicolon = find_statement_terminator(inner, cursor)?;
             let statement_text = inner[assignment_start..semicolon].trim();
             let statement_offset = inner_offset.saturating_add(slice_offset(inner, statement_text));
+            if let Some(stores) = expand_struct_literal_assignment(statement_text, literals)? {
+                // A struct literal is one store per field into existing storage.
+                for store in stores {
+                    statements.push(parse_assignment_statement_at(&store, statement_offset)?);
+                    debug_statements.push(debug_statement(
+                        inner_offset,
+                        assignment_start,
+                        Vec::new(),
+                    )?);
+                }
+                cursor = semicolon + 1;
+                continue;
+            }
             let statement = parse_assignment_statement_at(statement_text, statement_offset)?;
             statements.push(statement);
             debug_statements.push(debug_statement(inner_offset, assignment_start, Vec::new())?);
@@ -123,6 +142,7 @@ fn parse_simple_statements_with_debug_at(
             let semicolon = find_statement_terminator(inner, cursor)?;
             let statement_text = inner[call_start..semicolon].trim();
             let statement_offset = inner_offset.saturating_add(slice_offset(inner, statement_text));
+            reject_struct_literal(statement_text)?;
             let statement = parse_call_statement_at(statement_text, statement_offset)?;
             statements.push(statement);
             debug_statements.push(debug_statement(inner_offset, call_start, Vec::new())?);
@@ -150,6 +170,266 @@ fn debug_statement(
             .map_err(|_| "statement source offset exceeds u32".to_string())?,
         children,
     })
+}
+
+/// The first `Name { ... }` struct literal in a statement, outside strings:
+/// (name start, opening brace). Statements never contain other braces.
+pub(crate) fn find_struct_literal(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 1;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'{' {
+            let mut end = index;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric()
+                    || bytes[start - 1] == b'_'
+                    || bytes[start - 1] == b'.')
+            {
+                start -= 1;
+            }
+            if start < end && &text[start..end] != "else" {
+                return Some((start, index));
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn struct_literal_placement_error(text: &str, name_start: usize, brace: usize) -> String {
+    let name = text[name_start..brace].trim();
+    format!(
+        "struct literal '{name} {{ ... }}' must be assigned into existing global struct storage, \
+         e.g. 'state.value = {name} {{ ... }};'"
+    )
+}
+
+fn reject_struct_literal(statement_text: &str) -> Result<(), String> {
+    match find_struct_literal(statement_text) {
+        Some((name_start, brace)) => Err(struct_literal_placement_error(
+            statement_text,
+            name_start,
+            brace,
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Splits `text` at `separator` bytes outside parentheses, brackets, braces
+/// and strings.
+fn split_top_level(text: &str, separator: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 1;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ if byte == separator && depth == 0 => {
+                    parts.push(&text[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// `Name { ... }` spanning all of `text`: (name, inner field text).
+fn whole_struct_literal(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
+    let (name_start, brace) = find_struct_literal(text)?;
+    if name_start != 0 || !text.ends_with('}') {
+        return None;
+    }
+    let inner = &text[brace + 1..text.len() - 1];
+    // The braces must pair with each other, not close an earlier group.
+    let mut depth = 0i32;
+    for byte in inner.bytes() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((text[..brace].trim(), inner))
+}
+
+/// Whether `expression` reads `path` or something inside it.
+fn reads_path(expression: &str, path: &str) -> bool {
+    let bytes = expression.as_bytes();
+    let mut search = 0;
+    while let Some(found) = expression[search..].find(path) {
+        let start = search + found;
+        let end = start + path.len();
+        let before_ok = start == 0 || {
+            let byte = bytes[start - 1];
+            !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
+        };
+        let after_ok = end == bytes.len() || {
+            let byte = bytes[end];
+            !(byte.is_ascii_alphanumeric() || byte == b'_')
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        search = end;
+    }
+    false
+}
+
+/// `target = Name { field: value, ... }` as one `target.field = value` store
+/// per declared field. Omitted scalar fields store their declared default
+/// (or zero) and nested structs are filled the same way.
+fn expand_struct_literal_assignment(
+    statement_text: &str,
+    literals: &StructLiteralCatalog,
+) -> Result<Option<Vec<String>>, String> {
+    let Some((name_start, brace)) = find_struct_literal(statement_text) else {
+        return Ok(None);
+    };
+    let assignment = split_top_level(statement_text, b'=');
+    let plain = assignment.len() == 2
+        && !assignment[0]
+            .trim_end()
+            .ends_with(|c: char| "+-*/%&|^<>!".contains(c));
+    let literal = if plain {
+        whole_struct_literal(assignment[1])
+    } else {
+        None
+    };
+    let Some((name, inner)) = literal else {
+        return Err(struct_literal_placement_error(
+            statement_text,
+            name_start,
+            brace,
+        ));
+    };
+    let target = assignment[0].trim();
+    let mut stores = Vec::new();
+    expand_struct_literal_into(target, name, inner, literals, &mut stores)?;
+    Ok(Some(stores))
+}
+
+fn expand_struct_literal_into(
+    target: &str,
+    name: &str,
+    inner: &str,
+    literals: &StructLiteralCatalog,
+    stores: &mut Vec<String>,
+) -> Result<(), String> {
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    let fields = match literals.get(bare) {
+        Some(Some(fields)) => fields,
+        Some(None) => {
+            return Err(format!(
+                "struct literal type '{name}' is declared by more than one module"
+            ))
+        }
+        None => return Err(format!("unknown struct '{name}' in struct literal")),
+    };
+    let mut named: Vec<(&str, &str)> = Vec::new();
+    for entry in split_top_level(inner, b',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let parts = split_top_level(entry, b':');
+        let [field, value] = parts.as_slice() else {
+            return Err(format!(
+                "struct literal '{name}' expects 'field: value' entries, found '{entry}'"
+            ));
+        };
+        let (field, value) = (field.trim(), value.trim());
+        if !fields.iter().any(|declared| declared.name == field) {
+            return Err(format!("struct '{name}' has no field '{field}'"));
+        }
+        if named.iter().any(|(seen, _)| *seen == field) {
+            return Err(format!(
+                "struct literal '{name}' names field '{field}' more than once"
+            ));
+        }
+        if reads_path(value, target) {
+            return Err(format!(
+                "struct literal assigned to '{target}' cannot read '{target}' in field '{field}'"
+            ));
+        }
+        named.push((field, value));
+    }
+    for field in fields {
+        let field_target = format!("{target}.{}", field.name);
+        let value = named
+            .iter()
+            .find(|(seen, _)| *seen == field.name)
+            .map(|(_, value)| *value);
+        match (&field.kind, value) {
+            (StructLiteralFieldKind::Struct(nested), Some(value)) => {
+                match whole_struct_literal(value) {
+                    Some((nested_name, nested_inner)) => expand_struct_literal_into(
+                        &field_target,
+                        nested_name,
+                        nested_inner,
+                        literals,
+                        stores,
+                    )?,
+                    None => {
+                        return Err(format!(
+                            "field '{}' of struct literal '{name}' is a '{nested}'; give it a '{nested} {{ ... }}' literal",
+                            field.name
+                        ))
+                    }
+                }
+            }
+            (StructLiteralFieldKind::Struct(nested), None) => {
+                expand_struct_literal_into(&field_target, nested, "", literals, stores)?
+            }
+            (_, Some(value)) => stores.push(format!("{field_target} = {value}")),
+            (StructLiteralFieldKind::Scalar(default), None) => {
+                stores.push(format!("{field_target} = {default}"))
+            }
+            (StructLiteralFieldKind::Unsupported(type_name), None) => {
+                return Err(format!(
+                    "struct literal '{name}' must name field '{}' ({type_name}); a literal does not reset arrays or text",
+                    field.name
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn slice_offset(source: &str, slice: &str) -> usize {
@@ -576,6 +856,7 @@ fn parse_for_statement_at(
     start: usize,
     type_table: &mut TypeTable,
     source_offset: usize,
+    literals: &StructLiteralCatalog,
 ) -> Result<(SimpleStmt, DebugStatement, usize), String> {
     let mut cursor = start + "for".len();
     cursor = skip_ascii_whitespace_and_comments(source, cursor);
@@ -627,6 +908,7 @@ fn parse_for_statement_at(
         body_block,
         type_table,
         source_offset.saturating_add(body_open),
+        literals,
     )?;
     let next_cursor = body_close + 1;
 
@@ -699,6 +981,7 @@ fn parse_foreach_statement_at(
     start: usize,
     type_table: &mut TypeTable,
     source_offset: usize,
+    literals: &StructLiteralCatalog,
 ) -> Result<(SimpleStmt, DebugStatement, usize), String> {
     let mut cursor = start + "foreach".len();
     cursor = skip_ascii_whitespace_and_comments(source, cursor);
@@ -757,6 +1040,7 @@ fn parse_foreach_statement_at(
         body_block,
         type_table,
         source_offset.saturating_add(body_open),
+        literals,
     )?;
     let next_cursor = body_close + 1;
 
@@ -778,6 +1062,7 @@ fn parse_if_statement_at(
     start: usize,
     type_table: &mut TypeTable,
     source_offset: usize,
+    literals: &StructLiteralCatalog,
 ) -> Result<(SimpleStmt, DebugStatement, usize), String> {
     let mut cursor = start + "if".len();
     cursor = skip_ascii_whitespace_and_comments(source, cursor);
@@ -807,6 +1092,7 @@ fn parse_if_statement_at(
         then_block,
         type_table,
         source_offset.saturating_add(then_open),
+        literals,
     )?;
     let mut next_cursor = then_close + 1;
     let mut else_statements: Option<Vec<SimpleStmt>> = None;
@@ -818,7 +1104,7 @@ fn parse_if_statement_at(
         cursor = skip_ascii_whitespace_and_comments(source, cursor);
         if starts_with_keyword(source, cursor, "if") {
             let (else_if_statement, else_if_debug, after_else_if) =
-                parse_if_statement_at(source, cursor, type_table, source_offset)?;
+                parse_if_statement_at(source, cursor, type_table, source_offset, literals)?;
             else_statements = Some(vec![else_if_statement]);
             children.push(else_if_debug);
             next_cursor = after_else_if;
@@ -832,6 +1118,7 @@ fn parse_if_statement_at(
                 else_block,
                 type_table,
                 source_offset.saturating_add(else_open),
+                literals,
             )?;
             else_statements = Some(parsed_else.statements);
             children.extend(parsed_else.debug_statements);

@@ -7,7 +7,7 @@ use crate::data_flow::{
     validate_program_semantics_with_index, CompilerLocalType, FunctionDataFlowSummary,
     VisibleCallTarget,
 };
-use crate::frontend::body_parser::parse_simple_statements_with_debug;
+use crate::frontend::body_parser::{find_struct_literal, parse_simple_statements_with_debug};
 use crate::frontend::indexer::{hash_text, index_file_with_diagnostic, IndexedCallDependency};
 use crate::frontend::module_graph::ModuleGraph;
 use crate::frontend::types::{TypeId, TypeTable};
@@ -146,6 +146,11 @@ struct SymbolEntry {
     function_id: FunctionId,
 }
 
+fn function_body_text<'a>(file: &'a SourceFile, function: &FunctionMeta) -> Option<&'a str> {
+    file.content
+        .get(function.source_range.start as usize..function.source_range.end as usize)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StatementCacheKey {
     path: String,
@@ -153,6 +158,9 @@ struct StatementCacheKey {
     name_hash: u64,
     signature_hash: u64,
     body_hash: u64,
+    /// Struct literals expand from struct declarations, so a body that uses
+    /// one is re-parsed when any struct's fields or defaults change.
+    struct_literal_fingerprint: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -343,6 +351,9 @@ pub struct Compiler {
     parsed_statements: Vec<Vec<SimpleStmt>>,
     parsed_debug_statements: Vec<Vec<DebugStatement>>,
     parsed_statement_ids: BTreeSet<FunctionId>,
+    /// Source body hashes of functions whose `body_hash` also covers the
+    /// struct literal fingerprint; change detection compares source hashes.
+    struct_literal_source_body_hashes: HashMap<SymbolId, u64>,
     statement_cache: HashMap<StatementCacheKey, ParsedSimpleStatements>,
     analysis_required_roots: Vec<String>,
     data_flow_summaries: Arc<[FunctionDataFlowSummary]>,
@@ -755,6 +766,7 @@ impl Compiler {
             return Err(CompileError::Frontend(message));
         }
         let previous_hashes = self.capture_previous_hashes();
+        self.struct_literal_source_body_hashes.clear();
         self.functions.clear();
         self.function_index_by_id.clear();
         self.parsed_statements.clear();
@@ -1054,6 +1066,42 @@ impl Compiler {
         })
     }
 
+    /// The struct literal catalog and its fingerprint, built only when a body
+    /// about to be parsed contains a struct literal.
+    fn struct_literal_catalog_for(
+        &mut self,
+        function_ids: &[FunctionId],
+    ) -> CompileResult<Option<(crate::backend::compile_analysis::StructLiteralCatalog, u64)>> {
+        let mut needed = false;
+        for function_id in function_ids {
+            if self.parsed_statement_ids.contains(function_id) {
+                continue;
+            }
+            let function = &self.functions[self.function_index(*function_id)?];
+            let file = &self.files[function.file_id as usize];
+            if function_body_text(file, function)
+                .is_some_and(|body| find_struct_literal(body).is_some())
+            {
+                needed = true;
+                break;
+            }
+        }
+        if !needed {
+            return Ok(None);
+        }
+        let catalog = crate::backend::compile_analysis::struct_literal_catalog(
+            &self.files,
+            &self.module_graph,
+            &mut self.types,
+            &self.constant_declaration_index,
+        )
+        .map_err(CompileError::Frontend)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&format!("{catalog:?}"), &mut hasher);
+        let fingerprint = std::hash::Hasher::finish(&hasher).max(1);
+        Ok(Some((catalog, fingerprint)))
+    }
+
     fn prepare_statement_artifacts(&mut self, function_ids: &[FunctionId]) -> CompileResult<()> {
         if function_ids
             .iter()
@@ -1063,6 +1111,8 @@ impl Compiler {
         }
         let mut next_statement_cache = HashMap::with_capacity(function_ids.len());
         let mut changed_function_ids = BTreeSet::new();
+        let struct_literals = self.struct_literal_catalog_for(function_ids)?;
+        let empty_struct_literals = crate::backend::compile_analysis::StructLiteralCatalog::new();
         for function_id in function_ids {
             if self.parsed_statement_ids.contains(function_id) {
                 continue;
@@ -1079,12 +1129,18 @@ impl Compiler {
                             file.path
                         ))
                     })?;
+            let uses_struct_literals = function_body_text(file, function)
+                .is_some_and(|body| find_struct_literal(body).is_some());
             let key = StatementCacheKey {
                 path: file.path.clone(),
                 module_context_hash,
                 name_hash: function.name_hash,
                 signature_hash: function.signature_hash,
                 body_hash: function.body_hash,
+                struct_literal_fingerprint: match (&struct_literals, uses_struct_literals) {
+                    (Some((_, fingerprint)), true) => *fingerprint,
+                    _ => 0,
+                },
             };
             let artifacts = if let Some(cached) = self.statement_cache.get(&key) {
                 cached.clone()
@@ -1103,24 +1159,38 @@ impl Compiler {
                             function.name
                         ))
                     })?;
-                let artifacts = match parse_simple_statements_with_debug(body, &mut self.types) {
-                    Ok(artifacts) => artifacts,
-                    Err(message) => {
-                        let function = function.clone();
-                        self.record_function_diagnostic(&function, &message);
-                        if let Some(diagnostic) = self.last_source_diagnostic.as_mut() {
-                            diagnostic.code = crate::SourceDiagnosticCode::Parse;
+                let literals = struct_literals
+                    .as_ref()
+                    .map_or(&empty_struct_literals, |(catalog, _)| catalog);
+                let artifacts =
+                    match parse_simple_statements_with_debug(body, &mut self.types, literals) {
+                        Ok(artifacts) => artifacts,
+                        Err(message) => {
+                            let function = function.clone();
+                            self.record_function_diagnostic(&function, &message);
+                            if let Some(diagnostic) = self.last_source_diagnostic.as_mut() {
+                                diagnostic.code = crate::SourceDiagnosticCode::Parse;
+                            }
+                            return Err(CompileError::Backend(message));
                         }
-                        return Err(CompileError::Backend(message));
-                    }
-                };
+                    };
                 artifacts
             };
+            let struct_literal_fingerprint = key.struct_literal_fingerprint;
             next_statement_cache.insert(key, artifacts.clone());
             self.parsed_statements[function.storage_index as usize] = artifacts.statements;
             self.parsed_debug_statements[function.storage_index as usize] =
                 artifacts.debug_statements;
             self.parsed_statement_ids.insert(*function_id);
+            if uses_struct_literals {
+                // A literal's stores come from struct declarations as well as the
+                // body, so its compiled identity includes the struct fingerprint;
+                // patch planning re-emits it when a struct edit changes them.
+                let function = &mut self.functions[function_index];
+                self.struct_literal_source_body_hashes
+                    .insert(function.symbol_id.clone(), function.body_hash);
+                function.body_hash ^= struct_literal_fingerprint.rotate_left(29);
+            }
         }
         self.statement_cache = next_statement_cache;
         let call_targets =
@@ -1441,7 +1511,11 @@ impl Compiler {
                 function.symbol_id.clone(),
                 PreviousFunctionHashes {
                     signature_hash: function.signature_hash,
-                    body_hash: function.body_hash,
+                    body_hash: self
+                        .struct_literal_source_body_hashes
+                        .get(&function.symbol_id)
+                        .copied()
+                        .unwrap_or(function.body_hash),
                     requires_contract: function.requires_contract.is_some(),
                 },
             );

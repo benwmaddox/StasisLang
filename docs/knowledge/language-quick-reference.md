@@ -25,6 +25,10 @@ The [example](examples/src/feature_reference.stasis) and
   New global and struct-collection storage uses those values; fields without a
   default remain zero. A local struct binding is a view and does not replay
   defaults.
+- A struct literal writes all fields of existing global struct storage in one
+  statement: `state.line = Line { x1: 0.0, y1: 1.0 };`. Omitted fields take
+  their defaults (or zero); it is only an assignment source, never a `let`
+  initializer, argument, or return value. Assign it, then pass the global.
 
 ```stasis
 const SCANCODE {
