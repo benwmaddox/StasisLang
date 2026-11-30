@@ -1140,6 +1140,11 @@ impl JitProcess {
         let mut staged_functions = Vec::with_capacity(emit_function_ids.len());
         let mut defined_runtime_helper_trampolines = BTreeSet::new();
         let codegen_started = Instant::now();
+        let inline_bodies = self.compiler.inline_bodies_for(
+            &emit_function_ids,
+            &data_flow_summaries,
+            &profile_function_names,
+        )?;
         let emit = self.compiler.emit_pass_for_ids_with(
             &emit_function_ids,
             &mut |meta, hir, lowered_types| {
@@ -1174,6 +1179,7 @@ impl JitProcess {
                         &analysis.collection_infos,
                         &analysis.named_struct_field_types,
                         data_flow_summary,
+                        &inline_bodies,
                         &analysis.extern_symbol_addresses,
                         &direct_storage,
                         local_runtime_helper_trampolines,
@@ -4181,6 +4187,7 @@ fn compile_function_into_jit_module(
     collection_infos: &CollectionInfoMap,
     named_struct_field_types: &NamedStructFieldTypeMap,
     data_flow_summary: Option<&crate::data_flow::FunctionDataFlowSummary>,
+    inline_bodies: &crate::ir::inline::InlineBodies,
     extern_symbol_addresses: &ExternSymbolAddressMap,
     direct_storage: &DirectStorageBindings,
     local_runtime_helper_trampolines: bool,
@@ -4218,6 +4225,8 @@ fn compile_function_into_jit_module(
         collection_infos,
         named_struct_field_types,
         data_flow_summary,
+        Some(inline_bodies),
+        None,
         Some(direct_storage),
         Some(defined_runtime_helper_trampolines),
         debug_instrumentation,
@@ -5442,7 +5451,21 @@ function main(): i32 {
                 "internal dispatch leaked into {internal}:\n{clif}"
             );
         }
-        for caller in ["main", "tick", "mid", "shared", "even", "odd"] {
+        // `mid` and `shared` only call small leaf helpers, which are expanded in
+        // place. `even` and `odd` absorb each other and are left with a call to
+        // themselves, which is colocated by definition. `main` and `tick` still
+        // reach the recursive pair through a cross-function direct call.
+        for inlined_caller in ["mid", "shared"] {
+            let clif = process
+                .clif_for_function_name(inlined_caller)
+                .unwrap_or_else(|| panic!("missing CLIF for {inlined_caller}"));
+            assert!(
+                !clif.contains("call fn"),
+                "small helper call remained in {inlined_caller}:
+{clif}"
+            );
+        }
+        for caller in ["main", "tick"] {
             let clif = process
                 .clif_for_function_name(caller)
                 .unwrap_or_else(|| panic!("missing CLIF for {caller}"));
@@ -5503,11 +5526,13 @@ function main(): i32 {
         for rebuilt in ["mid", "tick", "main"] {
             assert_ne!(cold_ptrs[rebuilt], patched_ptrs[rebuilt], "{rebuilt}");
         }
-        let mid_clif = process
-            .clif_for_function_name("mid")
-            .expect("patched mid CLIF");
-        assert!(mid_clif.matches("call fn").count() >= 2, "{mid_clif}");
-        assert!(!mid_clif.contains("stasis_jit_call_") && !mid_clif.contains("lookup_code_ptr"));
+        // The rebuilt `tick` holds the new `mid` body and still calls the
+        // retained `even` directly.
+        let tick_clif = process
+            .clif_for_function_name("tick")
+            .expect("patched tick CLIF");
+        assert!(tick_clif.contains("call fn"), "{tick_clif}");
+        assert!(!tick_clif.contains("stasis_jit_call_") && !tick_clif.contains("lookup_code_ptr"));
     }
 
     #[test]
@@ -8375,6 +8400,177 @@ function ring_zero_run(): i32 {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn jit_inlines_whole_bodies_with_early_returns_and_locals() {
+        let mut process = JitProcess::new();
+        process.upsert_file(
+            "sample.stasis",
+            "global calls: i32;\n\
+             function @inline clamp(value: i32, low: i32, high: i32): i32 {\n\
+                 if (value < low) { return low; }\n\
+                 if (value > high) { return high; }\n\
+                 return value;\n\
+             }\n\
+             function @inline sum_to(limit: i32): i32 {\n\
+                 let total: i32 = 0;\n\
+                 for (let i: i32 = 1; i <= limit; i += 1) {\n\
+                     if (i == 3) { continue; }\n\
+                     total += i;\n\
+                 }\n\
+                 return total;\n\
+             }\n\
+             function next(): i32 { calls += 1; return calls * 10; }\n\
+             function @inline twice(value: i32): i32 { let total: i32 = value + value; return total; }\n\
+             function main(): i32 {\n\
+                 let total: i32 = clamp(50, 0, 9) + clamp(-4, 1, 9) + clamp(5, 0, 9);\n\
+                 total += sum_to(4);\n\
+                 total += twice(next());\n\
+                 return total * 100 + calls;\n\
+             }\n",
+        );
+        process
+            .compile()
+            .expect("compile whole-body inline fixture");
+        // clamp: 9 + 1 + 5; sum_to(4) skips 3: 7; twice(next()) evaluates next once: 20.
+        assert_eq!(
+            process
+                .execute_i32_noarg_by_name("main")
+                .expect("execute whole-body inline fixture"),
+            4201
+        );
+        let main = process.clif_for_function_name("main").expect("main CLIF");
+        assert!(
+            !main.lines().any(|line| line.contains("call fn")),
+            "every helper here is expanded, including the small plain next():\n{main}"
+        );
+        for helper in ["clamp", "sum_to", "twice"] {
+            assert!(
+                process.clif_for_function_name(helper).is_some(),
+                "{helper} must remain independently callable"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_inlines_struct_receivers_void_bodies_and_nested_expansions() {
+        let mut process = JitProcess::new();
+        process.upsert_file(
+            "sample.stasis",
+            "struct Enemy { hp: i32; armor: i32; }\n\
+             global enemies: Enemy[4];\n\
+             global boss: Enemy;\n\
+             function @inline reduce(amount: i32, armor: i32): i32 {\n\
+                 let value: i32 = amount - armor;\n\
+                 if (value < 0) { return 0; }\n\
+                 return value;\n\
+             }\n\
+             function @inline damage(self: Enemy, amount: i32): void {\n\
+                 if (self.hp <= 0) { return; }\n\
+                 let value: i32 = reduce(amount, self.armor);\n\
+                 self.hp -= value;\n\
+                 if (self.hp < 0) { self.hp = 0; }\n\
+             }\n\
+             function main(): i32 {\n\
+                 let value: i32 = 1000;\n\
+                 boss.hp = 50; boss.armor = 5;\n\
+                 foreach (let enemy, i in enemies) { enemy.hp = 10 + i; enemy.armor = i; }\n\
+                 boss.damage(20);\n\
+                 foreach (let enemy, i in enemies) { enemy.damage(12); }\n\
+                 enemies[3].damage(100);\n\
+                 enemies[3].damage(100);\n\
+                 return value + boss.hp * 100 + enemies[0].hp + enemies[1].hp + enemies[2].hp + enemies[3].hp;\n\
+             }\n",
+        );
+        process.compile().expect("compile receiver inline fixture");
+        // boss: 50 - 15 = 35. enemies: 10-12 -> 0, 11-11 = 0, 12-10 = 2, 13-9 = 4 then 0.
+        assert_eq!(
+            process
+                .execute_i32_noarg_by_name("main")
+                .expect("execute receiver inline fixture"),
+            1000 + 3500 + 2
+        );
+        let main = process.clif_for_function_name("main").expect("main CLIF");
+        assert!(
+            !main.lines().any(|line| line.contains("call fn")),
+            "@inline receiver calls remained in JIT CLIF:\n{main}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_inlines_small_plain_functions_and_patches_their_callers() {
+        fn source(bonus: i32) -> String {
+            let padding = (0..40)
+                .map(|index| format!("total += value * {index};"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "function small(value: i32): i32 {{ if (value < 0) {{ return 0 - value; }} return value + {bonus}; }}\n\
+                 function large(value: i32): i32 {{ let total: i32 = 0; {padding} return total; }}\n\
+                 function reports(value: i32): i32 {{ print_i32(value); return value; }}\n\
+                 function countdown(value: i32): i32 {{ if (value <= 0) {{ return 0; }} return countdown(value - 1) + 1; }}\n\
+                 function main(): i32 {{ return small(-4) + small(1) + large(1) + reports(2) + countdown(3); }}\n"
+            )
+        }
+        let mut process = JitProcess::new();
+        process.upsert_file("sample.stasis", source(0));
+        process.compile().expect("compile automatic inline fixture");
+        assert_eq!(
+            process
+                .execute_i32_noarg_by_name("main")
+                .expect("execute automatic inline fixture"),
+            4 + 1 + 780 + 2 + 3
+        );
+        let main = process.clif_for_function_name("main").expect("main CLIF");
+        let calls: Vec<&str> = main
+            .lines()
+            .filter(|line| line.contains("call fn"))
+            .collect();
+        // large() and countdown() stay calls. reports() is expanded and brings its print helper.
+        assert_eq!(calls.len(), 3, "unexpected calls in main:\n{main}");
+        let countdown = process
+            .clif_for_function_name("countdown")
+            .expect("countdown CLIF");
+        assert!(
+            countdown.lines().any(|line| line.contains("call fn")),
+            "plain recursion must stay a call:\n{countdown}"
+        );
+
+        process.upsert_file("sample.stasis", source(100));
+        process
+            .compile()
+            .expect("hot patch automatically inlined callee");
+        assert_eq!(
+            process
+                .execute_i32_noarg_by_name("main")
+                .expect("execute patched automatic inline fixture"),
+            4 + 101 + 780 + 2 + 3,
+            "changing an expanded callee must regenerate the callers that embed it"
+        );
+    }
+
+    #[test]
+    fn inline_request_that_cannot_expand_is_a_compile_error() {
+        for (source, expected) in [
+            (
+                "function @inline loop_self(value: i32): i32 { if (value <= 0) { return 0; } return loop_self(value - 1); }\nfunction main(): i32 { return loop_self(3); }\n",
+                "@inline function 'loop_self' calls itself, so its body cannot be expanded",
+            ),
+            (
+                "function @inline ping(value: i32): i32 { if (value <= 0) { return 0; } return pong(value - 1); }\nfunction pong(value: i32): i32 { return ping(value); }\nfunction main(): i32 { return ping(3); }\n",
+                "@inline function 'ping' calls itself through 'pong'",
+            ),
+        ] {
+            let mut process = JitProcess::new();
+            process.upsert_file("sample.stasis", source);
+            let error = process.compile().expect_err("recursive @inline must be rejected");
+            let message = format!("{error:?}");
+            assert!(message.contains(expected), "unexpected diagnostic: {message}");
+        }
+    }
+
     #[test]
     fn jit_requires_helper_is_compile_time_only() {
         let mut process = JitProcess::new();
@@ -8574,8 +8770,8 @@ function ring_zero_run(): i32 {
         );
         let main = process.clif_for_function_name("main").expect("main CLIF");
         assert!(
-            main.lines().any(|line| line.contains("call fn")),
-            "same-arity overload call must remain for typed backend selection:\n{main}"
+            !main.lines().any(|line| line.contains("call fn")),
+            "the backend selects the typed overload and then expands it:\n{main}"
         );
     }
 
@@ -11315,10 +11511,9 @@ function main(): i32 { return read(0); }
             let clif = process
                 .clif_for_function_name(function)
                 .unwrap_or_else(|| panic!("{function} CLIF"));
-            let calls = clif.lines().filter(|line| line.contains("call fn")).count();
-            let expected_calls = usize::from(*function == "bump");
+            // `bump` passes its view on to `settle`, which is expanded in place.
             assert!(
-                !clif.contains("bxor") && calls == expected_calls,
+                !clif.contains("bxor") && !clif.contains("call fn"),
                 "{function} must reach its fields by address (no path hashing or runtime lookups):\n{clif}"
             );
         }

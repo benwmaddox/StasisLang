@@ -18,6 +18,7 @@ use crate::ir::hir::{
     ConversionKind, DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
     ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
+use crate::ir::inline::{walk_hir, HirNode, InlineBodies};
 use crate::ir::ranges::RangeFacts;
 use cranelift_codegen::ir::{
     condcodes::{FloatCC, IntCC},
@@ -27,8 +28,8 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -564,8 +565,34 @@ pub(crate) struct DirectCallMode<'a> {
     /// AOT: view descriptors this function's object defines, by instance path.
     aot_view_descriptors: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     aot_view_descriptor_data: HashMap<String, cranelift_module::DataId>,
-    /// Integer ranges proven over this function's HIR, keyed by node identity.
+    /// Integer ranges proven over this function's HIR and over every body
+    /// inlined into it, keyed by node identity.
     range_facts: RangeFacts,
+    /// Bodies that may replace a direct call, and the expansions in progress.
+    inline: Option<InlineState<'a>>,
+}
+
+/// HIR nodes of unannotated bodies one function may absorb.
+const INLINE_AUTO_FUNCTION_BUDGET: usize = 256;
+/// Nesting limit for unannotated bodies.
+const INLINE_AUTO_DEPTH: usize = 2;
+
+struct InlineState<'a> {
+    bodies: &'a InlineBodies,
+    next_variable: &'a Cell<u32>,
+    native_pointer_type: Type,
+    frames: Vec<InlineFrame>,
+    remaining_auto_weight: usize,
+    /// Every function whose body this function now contains.
+    expanded: BTreeSet<FunctionId>,
+}
+
+/// An expansion in progress: where its `return` statements go.
+#[derive(Clone, Copy)]
+struct InlineFrame {
+    function_id: FunctionId,
+    exit_block: cranelift_codegen::ir::Block,
+    result: Option<Variable>,
 }
 
 pub(crate) enum InternalCallMode<'a> {
@@ -662,6 +689,12 @@ impl InternalCallMode<'_> {
         match self {
             Self::Direct(mode) => &mode.range_facts,
         }
+    }
+
+    /// The innermost inline expansion being emitted, if any.
+    fn inline_frame(&self) -> Option<InlineFrame> {
+        let Self::Direct(mode) = self;
+        mode.inline.as_ref()?.frames.last().copied()
     }
 
     fn begin_typed_collection_guard_capture(&mut self, target: &str, args: &[SimpleExpr]) {
@@ -899,6 +932,270 @@ pub(crate) struct StructViewBinding {
     pub(crate) bounds_proven: bool,
 }
 
+/// Compile-time names the range pass may read: i32 constants and the fixed
+/// `max_length` of a statically named collection.
+fn range_named_value(
+    name: &str,
+    collection_infos: &CollectionInfoMap,
+    constant_values: &ConstantValueMap,
+) -> Option<i64> {
+    if let Some(collection) = name.strip_suffix(".max_length") {
+        return collection_infos
+            .get(collection)
+            .map(|info| i64::from(info.len));
+    }
+    match constant_values.get(name) {
+        // Only i32 constants: arithmetic is followed in i32.
+        Some(ConstantValue::I32 { value, type_id }) if *type_id == TYPE_ID_I32 => {
+            Some(i64::from(*value))
+        }
+        _ => None,
+    }
+}
+
+/// Binds a function's parameters to their ABI values: the entry block's
+/// parameters for the function being emitted, or the argument values at a call
+/// site whose callee is expanded in place.
+#[allow(clippy::too_many_arguments)]
+fn bind_parameters(
+    builder: &mut FunctionBuilder<'_>,
+    function_name: &str,
+    param_names: &[String],
+    params: &[TypeId],
+    abi_values: &[Value],
+    storage_kinds: &[ParameterStorageKind],
+    next_variable: &Cell<u32>,
+    type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Result<BTreeMap<String, LocalBinding>, String> {
+    if param_names.len() != params.len() {
+        return Err(format!(
+            "parameter metadata mismatch for function '{}' ({} names, {} types)",
+            function_name,
+            param_names.len(),
+            params.len()
+        ));
+    }
+    let mut values_by_name: BTreeMap<String, LocalBinding> = BTreeMap::new();
+    let mut cursor = 0usize;
+    let next_value = |cursor: &mut usize, what: &str| {
+        let value = abi_values.get(*cursor).copied().ok_or_else(|| {
+            format!("missing {what} parameter {cursor} for function '{function_name}'")
+        });
+        *cursor += 1;
+        value
+    };
+    for (index, name) in param_names.iter().enumerate() {
+        let param_type = params[index];
+        let (variable, struct_view) = if is_struct_view_type(param_type, named_struct_field_types) {
+            let base_value = next_value(&mut cursor, "struct view base")?;
+            let index_value = next_value(&mut cursor, "struct view index")?;
+            let len_value = next_value(&mut cursor, "struct view len")?;
+            let base_var = declare_new_pointer_variable(builder, next_variable, base_value)?;
+            let index_var =
+                declare_new_variable(builder, next_variable, index_value, TYPE_ID_I32, type_table)?;
+            let len_var =
+                declare_new_variable(builder, next_variable, len_value, TYPE_ID_I32, type_table)?;
+            (
+                base_var,
+                Some(StructViewBinding {
+                    index_var,
+                    len_var,
+                    storage_kind: storage_kinds.get(index).map_or(
+                        StructViewStorageKind::Dynamic,
+                        |kind| match kind {
+                            ParameterStorageKind::Dynamic => StructViewStorageKind::Dynamic,
+                            ParameterStorageKind::Aos => StructViewStorageKind::Aos,
+                            ParameterStorageKind::Soa => StructViewStorageKind::Soa,
+                        },
+                    ),
+                    len_non_negative: false,
+                    bounds_proven: false,
+                }),
+            )
+        } else {
+            let value = next_value(&mut cursor, "block")?;
+            let variable =
+                if struct_collection_element(param_type, type_table, named_struct_field_types)
+                    .is_some()
+                {
+                    declare_new_pointer_variable(builder, next_variable, value)?
+                } else {
+                    declare_new_variable(builder, next_variable, value, param_type, type_table)?
+                };
+            (variable, None)
+        };
+        if values_by_name.contains_key(name) {
+            return Err(format!("parameter '{}' shadows existing variable", name));
+        }
+        values_by_name.insert(
+            name.clone(),
+            LocalBinding {
+                var: variable,
+                type_id: param_type,
+                struct_view,
+                owned_fixed: None,
+                proven_index_upper: None,
+            },
+        );
+    }
+    if cursor != abi_values.len() {
+        return Err(format!(
+            "block parameter count mismatch for function '{}' (consumed {}, found {})",
+            function_name,
+            cursor,
+            abi_values.len()
+        ));
+    }
+    Ok(values_by_name)
+}
+
+/// Expands the callee's body at the call site when it is an inline body this
+/// function may absorb. Returns `None` when the call must stay a call.
+///
+/// Arguments are already evaluated, in order, exactly as for a call. The body
+/// runs with its own names: parameters bound to those values, and a `return`
+/// stores the result and jumps to the block after the expansion.
+#[allow(clippy::too_many_arguments)]
+fn try_emit_inlined_call(
+    builder: &mut FunctionBuilder<'_>,
+    signature: &CallSignature,
+    arg_values: &[Value],
+    runtime_call_refs: &RuntimeCallRefs,
+    internal_calls: &mut InternalCallMode<'_>,
+    call_signatures: &CallSignatureMap,
+    type_table: &TypeTable,
+    global_path_types: &GlobalPathTypeMap,
+    constant_values: &ConstantValueMap,
+    collection_infos: &CollectionInfoMap,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Result<Option<Option<Value>>, String> {
+    let Some(function_id) = signature.function_id else {
+        return Ok(None);
+    };
+    let InternalCallMode::Direct(mode) = internal_calls;
+    let caller_id = mode.self_function_id;
+    let Some(inline) = mode.inline.as_mut() else {
+        return Ok(None);
+    };
+    let bodies = inline.bodies;
+    let Some(body) = bodies.get(&function_id) else {
+        return Ok(None);
+    };
+    let recursive = function_id == caller_id
+        || inline
+            .frames
+            .iter()
+            .any(|frame| frame.function_id == function_id);
+    if recursive {
+        if body.requested {
+            return Err(format!(
+                "@inline function '{}' cannot be expanded inside itself",
+                body.name
+            ));
+        }
+        return Ok(None);
+    }
+    if !body.requested {
+        if inline.frames.len() >= INLINE_AUTO_DEPTH || body.weight > inline.remaining_auto_weight {
+            return Ok(None);
+        }
+        inline.remaining_auto_weight -= body.weight;
+    }
+    let next_variable = inline.next_variable;
+    let native_pointer_type = inline.native_pointer_type;
+    if inline.expanded.insert(function_id) {
+        mode.range_facts.extend(RangeFacts::analyze(
+            &body.statements,
+            body.param_names
+                .iter()
+                .map(String::as_str)
+                .zip(body.params.iter().copied()),
+            &|name| range_named_value(name, collection_infos, constant_values),
+        ));
+    }
+
+    let mut values_by_name = bind_parameters(
+        builder,
+        &body.name,
+        &body.param_names,
+        &body.params,
+        arg_values,
+        &body.parameter_storage_kinds,
+        next_variable,
+        type_table,
+        named_struct_field_types,
+    )?;
+    let exit_block = builder.create_block();
+    let result = if body.return_type == TYPE_ID_VOID {
+        None
+    } else {
+        let variable = next_variable_index(next_variable)?;
+        builder.declare_var(
+            variable,
+            clif_type_for_type_id(body.return_type, type_table)?,
+        );
+        Some(variable)
+    };
+
+    // Collection preflight proofs are matched by source spelling, and the
+    // body's names are not the caller's: the body starts with none and the
+    // caller's come back afterwards, as they do across a call.
+    let caller_guard_capture = mode.typed_collection_guard_capture.take();
+    let caller_guard_proofs = std::mem::take(&mut mode.typed_collection_guard_proofs);
+    mode.inline
+        .as_mut()
+        .expect("inline state was checked above")
+        .frames
+        .push(InlineFrame {
+            function_id,
+            exit_block,
+            result,
+        });
+    let terminated = emit_simple_statements(
+        builder,
+        &body.statements,
+        None,
+        None,
+        caller_id,
+        &mut values_by_name,
+        runtime_call_refs,
+        internal_calls,
+        call_signatures,
+        type_table,
+        native_pointer_type,
+        global_path_types,
+        constant_values,
+        collection_infos,
+        named_struct_field_types,
+        &ForeachBindingMap::new(),
+        None,
+        body.return_type,
+        next_variable,
+    )?;
+    let InternalCallMode::Direct(mode) = internal_calls;
+    mode.inline
+        .as_mut()
+        .expect("inline state outlives its expansions")
+        .frames
+        .pop();
+    mode.typed_collection_guard_capture = caller_guard_capture;
+    mode.typed_collection_guard_proofs = caller_guard_proofs;
+
+    if !terminated {
+        if body.return_type != TYPE_ID_VOID {
+            return Err(format!(
+                "non-void function '{}' must end with a return statement",
+                body.name
+            ));
+        }
+        builder.ins().jump(exit_block, &[]);
+    }
+    builder.switch_to_block(exit_block);
+    builder.seal_block(exit_block);
+    Ok(Some(result.map(|variable| builder.use_var(variable))))
+}
+
 pub(crate) fn compile_function_with_module<M, T, BeforeStatement, OnFunctionBuilt, Finalize>(
     mut module: M,
     meta: &FunctionMeta,
@@ -913,6 +1210,8 @@ pub(crate) fn compile_function_with_module<M, T, BeforeStatement, OnFunctionBuil
     collection_infos: &CollectionInfoMap,
     named_struct_field_types: &NamedStructFieldTypeMap,
     data_flow_summary: Option<&FunctionDataFlowSummary>,
+    inline_bodies: Option<&InlineBodies>,
+    expanded_functions: Option<&mut BTreeSet<FunctionId>>,
     direct_storage: Option<&DirectStorageBindings>,
     defined_runtime_helper_trampolines: Option<&mut BTreeSet<String>>,
     debug_instrumentation: bool,
@@ -957,7 +1256,10 @@ where
     let function_id = module
         .declare_function(symbol, Linkage::Export, &context.func.signature)
         .map_err(|error| format!("failed to declare function {symbol}: {error}"))?;
-    let referenced_call_targets = collect_call_targets_from_hir(hir);
+    // Debug builds report every source function's frames and statements, so
+    // they keep every call a call.
+    let inline_bodies = inline_bodies.filter(|_| !debug_instrumentation);
+    let referenced_call_targets = collect_call_targets_with_inlined(&hir.statements, inline_bodies);
     let has_struct_view_param = meta
         .params
         .iter()
@@ -1012,138 +1314,22 @@ where
         builder.switch_to_block(entry);
         builder.seal_block(entry);
 
-        if meta.param_names.len() != meta.params.len() {
-            return Err(format!(
-                "parameter metadata mismatch for function '{}' ({} names, {} types)",
-                meta.name,
-                meta.param_names.len(),
-                meta.params.len()
-            ));
-        }
-        let mut values_by_name: BTreeMap<String, LocalBinding> = BTreeMap::new();
-        let mut next_variable = 0u32;
+        let next_variable = Cell::new(0u32);
         let block_params: Vec<Value> = builder.block_params(entry).to_vec();
-        let mut block_param_cursor = 0usize;
-        for (index, name) in meta.param_names.iter().enumerate() {
-            let param_type = meta.params[index];
-            let (variable, struct_view) =
-                if is_struct_view_type(param_type, named_struct_field_types) {
-                    let base_value =
-                        block_params
-                            .get(block_param_cursor)
-                            .copied()
-                            .ok_or_else(|| {
-                                format!(
-                                    "missing struct view base parameter {} for function '{}'",
-                                    block_param_cursor, meta.name
-                                )
-                            })?;
-                    let index_value = block_params
-                        .get(block_param_cursor + 1)
-                        .copied()
-                        .ok_or_else(|| {
-                            format!(
-                                "missing struct view index parameter {} for function '{}'",
-                                block_param_cursor + 1,
-                                meta.name
-                            )
-                        })?;
-                    let len_value = block_params
-                        .get(block_param_cursor + 2)
-                        .copied()
-                        .ok_or_else(|| {
-                            format!(
-                                "missing struct view len parameter {} for function '{}'",
-                                block_param_cursor + 2,
-                                meta.name
-                            )
-                        })?;
-                    block_param_cursor += STRUCT_VIEW_ABI_WORDS;
-
-                    let base_var =
-                        declare_new_pointer_variable(&mut builder, &mut next_variable, base_value)?;
-                    let index_var = declare_new_variable(
-                        &mut builder,
-                        &mut next_variable,
-                        index_value,
-                        TYPE_ID_I32,
-                        type_table,
-                    )?;
-                    let len_var = declare_new_variable(
-                        &mut builder,
-                        &mut next_variable,
-                        len_value,
-                        TYPE_ID_I32,
-                        type_table,
-                    )?;
-                    (
-                        base_var,
-                        Some(StructViewBinding {
-                            index_var,
-                            len_var,
-                            storage_kind: data_flow_summary
-                                .and_then(|summary| summary.parameter_storage_kinds.get(index))
-                                .map_or(StructViewStorageKind::Dynamic, |kind| match kind {
-                                    ParameterStorageKind::Dynamic => StructViewStorageKind::Dynamic,
-                                    ParameterStorageKind::Aos => StructViewStorageKind::Aos,
-                                    ParameterStorageKind::Soa => StructViewStorageKind::Soa,
-                                }),
-                            len_non_negative: false,
-                            bounds_proven: false,
-                        }),
-                    )
-                } else {
-                    let value = block_params
-                        .get(block_param_cursor)
-                        .copied()
-                        .ok_or_else(|| {
-                            format!(
-                                "missing block parameter {} for function '{}'",
-                                block_param_cursor, meta.name
-                            )
-                        })?;
-                    block_param_cursor = block_param_cursor.saturating_add(1);
-                    let variable = if struct_collection_element(
-                        param_type,
-                        type_table,
-                        named_struct_field_types,
-                    )
-                    .is_some()
-                    {
-                        declare_new_pointer_variable(&mut builder, &mut next_variable, value)?
-                    } else {
-                        declare_new_variable(
-                            &mut builder,
-                            &mut next_variable,
-                            value,
-                            param_type,
-                            type_table,
-                        )?
-                    };
-                    (variable, None)
-                };
-            if values_by_name.contains_key(name) {
-                return Err(format!("parameter '{}' shadows existing variable", name));
-            }
-            values_by_name.insert(
-                name.clone(),
-                LocalBinding {
-                    var: variable,
-                    type_id: param_type,
-                    struct_view,
-                    owned_fixed: None,
-                    proven_index_upper: None,
-                },
-            );
-        }
-        if block_param_cursor != block_params.len() {
-            return Err(format!(
-                "block parameter count mismatch for function '{}' (consumed {}, found {})",
-                meta.name,
-                block_param_cursor,
-                block_params.len()
-            ));
-        }
+        let own_storage_kinds = data_flow_summary
+            .map(|summary| summary.parameter_storage_kinds.as_slice())
+            .unwrap_or_default();
+        let mut values_by_name = bind_parameters(
+            &mut builder,
+            &meta.name,
+            &meta.param_names,
+            &meta.params,
+            &block_params,
+            own_storage_kinds,
+            &next_variable,
+            type_table,
+            named_struct_field_types,
+        )?;
 
         let empty_foreach_bindings = ForeachBindingMap::new();
         let symbol_prefix = match backend_mode {
@@ -1170,21 +1356,16 @@ where
                     .iter()
                     .map(String::as_str)
                     .zip(meta.params.iter().copied()),
-                &|name| {
-                    if let Some(collection) = name.strip_suffix(".max_length") {
-                        return collection_infos
-                            .get(collection)
-                            .map(|info| i64::from(info.len));
-                    }
-                    match constant_values.get(name) {
-                        // Only i32 constants: arithmetic is followed in i32.
-                        Some(ConstantValue::I32 { value, type_id }) if *type_id == TYPE_ID_I32 => {
-                            Some(i64::from(*value))
-                        }
-                        _ => None,
-                    }
-                },
+                &|name| range_named_value(name, collection_infos, constant_values),
             ),
+            inline: inline_bodies.map(|bodies| InlineState {
+                bodies,
+                next_variable: &next_variable,
+                native_pointer_type,
+                frames: Vec::new(),
+                remaining_auto_weight: INLINE_AUTO_FUNCTION_BUDGET,
+                expanded: BTreeSet::new(),
+            }),
         });
         if let Some(debug) = runtime_call_refs.debug.as_ref() {
             if hir.debug_statements.len() != hir.statements.len() {
@@ -1226,7 +1407,7 @@ where
                 &empty_foreach_bindings,
                 None,
                 meta.return_type,
-                &mut next_variable,
+                &next_variable,
             )?;
         }
         if !terminated {
@@ -1244,6 +1425,10 @@ where
                     meta.name
                 ));
             }
+        }
+        let InternalCallMode::Direct(mode) = internal_calls;
+        if let (Some(expanded), Some(inline)) = (expanded_functions, mode.inline) {
+            *expanded = inline.expanded;
         }
         builder.finalize();
     }
@@ -1683,16 +1868,24 @@ pub(crate) fn declare_extern_call_imports(
     Ok(out)
 }
 
+/// Takes the next unused Cranelift variable index. One counter serves a whole
+/// emitted function, including every body inlined into it.
+fn next_variable_index(next_variable: &Cell<u32>) -> Result<Variable, String> {
+    let next = next_variable.get();
+    next_variable.set(
+        next.checked_add(1)
+            .ok_or_else(|| "too many local variables".to_string())?,
+    );
+    Ok(Variable::from_u32(next))
+}
+
 /// A local holding a struct view's descriptor address.
 pub(crate) fn declare_new_pointer_variable(
     builder: &mut FunctionBuilder<'_>,
-    next_variable: &mut u32,
+    next_variable: &Cell<u32>,
     initial_value: Value,
 ) -> Result<Variable, String> {
-    let variable = Variable::from_u32(*next_variable);
-    *next_variable = next_variable
-        .checked_add(1)
-        .ok_or_else(|| "too many local variables".to_string())?;
+    let variable = next_variable_index(next_variable)?;
     builder.declare_var(variable, types::I64);
     builder.def_var(variable, initial_value);
     Ok(variable)
@@ -1700,16 +1893,12 @@ pub(crate) fn declare_new_pointer_variable(
 
 pub(crate) fn declare_new_variable(
     builder: &mut FunctionBuilder<'_>,
-    next_variable: &mut u32,
+    next_variable: &Cell<u32>,
     initial_value: Value,
     type_id: TypeId,
     type_table: &TypeTable,
 ) -> Result<Variable, String> {
-    let next = *next_variable;
-    let variable = Variable::from_u32(next);
-    *next_variable = next_variable
-        .checked_add(1)
-        .ok_or_else(|| "too many local variables".to_string())?;
+    let variable = next_variable_index(next_variable)?;
     builder.declare_var(variable, clif_type_for_type_id(type_id, type_table)?);
     let initial_value = normalize_unsigned_value(builder, initial_value, type_id, type_table);
     builder.def_var(variable, initial_value);
@@ -2710,7 +2899,7 @@ pub(crate) fn emit_simple_statements(
     foreach_bindings: &ForeachBindingMap,
     loop_control: Option<&LoopControlContext>,
     expected_return_type: TypeId,
-    next_variable: &mut u32,
+    next_variable: &Cell<u32>,
 ) -> Result<bool, String> {
     if debug_refs.is_some() && debug_statements.is_none_or(|debug| debug.len() != statements.len())
     {
@@ -4128,6 +4317,14 @@ pub(crate) fn emit_simple_statements(
                     expected_return_type,
                     type_table,
                 );
+                if let Some(frame) = internal_calls.inline_frame() {
+                    let result = frame
+                        .result
+                        .ok_or_else(|| "inlined void function returned a value".to_string())?;
+                    builder.def_var(result, value);
+                    builder.ins().jump(frame.exit_block, &[]);
+                    return Ok(true);
+                }
                 if let Some(debug) = debug_refs {
                     emit_debug_frame_boundary(builder, debug.frame_leave, function_id);
                 }
@@ -4139,6 +4336,10 @@ pub(crate) fn emit_simple_statements(
             }
             SimpleStmt::ReturnVoid => {
                 if expected_return_type == TYPE_ID_VOID {
+                    if let Some(frame) = internal_calls.inline_frame() {
+                        builder.ins().jump(frame.exit_block, &[]);
+                        return Ok(true);
+                    }
                     if let Some(debug) = debug_refs {
                         emit_debug_frame_boundary(builder, debug.frame_leave, function_id);
                     }
@@ -4747,11 +4948,7 @@ pub(crate) fn emit_simple_statements(
                             .ok_or_else(|| {
                                 format!("missing foreach field type for cache field '{field}'")
                             })?;
-                        let next = *next_variable;
-                        let variable = Variable::from_u32(next);
-                        *next_variable = next
-                            .checked_add(1)
-                            .ok_or_else(|| "too many local variables".to_string())?;
+                        let variable = next_variable_index(next_variable)?;
                         builder
                             .declare_var(variable, clif_type_for_type_id(field_type, type_table)?);
                         cached_field_vars.insert(field, variable);
@@ -5071,7 +5268,7 @@ pub(crate) fn emit_for_control_statement(
     named_struct_field_types: &NamedStructFieldTypeMap,
     foreach_bindings: &ForeachBindingMap,
     expected_return_type: TypeId,
-    next_variable: &mut u32,
+    next_variable: &Cell<u32>,
 ) -> Result<(), String> {
     match statement {
         SimpleStmt::Noop => Ok(()),
@@ -5112,135 +5309,45 @@ pub(crate) fn emit_for_control_statement(
     }
 }
 
-fn collect_call_targets_from_hir(hir: &FunctionHIR) -> BTreeSet<String> {
-    fn expression(value: &SimpleExpr, out: &mut BTreeSet<String>) {
-        match value {
-            SimpleExpr::Condition(condition) => condition_targets(condition, out),
-            SimpleExpr::IndexedPath {
-                index,
-                nested_index,
-                ..
-            } => {
-                expression(index, out);
-                if let Some(nested_index) = nested_index {
-                    expression(nested_index, out);
-                }
-            }
-            SimpleExpr::Call { target, args, .. } => {
-                out.insert(target.clone());
-                for argument in args {
-                    expression(argument, out);
-                }
-            }
-            SimpleExpr::Unary { operand, .. } => expression(operand, out),
-            SimpleExpr::Binary { lhs, rhs, .. } => {
-                expression(lhs, out);
-                expression(rhs, out);
-            }
-            SimpleExpr::DefaultValue(_)
-            | SimpleExpr::Int(_)
-            | SimpleExpr::Float(_)
-            | SimpleExpr::Bool(_)
-            | SimpleExpr::StringLiteral(_)
-            | SimpleExpr::ResolvedConstant { .. }
-            | SimpleExpr::Identifier(_) => {}
+fn collect_call_targets(statements: &[SimpleStmt], targets: &mut BTreeSet<String>) {
+    walk_hir(statements, &mut |node| {
+        if let HirNode::Expression(SimpleExpr::Call { target, .. }) = node {
+            targets.insert(target.clone());
         }
-    }
+    });
+}
 
-    fn condition_targets(condition: &SimpleCondition, out: &mut BTreeSet<String>) {
-        match condition {
-            SimpleCondition::Comparison { lhs, rhs, .. } => {
-                expression(lhs, out);
-                expression(rhs, out);
-            }
-            SimpleCondition::Expr(expression_value) => expression(expression_value, out),
-            SimpleCondition::And(lhs, rhs) | SimpleCondition::Or(lhs, rhs) => {
-                condition_targets(lhs, out);
-                condition_targets(rhs, out);
-            }
-            SimpleCondition::Not(inner) => condition_targets(inner, out),
-        }
-    }
-
-    fn target(value: &AssignTarget, out: &mut BTreeSet<String>) {
-        if let AssignTarget::IndexedPath {
-            index,
-            nested_index,
-            ..
-        } = value
-        {
-            expression(index, out);
-            if let Some(nested_index) = nested_index {
-                expression(nested_index, out);
-            }
-        }
-    }
-
-    fn statement(value: &SimpleStmt, out: &mut BTreeSet<String>) {
-        match value {
-            SimpleStmt::Let {
-                expression: value, ..
-            }
-            | SimpleStmt::Expr(value)
-            | SimpleStmt::Return(value) => expression(value, out),
-            SimpleStmt::Assign {
-                target: assign_target,
-                expression: value,
-                ..
-            } => {
-                target(assign_target, out);
-                expression(value, out);
-            }
-            SimpleStmt::Convert {
-                target: assign_target,
-                source,
-                ..
-            } => {
-                target(assign_target, out);
-                expression(source, out);
-            }
-            SimpleStmt::If {
-                condition,
-                then_statements,
-                else_statements,
-            } => {
-                condition_targets(condition, out);
-                for nested in then_statements {
-                    statement(nested, out);
-                }
-                if let Some(nested_statements) = else_statements {
-                    for nested in nested_statements {
-                        statement(nested, out);
-                    }
-                }
-            }
-            SimpleStmt::For {
-                init,
-                condition,
-                step,
-                body_statements,
-            } => {
-                statement(init, out);
-                condition_targets(condition, out);
-                statement(step, out);
-                for nested in body_statements {
-                    statement(nested, out);
-                }
-            }
-            SimpleStmt::Foreach {
-                body_statements, ..
-            } => {
-                for nested in body_statements {
-                    statement(nested, out);
-                }
-            }
-            SimpleStmt::Noop | SimpleStmt::Continue | SimpleStmt::ReturnVoid => {}
-        }
-    }
-
+/// Call targets of `statements` and of every body that can be inlined into
+/// them, so the function imports each helper an expansion may reference.
+fn collect_call_targets_with_inlined(
+    statements: &[SimpleStmt],
+    inline_bodies: Option<&InlineBodies>,
+) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
-    for statement_value in &hir.statements {
-        statement(statement_value, &mut targets);
+    collect_call_targets(statements, &mut targets);
+    let Some(bodies) = inline_bodies else {
+        return targets;
+    };
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    let mut callees = |statements: &[SimpleStmt], pending: &mut Vec<FunctionId>| {
+        walk_hir(statements, &mut |node| {
+            if let HirNode::Expression(SimpleExpr::Call {
+                resolved_target: Some(ResolvedCallTarget::Function(function_id)),
+                ..
+            }) = node
+            {
+                if bodies.contains_key(function_id) && seen.insert(*function_id) {
+                    pending.push(*function_id);
+                }
+            }
+        });
+    };
+    callees(statements, &mut pending);
+    while let Some(function_id) = pending.pop() {
+        let body = &bodies[&function_id];
+        collect_call_targets(&body.statements, &mut targets);
+        callees(&body.statements, &mut pending);
     }
     targets
 }
@@ -11862,6 +11969,20 @@ fn emit_resolved_call(
             &arg_values,
             named_struct_field_types,
         )?
+    } else if let Some(inlined) = try_emit_inlined_call(
+        builder,
+        signature,
+        &arg_values,
+        runtime_call_refs,
+        internal_calls,
+        call_signatures,
+        type_table,
+        global_path_types,
+        constant_values,
+        collection_infos,
+        named_struct_field_types,
+    )? {
+        inlined
     } else {
         emit_internal_call_for_signature(
             builder,

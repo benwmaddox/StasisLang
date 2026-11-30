@@ -49,6 +49,9 @@ pub struct AotArtifact {
     pub symbol_id: SymbolId,
     pub object_index: u32,
     pub body_hash: u64,
+    /// Functions whose bodies this object contains, with the body hash that
+    /// was expanded. A change to any of them makes this object stale.
+    pub expanded_body_hashes: Vec<(FunctionId, u64)>,
     pub symbol_name: String,
     pub object_bytes_len: usize,
 }
@@ -307,12 +310,33 @@ impl AotProcess {
             .iter()
             .map(|artifact| (artifact.function_id, artifact.body_hash))
             .collect();
-        let emit_function_ids = select_emit_function_ids(
+        let mut emit_function_ids = select_emit_function_ids(
             self.compiler.functions(),
             snapshot.reachable_function_ids(),
             &compiled_body_hashes,
             force_reemit_reachable,
         );
+        // An object that contains another function's body follows that body.
+        let current_body_hashes: HashMap<FunctionId, u64> = self
+            .compiler
+            .functions()
+            .iter()
+            .map(|function| (function.id, function.body_hash))
+            .collect();
+        for artifact in &self.artifacts {
+            let stale = artifact
+                .expanded_body_hashes
+                .iter()
+                .any(|(callee, hash)| current_body_hashes.get(callee) != Some(hash));
+            if stale
+                && snapshot
+                    .reachable_function_ids()
+                    .contains(&artifact.function_id)
+                && !emit_function_ids.contains(&artifact.function_id)
+            {
+                emit_function_ids.push(artifact.function_id);
+            }
+        }
 
         let (
             compiler,
@@ -333,6 +357,31 @@ impl AotProcess {
             self.target.clone(),
             self.profile_function_names.clone(),
         );
+        let inline_bodies = compiler.inline_bodies_for(
+            &emit_function_ids,
+            data_flow_summaries,
+            &profile_function_names,
+        )?;
+        // A one-expression `@inline` body is substituted while lowering to HIR,
+        // before the emitter can record it, so those callees are followed here.
+        let requested_inline_callees: HashMap<FunctionId, Vec<FunctionId>> = compiler
+            .functions()
+            .iter()
+            .map(|function| {
+                let requested = function
+                    .dependencies
+                    .iter()
+                    .copied()
+                    .filter(|callee| {
+                        compiler
+                            .functions()
+                            .iter()
+                            .any(|candidate| candidate.id == *callee && candidate.inline)
+                    })
+                    .collect();
+                (function.id, requested)
+            })
+            .collect();
         let emit = compiler.emit_pass_for_ids_with(
             &emit_function_ids,
             &mut |meta, hir, lowered_types| {
@@ -347,6 +396,7 @@ impl AotProcess {
                 let data_flow_summary = data_flow_summaries
                     .iter()
                     .find(|summary| summary.internal_function_id == meta.storage_index);
+                let mut expanded_functions = BTreeSet::new();
                 let bytes = compile_function_to_object_bytes(
                     meta,
                     hir,
@@ -361,9 +411,23 @@ impl AotProcess {
                     &analysis.collection_infos,
                     &analysis.named_struct_field_types,
                     data_flow_summary,
+                    &inline_bodies,
+                    &mut expanded_functions,
                     &direct_storage,
                     profile_instrumentation,
                 )?;
+                let mut pending = vec![meta.id];
+                while let Some(function_id) = pending.pop() {
+                    for callee in requested_inline_callees
+                        .get(&function_id)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if expanded_functions.insert(*callee) {
+                            pending.push(*callee);
+                        }
+                    }
+                }
                 referenced_string_literals
                     .insert(meta.id, function_string_literals.keys().copied().collect());
                 let object_index = *next_object_index;
@@ -376,6 +440,12 @@ impl AotProcess {
                     symbol_id: meta.symbol_id.clone(),
                     object_index,
                     body_hash: meta.body_hash,
+                    expanded_body_hashes: expanded_functions
+                        .into_iter()
+                        .filter_map(|callee| {
+                            current_body_hashes.get(&callee).map(|hash| (callee, *hash))
+                        })
+                        .collect(),
                     symbol_name: symbol,
                     object_bytes_len,
                 });
@@ -1657,6 +1727,8 @@ fn compile_function_to_object_bytes(
     collection_infos: &CollectionInfoMap,
     named_struct_field_types: &NamedStructFieldTypeMap,
     data_flow_summary: Option<&crate::data_flow::FunctionDataFlowSummary>,
+    inline_bodies: &crate::ir::inline::InlineBodies,
+    expanded_functions: &mut BTreeSet<FunctionId>,
     direct_storage: &DirectStorageBindings,
     profile_instrumentation: bool,
 ) -> Result<Vec<u8>, String> {
@@ -1707,6 +1779,8 @@ fn compile_function_to_object_bytes(
         collection_infos,
         named_struct_field_types,
         data_flow_summary,
+        Some(inline_bodies),
+        Some(expanded_functions),
         Some(direct_storage),
         None,
         false,
@@ -3423,7 +3497,7 @@ mod tests {
                 expected_extern_symbols: &[("print_string", "stasis_jit_print_string")],
                 expected_string_literals: &["alpha; beta {x}"],
                 expected_collection_max_lengths: &[],
-                expected_clif_markers: &[("main", &["call"])],
+                expected_clif_markers: &[("main", &["call fn"])],
             },
             ParityCorpusCase {
                 label: "globals_and_collection_view",
@@ -3448,7 +3522,7 @@ mod tests {
                     ("cmd_f32", 146_564),
                     ("cmd_u8", 65_536),
                 ],
-                expected_clif_markers: &[("main", &["call"])],
+                expected_clif_markers: &[("main", &["call fn"])],
             },
             ParityCorpusCase {
                 label: "control_flow_branching",
@@ -3470,26 +3544,29 @@ mod tests {
             },
             ParityCorpusCase {
                 label: "struct_view_abi",
-                source: "const COUNT: i32 = 3;\nstruct Enemy { hp: i32; }\nglobal enemies: Enemy[COUNT];\nfunction mutate(arr: Enemy[], idx: i32): i32 {\n    arr[idx].hp = 10;\n    arr[idx + 1].hp = arr[idx].hp + 4;\n    return arr[idx + 1].hp;\n}\nfunction main(): i32 { return mutate(enemies, 0); }\n",
+                source: "const COUNT: i32 = 3;\nstruct Enemy { hp: i32; }\nglobal enemies: Enemy[COUNT];\nfunction mutate(arr: Enemy[], idx: i32): i32 {\n    arr[idx].hp = 10;\n    arr[idx + 1].hp = arr[idx].hp + 4;\n    let unused: i32 = 0;\n    for (let i: i32 = 0; i < 3; i += 1) {\n        unused += arr[i].hp * 0;\n    }\n    return arr[idx + 1].hp + unused;\n}\nfunction main(): i32 { return mutate(enemies, 0); }\n",
                 expected_result: ParityExpectedResult::Exact(14),
                 expected_extern_symbols: &[],
                 expected_string_literals: &[],
                 expected_collection_max_lengths: &[("enemies", 3)],
+                // `mutate` is large enough to stay a real call, so main still
+                // passes the struct array through the call ABI.
                 expected_clif_markers: &[
-                    ("main", &["call"]),
+                    ("main", &["call fn"]),
                     // Struct-array parameters read their collection descriptor; no runtime call.
                     ("mutate", &["load.i64", "iadd"]),
                 ],
             },
             ParityCorpusCase {
                 label: "known_soa_struct_helper_chain",
-                source: "struct Sample { value: i32; }\nglobal items: Sample[1];\nfunction leaf(value: Sample): i32 { return value.value; }\nfunction middle(value: Sample): i32 { return leaf(value); }\nfunction main(): i32 { items[0].value = 7; return middle(items[0]); }\n",
+                source: "struct Sample { value: i32; }\nglobal items: Sample[1];\nfunction leaf(value: Sample): i32 { let weighted: i32 = 0; for (let i: i32 = 0; i < 4; i += 1) { weighted += value.value * i; } return value.value + weighted - value.value * 6; }\nfunction middle(value: Sample): i32 { return leaf(value); }\nfunction main(): i32 { items[0].value = 7; return middle(items[0]); }\n",
                 expected_result: ParityExpectedResult::Exact(7),
                 expected_extern_symbols: &[],
                 expected_string_literals: &[],
                 expected_collection_max_lengths: &[("items", 1)],
-                // leaf reads its field through the view's descriptor, without a call.
-                expected_clif_markers: &[("main", &["call"]), ("leaf", &["load.i64"])],
+                // `middle` is expanded into main. `leaf` is large enough to stay a
+                // real call and reads its field through the view's descriptor.
+                expected_clif_markers: &[("main", &["call fn"]), ("leaf", &["load.i64"])],
             },
         ]
     }
@@ -7634,18 +7711,20 @@ function main(): i32 {
 
     #[test]
     fn aot_inlines_eligible_expression_and_keeps_real_function_object() {
+        // The CLIF hook sees every AOT compile in this test process, so the
+        // fixture's function names are its own.
         let mut process = AotProcess::new();
         process.upsert_file(
             "sample.stasis",
-            "function @inline helper(value: i32): i32 { return value + 1; }\nfunction main(): i32 { return helper(9); }\n",
+            "function @inline inline_object_helper(value: i32): i32 { return value + 1; }\nfunction inline_object_main(): i32 { return inline_object_helper(9); }\n",
         );
         let captured = capture_aot_clif_by_function(&mut process);
-        let main = captured.get("main").expect("main CLIF");
+        let main = captured.get("inline_object_main").expect("caller CLIF");
         assert!(
             !main.lines().any(|line| line.contains("call fn")),
             "eligible @inline call remained in AOT CLIF:\n{main}"
         );
-        assert!(captured.contains_key("helper"));
+        assert!(captured.contains_key("inline_object_helper"));
         assert_eq!(
             process.artifacts().len(),
             2,
@@ -7938,6 +8017,95 @@ function main(): i32 {
         assert_eq!(second_status.code(), Some(9));
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn aot_expands_whole_bodies_and_rebuilds_callers_of_an_edited_callee() {
+        let Some(link_config) = resolve_link_config_for_smoke() else {
+            return;
+        };
+        fn source(bonus: i32) -> String {
+            format!(
+                "struct Enemy {{ hp: i32; armor: i32; }}
+                 global enemies: Enemy[4];
+                 function inline_fixture_small(value: i32): i32 {{ if (value < 0) {{ return 0 - value; }} return value + {bonus}; }}
+                 function @inline inline_fixture_damage(self: Enemy, amount: i32): void {{
+                     if (self.hp <= 0) {{ return; }}
+                     let value: i32 = inline_fixture_small(amount - self.armor);
+                     self.hp -= value;
+                 }}
+                 function inline_fixture_main(): i32 {{
+                     foreach (let enemy, i in enemies) {{ enemy.hp = 20 + i; enemy.armor = i; }}
+                     foreach (let enemy, i in enemies) {{ enemy.inline_fixture_damage(5); }}
+                     return enemies[0].hp + enemies[3].hp + inline_fixture_small(-2);
+                 }}
+"
+            )
+        }
+
+        // The CLIF hook sees every AOT compile in this test process, so the
+        // fixture's function names are its own.
+        let captured = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let _capture_guard = CLIF_CAPTURE_LOCK.lock().expect("lock CLIF capture");
+        let sink = Arc::clone(&captured);
+        set_clif_dump_hook(Some(Box::new(move |meta, func| {
+            sink.lock()
+                .expect("lock captured CLIF")
+                .insert(meta.name.clone(), func.display().to_string());
+        })));
+
+        let mut process = AotProcess::new();
+        process.upsert_file("sample.stasis", source(0));
+        process.compile().expect("first compile");
+        let main = captured
+            .lock()
+            .expect("lock captured CLIF")
+            .get("inline_fixture_main")
+            .cloned()
+            .expect("main CLIF");
+        assert!(
+            !main.contains("call fn"),
+            "AOT entry kept a call to an expandable body:
+{main}"
+        );
+
+        // enemies[0]: 20 - 5 = 15. enemies[3]: 23 - 2 = 21. The last call returns 2.
+        assert_eq!(
+            run_linked_i32_noarg_fixture(
+                &process,
+                "inline_fixture_main",
+                "inline_first",
+                &link_config
+            )
+            .expect("first inline fixture must link and execute"),
+            38
+        );
+
+        // Only the small helper changes. The entry holds two copies of it, one of them
+        // through the damage receiver, so its object must be rebuilt as well.
+        captured.lock().expect("lock captured CLIF").clear();
+        process.upsert_file("sample.stasis", source(1));
+        process.compile().expect("second compile");
+        set_clif_dump_hook(None);
+        assert!(
+            captured
+                .lock()
+                .expect("lock captured CLIF")
+                .contains_key("inline_fixture_main"),
+            "editing an expanded callee did not rebuild its caller"
+        );
+        // Each hit is one stronger: 14 + 20 + 2.
+        assert_eq!(
+            run_linked_i32_noarg_fixture(
+                &process,
+                "inline_fixture_main",
+                "inline_second",
+                &link_config
+            )
+            .expect("second inline fixture must link and execute"),
+            36
+        );
     }
 
     #[cfg(windows)]
