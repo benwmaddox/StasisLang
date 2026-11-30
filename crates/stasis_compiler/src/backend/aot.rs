@@ -3497,7 +3497,7 @@ mod tests {
                 expected_extern_symbols: &[("print_string", "stasis_jit_print_string")],
                 expected_string_literals: &["alpha; beta {x}"],
                 expected_collection_max_lengths: &[],
-                expected_clif_markers: &[("main", &["call"])],
+                expected_clif_markers: &[("main", &["call fn"])],
             },
             ParityCorpusCase {
                 label: "globals_and_collection_view",
@@ -3522,7 +3522,7 @@ mod tests {
                     ("cmd_f32", 146_564),
                     ("cmd_u8", 65_536),
                 ],
-                expected_clif_markers: &[("main", &["call"])],
+                expected_clif_markers: &[("main", &["call fn"])],
             },
             ParityCorpusCase {
                 label: "control_flow_branching",
@@ -3544,26 +3544,29 @@ mod tests {
             },
             ParityCorpusCase {
                 label: "struct_view_abi",
-                source: "const COUNT: i32 = 3;\nstruct Enemy { hp: i32; }\nglobal enemies: Enemy[COUNT];\nfunction mutate(arr: Enemy[], idx: i32): i32 {\n    arr[idx].hp = 10;\n    arr[idx + 1].hp = arr[idx].hp + 4;\n    return arr[idx + 1].hp;\n}\nfunction main(): i32 { return mutate(enemies, 0); }\n",
+                source: "const COUNT: i32 = 3;\nstruct Enemy { hp: i32; }\nglobal enemies: Enemy[COUNT];\nfunction mutate(arr: Enemy[], idx: i32): i32 {\n    arr[idx].hp = 10;\n    arr[idx + 1].hp = arr[idx].hp + 4;\n    let unused: i32 = 0;\n    for (let i: i32 = 0; i < 3; i += 1) {\n        unused += arr[i].hp * 0;\n    }\n    return arr[idx + 1].hp + unused;\n}\nfunction main(): i32 { return mutate(enemies, 0); }\n",
                 expected_result: ParityExpectedResult::Exact(14),
                 expected_extern_symbols: &[],
                 expected_string_literals: &[],
                 expected_collection_max_lengths: &[("enemies", 3)],
+                // `mutate` is large enough to stay a real call, so main still
+                // passes the struct array through the call ABI.
                 expected_clif_markers: &[
-                    ("main", &["call"]),
+                    ("main", &["call fn"]),
                     // Struct-array parameters read their collection descriptor; no runtime call.
                     ("mutate", &["load.i64", "iadd"]),
                 ],
             },
             ParityCorpusCase {
                 label: "known_soa_struct_helper_chain",
-                source: "struct Sample { value: i32; }\nglobal items: Sample[1];\nfunction leaf(value: Sample): i32 { return value.value; }\nfunction middle(value: Sample): i32 { return leaf(value); }\nfunction main(): i32 { items[0].value = 7; return middle(items[0]); }\n",
+                source: "struct Sample { value: i32; }\nglobal items: Sample[1];\nfunction leaf(value: Sample): i32 { let weighted: i32 = 0; for (let i: i32 = 0; i < 4; i += 1) { weighted += value.value * i; } return value.value + weighted - value.value * 6; }\nfunction middle(value: Sample): i32 { return leaf(value); }\nfunction main(): i32 { items[0].value = 7; return middle(items[0]); }\n",
                 expected_result: ParityExpectedResult::Exact(7),
                 expected_extern_symbols: &[],
                 expected_string_literals: &[],
                 expected_collection_max_lengths: &[("items", 1)],
-                // leaf reads its field through the view's descriptor, without a call.
-                expected_clif_markers: &[("main", &["call"]), ("leaf", &["load.i64"])],
+                // `middle` is expanded into main. `leaf` is large enough to stay a
+                // real call and reads its field through the view's descriptor.
+                expected_clif_markers: &[("main", &["call fn"]), ("leaf", &["load.i64"])],
             },
         ]
     }
@@ -7708,18 +7711,20 @@ function main(): i32 {
 
     #[test]
     fn aot_inlines_eligible_expression_and_keeps_real_function_object() {
+        // The CLIF hook sees every AOT compile in this test process, so the
+        // fixture's function names are its own.
         let mut process = AotProcess::new();
         process.upsert_file(
             "sample.stasis",
-            "function @inline helper(value: i32): i32 { return value + 1; }\nfunction main(): i32 { return helper(9); }\n",
+            "function @inline inline_object_helper(value: i32): i32 { return value + 1; }\nfunction inline_object_main(): i32 { return inline_object_helper(9); }\n",
         );
         let captured = capture_aot_clif_by_function(&mut process);
-        let main = captured.get("main").expect("main CLIF");
+        let main = captured.get("inline_object_main").expect("caller CLIF");
         assert!(
             !main.lines().any(|line| line.contains("call fn")),
             "eligible @inline call remained in AOT CLIF:\n{main}"
         );
-        assert!(captured.contains_key("helper"));
+        assert!(captured.contains_key("inline_object_helper"));
         assert_eq!(
             process.artifacts().len(),
             2,
