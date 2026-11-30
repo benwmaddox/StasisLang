@@ -336,6 +336,37 @@ state. During explicit state migration, compatible fields are copied, while a
 new field or a newly grown collection lane range uses the incoming declaration
 default; fields with no initializer still use zero.
 
+### 4.2.4 Struct Literals
+
+A struct literal writes every field of existing struct storage in one
+statement:
+
+```stasis
+state.scratch_line = Line { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+state.lines.append(state.scratch_line);
+state.agents[i] = AgentSettings { health: 50 };
+```
+
+- A literal is only the right side of a plain `=` assignment whose target is
+  existing struct storage: a global struct, a struct field of one, or an
+  element of a struct array. Struct data lives in global structs, so a literal
+  never creates hidden storage. A literal in a `let` initializer, call argument,
+  `return`, condition, or compound assignment is a compile-time error.
+- Each named field is stored from its expression. Each omitted scalar or enum
+  field stores its declared default (section 4.2.3), or zero when it has none.
+  An omitted nested struct field is filled the same way; a nested struct field
+  may also be given its own literal (`Segment { from: Point { x: 1 } }`).
+- Fields may be named in any order. Naming a field twice, naming a field the
+  struct does not declare, or using an unknown struct name is an error.
+- Array and text fields cannot be reset by a literal; a literal of a struct with
+  such a field must name it.
+- A field expression must not read the target being assigned, since fields are
+  stored one at a time. Copy the value first when it depends on its own old
+  contents.
+
+A literal compiles to one store per field, in declaration order, with no
+temporary copy.
+
 ### 4.3 Numeric Conversion Semantics
 
 Unsigned integers use exact fixed-width storage: `u8` is 1 byte, `u16` is 2 bytes, and

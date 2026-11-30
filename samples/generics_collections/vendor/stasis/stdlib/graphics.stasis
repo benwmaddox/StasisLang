@@ -691,6 +691,12 @@ function draw_text(font: i32, text: string, x: f32, y: f32, r: f32, g: f32, b: f
     gfx_cmd_text(font, text, x, y, r, g, b, a);
 }
 
+// ASCII text, such as labels built with `append` and `append_i32`, draws
+// directly: its bytes are already valid UTF-8, so nothing is converted.
+function draw_text(font: i32, text: ascii[], x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
+    gfx_cmd_text(font, text, x, y, r, g, b, a);
+}
+
 function fill_rect(x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32, a: f32): void {
     gfx_cmd_rect(x, y, w, h, r, g, b, a);
 }

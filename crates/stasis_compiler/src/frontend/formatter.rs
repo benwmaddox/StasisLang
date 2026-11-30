@@ -45,6 +45,8 @@ enum BraceKind {
     Block,
     Enum,
     Function,
+    /// `Name { field: value, ... }` inside a body, kept on one line.
+    StructLiteral,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -704,6 +706,40 @@ fn render(tokens: &[Token], generic_angles: &[Range<usize>]) -> Result<String, S
             top_level_has_function_body = true;
         }
 
+        if token.is_symbol("{")
+            && !braces.is_empty()
+            && last_significant.is_some_and(|previous| {
+                previous.kind == TokenKind::Word && !previous.is_word("else")
+            })
+        {
+            writer.space();
+            writer.write("{");
+            if !next_significant(tokens, index + 1).is_some_and(|next| next.is_symbol("}")) {
+                writer.space();
+            }
+            braces.push(BraceKind::StructLiteral);
+            brace_content.push(false);
+            last_significant = Some(token);
+            last_was_unary = false;
+            force_space_after_comment = false;
+            index += 1;
+            continue;
+        }
+
+        if token.is_symbol("}") && braces.last() == Some(&BraceKind::StructLiteral) {
+            braces.pop();
+            brace_content.pop();
+            if last_significant.is_some_and(|previous| !previous.is_symbol("{")) {
+                writer.space();
+            }
+            writer.write("}");
+            last_significant = Some(token);
+            last_was_unary = false;
+            force_space_after_comment = false;
+            index += 1;
+            continue;
+        }
+
         if token.is_symbol("{") {
             if !writer.line_is_empty() {
                 writer.space();
@@ -991,6 +1027,7 @@ fn is_unary_operator(token: &Token, previous: Option<&Token>) -> bool {
             || previous.is_symbol("{")
             || previous.is_symbol(",")
             || previous.is_symbol(";")
+            || previous.is_symbol(":")
             || is_operator(previous)
             || previous.is_word("return")
     })
@@ -1059,6 +1096,7 @@ fn needs_space_before(
     if current_is_unary {
         return previous.kind == TokenKind::Word
             || previous.kind == TokenKind::Number
+            || previous.is_symbol(":")
             || is_operator(previous);
     }
     if previous_was_unary {
@@ -1249,6 +1287,48 @@ mod tests {
         let comparisons = "function reserve(): void { if (run < 0 || run >= limit) { return; } }";
         let formatted_comparisons = format_source(comparisons).expect("format comparisons");
         assert!(formatted_comparisons.contains("run < 0 || run >= limit"));
+    }
+
+    #[test]
+    fn formats_struct_literals_on_one_line_and_idempotently() {
+        let source = "struct P{x:i32;y:i32;}
+global p:P;
+function main():i32{
+p=P{x:1,   y : -2};
+p = P {
+ x: 3,
+ y: 4,
+};
+if(p.x==1){p.y=0;}else{p.y=1;}
+return 0;
+}
+";
+        let formatted = format_source(source).expect("format struct literals");
+        assert!(
+            formatted.contains(
+                "    p = P { x: 1, y: -2 };
+"
+            ),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains(
+                "    p = P { x: 3, y: 4, };
+"
+            ),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains(
+                "    } else {
+"
+            ),
+            "{formatted}"
+        );
+        assert_eq!(
+            format_source(&formatted).expect("reformat struct literals"),
+            formatted
+        );
     }
 
     #[test]

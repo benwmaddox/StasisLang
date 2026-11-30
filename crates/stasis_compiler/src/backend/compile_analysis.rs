@@ -677,6 +677,128 @@ impl StateInitializationCatalog {
     }
 }
 
+/// What a struct literal writes for one field it does not name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StructLiteralFieldKind {
+    /// A scalar or enum lane: the declared default, or zero.
+    Scalar(String),
+    /// A nested struct, filled field by field the same way.
+    Struct(String),
+    /// Storage a literal cannot reset field by field (arrays, text buffers);
+    /// the literal must name it.
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StructLiteralField {
+    pub(crate) name: String,
+    pub(crate) kind: StructLiteralFieldKind,
+}
+
+/// Fields of every concrete struct, by name, in declaration order. `None`
+/// marks a name declared by more than one module, which a literal cannot use.
+pub(crate) type StructLiteralCatalog = BTreeMap<String, Option<Vec<StructLiteralField>>>;
+
+/// The source text an omitted scalar field stores: its evaluated declared
+/// default, or zero for its storage type.
+fn struct_literal_default_text(
+    type_name: &str,
+    default: Option<&crate::backend::state_initialization::TypedScalarDefault>,
+) -> Result<String, String> {
+    use crate::backend::state_initialization::ScalarStorageKind;
+    let float_text = |value: f64| {
+        if !value.is_finite() {
+            return Err(format!(
+                "field default {value} of type '{type_name}' cannot be written by a struct literal"
+            ));
+        }
+        let text = value.to_string();
+        Ok(if text.contains('.') {
+            text
+        } else {
+            format!("{text}.0")
+        })
+    };
+    let Some(default) = default else {
+        return Ok(match type_name {
+            "f32" | "f64" => "0.0".to_string(),
+            "bool" => "false".to_string(),
+            _ => "0".to_string(),
+        });
+    };
+    match default.storage_kind {
+        ScalarStorageKind::Bool => Ok((default.bits != 0).to_string()),
+        ScalarStorageKind::I32 => Ok((default.bits as u32 as i32).to_string()),
+        ScalarStorageKind::U8 | ScalarStorageKind::U16 | ScalarStorageKind::U32 => {
+            Ok(default.bits.to_string())
+        }
+        ScalarStorageKind::F32 => float_text(f64::from(f32::from_bits(default.bits as u32))),
+        ScalarStorageKind::F64 => float_text(f64::from_bits(default.bits)),
+    }
+}
+
+/// Struct literal field plans for every concrete struct (docs/spec.md struct
+/// literals). Omitted scalar fields take their evaluated declared defaults.
+pub(crate) fn struct_literal_catalog(
+    files: &[SourceFile],
+    module_graph: &ModuleGraph,
+    type_table: &mut TypeTable,
+    constant_index: &CompileTimeDeclarationIndex,
+) -> Result<StructLiteralCatalog, String> {
+    let constants = collect_top_level_constant_values(files, type_table)?;
+    let layouts = normalized_source_type_layouts(files, module_graph, constant_index, &constants)?;
+    let initializers = collect_scalar_field_initializers(
+        files,
+        &layouts,
+        module_graph,
+        type_table,
+        &constants,
+        constant_index,
+    )
+    .map_err(|error| error.message)?;
+    let struct_names: BTreeSet<&str> = initializers
+        .structs
+        .values()
+        .filter(|structure| structure.definition.generic_parameters.is_empty())
+        .map(|structure| structure.definition.name.as_str())
+        .collect();
+    let mut catalog = StructLiteralCatalog::new();
+    for ((path, name), structure) in &initializers.structs {
+        if !structure.definition.generic_parameters.is_empty() {
+            continue;
+        }
+        let mut fields = Vec::new();
+        for field in &structure.definition.fields {
+            let type_name = field.type_name.trim();
+            let bare = type_name.rsplit('.').next().unwrap_or(type_name);
+            let kind = if type_name.contains('[') || type_name == "string" {
+                StructLiteralFieldKind::Unsupported(type_name.to_string())
+            } else if struct_names.contains(bare) {
+                StructLiteralFieldKind::Struct(bare.to_string())
+            } else {
+                let default = initializers.struct_defaults.get(&(
+                    path.clone(),
+                    name.clone(),
+                    field.name.clone(),
+                ));
+                StructLiteralFieldKind::Scalar(struct_literal_default_text(type_name, default)?)
+            };
+            fields.push(StructLiteralField {
+                name: field.name.clone(),
+                kind,
+            });
+        }
+        match catalog.get_mut(name) {
+            // The same name from two modules is ambiguous in a literal.
+            Some(existing) => *existing = None,
+            None => {
+                catalog.insert(name.clone(), Some(fields));
+            }
+        }
+    }
+    Ok(catalog)
+}
+
 #[derive(Debug, Clone)]
 struct CollectionLaneContext {
     collection_path: String,
