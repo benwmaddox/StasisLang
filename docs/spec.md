@@ -1230,6 +1230,15 @@ Ordinary floating-point replay retains the same-target profile from section 4.3.
 - No hidden copies (no implicit copy temporaries inserted by language semantics).
 - Struct arrays lower from AoS syntax to SoA backing storage.
 - Layout is deterministic and compile-time known.
+- Every global struct and every global array of structs is one contiguous block. Its members
+  are ordered by alignment, largest first, then by name, so no member needs padding. A single
+  struct is a packed record. An array of `N` structs keeps each member's values back to back,
+  in a lane starting at `N` times the row sizes of the members before it.
+- Compiled code reaches a field by address arithmetic from the block's base address, followed by
+  one load or store. It never looks storage up by name. `docs/state_blocks.md` gives the rule.
+  Status: JIT state already lives in these blocks. Struct parameters still read field
+  addresses from descriptor tables (section 7.1.1), and AOT storage is still per field;
+  `docs/state_blocks.md` lists the remaining steps.
 
 Explicit copy operations are still valid.
 Example:
