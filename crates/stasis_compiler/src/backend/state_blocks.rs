@@ -2,7 +2,8 @@
 //!
 //! An instance of `N` elements of a struct type is one block. Each direct member
 //! has a row size (bytes per element) and an alignment; members are ordered by
-//! alignment, largest first, then by name, so no member needs padding. Member `k`
+//! alignment, largest first, then by name, so no member needs padding. A struct's
+//! size rounds up to its alignment. Member `k`
 //! starts at `N * start_k`, and element `i`'s value is `i * row_k` further on.
 //! A single struct is N = 1: a packed record.
 
@@ -286,9 +287,12 @@ fn plan_struct(
                     .checked_add(member.row)
                     .ok_or_else(|| format!("struct '{name}' is too large"))?;
             }
+            // The size rounds up to the alignment, so a nested struct's row and
+            // the next element's values stay aligned.
+            let align = members.first().map_or(1, |member| member.align);
             Ok(StructBlockLayout {
-                size: start,
-                align: members.first().map_or(1, |member| member.align),
+                size: start.div_ceil(align) * align,
+                align,
                 members,
             })
         }
@@ -571,7 +575,8 @@ mod tests {
             starts,
             vec![("speed", 0), ("hp", 8), ("kind", 12), ("alive", 14)]
         );
-        assert_eq!((layout.size, layout.align), (15, 8));
+        // 15 bytes of members, padded to the 8-byte alignment.
+        assert_eq!((layout.size, layout.align), (16, 8));
         // In a block of 10 enemies, hp's lane starts at 10 * 8.
         assert_eq!(leaf_place(&layouts, enemy, "hp").unwrap().scale * 10, 80);
     }
@@ -607,6 +612,25 @@ mod tests {
         let slots = leaf_place(&layouts, body, "slots").unwrap();
         assert_eq!((slots.scale, slots.row, slots.array_len), (32, 4, Some(4)));
         assert!(leaf_place(&layouts, body, "pointers").is_err());
+    }
+
+    #[test]
+    fn members_after_a_padded_nested_struct_stay_aligned() {
+        let (layouts, mut types) = plan(&[
+            ("Inner", vec![field("a", "i32"), field("b", "u8")]),
+            ("Outer", vec![field("inner", "Inner"), field("c", "i32")]),
+        ]);
+        let inner = types.resolve_or_intern("Inner").unwrap();
+        let outer = types.resolve_or_intern("Outer").unwrap();
+        assert_eq!(layouts[&inner].as_ref().unwrap().size, 8);
+        let c = leaf_place(&layouts, outer, "c").unwrap();
+        assert_eq!(c.scale % 4, 0, "c starts at {}", c.scale);
+        // In a block of 3 Outers every lane starts aligned too.
+        for leaf in ["inner.a", "inner.b", "c"] {
+            let place = leaf_place(&layouts, outer, leaf).unwrap();
+            let width = place.row;
+            assert_eq!((3 * place.scale) % width, 0, "{leaf}");
+        }
     }
 
     #[test]

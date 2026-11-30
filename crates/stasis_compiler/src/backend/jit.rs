@@ -11592,11 +11592,12 @@ function main(): i32 { return read(0); }
                     .collect::<Vec<_>>(),
             )
         };
-        // Frame: scale (f64) 0, pos (x 8, y 12), slots 16..28, ticks 28, alive 32.
+        // Frame: scale (f64) 0, pos (x 8, y 12), slots 16..28, ticks 28, alive 32; 33
+        // bytes padded to the 8-byte alignment.
         assert_eq!(
             offsets("frame"),
             (
-                33,
+                40,
                 vec![
                     (0, None),
                     (8, None),
@@ -11608,7 +11609,8 @@ function main(): i32 { return read(0); }
             )
         );
         // Enemy[4]: hp lane at 0, flag lane at 4 * 4.
-        assert_eq!(offsets("enemies"), (20, vec![(0, Some(4)), (16, Some(4))]));
+        // Enemy is 5 bytes padded to 8; four of them take 32.
+        assert_eq!(offsets("enemies"), (32, vec![(0, Some(4)), (16, Some(4))]));
         assert_eq!(
             process.read_global_collection_scalar("enemies", "hp", 3),
             Ok(JitScalarValue::I32(5))

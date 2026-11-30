@@ -1231,7 +1231,8 @@ Ordinary floating-point replay retains the same-target profile from section 4.3.
 - Struct arrays lower from AoS syntax to SoA backing storage.
 - Layout is deterministic and compile-time known.
 - Every global struct and every global array of structs is one contiguous block. Its members
-  are ordered by alignment, largest first, then by name, so no member needs padding. A single
+  are ordered by alignment, largest first, then by name, so no member needs padding; a struct's
+  size rounds up to its alignment. A single
   struct is a packed record. An array of `N` structs keeps each member's values back to back,
   in a lane starting at `N` times the row sizes of the members before it.
 - Compiled code reaches a field by address arithmetic from the block's base address, followed by

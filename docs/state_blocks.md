@@ -21,7 +21,8 @@ A struct type has direct members: scalars, fixed arrays and nested structs. Each
   `T[n]` has a row of `n x row(T)`. A nested struct has a row of `size(S)`.
 
 Members are ordered by alignment, largest first, then by name. Every row size is a multiple of its
-alignment, and alignments are powers of two, so no member needs padding.
+alignment, and alignments are powers of two, so no member needs padding. A struct's size is
+rounded up to its alignment (as in C), so a nested struct's row is a multiple of its alignment too.
 
 An instance of `N` elements of a struct type (N = 1 for a single global struct) is one block of
 `N x size(T)` bytes, where `size(T)` is the sum of the row sizes. Member `k` starts at
