@@ -101,6 +101,90 @@ fn integer_binary_result_type(
     }
 }
 
+/// Which result of a division a caller wants.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DivisionResult {
+    Quotient,
+    Remainder,
+}
+
+/// Divides an i32 lane by a compile-time constant without a divide
+/// instruction, which is among the slowest a CPU has. Returns `None` when the
+/// divisor is not covered, and the caller emits the ordinary division.
+///
+/// Every sequence gives exactly the result of the division it replaces. A
+/// constant divisor of at least 2 can neither be zero nor overflow, so the
+/// traps of the divide instruction cannot occur either.
+///
+/// - Power of two, value known non-negative or lane unsigned: one shift, or
+///   one mask for the remainder.
+/// - Power of two, signed: the same after adding `divisor - 1` to negative
+///   values, because signed division rounds toward zero and a shift rounds
+///   down.
+/// - Any other signed divisor: multiply by a precomputed reciprocal in 64 bits
+///   and shift. With `l = ceil(log2 d)` and `m = ceil(2^(31+l) / d)`, the
+///   product `x * m >> (31 + l)` is `floor(x / d)` for `0 <= x < 2^31`, and one
+///   less than the truncated quotient for every negative i32.
+fn emit_division_by_constant(
+    builder: &mut FunctionBuilder<'_>,
+    wanted: DivisionResult,
+    unsigned: bool,
+    dividend_non_negative: bool,
+    dividend: Value,
+    divisor: i64,
+) -> Option<Value> {
+    if !(2..=i64::from(i32::MAX)).contains(&divisor)
+        || builder.func.dfg.value_type(dividend) != types::I32
+    {
+        return None;
+    }
+    if divisor & (divisor - 1) == 0 {
+        let shift = divisor.trailing_zeros() as i64;
+        if unsigned || dividend_non_negative {
+            return Some(match wanted {
+                DivisionResult::Quotient => builder.ins().ushr_imm(dividend, shift),
+                DivisionResult::Remainder => builder.ins().band_imm(dividend, divisor - 1),
+            });
+        }
+        // `bias` is `divisor - 1` for a negative dividend and 0 otherwise.
+        let sign = builder.ins().sshr_imm(dividend, 31);
+        let bias = builder.ins().ushr_imm(sign, 32 - shift);
+        let biased = builder.ins().iadd(dividend, bias);
+        return Some(match wanted {
+            DivisionResult::Quotient => builder.ins().sshr_imm(biased, shift),
+            DivisionResult::Remainder => {
+                let multiple = builder.ins().band_imm(biased, -divisor);
+                builder.ins().isub(dividend, multiple)
+            }
+        });
+    }
+    if unsigned {
+        // A full-width unsigned dividend needs a 65-bit product; left as a divide.
+        return None;
+    }
+    let bits = 64 - (divisor - 1).leading_zeros();
+    let shift = 31 + i64::from(bits);
+    let multiplier = (1u128 << shift).div_ceil(divisor as u128);
+    let multiplier = i64::try_from(multiplier).ok()?;
+    let wide = builder.ins().sextend(types::I64, dividend);
+    let product = builder.ins().imul_imm(wide, multiplier);
+    let floored = builder.ins().sshr_imm(product, shift);
+    let floored = builder.ins().ireduce(types::I32, floored);
+    let quotient = if dividend_non_negative {
+        floored
+    } else {
+        let negative = builder.ins().ushr_imm(dividend, 31);
+        builder.ins().iadd(floored, negative)
+    };
+    Some(match wanted {
+        DivisionResult::Quotient => quotient,
+        DivisionResult::Remainder => {
+            let multiple = builder.ins().imul_imm(quotient, divisor);
+            builder.ins().isub(dividend, multiple)
+        }
+    })
+}
+
 fn emit_integer_assignment_value(
     builder: &mut FunctionBuilder<'_>,
     lhs: Option<Value>,
@@ -13116,7 +13200,37 @@ pub(crate) fn emit_simple_expression(
                     type_table,
                 );
                 let unsigned = type_table.unsigned_integer_bits(result_type).is_some();
+                let by_constant = match op {
+                    ExprBinaryOp::Divide => Some(DivisionResult::Quotient),
+                    ExprBinaryOp::Remainder => Some(DivisionResult::Remainder),
+                    _ => None,
+                }
+                .and_then(|wanted| {
+                    emit_division_by_constant(
+                        builder,
+                        wanted,
+                        unsigned,
+                        internal_calls.range_facts().non_negative(lhs),
+                        lhs_value.value,
+                        eval_const_i64(rhs).or_else(|| match rhs.as_ref() {
+                            // A named i32 constant, unless a local hides it.
+                            SimpleExpr::Identifier(name)
+                                if !values_by_name.contains_key(name)
+                                    && !foreach_bindings.contains_key(name) =>
+                            {
+                                match constant_values.get(name) {
+                                    Some(ConstantValue::I32 { value, .. }) => {
+                                        Some(i64::from(*value))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        })?,
+                    )
+                });
                 let value = match op {
+                    _ if by_constant.is_some() => by_constant.expect("checked above"),
                     ExprBinaryOp::Add => builder.ins().iadd(lhs_value.value, rhs_value.value),
                     ExprBinaryOp::Subtract => builder.ins().isub(lhs_value.value, rhs_value.value),
                     ExprBinaryOp::Multiply => builder.ins().imul(lhs_value.value, rhs_value.value),
