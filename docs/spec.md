@@ -767,6 +767,57 @@ resolved through an import alias, selects the group in that exact imported
 module. A known module or group root with a missing member is an error, not a
 runtime-path fallback.
 
+#### Asset folders
+
+`AssetPaths` is a compiler-owned constant type that names every matching file
+in one asset folder, so a game can choose an asset at runtime without listing
+the files:
+
+```stasis
+const STICKERS: AssetPaths = asset_folder("assets/stickers", "*.png");
+
+let n: i32 = STICKERS.count();
+stickers[i].load_from(STICKERS.path(i), 128, 128);
+```
+
+`asset_folder(folder, pattern)` is allowed only as the initializer of an
+`AssetPaths` constant, flat or grouped, with two string literals:
+
+- `folder` is a forward-slash path below `assets/` (`assets/<name>[/<name>]`),
+  relative to the project root, spelled with the exact case used on disk. It
+  cannot contain `.` or `..` segments, empty segments, backslashes, or `:`.
+- `pattern` is a file-name pattern with exactly one `*`. Matching is
+  case-sensitive. Subfolders are not searched. Dot-files (such as `.DS_Store`
+  and `.gitkeep`), `Thumbs.db`, and `desktop.ini` never match.
+- Symbolic links and Windows junctions are not followed: a linked file is
+  skipped, and a folder path that goes through a link is a compile error.
+
+The compiler lists the folder at compile time. The result is the byte-ordered
+list of `assets/...` paths. No matching file, more than 1024 matching files, a
+missing folder, or a compile without a project root or supplied asset listing
+is a compile error.
+
+- `NAME.count()` is the number of files. It is an `i32` constant expression in
+  function bodies. It is not available in array extents or other constant
+  initializers.
+- `NAME.path(index)` is a `string` equal to the literal for the file at the
+  `i32` `index`. The index is evaluated once. An index outside
+  `0 <= index < NAME.count()` is the same fatal bounds trap as an array access.
+  The result must be used as a value.
+
+`AssetPaths` has no runtime value. Locals, parameters, returns, struct fields,
+globals, arrays, and extern signatures cannot have that type, and the constant
+cannot be used except as the receiver of `count` and `path`.
+
+Adding, removing, or renaming a matching file changes the program on the next
+compile. Watch mode does not start a compile when files are added to, removed
+from, or renamed in a listed folder (a removed file is only dropped from the
+staged assets); save a source file afterwards. Changing the contents of a listed
+file reloads it like any other asset. `count()` cannot size an array, so declare
+arrays with room for the folder: an index past the array is the usual bounds
+trap. See
+`docs/asset_manifest.md` for packaging.
+
 ## 7. Functions and Calls
 
 ### Declared host exports

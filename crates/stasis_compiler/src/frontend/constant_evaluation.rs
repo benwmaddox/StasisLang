@@ -5,8 +5,10 @@
 //! modules remains two distinct declarations until a caller resolves it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::compiler::SourceFile;
+use crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME;
 use crate::frontend::body_parser::parse_value_expression_at;
 use crate::frontend::constant_index::{CompileTimeDeclarationIndex, IndexedConstantDeclaration};
 use crate::frontend::module_graph::ModuleGraph;
@@ -195,6 +197,45 @@ impl<'a> ScalarConstantEvaluator<'a> {
     /// Resolve a source identifier into its stable compile-time identity and
     /// current-run typed payload. Flat constants stay on the existing lowering
     /// path; grouped members and enum variants are explicitly bound in HIR.
+    pub(crate) fn asset_paths_constant(
+        &mut self,
+        scope_path: &str,
+        identifier: &str,
+        lexical_root_shadowed: bool,
+    ) -> Result<Option<(CompileTimeValueId, TypeId, Arc<[String]>)>, String> {
+        let Some(id) = self.index.resolve_compile_time_value(
+            self.graph,
+            scope_path,
+            identifier,
+            lexical_root_shadowed,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(paths) = self.asset_paths_listing(&id) else {
+            return Ok(None);
+        };
+        let type_id = self
+            .types
+            .resolve(ASSET_PATHS_TYPE_NAME)
+            .ok_or_else(|| format!("unresolved AssetPaths type for '{identifier}'"))?;
+        Ok(Some((id, type_id, paths)))
+    }
+
+    fn asset_paths_listing(&self, id: &CompileTimeValueId) -> Option<Arc<[String]>> {
+        let key = match &id.owner {
+            CompileTimeValueOwner::Flat => id.member.clone(),
+            CompileTimeValueOwner::Group(group) => format!("{group}.{}", id.member),
+            CompileTimeValueOwner::Enum(_) => return None,
+        };
+        self.files
+            .iter()
+            .find(|file| file.path == id.source_path)?
+            .asset_folders
+            .get(&key)
+            .cloned()
+    }
+
     pub(crate) fn materialize_identifier(
         &mut self,
         scope_path: &str,
@@ -276,6 +317,16 @@ impl<'a> ScalarConstantEvaluator<'a> {
                     id.member
                 )
             })?;
+            if self.types.is_asset_paths(type_id) {
+                let paths = self
+                    .asset_paths_listing(id)
+                    .ok_or_else(|| format!("asset folder for '{}' was not listed", id.member))?;
+                return Ok((
+                    id.clone(),
+                    type_id,
+                    ResolvedConstantValue::AssetPaths(paths),
+                ));
+            }
             if matches!(
                 type_info.category,
                 TypeCategory::AsciiView | TypeCategory::Utf8View
@@ -420,7 +471,9 @@ impl<'a> ScalarConstantEvaluator<'a> {
                     nominal_origin,
                 } = value
                 else {
-                    return Err("string constants are not scalar compile-time values".into());
+                    return Err(
+                        "string and AssetPaths constants are not scalar compile-time values".into(),
+                    );
                 };
                 Ok(EvaluatedScalar {
                     type_id: *type_id,
@@ -1407,6 +1460,7 @@ mod tests {
                 original_content: source.to_string(),
                 hash: 0,
                 functions: Vec::new(),
+                asset_folders: Default::default(),
             })
             .collect::<Vec<_>>();
         let mut types = TypeTable::new();

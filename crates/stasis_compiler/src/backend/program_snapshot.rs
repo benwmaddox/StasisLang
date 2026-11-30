@@ -823,7 +823,20 @@ fn collect_program_literals(files: &[SourceFile]) -> Result<BTreeMap<i32, String
     // Literal identity is file-semantic rather than reachability-dependent: tooling and target
     // runtimes see the same immutable table, while lowering decides which entries are referenced.
     let mut literals = BTreeMap::new();
+    let mut insert = |value: String| {
+        let id = hash_string_literal(&value);
+        match literals.insert(id, value.clone()) {
+            Some(previous) if previous != value => Err(format!(
+                "string literal hash collision for id {id}: '{previous}' vs '{value}'"
+            )),
+            _ => Ok(()),
+        }
+    };
     for file in files {
+        // `AssetPaths.path(index)` can select any listed file at runtime.
+        for path in file.asset_folders.values().flat_map(|paths| paths.iter()) {
+            insert(path.clone())?;
+        }
         // Most code-only hot edits have no quoted literals. Avoid a second full lexer pass
         // in that common path while retaining all-source (including unreachable) coverage.
         if !file.content.as_bytes().contains(&b'"') {
@@ -833,15 +846,9 @@ fn collect_program_literals(files: &[SourceFile]) -> Result<BTreeMap<i32, String
             if token.kind != TokenKind::StringLiteral {
                 continue;
             }
-            let value = parse_string_literal_text(&file.content[token.start..token.end])?;
-            let id = hash_string_literal(&value);
-            if let Some(previous) = literals.insert(id, value.clone()) {
-                if previous != value {
-                    return Err(format!(
-                        "string literal hash collision for id {id}: '{previous}' vs '{value}'"
-                    ));
-                }
-            }
+            insert(parse_string_literal_text(
+                &file.content[token.start..token.end],
+            )?)?;
         }
     }
     Ok(literals)
@@ -923,6 +930,7 @@ pub fn canonical_state_layout_digest_for_files(
             original_content: content.clone(),
             content,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         })
         .collect::<Vec<_>>();
     let mut types = TypeTable::new();

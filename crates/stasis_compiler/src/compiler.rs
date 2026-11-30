@@ -27,6 +27,8 @@ pub struct SourceFile {
     pub original_content: String,
     pub hash: u64,
     pub functions: Vec<FunctionId>,
+    /// Resolved `asset_folder` listings declared by this file.
+    pub asset_folders: crate::frontend::asset_folder::AssetFolderListings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +357,7 @@ pub struct Compiler {
     module_resolution: ModuleResolutionIndex,
     entry_roots: BTreeSet<String>,
     indexed_file_hashes: BTreeMap<String, u64>,
+    asset_folder_listing: Option<BTreeSet<String>>,
     project_settings_api_enabled: bool,
 }
 
@@ -396,7 +399,47 @@ impl Compiler {
             content,
             hash,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         });
+    }
+
+    /// Supplies the project's asset files (`assets/...` paths) for
+    /// `asset_folder` instead of listing the filesystem under the project root.
+    pub fn set_asset_folder_listing(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.asset_folder_listing = Some(paths.into_iter().collect());
+    }
+
+    /// Lists every declared asset folder again and folds each listing into its
+    /// declaring file's hash, so added and removed files invalidate that file.
+    fn resolve_asset_folders(&mut self) -> CompileResult<()> {
+        for file in &mut self.files {
+            let source = crate::frontend::asset_folder::AssetFolderSource {
+                injected: self.asset_folder_listing.as_ref(),
+                project_root: self.project_root.as_deref(),
+            };
+            let listings = crate::frontend::asset_folder::validate_no_asset_paths_storage(file)
+                .and_then(|()| {
+                    crate::frontend::asset_folder::resolve_file_asset_folders(file, source)
+                });
+            let listings = match listings {
+                Ok(listings) => listings,
+                Err(error) => {
+                    self.last_source_diagnostic = Some(crate::SourceDiagnostic::new(
+                        error.path,
+                        error.range.start,
+                        error.range.end,
+                        error.symbol,
+                        error.message.clone(),
+                    ));
+                    return Err(CompileError::Frontend(error.message));
+                }
+            };
+            if !listings.is_empty() {
+                file.hash = hash_text(&format!("{}\n{listings:?}", file.content));
+            }
+            file.asset_folders = listings;
+        }
+        Ok(())
     }
 
     pub fn retain_files(&mut self, paths: &BTreeSet<String>) {
@@ -619,17 +662,33 @@ impl Compiler {
             CompileError::Frontend(error.message)
         })?;
         self.types.replace_source_type_origins(source_type_origins);
+        self.resolve_asset_folders()?;
         let changed_paths: Vec<String> = self
             .files
             .iter()
             .filter(|file| self.indexed_file_hashes.get(&file.path) != Some(&file.hash))
             .map(|file| file.path.clone())
             .collect();
-        let reverse_invalidated: BTreeSet<String> = changed_paths
+        let mut reverse_invalidated: BTreeSet<String> = changed_paths
             .iter()
             .flat_map(|path| self.module_graph.invalidation_closure(path))
             .filter(|path| !changed_paths.contains(path))
             .collect();
+        // A listing change alters no function text, so a changed file that
+        // declares asset folders invalidates its own functions with its
+        // importers. Comparing against the indexed hash (not the previous
+        // listing) keeps this right after a failed analysis.
+        let relisted_paths: Vec<&str> = self
+            .files
+            .iter()
+            .filter(|file| !file.asset_folders.is_empty() && changed_paths.contains(&file.path))
+            .map(|file| file.path.as_str())
+            .collect();
+        reverse_invalidated.extend(
+            relisted_paths
+                .iter()
+                .flat_map(|path| self.module_graph.invalidation_closure(path)),
+        );
         // The generic pass may remove declarations and append materialized
         // functions, so its `content` offsets are not source coordinates. The
         // budget annotation belongs to the user's declaration; validate it
@@ -1615,6 +1674,7 @@ fn original_source_files(files: &[SourceFile]) -> Vec<SourceFile> {
             original_content: file.original_content.clone(),
             hash: hash_text(&file.original_content),
             functions: file.functions.clone(),
+            asset_folders: file.asset_folders.clone(),
         })
         .collect()
 }

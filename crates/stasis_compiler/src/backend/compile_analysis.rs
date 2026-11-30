@@ -5,6 +5,7 @@
 use crate::backend::hash::hash_string_literal;
 use crate::backend::runtime_exports::is_aot_runtime_export_symbol;
 use crate::compiler::{FunctionId, FunctionMeta, SourceFile};
+use crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME;
 use crate::frontend::body_parser::*;
 use crate::frontend::constant_evaluation::ScalarConstantEvaluator;
 use crate::frontend::constant_index::CompileTimeDeclarationIndex;
@@ -191,11 +192,21 @@ pub(crate) fn normalized_source_type_layouts(
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ConstantValue {
-    I32 { value: i32, type_id: TypeId },
+    I32 {
+        value: i32,
+        type_id: TypeId,
+    },
     F32(f32),
     F64(f64),
     Bool(bool),
-    String { value: String, type_id: TypeId },
+    String {
+        value: String,
+        type_id: TypeId,
+    },
+    AssetPaths {
+        paths: std::sync::Arc<[String]>,
+        type_id: TypeId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2229,14 +2240,28 @@ pub(crate) fn collect_top_level_constant_values(
             }
         }
         for constant in parsed.constants {
-            let Some(value) = parse_top_level_constant_literal(
-                &constant.name,
-                &constant.type_name,
-                &constant.value_text,
-                type_table,
-            )?
-            else {
-                continue;
+            let value = if constant.type_name.trim() == ASSET_PATHS_TYPE_NAME {
+                // Listings are resolved by `Compiler` before analysis. Callers
+                // that only need state layout build files without them, and an
+                // AssetPaths constant contributes nothing to layout.
+                let Some(paths) = file.asset_folders.get(&constant.name) else {
+                    continue;
+                };
+                ConstantValue::AssetPaths {
+                    paths: paths.clone(),
+                    type_id: type_table.resolve_or_intern(ASSET_PATHS_TYPE_NAME)?,
+                }
+            } else {
+                let Some(value) = parse_top_level_constant_literal(
+                    &constant.name,
+                    &constant.type_name,
+                    &constant.value_text,
+                    type_table,
+                )?
+                else {
+                    continue;
+                };
+                value
             };
             if let Some(existing) = out.get(&constant.name) {
                 if existing != &value {
@@ -3334,6 +3359,7 @@ mod tests {
             original_content: String::new(),
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         let mut type_table = TypeTable::new();
         let descriptors = collect_typed_collection_descriptors(&files, &mut type_table)
@@ -3367,6 +3393,7 @@ mod tests {
             original_content: String::new(),
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         let mut type_table = TypeTable::new();
         let collections =
@@ -3412,6 +3439,7 @@ mod tests {
             original_content: String::new(),
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         let mut type_table = TypeTable::new();
         let cache = build_compile_analysis_cache_from_resolved_externs(
@@ -3445,6 +3473,7 @@ mod tests {
                 original_content: String::new(),
                 hash: 0,
                 functions: Vec::new(),
+                asset_folders: Default::default(),
             },
             SourceFile {
                 path: "second.stasis".to_string(),
@@ -3452,6 +3481,7 @@ mod tests {
                 original_content: String::new(),
                 hash: 0,
                 functions: Vec::new(),
+                asset_folders: Default::default(),
             },
         ];
         let mut type_table = TypeTable::new();
@@ -3471,6 +3501,7 @@ mod tests {
             original_content: String::new(),
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         let mut type_table = TypeTable::new();
         let error = collect_typed_collection_descriptors(&files, &mut type_table)
@@ -3488,6 +3519,7 @@ mod tests {
             original_content: String::new(),
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         let mut type_table = TypeTable::new();
         let error = build_compile_analysis_cache_from_resolved_externs(

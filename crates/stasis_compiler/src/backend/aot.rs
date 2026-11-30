@@ -1717,6 +1717,15 @@ fn record_string_literals_in_expr(
             value: ResolvedConstantValue::String(value),
             ..
         } => record_string_literal(out, value),
+        SimpleExpr::ResolvedConstant {
+            value: ResolvedConstantValue::AssetPaths(paths),
+            ..
+        } => {
+            for path in paths.iter() {
+                record_string_literal(out, path)?;
+            }
+            Ok(())
+        }
         SimpleExpr::Identifier(name) => match constant_values.get(name) {
             Some(ConstantValue::String { value, .. }) => record_string_literal(out, value),
             _ => Ok(()),

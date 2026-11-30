@@ -1782,11 +1782,22 @@ fn workshop_delimiter_ranges(source: &str) -> Result<Vec<(char, Range<usize>)>, 
     Ok(ranges)
 }
 
+/// A compiler over editor documents. The project root lets `asset_folder`
+/// constants list their folders.
+fn analysis_compiler(project_root: Option<&str>) -> Result<Compiler, String> {
+    let mut compiler = Compiler::new();
+    if let Some(project_root) = project_root {
+        compiler.set_project_root(project_root)?;
+    }
+    Ok(compiler)
+}
+
 pub fn workshop_call_hierarchy(
+    project_root: Option<&str>,
     files: &[WorkshopSourceFile],
 ) -> Result<(Vec<WorkshopHierarchyItem>, Vec<WorkshopCallHierarchyEdge>), String> {
     let symbols = workshop_symbols(files)?;
-    let mut compiler = Compiler::new();
+    let mut compiler = analysis_compiler(project_root)?;
     for file in files {
         compiler.upsert_file(file.path.clone(), file.source.clone());
     }
@@ -2639,9 +2650,10 @@ pub fn workshop_semantic_tokens(
 }
 
 pub fn workshop_inlay_hints(
+    project_root: Option<&str>,
     files: &[WorkshopSourceFile],
 ) -> Result<Vec<WorkshopInlayHint>, String> {
-    let mut compiler = Compiler::new();
+    let mut compiler = analysis_compiler(project_root)?;
     for file in files {
         compiler.upsert_file(file.path.clone(), file.source.clone());
     }
@@ -8348,7 +8360,7 @@ mod workshop_contract_tests {
             path: "src/main.stasis".to_string(),
             source: source.to_string(),
         }];
-        let hints = workshop_inlay_hints(&files).expect("inlay hints");
+        let hints = workshop_inlay_hints(None, &files).expect("inlay hints");
         let rendered = hints
             .iter()
             .map(|hint| {
@@ -8373,7 +8385,7 @@ mod workshop_contract_tests {
             path: "src/main.stasis".to_string(),
             source: source.to_string(),
         }];
-        let rendered = workshop_inlay_hints(&files)
+        let rendered = workshop_inlay_hints(None, &files)
             .expect("inlay hints")
             .into_iter()
             .filter(|hint| hint.kind == WorkshopInlayHintKind::Parameter)
@@ -9289,7 +9301,7 @@ function tick(): i32 {
             source: "struct Position { x: i32; }\nstruct Enemy { position: Position; }\nfunction a(): i32 { return 1; }\nfunction b(): i32 { return a(); }\n"
                 .to_string(),
         }];
-        let (call_items, calls) = workshop_call_hierarchy(&files).expect("call hierarchy");
+        let (call_items, calls) = workshop_call_hierarchy(None, &files).expect("call hierarchy");
         let a = call_items.iter().find(|item| item.name == "a").expect("a");
         let b = call_items.iter().find(|item| item.name == "b").expect("b");
         let edge = calls

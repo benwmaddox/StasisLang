@@ -1350,6 +1350,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn asset_folder_packages_exactly_the_folder_with_and_without_a_manifest() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("stasis_release_asset_folder_{stamp}"));
+        std::fs::create_dir_all(root.join("assets/stickers/nested")).expect("asset folder");
+        let png = include_bytes!("../../../tests/fixtures/sprite_sheet_2x2.png");
+        let folder = ["assets/stickers/a.png", "assets/stickers/b.png"];
+        let unrelated = ["assets/unused.png", "assets/stickers/nested/c.png"];
+        for path in folder.into_iter().chain(unrelated) {
+            std::fs::write(root.join(path), png).expect("write asset");
+        }
+        let source = "function @asset_path(path) load_art(path: string, size: i32): i32 { return size; } const STICKERS: AssetPaths = asset_folder(\"assets/stickers\", \"*.png\"); global chosen: i32; function main(): i32 { return load_art(STICKERS.path(chosen), 2); }";
+        let mut process = AotProcess::new();
+        process
+            .set_project_root(root.to_string_lossy().into_owned())
+            .expect("project root");
+        process.upsert_file("main.stasis", source);
+        process.compile().expect("compile asset folder project");
+        let snapshot = process.program_snapshot().expect("snapshot");
+        // The resolved manifest is ordered by asset handle, not by path.
+        let packaged = |resolved: ResolvedAssetManifest| {
+            let mut paths = resolved
+                .assets
+                .iter()
+                .map(|asset| asset.entry.path.clone())
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+        };
+
+        let inferred = resolve_snapshot_assets(&root, snapshot).expect("manifest-free package");
+        assert_eq!(packaged(inferred), folder);
+
+        let entries = folder
+            .into_iter()
+            .chain(["assets/unused.png"])
+            .map(|path| AssetEntry {
+                id: path.replace(['/', '.'], "_"),
+                path: path.to_string(),
+                content_sha256: stasis_assets::sha256_bytes(png),
+                prepared_from_sha256: None,
+                format: AssetFormat::Sprite {
+                    encoding: SpriteEncoding::Png,
+                    width: 2,
+                    height: 2,
+                    layout: None,
+                },
+                prepare: None,
+                dependencies: vec![],
+            })
+            .collect::<Vec<_>>();
+        let write_manifest = |entries: &[AssetEntry]| {
+            let manifest = serde_json::json!({
+                "schema": "stasis-assets",
+                "version": 1,
+                "assets": entries,
+            });
+            std::fs::write(
+                root.join(DEFAULT_ASSET_MANIFEST_PATH),
+                serde_json::to_vec_pretty(&manifest).expect("manifest JSON"),
+            )
+            .expect("write manifest");
+        };
+        write_manifest(&entries);
+        let declared = resolve_snapshot_assets(&root, snapshot).expect("manifest package");
+        assert_eq!(packaged(declared), folder);
+
+        write_manifest(&entries[..1]);
+        let error = resolve_snapshot_assets(&root, snapshot).expect_err("undeclared folder file");
+        assert!(error.contains("assets/stickers/b.png"), "{error}");
+        std::fs::remove_dir_all(root).expect("remove project");
+    }
+
     fn resolved(root: &Path, id: &str, path: &str) -> ResolvedAsset {
         let entry = AssetEntry {
             id: id.to_string(),

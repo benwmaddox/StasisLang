@@ -1,3 +1,4 @@
+pub(crate) mod asset_folder;
 pub(crate) mod body_parser;
 pub(crate) mod constant_evaluation;
 pub(crate) mod constant_index;

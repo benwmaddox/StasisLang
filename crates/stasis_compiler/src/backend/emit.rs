@@ -14,8 +14,8 @@ use crate::frontend::types::{
     TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8, TYPE_ID_VOID,
 };
 use crate::ir::hir::{
-    eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId, ConversionKind,
-    DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
+    asset_path_call, eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
+    ConversionKind, DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
     ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
 use cranelift_codegen::ir::{
@@ -11852,6 +11852,24 @@ pub(crate) fn emit_simple_expression(
                     )
                 });
             }
+            if let Some((paths, index)) = asset_path_call(target, args) {
+                let index = emit_simple_expression(
+                    builder,
+                    index,
+                    Some(TYPE_ID_I32),
+                    values_by_name,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
+                return emit_asset_path_select(builder, paths, index, type_table);
+            }
             if let Some(result) = try_emit_typed_pool_call(
                 builder,
                 target,
@@ -13226,6 +13244,9 @@ pub(crate) fn emit_constant_value(
                 type_id: *type_id,
             })
         }
+        ConstantValue::AssetPaths { .. } => {
+            Err("AssetPaths has no runtime value; use count() or path(index)".to_string())
+        }
     }
 }
 
@@ -13290,6 +13311,9 @@ fn resolved_constant_value(
                 ))
             }
         }
+        ResolvedConstantValue::AssetPaths(_) => Err(format!(
+            "AssetPaths constant {id:?} has no runtime value; use count() or path(index)"
+        )),
         ResolvedConstantValue::String(value) => {
             let info = type_table
                 .type_info(type_id)
@@ -15329,6 +15353,35 @@ fn emit_direct_array_store(
     };
     builder.ins().store(MemFlags::new(), stored, address, 0);
     Ok(())
+}
+
+/// `PATHS.path(index)`: trap like an array access, then select the literal
+/// string handle of the indexed path.
+fn emit_asset_path_select(
+    builder: &mut FunctionBuilder<'_>,
+    paths: &[String],
+    index: ValueBinding,
+    type_table: &TypeTable,
+) -> Result<ValueBinding, String> {
+    let index = normalize_index_binding(index, type_table)?.value;
+    let len = builder.ins().iconst(types::I32, paths.len() as i64);
+    emit_array_bounds_trap(builder, index, len, true);
+    let mut handles = paths.iter().map(|path| hash_string_literal(path));
+    let first = handles
+        .next()
+        .ok_or_else(|| "AssetPaths constant has no paths".to_string())?;
+    let mut selected = builder.ins().iconst(types::I32, i64::from(first));
+    for (position, handle) in handles.enumerate() {
+        let matches = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, index, position as i64 + 1);
+        let handle = builder.ins().iconst(types::I32, i64::from(handle));
+        selected = builder.ins().select(matches, handle, selected);
+    }
+    Ok(ValueBinding {
+        value: selected,
+        type_id: type_table.string_literal_type_id().unwrap_or(TYPE_ID_I32),
+    })
 }
 
 fn emit_array_bounds_trap(
