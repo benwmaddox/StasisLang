@@ -1053,7 +1053,7 @@ impl JitProcess {
                 lowering_contracts.insert(key.clone(), hash);
             }
         }
-        let direct_storage = build_direct_storage_bindings(
+        let mut direct_storage = build_direct_storage_bindings(
             &analysis.global_path_types,
             &analysis.collection_infos,
             snapshot.typed_collection_descriptors(),
@@ -1061,6 +1061,15 @@ impl JitProcess {
             false,
         )
         .map_err(crate::compiler::CompileError::Backend)?;
+        crate::backend::emit::attach_view_descriptor_plans(
+            &mut direct_storage,
+            &analysis.global_path_types,
+            &analysis.collection_infos,
+            &analysis.named_struct_field_types,
+            self.compiler.types(),
+        );
+        crate::backend::emit::materialize_jit_view_descriptors(&mut direct_storage)
+            .map_err(crate::compiler::CompileError::Backend)?;
         let plan_started = Instant::now();
         let patch_plan = plan_patch(
             self.compiler.functions(),
@@ -10085,7 +10094,7 @@ function main(): i32 { return read(0); }
 
     #[cfg(windows)]
     #[test]
-    fn jit_process_retains_dynamic_dispatch_for_struct_parameter() {
+    fn jit_process_addresses_mixed_struct_parameter_without_lookup() {
         let mut process = JitProcess::new();
         process.upsert_file(
             "sample.stasis",
@@ -10096,8 +10105,8 @@ function main(): i32 { return read(0); }
             .clif_for_function_name("read_active")
             .expect("read_active CLIF");
         assert!(
-            clif.matches("brif").count() >= 2,
-            "mixed struct parameter lost storage dispatch:\n{clif}"
+            !clif.contains("call fn"),
+            "mixed struct parameter should read its field by address:\n{clif}"
         );
         let value = process
             .execute_i32_noarg_by_name("main")
@@ -10229,10 +10238,12 @@ function main(): i32 { return read(0); }
                 "unexpected {function} provenance; summaries={summaries:#?}"
             );
         }
+        // Whole structs and elements share one descriptor addressing path, so mixed
+        // callers need neither a runtime branch nor a runtime lookup.
         let leaf_clif = process.clif_for_function_name("leaf").expect("leaf CLIF");
         assert!(
-            leaf_clif.contains("brif"),
-            "mixed provenance incorrectly specialized leaf:\n{leaf_clif}"
+            !leaf_clif.contains("brif") && !leaf_clif.contains("call fn"),
+            "mixed provenance leaf should address its field directly:\n{leaf_clif}"
         );
         assert_eq!(
             process
@@ -10306,10 +10317,10 @@ function main(): i32 { return read(0); }
             .expect("patched leaf artifact")
             .code_ptr;
         assert_ne!(initial_leaf_ptr, patched_leaf_ptr);
-        assert!(process
+        assert!(!process
             .clif_for_function_name("leaf")
             .expect("patched leaf CLIF")
-            .contains("brif"));
+            .contains("call fn"));
         assert_eq!(
             process
                 .execute_i32_noarg_by_name("main")
@@ -11240,6 +11251,89 @@ function main(): i32 { return read(0); }
         assert_eq!(
             loop_bound_loads, 1,
             "fixed max_length should be an immediate, leaving only the element load:\n{clif}"
+        );
+    }
+
+    /// Struct-typed parameters that every view shape lowers to addresses.
+    #[cfg(windows)]
+    const VIEW_ADDRESS_FIXTURE: &str = "struct Frame { ticks: i32; time_ms: i32; x: f32[8]; }\nstruct Enemy { hp: i32; slots: i32[4]; }\nstruct Pointer { id: i32; down: bool; }\nstruct Input { count: i32; pointers: Pointer[3]; }\nglobal frame: Frame;\nglobal enemies: Enemy[3];\nglobal input: Input;\nfunction settle(self: Frame): void { self.x[2] = self.x[2] + 1.5; }\nfunction bump(self: Frame): void { self.ticks += 1; self.time_ms = self.time_ms + 16; self.settle(); }\nfunction fill(self: Enemy, base: i32): void { for (let i: i32 = 0; i < 4; i += 1) { self.slots[i] = base + i; } }\nfunction total(self: Enemy): i32 { let sum: i32 = 0; for (let i: i32 = 0; i < 4; i += 1) { sum += self.slots[i]; } return sum + self.hp; }\nfunction press(self: Input, slot: i32, id: i32): void { self.pointers[slot].id = id; self.pointers[slot].down = true; self.count += 1; }\nfunction strongest(all: Enemy[3]): i32 { let best: i32 = 0; foreach (let enemy in all) { if (enemy.hp > best) { best = enemy.hp; } } return best + all[1].hp * 0 + all.max_length; }\n";
+
+    #[cfg(windows)]
+    fn assert_view_functions_use_addresses(process: &JitProcess, functions: &[&str]) {
+        for function in functions {
+            let clif = process
+                .clif_for_function_name(function)
+                .unwrap_or_else(|| panic!("{function} CLIF"));
+            let calls = clif.lines().filter(|line| line.contains("call fn")).count();
+            let expected_calls = usize::from(*function == "bump");
+            assert!(
+                !clif.contains("bxor") && calls == expected_calls,
+                "{function} must reach its fields by address (no path hashing or runtime lookups):\n{clif}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_struct_views_reach_storage_by_address() {
+        let mut process = JitProcess::new();
+        process.upsert_file(
+            "views.stasis",
+            format!("{VIEW_ADDRESS_FIXTURE}function main(): i32 {{ frame.bump(); frame.bump(); enemies[0].fill(10); enemies[1].fill(100); enemies[2].fill(1000); enemies[2].hp = 5; input.press(1, 42); let x: i32 = 0; x.from_f32(frame.x[2] * 2.0); return frame.ticks + frame.time_ms * 10 + x * 1000; }}\n"),
+        );
+        process.compile().expect("compile view fixture");
+        assert_eq!(
+            process.execute_i32_noarg_by_name("main"),
+            Ok(2 + 320 + 6000)
+        );
+        assert_view_functions_use_addresses(&process, &["settle", "bump", "fill", "press"]);
+    }
+
+    /// Regression: an array field reached through an element view used to write
+    /// one array shared by every element, invisible to direct element reads.
+    #[cfg(windows)]
+    #[test]
+    fn jit_element_view_array_fields_are_per_element() {
+        let mut process = JitProcess::new();
+        process.upsert_file(
+            "views.stasis",
+            format!("{VIEW_ADDRESS_FIXTURE}function main(): i32 {{ enemies[0].fill(10); enemies[1].fill(100); enemies[2].fill(1000); input.press(2, 7); return enemies[0].total() + enemies[1].total() * 10 + enemies[2].total() * 100 + enemies[1].slots[2] * 1000000 + input.pointers[2].id * 10000000 + strongest(enemies) * 100000000; }}\n"),
+        );
+        process.compile().expect("compile per-element fixture");
+        // total() = 4 * base + 6; enemies[1].slots[2] = 102; strongest = 0 + max_length 3.
+        assert_eq!(
+            process.execute_i32_noarg_by_name("main"),
+            Ok(46 + 4060 + 400600 + 102 * 1000000 + 7 * 10000000 + 3 * 100000000)
+        );
+        assert_view_functions_use_addresses(&process, &["total", "strongest"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_inserting_a_struct_field_relowers_view_callers_and_callees() {
+        fn source(extra_field: bool) -> String {
+            let extra = if extra_field { "armor: i32; " } else { "" };
+            format!("struct Enemy {{ {extra}hp: i32; speed: i32; }}\nglobal enemies: Enemy[2];\nfunction hurt(self: Enemy, amount: i32): void {{ self.hp -= amount; self.speed += 1; }}\nfunction main(): i32 {{ enemies[1].hp = 50; enemies[1].speed = 3; enemies[1].hurt(8); return enemies[1].hp * 100 + enemies[1].speed; }}\n")
+        }
+        let mut process = JitProcess::new();
+        process.upsert_file("layout.stasis", source(false));
+        process.compile().expect("baseline layout");
+        assert_eq!(process.execute_i32_noarg_by_name("main"), Ok(4204));
+
+        // `armor` sorts before `hp`, so every field entry moves.
+        process.upsert_file("layout.stasis", source(true));
+        let report = process.compile().expect("layout with inserted field");
+        assert!(
+            report.emit.emitted_functions >= 2,
+            "both the view callee and its caller must be re-lowered"
+        );
+        process
+            .activate_staged_runtime()
+            .expect("activate new layout");
+        assert_eq!(
+            process.execute_i32_noarg_by_name("main"),
+            Ok(4204),
+            "fields must land in their own lanes after the layout change"
         );
     }
 

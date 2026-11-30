@@ -280,13 +280,20 @@ impl AotProcess {
         self.collection_max_lengths =
             collect_fixed_collection_max_lengths(&analysis.global_path_types, &analysis_type_table)
                 .map_err(crate::compiler::CompileError::Backend)?;
-        let direct_storage = build_aot_direct_storage_bindings(
+        let mut direct_storage = build_aot_direct_storage_bindings(
             &analysis.global_path_types,
             &analysis.collection_infos,
             snapshot.typed_collection_descriptors(),
             &analysis_type_table,
         )
         .map_err(crate::compiler::CompileError::Backend)?;
+        crate::backend::emit::attach_view_descriptor_plans(
+            &mut direct_storage,
+            &analysis.global_path_types,
+            &analysis.collection_infos,
+            &analysis.named_struct_field_types,
+            &analysis_type_table,
+        );
         let compiled_body_hashes: HashMap<FunctionId, u64> = self
             .artifacts
             .iter()
@@ -3416,6 +3423,31 @@ mod tests {
             invalid.contains("trapz"),
             "out-of-bounds AOT literal omitted fatal check:\n{invalid}"
         );
+    }
+
+    #[test]
+    fn aot_struct_views_reach_storage_by_address() {
+        let mut process = AotProcess::new();
+        process.upsert_file(
+            "views.stasis",
+            "struct Frame { ticks: i32; time_ms: i32; }\nstruct Enemy { hp: i32; slots: i32[4]; }\nstruct Pointer { id: i32; }\nstruct Input { pointers: Pointer[3]; }\nglobal frame: Frame;\nglobal enemies: Enemy[3];\nglobal input: Input;\nfunction bump(self: Frame): void { self.ticks += 1; self.time_ms = self.time_ms + 16; }\nfunction fill(self: Enemy, base: i32): void { for (let i: i32 = 0; i < 4; i += 1) { self.slots[i] = base + i; } }\nfunction press(self: Input, slot: i32, id: i32): void { self.pointers[slot].id = id; }\nfunction strongest(all: Enemy[3]): i32 { let best: i32 = 0; foreach (let enemy in all) { if (enemy.hp > best) { best = enemy.hp; } } return best; }\nfunction main(): i32 { frame.bump(); frame.bump(); enemies[1].fill(100); enemies[2].hp = 9; input.press(1, 4); return frame.ticks + frame.time_ms * 10 + enemies[1].slots[2] * 1000 + input.pointers[1].id * 1000000 + strongest(enemies) * 10000000; }\n",
+        );
+        let captured = capture_aot_clif_by_function(&mut process);
+        for function in ["bump", "fill", "press", "strongest"] {
+            let clif = captured.get(function).expect("view callee CLIF");
+            assert!(
+                !clif.contains("bxor") && !clif.contains("call fn"),
+                "{function} still looks storage up by name in AOT:\n{clif}"
+            );
+        }
+
+        #[cfg(windows)]
+        if let Some(link_config) = resolve_link_config_for_smoke() {
+            assert_eq!(
+                run_linked_i32_noarg_fixture(&process, "main", "view_addresses", &link_config),
+                Some(2 + 320 + 102000 + 4000000 + 90000000)
+            );
+        }
     }
 
     #[test]

@@ -878,40 +878,50 @@ Reference/view bindings for struct/element parameters are not rebindable inside 
 
 #### 7.1.1 Struct View ABI (Lowering Model)
 
-Struct and struct-element parameters lower to an explicit "struct view" ABI:
-- `base: i32`
+Struct and struct-element parameters lower to an explicit "struct view" ABI. On native backends
+(JIT and AOT) a view is three words:
+- `desc: i64`, the address of the backing instance's view descriptor
 - `index: i32`
 - `len: i32`
 
+Every global struct instance and every global collection of structs has one immutable descriptor,
+built from the state layout. It holds one entry per leaf field of the struct type, in sorted field
+order. Each entry is that field's storage (a scalar, a lane of a struct collection, or a fixed-array
+field), or the descriptor of an array-of-structs field. Its header records the instance kind, its
+element count and its path hash. `docs/view_slot_tables.md` gives the layout.
+
 Interpretation:
-- AoS-backed single struct view (for example a global `pipe: Pipe` passed as `read_active(pipe)`):
-- `base = hash_global_path("pipe")`
-- `index = -1`
-- `len = 0`
-- SoA-backed array element view (for example `enemies[i]` passed as `damage(enemies[i], 5)`):
-- `base = hash_global_path("enemies")` (the collection hash)
-- `index = i`
-- `len = enemies.max_length` (the array extent)
+- Single struct view (for example a global `pipe: Pipe` passed as `read_active(pipe)`):
+  `desc = pipe's descriptor`, `index = 0`, `len = 1`. A whole struct is a collection of one.
+- Array element view (for example `enemies[i]` passed as `damage(enemies[i], 5)`):
+  `desc = enemies' descriptor`, `index = i`, `len = enemies.max_length`.
 
 Field access on a struct view:
-- If `index < 0` (AoS): compute `field_path_hash = hash_combine(base, "." + field_suffix)` and load/store the scalar field at that global path.
-- Otherwise (SoA): compute `field_hash = hash(field_suffix)` and load/store at `(base, field_hash, index)` in the SoA field arrays.
-- Lowering preserves statically known backing provenance through local aliases. A global or nested
-  singleton struct view emits only the AoS field path, while an indexed struct-array element emits
-  only the SoA field path. The runtime `index < 0` dispatch remains for parameters or other views
-  whose callers can supply either backing kind.
-- For indexed elements of a statically named global collection, lowering also preserves the
-  collection identity through local aliases. Field access can then use the collection's direct
-  storage slot instead of re-entering the hash-based runtime registry. Aliases of local collection
-  parameters retain the generic path because their concrete backing is supplied by the caller.
+- A field is reached by address: the field's descriptor entry gives its storage, and the element
+  is `index` values along it. No field is looked up by name at run time, and there is no runtime
+  branch between whole-struct and element views.
+- `index` is checked against `len` unless lowering has proven it.
+- A fixed-array field `self.items[j]` is row `index` of the field's lane, checked against the
+  array's fixed length. An array-of-structs field `self.items[j].f` goes through the nested
+  collection's descriptor; it is addressable through a whole-struct view.
+- An array-of-structs parameter (`all: Enemy[]`) is passed as its collection descriptor's
+  address. Element access, `foreach` and `.max_length` read through that descriptor.
 - Creating an alias to an arbitrarily indexed element of a statically named fixed collection
   performs the fatal bounds check once. Every field load or store through that unchanged alias
-  reuses the validated `{base, index, len}` provenance instead of repeating the check. A compiler-
-  proven index omits even the alias-creation check.
+  reuses the validated `{desc, index, len}` instead of repeating the check. A compiler-proven
+  index omits even the alias-creation check.
+
+Host-bound externs (for example `Sprite.load_from`) keep the earlier host ABI `(path hash, index,
+len)`, with a whole struct as `index = -1, len = 0`. Guest code converts a view to that form only at
+the extern call. Wasm keeps its own view lowering; its field accesses are already linear-memory
+addresses.
 
 Rationale:
-- This allows the same function signature to accept either a single global struct or an element view from a struct array.
-- The `len` field supports bounds checks and enables caching/pointer-fast-path optimizations in hot loops.
+- One signature accepts either a single global struct or an element of a struct array.
+- Descriptor addresses are fixed when the code is compiled, so a field access costs a few loads
+  rather than a hash and a runtime lookup.
+- A layout change rebuilds the descriptors, and re-lowers every function that bakes their field
+  positions or addresses.
 
 ### 7.2 Receiver-Scoped Resolution
 
