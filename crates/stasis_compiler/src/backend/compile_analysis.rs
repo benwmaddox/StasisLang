@@ -97,6 +97,8 @@ pub(crate) struct CompileAnalysisCache {
     pub(crate) collection_infos: CollectionInfoMap,
     pub(crate) typed_collection_descriptors: TypedCollectionInfoMap,
     pub(crate) named_struct_field_types: NamedStructFieldTypeMap,
+    /// Block layout of every struct type (docs/state_blocks.md).
+    pub(crate) struct_block_layouts: crate::backend::state_blocks::StructBlockLayouts,
     pub(crate) extern_symbol_addresses: ExternSymbolAddressMap,
     pub(crate) initialization_plan: crate::backend::state_initialization::StateInitializationPlan,
 }
@@ -502,6 +504,11 @@ pub(crate) fn build_compile_analysis_cache_from_resolved_externs_with_index(
         type_table,
         &constant_values,
     )?;
+    let struct_block_layouts = crate::backend::state_blocks::plan_struct_blocks(
+        &struct_definitions(&normalized_layouts)?,
+        type_table,
+        &constant_values,
+    )?;
     let initialization_catalog = collect_scalar_field_initializers(
         files,
         &normalized_layouts,
@@ -529,6 +536,7 @@ pub(crate) fn build_compile_analysis_cache_from_resolved_externs_with_index(
         collection_infos,
         typed_collection_descriptors,
         named_struct_field_types,
+        struct_block_layouts,
         extern_symbol_addresses,
         initialization_plan,
     })
@@ -2626,11 +2634,10 @@ pub(crate) fn collect_foreach_collection_infos_from_layouts(
     Ok(out)
 }
 
-pub(crate) fn collect_named_struct_field_types_from_layouts(
+/// Every struct definition by name, rejecting conflicting redefinitions.
+pub(crate) fn struct_definitions(
     layouts: &SourceTypeLayouts,
-    type_table: &mut TypeTable,
-    constant_values: &ConstantValueMap,
-) -> Result<NamedStructFieldTypeMap, String> {
+) -> Result<BTreeMap<String, Vec<ParsedField>>, String> {
     let mut struct_fields_by_name: BTreeMap<String, Vec<ParsedField>> = BTreeMap::new();
     for parsed in layouts.values() {
         for parsed_struct in &parsed.structs {
@@ -2647,6 +2654,15 @@ pub(crate) fn collect_named_struct_field_types_from_layouts(
             }
         }
     }
+    Ok(struct_fields_by_name)
+}
+
+pub(crate) fn collect_named_struct_field_types_from_layouts(
+    layouts: &SourceTypeLayouts,
+    type_table: &mut TypeTable,
+    constant_values: &ConstantValueMap,
+) -> Result<NamedStructFieldTypeMap, String> {
+    let struct_fields_by_name = struct_definitions(layouts)?;
 
     let mut out = NamedStructFieldTypeMap::new();
     for struct_name in struct_fields_by_name.keys() {

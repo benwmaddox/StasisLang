@@ -1053,6 +1053,9 @@ impl JitProcess {
                 lowering_contracts.insert(key.clone(), hash);
             }
         }
+        // Reserving blocks at compile time fixes their addresses before activation.
+        provision_jit_state_blocks(&analysis, self.compiler.types(), None)
+            .map_err(crate::compiler::CompileError::Backend)?;
         let mut direct_storage = build_direct_storage_bindings(
             &analysis.global_path_types,
             &analysis.collection_infos,
@@ -1543,6 +1546,12 @@ impl JitProcess {
             .as_ref()
             .ok_or_else(|| "cannot activate an uncompiled JIT process".to_string())?;
         let analysis = &snapshot.analysis;
+        // Blocks first, so per-field provisioning finds their fields registered.
+        let blocks = provision_jit_state_blocks(
+            analysis,
+            self.compiler.types(),
+            Some(snapshot.state_initialization_plan()),
+        )?;
         build_direct_storage_bindings_with_initialization(
             &analysis.global_path_types,
             &analysis.collection_infos,
@@ -1551,6 +1560,10 @@ impl JitProcess {
             true,
             Some(snapshot.state_initialization_plan()),
         )?;
+        for (plan, _) in &blocks {
+            stasis_dynload::verify_state_block(plan.key)
+                .map_err(|error| format!("state block for '{}': {error}", plan.path))?;
+        }
         seed_fixed_collection_max_length_headers(
             &analysis.global_path_types,
             self.compiler.types(),
@@ -3404,6 +3417,63 @@ fn build_direct_storage_bindings_with_initialization(
         }
     }
     Ok(bindings)
+}
+
+/// Reserves every root instance's state block and, when `initialization` is
+/// given (activation), fills new blocks with their defaults and makes them the
+/// storage of their fields. Returns each instance's block base address.
+fn provision_jit_state_blocks(
+    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    type_table: &TypeTable,
+    initialization: Option<&StateInitializationPlan>,
+) -> Result<Vec<(crate::backend::state_blocks::InstanceBlockPlan, usize)>, String> {
+    use crate::backend::state_blocks::LeafDefault;
+    let plans = crate::backend::state_blocks::plan_instance_blocks(
+        &analysis.global_path_types,
+        &analysis.collection_infos,
+        &analysis.struct_block_layouts,
+        type_table,
+    );
+    let mut out = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let base = stasis_dynload::reserve_state_block(plan.key, plan.bytes);
+        if let Some(initialization) = initialization {
+            let mut bytes = vec![0u8; plan.bytes];
+            for leaf in &plan.leaves {
+                let (default, described) = match &leaf.default {
+                    LeafDefault::Scalar(path) => (
+                        initialization.scalar_default(path),
+                        format!("scalar path '{path}'"),
+                    ),
+                    LeafDefault::Lane { collection, field } => (
+                        initialization.collection_lane_default(collection, field),
+                        format!("array lane '{collection}.{field}'"),
+                    ),
+                };
+                let Some(default) = default else {
+                    continue;
+                };
+                let bits =
+                    checked_initialization_default_bits(default, leaf.field.kind, &described)?;
+                let value = &bits.to_le_bytes()[..leaf.width];
+                for index in 0..leaf.count {
+                    let start = leaf.field.offset + index * leaf.width;
+                    bytes
+                        .get_mut(start..start + leaf.width)
+                        .ok_or_else(|| format!("{described} lies outside its state block"))?
+                        .copy_from_slice(value);
+                }
+            }
+            let fields = plan
+                .leaves
+                .iter()
+                .map(|leaf| leaf.field)
+                .collect::<Vec<_>>();
+            stasis_dynload::activate_state_block(plan.key, &bytes, &fields)?;
+        }
+        out.push((plan, base));
+    }
+    Ok(out)
 }
 
 fn checked_initialization_default_bits(
@@ -11484,6 +11554,66 @@ function main(): i32 { return read(0); }
         assert!(
             clif.contains("trapz"),
             "raising LIMIT past capacity must recompile probe with its trap:\n{clif}"
+        );
+    }
+
+    /// Every root struct instance and struct collection lives in one block, with
+    /// its fields' registry entries and slots pointing into it.
+    #[cfg(windows)]
+    #[test]
+    fn jit_struct_state_lives_in_one_block_per_instance() {
+        let mut process = JitProcess::new();
+        process.upsert_file(
+            "blocks.stasis",
+            "struct Vec2 { x: f32; y: f32; }\nstruct Frame { ticks: i32; alive: u8; scale: f64; pos: Vec2; slots: i32[3]; }\nstruct Enemy { hp: i32 = 7; flag: u8; }\nglobal frame: Frame;\nglobal enemies: Enemy[4];\nfunction bump(self: Frame): void { self.ticks += 1; self.pos.y = 2.5; self.slots[2] = 9; }\nfunction hurt(self: Enemy): void { self.hp -= 2; }\nfunction main(): i32 { frame.bump(); enemies[3].hurt(); return frame.ticks * 100 + frame.slots[2] * 10 + enemies[3].hp; }\n",
+        );
+        process.compile().expect("compile block fixture");
+        assert_eq!(process.execute_i32_noarg_by_name("main"), Ok(100 + 90 + 5));
+
+        let snapshot = process.program_snapshot.as_ref().expect("program snapshot");
+        let plans = crate::backend::state_blocks::plan_instance_blocks(
+            &snapshot.analysis.global_path_types,
+            &snapshot.analysis.collection_infos,
+            &snapshot.analysis.struct_block_layouts,
+            process.compiler.types(),
+        );
+        let offsets = |path: &str| {
+            let plan = plans
+                .iter()
+                .find(|plan| plan.path == path)
+                .unwrap_or_else(|| panic!("{path} has no block"));
+            stasis_dynload::verify_state_block(plan.key)
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+            (
+                plan.bytes,
+                plan.leaves
+                    .iter()
+                    .map(|leaf| (leaf.field.offset, leaf.field.len))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Frame: scale (f64) 0, pos (x 8, y 12), slots 16..28, ticks 28, alive 32; 33
+        // bytes padded to the 8-byte alignment.
+        assert_eq!(
+            offsets("frame"),
+            (
+                40,
+                vec![
+                    (0, None),
+                    (8, None),
+                    (12, None),
+                    (16, Some(3)),
+                    (28, None),
+                    (32, None),
+                ]
+            )
+        );
+        // Enemy[4]: hp lane at 0, flag lane at 4 * 4.
+        // Enemy is 5 bytes padded to 8; four of them take 32.
+        assert_eq!(offsets("enemies"), (32, vec![(0, Some(4)), (16, Some(4))]));
+        assert_eq!(
+            process.read_global_collection_scalar("enemies", "hp", 3),
+            Ok(JitScalarValue::I32(5))
         );
     }
 

@@ -3412,6 +3412,294 @@ fn direct_storage_slot_address(
     Ok(slot.as_ref() as *const JitStorageSlot as usize)
 }
 
+/// One field of a state block (docs/state_blocks.md), registered where per-field
+/// storage would be: scalars by path hash, lanes and arrays by
+/// `(collection_hash, field_hash)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StateBlockField {
+    pub kind: JitStorageKind,
+    pub collection_hash: i32,
+    pub field_hash: i32,
+    /// Byte offset of the field's first value in the block.
+    pub offset: usize,
+    /// `None` for a scalar; `Some(n)` for an array or lane of `n` values.
+    pub len: Option<usize>,
+}
+
+/// A block is identified by its instance path hash and layout digest, so a layout
+/// change gets a new block while code compiled for the old layout keeps its own.
+pub type StateBlockKey = (i32, u64);
+
+struct StateBlock {
+    words: Box<[u64]>,
+    fields: Vec<StateBlockField>,
+    initialized: bool,
+}
+
+fn state_blocks() -> &'static Mutex<HashMap<StateBlockKey, StateBlock>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateBlockKey, StateBlock>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Array keys whose storage is a state block lane. They never grow in place: a
+/// capacity change is a layout change and gets a new block.
+fn block_lane_keys() -> &'static Mutex<HashSet<(JitStorageKind, i32, i32)>> {
+    static TABLE: OnceLock<Mutex<HashSet<(JitStorageKind, i32, i32)>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// A `(collection, field)` key names one lane, whatever its element kind.
+fn is_block_lane(key: ArrayKey) -> bool {
+    block_lane_keys()
+        .lock()
+        .expect("block lane key table mutex poisoned")
+        .iter()
+        .any(|(_, collection, field)| (*collection, *field) == key)
+}
+
+/// Reserves a zeroed block of `bytes` and returns its base address. Safe while
+/// guest code runs: nothing is registered until `activate_state_block`. The same
+/// key always returns the same address.
+pub fn reserve_state_block(key: StateBlockKey, bytes: usize) -> usize {
+    let words = bytes.div_ceil(8).max(1);
+    let mut blocks = state_blocks()
+        .lock()
+        .expect("state block table mutex poisoned");
+    let block = blocks.entry(key).or_insert_with(|| StateBlock {
+        words: vec![0u64; words].into_boxed_slice(),
+        fields: Vec::new(),
+        initialized: false,
+    });
+    block.words.as_ptr() as usize
+}
+
+/// Makes a reserved block the storage of its fields. The first activation copies
+/// `initial` (the fields' defaults) into it; later activations keep its values.
+pub fn activate_state_block(
+    key: StateBlockKey,
+    initial: &[u8],
+    fields: &[StateBlockField],
+) -> Result<usize, String> {
+    let _rebind = acquire_rebind_guard()?;
+    let (fresh, block_bytes) = {
+        let blocks = state_blocks()
+            .lock()
+            .expect("state block table mutex poisoned");
+        let block = blocks
+            .get(&key)
+            .ok_or_else(|| format!("state block {key:?} was not reserved"))?;
+        (!block.initialized, block.words.len() * 8)
+    };
+    if initial.len() > block_bytes {
+        return Err(format!("state block {key:?} is smaller than its defaults"));
+    }
+    // A fresh block takes over each field's current storage (an older block or
+    // per-field storage), keeping the overlapping prefix as in-place growth did.
+    // Lanes are row-major, so a prefix is whole rows.
+    let mut bytes = initial.to_vec();
+    bytes.resize(block_bytes, 0);
+    if fresh {
+        for field in fields {
+            let width = state_block_field_width(field.kind);
+            let Ok((address, len)) =
+                registered_storage(field.kind, field.collection_hash, field.field_hash)
+            else {
+                continue;
+            };
+            if address == 0 {
+                continue;
+            }
+            let count = len.min(field.len.unwrap_or(1));
+            let end = field.offset + count * width;
+            if end > bytes.len() {
+                continue;
+            }
+            // Safety: registered storage stays valid until the registry is cleared,
+            // and holds at least `len` values of this field's width.
+            let previous =
+                unsafe { std::slice::from_raw_parts(address as *const u8, count * width) };
+            bytes[field.offset..end].copy_from_slice(previous);
+        }
+    }
+    let base = {
+        let mut blocks = state_blocks()
+            .lock()
+            .expect("state block table mutex poisoned");
+        let block = blocks
+            .get_mut(&key)
+            .ok_or_else(|| format!("state block {key:?} was not reserved"))?;
+        if !block.initialized {
+            for field in fields.iter().filter(|field| field.len.is_none()) {
+                let value = match field.kind {
+                    JitStorageKind::I32 => jit_i32_global_table()
+                        .lock()
+                        .expect("jit i32 global table mutex poisoned")
+                        .remove(&field.collection_hash)
+                        .map(|value| value.to_le_bytes().to_vec()),
+                    JitStorageKind::F32 => jit_f32_global_table()
+                        .lock()
+                        .expect("jit f32 global table mutex poisoned")
+                        .remove(&field.collection_hash)
+                        .map(|value| value.to_le_bytes().to_vec()),
+                    JitStorageKind::F64 => jit_f64_global_table()
+                        .lock()
+                        .expect("jit f64 global table mutex poisoned")
+                        .remove(&field.collection_hash)
+                        .map(|value| value.to_le_bytes().to_vec()),
+                    JitStorageKind::U8 | JitStorageKind::U16 => None,
+                };
+                if let Some(value) = value {
+                    let end = field.offset + value.len();
+                    if end <= bytes.len() {
+                        bytes[field.offset..end].copy_from_slice(&value);
+                    }
+                }
+            }
+            for (word, chunk) in block.words.iter_mut().zip(bytes.chunks(8)) {
+                let mut buffer = [0u8; 8];
+                buffer[..chunk.len()].copy_from_slice(chunk);
+                *word = u64::from_le_bytes(buffer);
+            }
+            block.initialized = true;
+        }
+        block.fields = fields.to_vec();
+        block.words.as_ptr() as usize
+    };
+    for field in fields {
+        let width = state_block_field_width(field.kind);
+        let end = field.offset + width * field.len.unwrap_or(1);
+        if end > block_bytes {
+            return Err(format!(
+                "state block field {field:?} lies outside its block"
+            ));
+        }
+    }
+    register_state_block_fields(base, fields);
+    Ok(base)
+}
+
+fn state_block_field_width(kind: JitStorageKind) -> usize {
+    match kind {
+        JitStorageKind::U8 => 1,
+        JitStorageKind::U16 => 2,
+        JitStorageKind::I32 | JitStorageKind::F32 => 4,
+        JitStorageKind::F64 => 8,
+    }
+}
+
+fn register_state_block_fields(base: usize, fields: &[StateBlockField]) {
+    let mut lanes = block_lane_keys()
+        .lock()
+        .expect("block lane key table mutex poisoned");
+    for field in fields {
+        let address = base + field.offset;
+        let key = (field.collection_hash, field.field_hash);
+        match (field.kind, field.len) {
+            (JitStorageKind::I32, None) => {
+                registered_i32_ptrs()
+                    .lock()
+                    .expect("registered i32 ptr table mutex poisoned")
+                    .insert(field.collection_hash, address);
+            }
+            (JitStorageKind::F32, None) => {
+                registered_f32_ptrs()
+                    .lock()
+                    .expect("registered f32 ptr table mutex poisoned")
+                    .insert(field.collection_hash, address);
+            }
+            (JitStorageKind::F64, None) => {
+                registered_f64_ptrs()
+                    .lock()
+                    .expect("registered f64 ptr table mutex poisoned")
+                    .insert(field.collection_hash, address);
+            }
+            (kind, len) => {
+                // u8 and u16 scalars are one-element arrays.
+                let len = len.unwrap_or(1);
+                let table = match kind {
+                    JitStorageKind::I32 => registered_i32_arrays(),
+                    JitStorageKind::F32 => registered_f32_arrays(),
+                    JitStorageKind::F64 => registered_f64_arrays(),
+                    JitStorageKind::U8 => registered_u8_arrays(),
+                    JitStorageKind::U16 => registered_u16_arrays(),
+                };
+                table
+                    .lock()
+                    .expect("registered array table mutex poisoned")
+                    .insert(key, (address, len));
+                lanes.insert((kind, key.0, key.1));
+            }
+        }
+        let slot_key = (field.kind, field.collection_hash, field.field_hash);
+        let len = field.len.unwrap_or(1);
+        update_direct_storage_slot(slot_key, address, len);
+    }
+}
+
+/// Checks that every field of an active block is the storage its registry entry
+/// and slot name. Per-field provisioning must not have replaced any of them.
+pub fn verify_state_block(key: StateBlockKey) -> Result<(), String> {
+    let (base, fields) = {
+        let blocks = state_blocks()
+            .lock()
+            .expect("state block table mutex poisoned");
+        let block = blocks
+            .get(&key)
+            .ok_or_else(|| format!("state block {key:?} does not exist"))?;
+        (block.words.as_ptr() as usize, block.fields.clone())
+    };
+    for field in fields {
+        let expected = (base + field.offset, field.len.unwrap_or(1));
+        let actual = registered_storage(field.kind, field.collection_hash, field.field_hash)?;
+        let slot = direct_storage_slots()
+            .lock()
+            .expect("direct storage slot table mutex poisoned")
+            .get(&(field.kind, field.collection_hash, field.field_hash))
+            .map(|slot| (slot.data, slot.len));
+        if actual.0 != expected.0 || slot.is_some_and(|slot| slot.0 != expected.0) {
+            return Err(format!(
+                "state block {key:?} field {field:?} is not its registered storage"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_state_blocks() -> HashMap<StateBlockKey, (Box<[u64]>, Vec<StateBlockField>)> {
+    state_blocks()
+        .lock()
+        .expect("state block table mutex poisoned")
+        .iter()
+        .filter(|(_, block)| block.initialized)
+        .map(|(key, block)| (*key, (block.words.clone(), block.fields.clone())))
+        .collect()
+}
+
+/// Copies snapshot values back into the same blocks and re-registers their fields.
+/// Blocks keep their addresses, so compiled code that bakes them stays valid.
+fn restore_state_blocks(snapshot: &HashMap<StateBlockKey, (Box<[u64]>, Vec<StateBlockField>)>) {
+    let mut restored = Vec::new();
+    {
+        let mut blocks = state_blocks()
+            .lock()
+            .expect("state block table mutex poisoned");
+        for (key, (words, fields)) in snapshot {
+            let Some(block) = blocks.get_mut(key) else {
+                continue;
+            };
+            if block.words.len() == words.len() {
+                block.words.copy_from_slice(words);
+            }
+            block.fields = fields.clone();
+            block.initialized = true;
+            restored.push((block.words.as_ptr() as usize, fields.clone()));
+        }
+    }
+    for (base, fields) in restored {
+        register_state_block_fields(base, &fields);
+    }
+}
+
 fn view_descriptors() -> &'static Mutex<HashMap<Vec<u64>, Box<[u64]>>> {
     static TABLE: OnceLock<Mutex<HashMap<Vec<u64>, Box<[u64]>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -3783,6 +4071,9 @@ fn ensure_owned_array_capacity<T: Copy>(
             .copied()
         {
             if registered_ptr != array.as_mut_ptr() as usize {
+                if is_block_lane(key) {
+                    return Ok(());
+                }
                 return (registered_len >= requested_len)
                     .then_some(())
                     .ok_or_else(|| {
@@ -3805,6 +4096,9 @@ fn ensure_owned_array_capacity<T: Copy>(
         .get(&key)
         .copied()
     {
+        if is_block_lane(key) {
+            return Ok(());
+        }
         return (registered_len >= requested_len)
             .then_some(())
             .ok_or_else(|| {
@@ -3843,6 +4137,10 @@ fn preflight_owned_array_capacity<T>(
         }
     }
     if let Some((_, registered_len)) = registered_entry {
+        // A block lane's growth is a layout change: activation brings a new block.
+        if is_block_lane(key) {
+            return Ok(());
+        }
         return (registered_len >= requested_len)
             .then_some(())
             .ok_or_else(|| {
@@ -4322,6 +4620,14 @@ fn clear_registered_global_storage_unlocked() {
         .lock()
         .expect("direct storage slot table mutex poisoned")
         .clear();
+    state_blocks()
+        .lock()
+        .expect("state block table mutex poisoned")
+        .clear();
+    block_lane_keys()
+        .lock()
+        .expect("block lane key table mutex poisoned")
+        .clear();
     // Descriptors hold slot addresses, so they share the slots' lifetime.
     view_descriptors()
         .lock()
@@ -4357,6 +4663,7 @@ pub struct JitRuntimeStateSnapshot {
     owned_f64_arrays: HashMap<ArrayKey, Vec<f64>>,
     owned_u8_arrays: HashMap<ArrayKey, Vec<u8>>,
     owned_u16_arrays: HashMap<ArrayKey, Vec<u16>>,
+    state_blocks: HashMap<StateBlockKey, (Box<[u64]>, Vec<StateBlockField>)>,
 }
 
 /// Captures state owned by the Stasis runtime.
@@ -4410,6 +4717,7 @@ pub fn snapshot_jit_runtime_state_bounded(
         owned_f64_arrays: snapshot_owned_arrays(owned_f64_arrays()),
         owned_u8_arrays: snapshot_owned_arrays(owned_u8_arrays()),
         owned_u16_arrays: snapshot_owned_arrays(owned_u16_arrays()),
+        state_blocks: snapshot_state_blocks(),
     })
 }
 
@@ -4438,7 +4746,14 @@ fn snapshot_owned_arrays<T: Clone>(
 }
 
 fn runtime_snapshot_bytes() -> Result<usize, String> {
-    let mut bytes = 0usize;
+    let block_bytes = state_blocks()
+        .lock()
+        .expect("state block table mutex poisoned")
+        .values()
+        .filter(|block| block.initialized)
+        .map(|block| block.words.len() * 8)
+        .sum::<usize>();
+    let mut bytes = block_bytes;
     let mut add = |count: usize, item_bytes: usize| -> Result<(), String> {
         bytes = bytes
             .checked_add(
@@ -4595,6 +4910,8 @@ pub fn restore_jit_runtime_state(snapshot: &JitRuntimeStateSnapshot) {
         owned_u16_arrays(),
         registered_u16_arrays(),
     );
+    // After owned storage, so a block's fields win over stale owned entries.
+    restore_state_blocks(&snapshot.state_blocks);
     refresh_direct_storage_slots();
 }
 
