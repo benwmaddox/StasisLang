@@ -111,6 +111,13 @@ impl RangeFacts {
         pass.facts
     }
 
+    /// Adds the facts of another body. Facts are keyed by node identity, so
+    /// bodies that are alive at the same time never share a key.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.index_ranges.extend(other.index_ranges);
+        self.loop_iterations.extend(other.loop_iterations);
+    }
+
     /// Whether `index` (a node of the analyzed body) always lies in `0..len`.
     pub(crate) fn index_within(&self, index: &SimpleExpr, len: usize) -> bool {
         let Ok(len) = i64::try_from(len) else {

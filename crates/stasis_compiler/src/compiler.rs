@@ -16,6 +16,7 @@ use crate::ir::hir::{
     AssignTarget, DebugStatement, FunctionHIR, ParsedSimpleStatements, ResolvedCallTarget,
     SimpleCondition, SimpleExpr, SimpleStmt,
 };
+use crate::ir::inline::{hir_weight, InlineBodies, InlineBody, INLINE_AUTO_BODY_WEIGHT};
 
 pub type FunctionId = FnId;
 pub type FunctionStorageIndex = u32;
@@ -1164,6 +1165,10 @@ impl Compiler {
         }
         self.data_flow_context_fingerprint = context_fingerprint;
         self.refresh_resolved_dependency_graph()?;
+        if let Some((function, message)) = self.first_recursive_inline_function() {
+            self.record_function_diagnostic(&function, &message);
+            return Err(CompileError::Frontend(message));
+        }
         if let Err(violation) =
             validate_effect_contracts(&self.files, &self.functions, &self.data_flow_summaries)
         {
@@ -1224,6 +1229,63 @@ impl Compiler {
             return Err(CompileError::Frontend(message));
         }
         Ok(())
+    }
+
+    /// `@inline` promises that every call site receives the body. A function
+    /// that can reach itself through calls has no finite expansion, so the
+    /// promise is rejected rather than quietly kept as a call.
+    fn first_recursive_inline_function(&self) -> Option<(FunctionMeta, String)> {
+        for function in self.functions.iter().filter(|function| function.inline) {
+            if function
+                .call_sites
+                .iter()
+                .any(|site| site.callee == function.id)
+            {
+                return Some((
+                    function.clone(),
+                    format!(
+                        "@inline function '{}' calls itself, so its body cannot be expanded at a call site; remove @inline or the recursion",
+                        function.name
+                    ),
+                ));
+            }
+            // Depth-first search for a call path back to the function.
+            let mut seen = BTreeSet::new();
+            let mut stack: Vec<(FunctionId, Vec<FunctionId>)> = function
+                .dependencies
+                .iter()
+                .map(|callee| (*callee, vec![*callee]))
+                .collect();
+            while let Some((current, path)) = stack.pop() {
+                if current == function.id {
+                    let names = path[..path.len() - 1]
+                        .iter()
+                        .filter_map(|id| self.function_index(*id).ok())
+                        .map(|index| format!("'{}'", self.functions[index].name))
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    return Some((
+                        function.clone(),
+                        format!(
+                            "@inline function '{}' calls itself through {names}, so its body cannot be expanded at a call site; remove @inline or the recursion",
+                            function.name
+                        ),
+                    ));
+                }
+                if !seen.insert(current) {
+                    continue;
+                }
+                let Ok(index) = self.function_index(current) else {
+                    continue;
+                };
+                for callee in &self.functions[index].dependencies {
+                    let mut next = path.clone();
+                    next.push(*callee);
+                    stack.push((*callee, next));
+                }
+            }
+        }
+        None
     }
 
     fn refresh_resolved_dependency_graph(&mut self) -> CompileResult<()> {
@@ -1543,6 +1605,65 @@ impl Compiler {
                     ))
                 })?,
         })
+    }
+
+    /// Bodies the native emitter may expand while emitting `function_ids`:
+    /// every `@inline` function and every small function reachable from them
+    /// through calls that can themselves be expanded.
+    ///
+    /// `excluded_names` keep their calls, so a function measured by name still
+    /// has a frame to measure.
+    pub(crate) fn inline_bodies_for(
+        &mut self,
+        function_ids: &[FunctionId],
+        summaries: &[FunctionDataFlowSummary],
+        excluded_names: &BTreeSet<String>,
+    ) -> CompileResult<InlineBodies> {
+        let mut bodies = InlineBodies::new();
+        let mut seen: BTreeSet<FunctionId> = BTreeSet::new();
+        let mut pending: Vec<FunctionId> = Vec::new();
+        for function_id in function_ids {
+            let index = self.function_index(*function_id)?;
+            pending.extend(self.functions[index].dependencies.iter().copied());
+        }
+        while !pending.is_empty() {
+            let batch: Vec<FunctionId> = std::mem::take(&mut pending)
+                .into_iter()
+                .filter(|function_id| seen.insert(*function_id))
+                .collect();
+            self.prepare_statement_artifacts(&batch)?;
+            for function_id in batch {
+                let index = self.function_index(function_id)?;
+                let function = self.functions[index].clone();
+                if function.requires_contract.is_some() || excluded_names.contains(&function.name) {
+                    continue;
+                }
+                let hir = self.lower_function_to_hir(&function)?;
+                let weight = hir_weight(&hir.statements);
+                if !function.inline && weight > INLINE_AUTO_BODY_WEIGHT {
+                    continue;
+                }
+                pending.extend(function.dependencies.iter().copied());
+                bodies.insert(
+                    function_id,
+                    InlineBody {
+                        name: function.name,
+                        param_names: function.param_names,
+                        params: function.params,
+                        return_type: function.return_type,
+                        statements: hir.statements,
+                        parameter_storage_kinds: summaries
+                            .iter()
+                            .find(|summary| summary.internal_function_id == function.storage_index)
+                            .map(|summary| summary.parameter_storage_kinds.clone())
+                            .unwrap_or_default(),
+                        requested: function.inline,
+                        weight,
+                    },
+                );
+            }
+        }
+        Ok(bodies)
     }
 
     /// Returns the accepted shared HIR keyed by stable function identity for

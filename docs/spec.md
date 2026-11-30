@@ -1462,21 +1462,35 @@ about final signed APK/IPA compression or store metadata.
 mixed-width particle fields, capacity, host call, and tick budget provide deterministic acceptance
 evidence for the report.
 
-### 14.3.3 Inline function hint
+### 14.3.3 Inline expansion
 
-`function @inline helper(...): T` asks the shared AOT/JIT lowering path to substitute the helper's
-body at eligible call sites. The annotation is a performance hint rather than a different function
-kind: the compiler still emits the real typed function symbol so ordinary calls, recursive edges,
-exports, and future address-taking remain valid. Current eligibility covers a single returned
-expression whose arguments can be substituted without duplicating or reordering calls. Other body
-shapes retain the ordinary direct call. Calls into a same-name, same-arity overload family also
-retain direct calls until typed overload selection, so an inline hint can never preempt the typed
-callee chosen by the backend.
+The shared AOT/JIT lowering path can expand a function's body at a call site instead of emitting a
+call. The arguments are evaluated once, in order, exactly as for a call; the body then runs with its
+own parameter and local names, and each `return` continues after the call site. Any body shape can
+be expanded: several statements, early returns, loops, locals, struct receivers and array
+parameters. The compiler still emits the real typed function symbol, so host entry points, exports
+and calls that stay calls remain valid.
 
-Inlining never weakens live-update correctness. The annotated bit participates in the lowering
-contract, and an edited inline callee invalidates its reverse caller closure before a JIT patch is
-published. Recursive expansion is rejected at the call site and continues through the real
-function.
+`function @inline helper(...): T` requires the expansion: every call to the function from compiled
+Stasis code receives its body, whatever its size. A function that can reach itself through calls,
+directly or through other functions, has no finite expansion, so `@inline` on it is a compile
+error. It is never kept quietly as a call.
+
+Without the annotation the compiler expands small bodies on its own. The limits are a body of at
+most 48 HIR nodes, at most four expansions deep, and at most 2048 absorbed nodes per function.
+Larger bodies and recursive calls stay direct calls. These limits are tuning, not language
+semantics, and a program must not depend on them.
+
+Two build modes keep calls so their reports stay per function: a debug-instrumented build expands
+nothing, and a function named for profiling is never expanded into its callers.
+
+Expansion never weakens live-update correctness. An edited callee invalidates its reverse caller
+closure before a JIT patch is published, and an AOT object records the body hash of every function
+it absorbed and is rebuilt when one of them changes.
+
+The Web backend has its own emitter and does not perform this expansion yet. It substitutes only a
+one-expression `@inline` body whose arguments can be repeated without duplicating a call, and
+leaves other calls to the Wasm optimizer.
 
 ### 14.4 Development File-Change Boundary Contracts
 
