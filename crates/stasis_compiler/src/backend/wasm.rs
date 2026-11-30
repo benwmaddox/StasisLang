@@ -35,6 +35,7 @@ use crate::ir::inline::{
     hir_weight, InlineBodies, InlineBody, INLINE_AUTO_BODY_WEIGHT, INLINE_AUTO_DEPTH,
     INLINE_AUTO_FUNCTION_BUDGET,
 };
+use crate::ir::ranges::RangeFacts;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2512,6 +2513,15 @@ fn encode_function(
         extra_locals: RefCell::new(Vec::new()),
         remaining_auto_weight: Cell::new(INLINE_AUTO_FUNCTION_BUDGET),
     };
+    let range_facts = RangeFacts::analyze(
+        &hir.statements,
+        function
+            .param_names
+            .iter()
+            .map(String::as_str)
+            .zip(function.params.iter().copied()),
+        &|name| web_range_named_value(name, constants, memory, struct_collections),
+    );
     let mut code = Vec::new();
     let mut context = EncodeContext {
         locals,
@@ -2538,6 +2548,7 @@ fn encode_function(
         return_depth: None,
         inline: &inline_state,
         inline_stack: vec![function.id],
+        range_facts: &range_facts,
     };
     encode_statements(&hir.statements, &mut context, &mut code)?;
     // Structured statements use void block types, so only a direct return proves that
@@ -2856,6 +2867,9 @@ struct EncodeContext<'a> {
     inline: &'a WasmInlineState<'a>,
     /// The function being emitted and the bodies being expanded into it.
     inline_stack: Vec<FunctionId>,
+    /// Index ranges proven over the body being encoded (the function's own,
+    /// or the expanded body's), keyed by HIR node identity.
+    range_facts: &'a RangeFacts,
 }
 
 impl std::ops::Deref for EncodeContext<'_> {
@@ -5078,7 +5092,9 @@ fn encode_struct_view_expr(
             }
             out.push(0x21);
             uleb(context.scratch_index, out);
-            emit_index_bounds_check(context.scratch_index, collection.len, out);
+            if !index_proven_within(context, index, collection.len) {
+                emit_index_bounds_check(context.scratch_index, collection.len, out);
+            }
             out.push(0x20);
             uleb(context.scratch_index, out);
             out.push(0x41);
@@ -5297,6 +5313,38 @@ fn encode_receiver_struct_collection_copy(
         encode_memory_store(target_field, out)?;
     }
     Ok(())
+}
+
+/// Compile-time names the range pass may read, as in the native emitter: i32
+/// constants and the fixed `max_length` of a statically named collection.
+fn web_range_named_value(
+    name: &str,
+    constants: &BTreeMap<String, ConstantValue>,
+    memory: &BTreeMap<String, MemoryBinding>,
+    struct_collections: &BTreeMap<String, StructCollectionBinding>,
+) -> Option<i64> {
+    if let Some(collection) = name.strip_suffix(".max_length") {
+        return memory
+            .get(collection)
+            .map(|binding| i64::from(binding.len))
+            .or_else(|| {
+                struct_collections
+                    .get(collection)
+                    .map(|collection| i64::from(collection.len))
+            });
+    }
+    match constants.get(name) {
+        Some(ConstantValue::I32 { value, type_id }) if *type_id == TYPE_ID_I32 => {
+            Some(i64::from(*value))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the range pass proved `index` lies in `0..len`, so its bounds
+/// check can be left out. A length that is not positive proves nothing.
+fn index_proven_within(context: &EncodeContext<'_>, index: &SimpleExpr, len: i32) -> bool {
+    usize::try_from(len).is_ok_and(|len| context.range_facts.index_within(index, len))
 }
 
 fn emit_index_bounds_check(index_local: u32, len: i32, out: &mut Vec<u8>) {
@@ -5701,7 +5749,9 @@ fn encode_memory_address(
     }
     out.push(0x21);
     uleb(context.scratch_index, out);
-    emit_index_bounds_check(context.scratch_index, binding.len, out);
+    if !index_proven_within(context, index, binding.len) {
+        emit_index_bounds_check(context.scratch_index, binding.len, out);
+    }
     out.push(0x41);
     sleb(binding.offset as i32, out);
     out.push(0x20);
@@ -7435,7 +7485,23 @@ fn encode_inlined_call(
     state.add_locals(&declared_types)?;
     let scratch = ScratchLocals::starting_at(state.add_locals(&ScratchLocals::TYPES)?);
 
+    let range_facts = RangeFacts::analyze(
+        &body.statements,
+        body.param_names
+            .iter()
+            .map(String::as_str)
+            .zip(body.params.iter().copied()),
+        &|name| {
+            web_range_named_value(
+                name,
+                context.constants,
+                context.memory,
+                context.struct_collections,
+            )
+        },
+    );
     let mut inner = context.clone();
+    inner.range_facts = &range_facts;
     inner.locals = locals;
     inner.declaration_bindings = &declaration_bindings;
     inner.return_type = body.return_type;
