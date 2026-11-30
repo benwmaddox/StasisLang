@@ -259,21 +259,29 @@ fn run_browser(browser: &Path, profile: &Path, url: &str) -> String {
         .expect("launch headless browser for packaged Web replay");
     let mut child = BrowserProcess(child);
     let devtools_path = profile.join("DevToolsActivePort");
-    let startup_deadline = Instant::now() + Duration::from_secs(15);
+    // A cold browser on a shared CI runner can take well over 15 s to start;
+    // the deadline only bounds a browser that never comes up.
+    let startup_deadline = Instant::now() + Duration::from_secs(60);
+    let startup_log = || {
+        let log = fs::read_to_string(&browser_log).unwrap_or_default();
+        let tail = log.chars().rev().take(2_000).collect::<String>();
+        tail.chars().rev().collect::<String>()
+    };
     let active_port = loop {
         if let Ok(contents) = fs::read_to_string(&devtools_path) {
             break contents;
         }
         if let Some(status) = child.0.try_wait().expect("check headless browser process") {
-            let log = fs::read_to_string(&browser_log).unwrap_or_default();
-            let tail = log.chars().rev().take(2_000).collect::<String>();
-            let tail = tail.chars().rev().collect::<String>();
-            panic!("headless browser exited before DevTools startup: {status}; stderr: {tail}");
+            panic!(
+                "headless browser exited before DevTools startup: {status}; stderr: {}",
+                startup_log()
+            );
         }
         assert!(
             Instant::now() < startup_deadline,
-            "headless browser did not create {}",
-            devtools_path.display()
+            "headless browser did not create {} within 60 s; stderr: {}",
+            devtools_path.display(),
+            startup_log()
         );
         thread::sleep(Duration::from_millis(25));
     };
