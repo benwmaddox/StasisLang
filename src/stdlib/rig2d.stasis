@@ -27,19 +27,19 @@ struct Rig2D<N: i32> {
     bones: RigBone2D[N];
 }
 
-function rig2d_wrap(angle: f32): f32 {
+function @inline rig2d_wrap(angle: f32): f32 {
     return math_wrap_degrees(angle);
 }
 
-function rig2d_sin(angle: f32): f32 {
+function @inline rig2d_sin(angle: f32): f32 {
     return math_sin_degrees(angle);
 }
 
-function rig2d_cos(angle: f32): f32 {
+function @inline rig2d_cos(angle: f32): f32 {
     return math_cos_degrees(angle);
 }
 
-function clear(self: Rig2D<N>): void {
+function @inline clear(self: Rig2D<N>): void {
     self.count = 0;
 }
 
@@ -136,14 +136,14 @@ function parent(self: Rig2D<N>, index: i32): i32 {
     return self.bones[index].parent;
 }
 
-function world_x(self: Rig2D<N>, index: i32): f32 {
+function @inline world_x(self: Rig2D<N>, index: i32): f32 {
     if (index < 0 || index >= self.count || index >= N) {
         return 0.0;
     }
     return self.bones[index].world_x;
 }
 
-function world_y(self: Rig2D<N>, index: i32): f32 {
+function @inline world_y(self: Rig2D<N>, index: i32): f32 {
     if (index < 0 || index >= self.count || index >= N) {
         return 0.0;
     }
@@ -157,7 +157,7 @@ function world_angle(self: Rig2D<N>, index: i32): f32 {
     return self.bones[index].world_angle;
 }
 
-function rig2d_is_finite(value: f32): bool {
+function @inline rig2d_is_finite(value: f32): bool {
     if (value != value) {
         return false;
     }
@@ -165,7 +165,7 @@ function rig2d_is_finite(value: f32): bool {
     return value != infinity && value != -infinity;
 }
 
-function rig2d_is_bounded(value: f32): bool {
+function @inline rig2d_is_bounded(value: f32): bool {
     return rig2d_is_finite(value) && value >= -360000.0 && value <= 360000.0;
 }
 

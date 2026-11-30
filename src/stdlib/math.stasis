@@ -8,11 +8,11 @@ function math_sqrt(value: f32): f32 {
     return f32_sqrt(value);
 }
 
-function math_positive_infinity_f64(): f64 {
+function @inline math_positive_infinity_f64(): f64 {
     return 1.0 / 0.0;
 }
 
-function math_nan_f64(): f64 {
+function @inline math_nan_f64(): f64 {
     return 0.0 / 0.0;
 }
 
@@ -340,7 +340,7 @@ function math_ln(value: f32): f32 {
     return result;
 }
 
-function math_log10(value: f64): f64 {
+function @inline math_log10(value: f64): f64 {
     return math_ln(value) * 0.43429448190325182765;
 }
 
@@ -612,7 +612,7 @@ function math_sin_degrees(angle: f32): f32 {
     );
 }
 
-function math_cos_degrees(angle: f32): f32 {
+function @inline math_cos_degrees(angle: f32): f32 {
     return math_sin_degrees(math_wrap_degrees(angle) + 90.0);
 }
 
@@ -675,11 +675,11 @@ function next_unit(self: Random): f32 {
 }
 
 // Uniform float in [low, high).
-function next_float(self: Random, low: f32, high: f32): f32 {
+function @inline next_float(self: Random, low: f32, high: f32): f32 {
     return low +(high - low) * self.next_unit();
 }
 
 // True with the given probability in [0, 1].
-function chance(self: Random, probability: f32): bool {
+function @inline chance(self: Random, probability: f32): bool {
     return self.next_unit() < probability;
 }
