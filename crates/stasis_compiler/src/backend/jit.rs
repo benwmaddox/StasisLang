@@ -12277,8 +12277,10 @@ function main(): i32 { return read(0); }
             .expect("render shared-helper cost");
         assert_eq!(tick_helper.calls, 2);
         assert_eq!(render_helper.calls, 1);
-        assert!(tick_helper.inclusive_ns > 0);
-        assert!(render_helper.inclusive_ns > 0);
+        // One `value + 1` call can take less than one clock tick (100 ns on
+        // Windows), so a cost may be zero; it is never below its exclusive part.
+        assert!(tick_helper.inclusive_ns >= tick_helper.exclusive_ns);
+        assert!(render_helper.inclusive_ns >= render_helper.exclusive_ns);
 
         let aggregate_samples = stasis_dynload::jit_profile_snapshot();
         for (root, name, calls) in [
@@ -12292,7 +12294,10 @@ function main(): i32 { return read(0); }
                 .find(|sample| sample.root == root && sample.function_id == functions[name])
                 .unwrap_or_else(|| panic!("missing {root:?} profile for {name}"));
             assert_eq!(sample.calls, calls, "{root:?} {name} call count");
-            assert!(sample.inclusive_ns > 0, "{root:?} {name} timing");
+            assert!(
+                sample.inclusive_ns >= sample.exclusive_ns,
+                "{root:?} {name} timing"
+            );
         }
         stasis_dynload::reset_jit_profile();
     }
