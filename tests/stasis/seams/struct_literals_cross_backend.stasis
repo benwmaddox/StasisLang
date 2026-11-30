@@ -1,0 +1,65 @@
+enum Mode {
+    Idle,
+    Moving,
+}
+
+struct Point {
+    mode: Mode = Mode.Moving;
+    x: i32 = 7;
+    y: i32;
+    weight: f32 = 0.5;
+}
+
+struct Segment {
+    from: Point;
+    to: Point;
+    scale: f64 = 2.5;
+    visible: bool = true;
+}
+
+struct Holder {
+    segment: Segment;
+    points: Point[2];
+}
+
+global holder: Holder;
+
+// Named fields are stored; omitted ones take their declared defaults (or zero).
+function literal_fills_defaults(): bool {
+    holder.segment.from.x = 1;
+    holder.segment.from.y = 9;
+    holder.segment.from.weight = 3.0;
+    holder.segment.from.mode = Mode.Idle;
+    holder.segment.from = Point { y: 4 };
+    return holder.segment.from.mode == Mode.Moving && holder.segment.from.x == 7 && holder.segment.from.y == 4 && holder.segment.from.weight == 0.5;
+}
+
+// Nested literals fill nested structs; an omitted nested struct takes its defaults.
+function nested_literals(): bool {
+    holder.segment.to.x = 11;
+    holder.segment.visible = false;
+    holder.segment = Segment { from: Point { x: 1, y: 2 }, scale: 1.25 };
+    let from: Point = holder.segment.from;
+    let to: Point = holder.segment.to;
+    return from.x == 1 && from.y == 2 && from.weight == 0.5 && to.x == 7 && to.y == 0 && holder.segment.scale == 1.25 && holder.segment.visible;
+}
+
+// Struct array elements are storage too; field values may read other state.
+function array_element_literals(): bool {
+    holder.points[1] = Point { x: 3, y: 5, weight: 1.5, mode: Mode.Idle };
+    holder.points[0] = Point { x: holder.points[1].x + 1, y: -2 };
+    return holder.points[1].mode == Mode.Idle && holder.points[1].x == 3 && holder.points[1].y == 5 && holder.points[1].weight == 1.5 && holder.points[0].x == 4 && holder.points[0].y == -2 && holder.points[0].weight == 0.5;
+}
+
+function main(): i32 {
+    if (!literal_fills_defaults()) {
+        return 1;
+    }
+    if (!nested_literals()) {
+        return 2;
+    }
+    if (!array_element_literals()) {
+        return 3;
+    }
+    return 0;
+}
