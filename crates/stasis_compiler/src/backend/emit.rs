@@ -18,6 +18,7 @@ use crate::ir::hir::{
     ConversionKind, DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
     ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
+use crate::ir::ranges::RangeFacts;
 use cranelift_codegen::ir::{
     condcodes::{FloatCC, IntCC},
     immediates::{Ieee32, Ieee64},
@@ -543,6 +544,8 @@ pub(crate) struct DirectCallMode<'a> {
     /// AOT: view descriptors this function's object defines, by instance path.
     aot_view_descriptors: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     aot_view_descriptor_data: HashMap<String, cranelift_module::DataId>,
+    /// Integer ranges proven over this function's HIR, keyed by node identity.
+    range_facts: RangeFacts,
 }
 
 pub(crate) enum InternalCallMode<'a> {
@@ -633,6 +636,12 @@ impl InternalCallMode<'_> {
         let global = mode.module.declare_data_in_func(data_id, func);
         mode.aot_view_descriptors.insert(path.to_string(), global);
         Ok(global)
+    }
+
+    fn range_facts(&self) -> &RangeFacts {
+        match self {
+            Self::Direct(mode) => &mode.range_facts,
+        }
     }
 
     fn begin_typed_collection_guard_capture(&mut self, target: &str, args: &[SimpleExpr]) {
@@ -1135,6 +1144,27 @@ where
             typed_collection_guard_proofs: Vec::new(),
             aot_view_descriptors: HashMap::new(),
             aot_view_descriptor_data: HashMap::new(),
+            range_facts: RangeFacts::analyze(
+                &hir.statements,
+                meta.param_names
+                    .iter()
+                    .map(String::as_str)
+                    .zip(meta.params.iter().copied()),
+                &|name| {
+                    if let Some(collection) = name.strip_suffix(".max_length") {
+                        return collection_infos
+                            .get(collection)
+                            .map(|info| i64::from(info.len));
+                    }
+                    match constant_values.get(name) {
+                        // Only i32 constants: arithmetic is followed in i32.
+                        Some(ConstantValue::I32 { value, type_id }) if *type_id == TYPE_ID_I32 => {
+                            Some(i64::from(*value))
+                        }
+                        _ => None,
+                    }
+                },
+            ),
         });
         if let Some(debug) = runtime_call_refs.debug.as_ref() {
             if hir.debug_statements.len() != hir.statements.len() {
@@ -2116,10 +2146,18 @@ pub(crate) fn try_emit_indexed_struct_copy_assignment(
             target_collection, source_collection
         ));
     }
-    let source_bounds_proven =
-        static_index_bounds_proven(source_index, source_info.len as usize, values_by_name);
-    let target_bounds_proven =
-        static_index_bounds_proven(target_index, target_info.len as usize, values_by_name);
+    let source_bounds_proven = static_index_bounds_proven(
+        source_index,
+        source_info.len as usize,
+        values_by_name,
+        internal_calls.range_facts(),
+    );
+    let target_bounds_proven = static_index_bounds_proven(
+        target_index,
+        target_info.len as usize,
+        values_by_name,
+        internal_calls.range_facts(),
+    );
 
     for field_name in target_info.field_types.keys() {
         let source_value = emit_indexed_collection_load(
@@ -2353,8 +2391,12 @@ pub(crate) fn try_emit_struct_copy_from_indexed_to_global(
         named_struct_field_types,
         foreach_bindings,
     )?;
-    let source_bounds_proven =
-        static_index_bounds_proven(source_index, source_info.len as usize, values_by_name);
+    let source_bounds_proven = static_index_bounds_proven(
+        source_index,
+        source_info.len as usize,
+        values_by_name,
+        internal_calls.range_facts(),
+    );
     for (field_name, field_type) in &source_info.field_types {
         let source_value = emit_indexed_collection_load(
             builder,
@@ -2472,8 +2514,12 @@ pub(crate) fn try_emit_struct_copy_from_global_to_indexed(
         named_struct_field_types,
         foreach_bindings,
     )?;
-    let target_bounds_proven =
-        static_index_bounds_proven(target_index, target_info.len as usize, values_by_name);
+    let target_bounds_proven = static_index_bounds_proven(
+        target_index,
+        target_info.len as usize,
+        values_by_name,
+        internal_calls.range_facts(),
+    );
     for (field_name, field_type) in &target_info.field_types {
         let source_field = format!("{source_prefix}{field_name}");
         let source_value = emit_global_load(
@@ -3524,6 +3570,7 @@ pub(crate) fn emit_simple_statements(
                             index,
                             collection_info.len as usize,
                             values_by_name,
+                            internal_calls.range_facts(),
                         );
                         emit_indexed_collection_assignment(
                             builder,
@@ -3675,6 +3722,7 @@ pub(crate) fn emit_simple_statements(
                                 index,
                                 collection_info.len as usize,
                                 values_by_name,
+                                internal_calls.range_facts(),
                             );
                         emit_indexed_collection_assignment(
                             builder,
@@ -4235,17 +4283,6 @@ pub(crate) fn emit_simple_statements(
                     expected_return_type,
                     next_variable,
                 )?;
-                if let Some((index_name, upper)) = canonical_fixed_array_loop_bound(
-                    init,
-                    condition,
-                    step,
-                    body_statements,
-                    collection_infos,
-                ) {
-                    if let Some(binding) = loop_values.get_mut(&index_name) {
-                        binding.proven_index_upper = Some(upper);
-                    }
-                }
 
                 let condition_block = builder.create_block();
                 let body_block = builder.create_block();
@@ -5411,7 +5448,12 @@ pub(crate) fn try_emit_struct_view_value(
                 len_non_negative: known_len.is_some(),
                 storage_kind: StructViewStorageKind::Soa,
                 bounds_proven: known_len.is_some_and(|len| {
-                    static_index_bounds_proven(index, len as usize, values_by_name)
+                    static_index_bounds_proven(
+                        index,
+                        len as usize,
+                        values_by_name,
+                        internal_calls.range_facts(),
+                    )
                 }),
             }))
         }
@@ -12206,8 +12248,12 @@ pub(crate) fn emit_simple_expression(
                 named_struct_field_types,
                 foreach_bindings,
             )?;
-            let bounds_proven =
-                static_index_bounds_proven(index, collection_info.len as usize, values_by_name);
+            let bounds_proven = static_index_bounds_proven(
+                index,
+                collection_info.len as usize,
+                values_by_name,
+                internal_calls.range_facts(),
+            );
             emit_indexed_collection_load(
                 builder,
                 runtime_call_refs,
@@ -15539,12 +15585,10 @@ fn emit_direct_array_load(
         return Err(format!("unsupported direct array load type {type_id}"));
     };
     if !bounds_proven {
-        let non_negative = builder
-            .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, index, 0);
+        // A slot length is a usize, so a negative index, sign-extended, is never
+        // below it unsigned: one comparison checks both ends.
         let below_len = builder.ins().icmp(IntCC::UnsignedLessThan, index_i64, len);
-        let valid = builder.ins().band(non_negative, below_len);
-        builder.ins().trapz(valid, TrapCode::HEAP_OUT_OF_BOUNDS);
+        builder.ins().trapz(below_len, TrapCode::HEAP_OUT_OF_BOUNDS);
     }
     let shift = match storage_bytes {
         1 => 0,
@@ -15595,12 +15639,10 @@ fn emit_direct_array_store(
     };
     let index_i64 = builder.ins().sextend(types::I64, index);
     if !bounds_proven {
-        let non_negative = builder
-            .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, index, 0);
+        // A slot length is a usize, so a negative index, sign-extended, is never
+        // below it unsigned: one comparison checks both ends.
         let below_len = builder.ins().icmp(IntCC::UnsignedLessThan, index_i64, len);
-        let valid = builder.ins().band(non_negative, below_len);
-        builder.ins().trapz(valid, TrapCode::HEAP_OUT_OF_BOUNDS);
+        builder.ins().trapz(below_len, TrapCode::HEAP_OUT_OF_BOUNDS);
     }
     let shift = match storage_bytes {
         1 => 0,
@@ -15722,11 +15764,12 @@ fn static_index_bounds_proven(
     index: &SimpleExpr,
     collection_len: usize,
     values_by_name: &BTreeMap<String, LocalBinding>,
+    range_facts: &RangeFacts,
 ) -> bool {
     if let Some(value) = eval_const_i64(index) {
         return usize::try_from(value).is_ok_and(|value| value < collection_len);
     }
-    match index {
+    let foreach_index = match index {
         SimpleExpr::Identifier(name) => {
             values_by_name
                 .get(name)
@@ -15734,104 +15777,8 @@ fn static_index_bounds_proven(
                 == Some(collection_len)
         }
         _ => false,
-    }
-}
-
-fn statement_assigns_local(statement: &SimpleStmt, name: &str) -> bool {
-    match statement {
-        SimpleStmt::Assign {
-            target: AssignTarget::Local(target),
-            ..
-        }
-        | SimpleStmt::Convert {
-            target: AssignTarget::Local(target),
-            ..
-        } => target == name,
-        SimpleStmt::If {
-            then_statements,
-            else_statements,
-            ..
-        } => {
-            then_statements
-                .iter()
-                .any(|statement| statement_assigns_local(statement, name))
-                || else_statements.as_ref().is_some_and(|statements| {
-                    statements
-                        .iter()
-                        .any(|statement| statement_assigns_local(statement, name))
-                })
-        }
-        SimpleStmt::For {
-            init,
-            step,
-            body_statements,
-            ..
-        } => {
-            statement_assigns_local(init, name)
-                || statement_assigns_local(step, name)
-                || body_statements
-                    .iter()
-                    .any(|statement| statement_assigns_local(statement, name))
-        }
-        SimpleStmt::Foreach {
-            body_statements, ..
-        } => body_statements
-            .iter()
-            .any(|statement| statement_assigns_local(statement, name)),
-        _ => false,
-    }
-}
-
-fn canonical_fixed_array_loop_bound(
-    init: &SimpleStmt,
-    condition: &SimpleCondition,
-    step: &SimpleStmt,
-    body_statements: &[SimpleStmt],
-    collection_infos: &CollectionInfoMap,
-) -> Option<(String, usize)> {
-    let SimpleStmt::Assign {
-        target: AssignTarget::Local(index_name),
-        op: AssignOp::Set,
-        expression: SimpleExpr::Int(0),
-    } = init
-    else {
-        return None;
     };
-    let SimpleCondition::Comparison {
-        lhs: SimpleExpr::Identifier(condition_index),
-        op: ComparisonOp::Lt,
-        rhs: SimpleExpr::Identifier(max_length_path),
-    } = condition
-    else {
-        return None;
-    };
-    let collection_path = max_length_path.strip_suffix(".max_length")?;
-    let SimpleStmt::Assign {
-        target: AssignTarget::Local(step_index),
-        op: AssignOp::Set,
-        expression:
-            SimpleExpr::Binary {
-                lhs,
-                op: ExprBinaryOp::Add,
-                rhs,
-            },
-    } = step
-    else {
-        return None;
-    };
-    if condition_index != index_name
-        || step_index != index_name
-        || lhs.as_ref() != &SimpleExpr::Identifier(index_name.clone())
-        || rhs.as_ref() != &SimpleExpr::Int(1)
-        || body_statements
-            .iter()
-            .any(|statement| statement_assigns_local(statement, index_name))
-    {
-        return None;
-    }
-    collection_infos
-        .get(collection_path)
-        .map(|info| (index_name.clone(), info.len as usize))
+    foreach_index || range_facts.index_within(index, collection_len)
 }
 
 pub(crate) fn emit_indexed_collection_load(

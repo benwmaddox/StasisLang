@@ -3453,6 +3453,55 @@ mod tests {
     }
 
     #[test]
+    fn aot_range_facts_elide_clamped_loop_checks_only() {
+        let mut process = AotProcess::new();
+        process.upsert_file(
+            "ranges.stasis",
+            "struct Batch { count: i32; x: i32[8]; }\nglobal batch: Batch;\nfunction clamped(): i32 { let total: i32 = 0; let n: i32 = batch.count; if (n < 0) { n = 0; } if (n > 8) { n = 8; } for (let i: i32 = 0; i < n; i += 1) { total += batch.x[i]; } return total; }\nfunction unclamped(): i32 { let total: i32 = 0; let n: i32 = batch.count; if (n < 0) { n = 0; } for (let i: i32 = 0; i < n; i += 1) { total += batch.x[i]; } return total; }\nfunction main(): i32 { return clamped() + unclamped(); }\n",
+        );
+        let captured = capture_aot_clif_by_function(&mut process);
+        let clamped = captured.get("clamped").expect("clamped CLIF");
+        let unclamped = captured.get("unclamped").expect("unclamped CLIF");
+        assert!(
+            !clamped.contains("trapz"),
+            "clamped AOT loop retained bounds trap:\n{clamped}"
+        );
+        assert!(
+            unclamped.contains("trapz"),
+            "unclamped AOT loop omitted fatal check:\n{unclamped}"
+        );
+    }
+
+    #[test]
+    fn aot_direct_array_single_comparison_still_rejects_both_ends() {
+        for (label, index) in [
+            ("negative_direct_index", "0 - 1"),
+            ("capacity_direct_index", "8"),
+        ] {
+            let mut process = AotProcess::new();
+            process.upsert_file(
+                "direct_bounds.stasis",
+                format!("global values: i32[8];\nfunction read(index: i32): i32 {{ return values[index]; }}\nfunction main(): i32 {{ return read({index}); }}\n"),
+            );
+            let captured = capture_aot_clif_by_function(&mut process);
+            let clif = captured.get("read").expect("read CLIF");
+            assert_eq!(clif.matches("icmp").count(), 1, "{label}:\n{clif}");
+            assert!(clif.contains("icmp ult"), "{label}:\n{clif}");
+
+            #[cfg(windows)]
+            if let Some(link_config) = resolve_link_config_for_smoke() {
+                let status =
+                    run_linked_i32_noarg_fixture_status(&process, "main", label, &link_config, &[])
+                        .expect("link direct-index AOT fixture");
+                assert!(
+                    !status.success(),
+                    "{label}: out-of-range runtime index completed in AOT executable"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn aot_static_struct_view_uses_one_unsigned_bounds_comparison() {
         let mut process = AotProcess::new();
         process.upsert_file(
