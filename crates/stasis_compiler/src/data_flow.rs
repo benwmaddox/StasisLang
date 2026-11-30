@@ -992,8 +992,12 @@ fn semantic_builtin_call_result(
     let signature = match name {
         "i32_to_f32" => Some((&[TYPE_ID_I32][..], TYPE_ID_F32)),
         "f32_to_i32" | "f32_to_bits" => Some((&[TYPE_ID_F32][..], TYPE_ID_I32)),
-        "f32_sqrt" | "f32_abs" | "sin_fast" | "cos_fast" => Some((&[TYPE_ID_F32][..], TYPE_ID_F32)),
-        "f64_sqrt" | "f64_abs" => Some((&[TYPE_ID_F64][..], TYPE_ID_F64)),
+        "f32_sqrt" | "f32_abs" | "f32_floor" | "f32_ceil" | "sin_fast" | "cos_fast" => {
+            Some((&[TYPE_ID_F32][..], TYPE_ID_F32))
+        }
+        "f64_sqrt" | "f64_abs" | "f64_floor" | "f64_ceil" => {
+            Some((&[TYPE_ID_F64][..], TYPE_ID_F64))
+        }
         "f32_min" | "f32_max" => Some((&[TYPE_ID_F32, TYPE_ID_F32][..], TYPE_ID_F32)),
         "f64_min" | "f64_max" => Some((&[TYPE_ID_F64, TYPE_ID_F64][..], TYPE_ID_F64)),
         "fixed32_from_i32" | "fixed32_to_i32" => Some((&[TYPE_ID_I32][..], TYPE_ID_I32)),
@@ -6579,6 +6583,10 @@ fn is_pure_intrinsic(target: &str) -> bool {
             | "f32_to_i32"
             | "f32_sqrt"
             | "f32_abs"
+            | "f32_floor"
+            | "f32_ceil"
+            | "f64_floor"
+            | "f64_ceil"
             | "f32_min"
             | "f32_max"
             | "f64_sqrt"

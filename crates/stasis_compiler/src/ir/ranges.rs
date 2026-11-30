@@ -76,6 +76,7 @@ type Env = BTreeMap<String, Local>;
 /// Proven facts for one function body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RangeFacts {
+    /// Ranges of array indexes and of division and remainder dividends.
     index_ranges: HashMap<usize, Interval>,
     loop_iterations: HashMap<usize, u64>,
 }
@@ -126,6 +127,14 @@ impl RangeFacts {
         self.index_ranges
             .get(&node_key(index))
             .is_some_and(|range| range.lo >= 0 && range.hi < len)
+    }
+
+    /// Whether `operand` (the left side of a division or remainder in the
+    /// analyzed body) is never negative.
+    pub(crate) fn non_negative(&self, operand: &SimpleExpr) -> bool {
+        self.index_ranges
+            .get(&node_key(operand))
+            .is_some_and(|range| range.lo >= 0)
     }
 
     /// Upper bound on how many times the body of `for_statement` runs.
@@ -616,7 +625,12 @@ impl Pass<'_> {
                 }
             }
             SimpleExpr::Unary { operand, .. } => self.record_expr(operand, env),
-            SimpleExpr::Binary { lhs, rhs, .. } => {
+            SimpleExpr::Binary { lhs, op, rhs } => {
+                // A dividend known to be non-negative divides by a power of
+                // two with a plain shift or mask.
+                if matches!(op, ExprBinaryOp::Divide | ExprBinaryOp::Remainder) {
+                    self.record_index(lhs, env);
+                }
                 self.record_expr(lhs, env);
                 self.record_expr(rhs, env);
             }

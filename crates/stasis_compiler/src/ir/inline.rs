@@ -26,6 +26,10 @@ pub(crate) type InlineBodies = HashMap<FnId, InlineBody>;
 
 /// Largest unannotated body (in HIR nodes) expanded at a call site.
 pub(crate) const INLINE_AUTO_BODY_WEIGHT: usize = 16;
+/// HIR nodes of unannotated bodies one function may absorb.
+pub(crate) const INLINE_AUTO_FUNCTION_BUDGET: usize = 256;
+/// Nesting limit for unannotated bodies.
+pub(crate) const INLINE_AUTO_DEPTH: usize = 2;
 
 /// HIR nodes in a body: every statement and every expression.
 pub(crate) fn hir_weight(statements: &[SimpleStmt]) -> usize {

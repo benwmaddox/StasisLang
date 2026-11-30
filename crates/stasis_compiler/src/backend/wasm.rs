@@ -31,6 +31,11 @@ use crate::ir::hir::{
     ExternCallIdentity, ResolvedCallTarget, ResolvedConstantValue, SimpleCondition, SimpleExpr,
     SimpleStmt,
 };
+use crate::ir::inline::{
+    hir_weight, InlineBodies, InlineBody, INLINE_AUTO_BODY_WEIGHT, INLINE_AUTO_DEPTH,
+    INLINE_AUTO_FUNCTION_BUDGET,
+};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod binary;
@@ -1708,6 +1713,30 @@ fn encode_module(
         functions.len() as u32 + 4 + replay_state_function_count,
         &mut code_section,
     );
+    // Bodies the encoder expands at call sites: every `@inline` function and
+    // every very small one, as in the native emitter.
+    let inline_bodies: InlineBodies = functions
+        .iter()
+        .filter(|(function, _)| function.requires_contract.is_none())
+        .filter_map(|(function, hir)| {
+            let weight = hir_weight(&hir.statements);
+            (function.inline || weight <= INLINE_AUTO_BODY_WEIGHT).then(|| {
+                (
+                    function.id,
+                    InlineBody {
+                        name: function.name.clone(),
+                        param_names: function.param_names.clone(),
+                        params: function.params.clone(),
+                        return_type: function.return_type,
+                        statements: hir.statements.clone(),
+                        parameter_storage_kinds: Vec::new(),
+                        requested: function.inline,
+                        weight,
+                    },
+                )
+            })
+        })
+        .collect();
     for (function, hir) in functions {
         let body = encode_function(
             function,
@@ -1727,6 +1756,7 @@ fn encode_module(
             &internal_overloads,
             &resolved_function_indices,
             &signatures,
+            &inline_bodies,
         )?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
@@ -2440,6 +2470,7 @@ fn encode_function(
     internal_overloads: &BTreeMap<String, Vec<u32>>,
     resolved_function_indices: &BTreeMap<FunctionId, u32>,
     signatures: &[Signature],
+    inline_bodies: &InlineBodies,
 ) -> Result<Vec<u8>, String> {
     crate::backend::compile_analysis::validate_owned_local_fixed_array_contract(hir, types)?;
     let mut local_declarations = Vec::new();
@@ -2465,7 +2496,76 @@ fn encode_function(
         );
         physical_cursor += if struct_view.is_some() { 3 } else { 1 };
     }
-    for declaration in &local_declarations {
+    bind_declared_locals(
+        &local_declarations,
+        &mut physical_cursor,
+        &mut local_types,
+        &mut declaration_bindings,
+        types,
+        named_structs,
+    )?;
+    let scratch = ScratchLocals::starting_at(physical_cursor);
+    local_types.extend(ScratchLocals::TYPES);
+    let inline_state = WasmInlineState {
+        bodies: inline_bodies,
+        first_extra_local: physical_cursor + ScratchLocals::TYPES.len() as u32,
+        extra_locals: RefCell::new(Vec::new()),
+        remaining_auto_weight: Cell::new(INLINE_AUTO_FUNCTION_BUDGET),
+    };
+    let mut code = Vec::new();
+    let mut context = EncodeContext {
+        locals,
+        declaration_bindings: &declaration_bindings,
+        globals,
+        global_types,
+        memory,
+        string_literal_memory,
+        struct_collections,
+        struct_scalars,
+        named_structs,
+        types,
+        constants,
+        imports,
+        resolved_extern_import_indices,
+        internals,
+        internal_overloads,
+        resolved_function_indices,
+        signatures,
+        return_type: function.return_type,
+        scratch,
+        foreach: BTreeMap::new(),
+        continue_depth: None,
+        return_depth: None,
+        inline: &inline_state,
+        inline_stack: vec![function.id],
+    };
+    encode_statements(&hir.statements, &mut context, &mut code)?;
+    // Structured statements use void block types, so only a direct return proves that
+    // the function end does not need its declared result on the operand stack.
+    if function.return_type != TYPE_ID_VOID && !ends_with_explicit_return(&hir.statements) {
+        encode_zero(function.return_type, &mut code)?;
+    }
+    // Expansions add their locals while the code is encoded, so the local
+    // declarations are written once the code is complete.
+    local_types.extend(inline_state.extra_locals.borrow().iter().copied());
+    let mut body = Vec::new();
+    encode_local_declarations(&local_types, &mut body);
+    body.extend(code);
+    body.push(0x0b);
+    Ok(body)
+}
+
+/// Gives each declared local its Wasm slots: one for a scalar, three for a
+/// struct view, and one per element after the handle for an owned fixed array.
+fn bind_declared_locals(
+    declarations: &[LocalDeclaration],
+    physical_cursor: &mut u32,
+    local_types: &mut Vec<u8>,
+    bindings: &mut BTreeMap<usize, LocalBinding>,
+    types: &TypeTable,
+    named_structs: &crate::backend::compile_analysis::NamedStructFieldTypeMap,
+) -> Result<(), String> {
+    for declaration in declarations {
         let LocalDeclaration {
             key,
             name,
@@ -2486,7 +2586,7 @@ fn encode_function(
             let len = u32::try_from(len)
                 .map_err(|_| format!("web local fixed array '{name}' has invalid capacity"))?;
             Some(OwnedFixedArrayBinding {
-                element_start: physical_cursor + 1,
+                element_start: *physical_cursor + 1,
                 element_type,
                 len,
             })
@@ -2495,13 +2595,13 @@ fn encode_function(
         };
         let struct_view =
             is_wasm_struct_view_type(*type_id, types, named_structs).then_some(StructViewBinding {
-                index: physical_cursor + 1,
-                len: physical_cursor + 2,
+                index: *physical_cursor + 1,
+                len: *physical_cursor + 2,
             });
-        declaration_bindings.insert(
+        bindings.insert(
             *key,
             LocalBinding {
-                index: physical_cursor,
+                index: *physical_cursor,
                 type_id: *type_id,
                 struct_view,
                 owned_fixed,
@@ -2511,95 +2611,93 @@ fn encode_function(
             local_types.extend([I32, I32, I32]);
         } else {
             local_types.push(wasm_value_type(*type_id)?);
-            if *default_initialized
-                && types.type_info(*type_id).map(|info| info.category)
-                    == Some(TypeCategory::ArrayFixed)
-            {
-                let element_type = types
-                    .indexed_element_type_id(*type_id)
-                    .ok_or_else(|| "web local fixed array has no element type".to_string())?;
-                let len = types
-                    .fixed_collection_len(*type_id)
-                    .ok_or_else(|| "web local fixed array has no declared capacity".to_string())?;
-                for _ in 0..len {
-                    local_types.push(wasm_value_type(element_type)?);
+            if let Some(owned) = owned_fixed {
+                for _ in 0..owned.len {
+                    local_types.push(wasm_value_type(owned.element_type)?);
                 }
             }
         }
-        physical_cursor += if struct_view.is_some() { 3 } else { 1 };
+        *physical_cursor += if struct_view.is_some() { 3 } else { 1 };
         if let Some(owned) = owned_fixed {
-            physical_cursor = physical_cursor
+            *physical_cursor = physical_cursor
                 .checked_add(owned.len)
                 .ok_or_else(|| "web local fixed-array count overflow".to_string())?;
         }
     }
-    let scratch_index = physical_cursor;
-    let saved_address = scratch_index + 1;
-    let scratch_i32 = scratch_index + 2;
-    let scratch_i32_b = scratch_index + 3;
-    let scratch_i32_c = scratch_index + 4;
-    let scratch_f32 = scratch_index + 5;
-    let scratch_f64 = scratch_index + 6;
-    let saved_view_owner = scratch_index + 7;
-    let saved_view_start = scratch_index + 8;
-    let saved_view_len = scratch_index + 9;
-    let saved_owned_index = scratch_index + 10;
-    let nested_outer_index = scratch_index + 11;
-    let nested_inner_index = scratch_index + 12;
-    let nested_value_i32 = scratch_index + 13;
-    let nested_value_f32 = scratch_index + 14;
-    let nested_value_f64 = scratch_index + 15;
-    local_types.extend([
+    Ok(())
+}
+
+/// Temporaries one body uses while it encodes a single statement or
+/// expression. An expanded body gets its own set, so it cannot overwrite a
+/// value its caller is holding across the call site.
+#[derive(Clone, Copy)]
+struct ScratchLocals {
+    scratch_index: u32,
+    saved_address: u32,
+    scratch_i32: u32,
+    scratch_i32_b: u32,
+    scratch_i32_c: u32,
+    scratch_f32: u32,
+    scratch_f64: u32,
+    saved_view_owner: u32,
+    saved_view_start: u32,
+    saved_view_len: u32,
+    saved_owned_index: u32,
+    nested_outer_index: u32,
+    nested_inner_index: u32,
+    nested_value_i32: u32,
+    nested_value_f32: u32,
+    nested_value_f64: u32,
+}
+
+impl ScratchLocals {
+    const TYPES: [u8; 16] = [
         I32, I32, I32, I32, I32, F32, F64, I32, I32, I32, I32, I32, I32, I32, F32, F64,
-    ]);
-    let mut body = Vec::new();
-    encode_local_declarations(&local_types, &mut body);
-    let mut context = EncodeContext {
-        locals,
-        declaration_bindings: &declaration_bindings,
-        globals,
-        global_types,
-        memory,
-        string_literal_memory,
-        struct_collections,
-        struct_scalars,
-        named_structs,
-        types,
-        constants,
-        imports,
-        resolved_extern_import_indices,
-        internals,
-        internal_overloads,
-        resolved_function_indices,
-        signatures,
-        scratch_index,
-        return_type: function.return_type,
-        scratch_i32,
-        scratch_i32_b,
-        scratch_i32_c,
-        scratch_f32,
-        scratch_f64,
-        saved_address,
-        saved_view_owner,
-        saved_view_start,
-        saved_view_len,
-        saved_owned_index,
-        nested_outer_index,
-        nested_inner_index,
-        nested_value_i32,
-        nested_value_f32,
-        nested_value_f64,
-        foreach: BTreeMap::new(),
-        continue_depth: None,
-    };
-    encode_statements(&hir.statements, &mut context, &mut body)?;
-    // Structured statements use void block types, so only a direct return proves that
-    // the function end does not need its declared result on the operand stack.
-    if function.return_type != TYPE_ID_VOID && !ends_with_explicit_return(&hir.statements) {
-        encode_zero(function.return_type, &mut body)?;
+    ];
+
+    fn starting_at(first: u32) -> Self {
+        Self {
+            scratch_index: first,
+            saved_address: first + 1,
+            scratch_i32: first + 2,
+            scratch_i32_b: first + 3,
+            scratch_i32_c: first + 4,
+            scratch_f32: first + 5,
+            scratch_f64: first + 6,
+            saved_view_owner: first + 7,
+            saved_view_start: first + 8,
+            saved_view_len: first + 9,
+            saved_owned_index: first + 10,
+            nested_outer_index: first + 11,
+            nested_inner_index: first + 12,
+            nested_value_i32: first + 13,
+            nested_value_f32: first + 14,
+            nested_value_f64: first + 15,
+        }
     }
-    body.push(0x0b);
-    Ok(body)
+}
+
+/// What one emitted function shares across its expansions.
+struct WasmInlineState<'a> {
+    bodies: &'a InlineBodies,
+    /// Index of the first local an expansion may add.
+    first_extra_local: u32,
+    /// Value types of the locals expansions have added so far.
+    extra_locals: RefCell<Vec<u8>>,
+    remaining_auto_weight: Cell<usize>,
+}
+
+impl WasmInlineState<'_> {
+    /// Adds locals of the given value types and returns the index of the first.
+    fn add_locals(&self, value_types: &[u8]) -> Result<u32, String> {
+        let mut extra = self.extra_locals.borrow_mut();
+        let first = u32::try_from(extra.len())
+            .ok()
+            .and_then(|count| self.first_extra_local.checked_add(count))
+            .ok_or_else(|| "web local count overflow".to_string())?;
+        extra.extend_from_slice(value_types);
+        Ok(first)
+    }
 }
 
 fn encode_local_declarations(types: &[u8], out: &mut Vec<u8>) {
@@ -2748,44 +2846,51 @@ struct EncodeContext<'a> {
     internal_overloads: &'a BTreeMap<String, Vec<u32>>,
     resolved_function_indices: &'a BTreeMap<FunctionId, u32>,
     signatures: &'a [Signature],
-    scratch_index: u32,
     return_type: TypeId,
-    scratch_i32: u32,
-    scratch_i32_b: u32,
-    scratch_i32_c: u32,
-    scratch_f32: u32,
-    scratch_f64: u32,
-    saved_address: u32,
-    saved_view_owner: u32,
-    saved_view_start: u32,
-    saved_view_len: u32,
-    saved_owned_index: u32,
-    nested_outer_index: u32,
-    nested_inner_index: u32,
-    nested_value_i32: u32,
-    nested_value_f32: u32,
-    nested_value_f64: u32,
+    scratch: ScratchLocals,
     foreach: BTreeMap<String, WebForeachBinding>,
     continue_depth: Option<u32>,
+    /// Inside an expanded body: how many blocks a `return` must leave to reach
+    /// the end of the expansion. `None` in the function's own body.
+    return_depth: Option<u32>,
+    inline: &'a WasmInlineState<'a>,
+    /// The function being emitted and the bodies being expanded into it.
+    inline_stack: Vec<FunctionId>,
+}
+
+impl std::ops::Deref for EncodeContext<'_> {
+    type Target = ScratchLocals;
+
+    fn deref(&self) -> &ScratchLocals {
+        &self.scratch
+    }
+}
+
+/// `depth` after entering `blocks` more enclosing Wasm blocks.
+fn deeper(depth: Option<u32>, blocks: u32) -> Result<Option<u32>, String> {
+    depth
+        .map(|depth| {
+            depth
+                .checked_add(blocks)
+                .ok_or_else(|| "web control-flow nesting exceeds branch depth limits".to_string())
+        })
+        .transpose()
 }
 
 fn nested_control_context<'a>(context: &EncodeContext<'a>) -> Result<EncodeContext<'a>, String> {
     let mut nested = context.clone();
-    nested.continue_depth = context
-        .continue_depth
-        .map(|depth| {
-            depth
-                .checked_add(1)
-                .ok_or_else(|| "web control-flow nesting exceeds branch depth limits".to_string())
-        })
-        .transpose()?;
+    nested.continue_depth = deeper(context.continue_depth, 1)?;
+    nested.return_depth = deeper(context.return_depth, 1)?;
     Ok(nested)
 }
 
-fn loop_body_context<'a>(context: &EncodeContext<'a>) -> EncodeContext<'a> {
+/// The body of a `for` or `foreach`: inside the exit block, the loop and the
+/// block a `continue` leaves.
+fn loop_body_context<'a>(context: &EncodeContext<'a>) -> Result<EncodeContext<'a>, String> {
     let mut nested = context.clone();
     nested.continue_depth = Some(0);
-    nested
+    nested.return_depth = deeper(context.return_depth, 3)?;
+    Ok(nested)
 }
 
 #[derive(Debug, Clone)]
@@ -3035,9 +3140,9 @@ fn encode_statements(
             }
             SimpleStmt::Return(expression) => {
                 encode_expr_as(expression, Some(context.return_type), context, out)?;
-                out.push(0x0f);
+                encode_return(context, out);
             }
-            SimpleStmt::ReturnVoid => out.push(0x0f),
+            SimpleStmt::ReturnVoid => encode_return(context, out),
             SimpleStmt::If {
                 condition,
                 then_statements,
@@ -3066,7 +3171,7 @@ fn encode_statements(
                 encode_condition(condition, &loop_context, out)?;
                 out.extend([0x45, 0x0d, 0x01]);
                 out.extend([0x02, 0x40]);
-                let mut body_context = loop_body_context(&loop_context);
+                let mut body_context = loop_body_context(&loop_context)?;
                 encode_statements(body_statements, &mut body_context, out)?;
                 out.push(0x0b);
                 encode_statements(std::slice::from_ref(step), &mut loop_context, out)?;
@@ -3118,7 +3223,7 @@ fn encode_statements(
                     sleb(collection_len(context, collection_path)?, out);
                 }
                 out.extend([0x4f, 0x0d, 0x01]);
-                let mut nested = context.clone();
+                let mut nested = loop_body_context(context)?;
                 nested.locals.insert(index_name.clone(), index);
                 nested.foreach.insert(
                     item_name.clone(),
@@ -3127,7 +3232,6 @@ fn encode_statements(
                         index_name: index_name.clone(),
                     },
                 );
-                nested.continue_depth = Some(0);
                 out.extend([0x02, 0x40]);
                 encode_statements(body_statements, &mut nested, out)?;
                 out.push(0x0b);
@@ -3140,6 +3244,18 @@ fn encode_statements(
         }
     }
     Ok(())
+}
+
+/// Leaves the body being encoded: the function itself, or an expansion, whose
+/// result (if any) is already on the stack for its enclosing block.
+fn encode_return(context: &EncodeContext<'_>, out: &mut Vec<u8>) {
+    match context.return_depth {
+        Some(depth) => {
+            out.push(0x0c);
+            uleb(depth, out);
+        }
+        None => out.push(0x0f),
+    }
 }
 
 fn encode_owned_fixed_array_compound_assignment(
@@ -7040,6 +7156,11 @@ fn encode_expr_as(
                 .get(index as usize)
                 .ok_or_else(|| format!("missing web signature for '{target}'"))?;
             out.extend(encoded_args);
+            if let Some(ResolvedCallTarget::Function(function_id)) = resolved_target {
+                if encode_inlined_call(*function_id, context, out)? {
+                    return Ok(signature.result);
+                }
+            }
             out.push(0x10);
             uleb(index, out);
             Ok(signature.result)
@@ -7227,6 +7348,119 @@ fn encode_expr_as(
     }
 }
 
+/// Expands the callee's body in place when it is `@inline` or small enough.
+/// The physical arguments are already on the stack, in order. Returns `false`
+/// when the call must stay a call, leaving the stack untouched.
+///
+/// The body runs inside one block whose result is the callee's return value;
+/// a `return` in the body branches to the end of that block.
+fn encode_inlined_call(
+    function_id: FunctionId,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<bool, String> {
+    let state = context.inline;
+    let Some(body) = state.bodies.get(&function_id) else {
+        return Ok(false);
+    };
+    if context.inline_stack.contains(&function_id) {
+        if body.requested {
+            return Err(format!(
+                "@inline function '{}' cannot be expanded inside itself",
+                body.name
+            ));
+        }
+        return Ok(false);
+    }
+    if !body.requested {
+        // The emitted function itself is the first entry of the stack.
+        if context.inline_stack.len() > INLINE_AUTO_DEPTH
+            || body.weight > state.remaining_auto_weight.get()
+        {
+            return Ok(false);
+        }
+        state
+            .remaining_auto_weight
+            .set(state.remaining_auto_weight.get() - body.weight);
+    }
+
+    // Parameters: the same slots a call would fill, as fresh locals.
+    let mut parameter_types = Vec::new();
+    let mut parameters = Vec::new();
+    for type_id in &body.params {
+        let is_view = is_wasm_struct_view_type(*type_id, context.types, context.named_structs);
+        parameters.push((parameter_types.len() as u32, *type_id, is_view));
+        if is_view {
+            parameter_types.extend([I32, I32, I32]);
+        } else {
+            parameter_types.push(wasm_value_type(*type_id)?);
+        }
+    }
+    let first_parameter = state.add_locals(&parameter_types)?;
+    for offset in (0..parameter_types.len() as u32).rev() {
+        out.push(0x21);
+        uleb(first_parameter + offset, out);
+    }
+    let mut locals = BTreeMap::new();
+    for (name, (offset, type_id, is_view)) in body.param_names.iter().zip(parameters) {
+        let index = first_parameter + offset;
+        locals.insert(
+            name.clone(),
+            LocalBinding {
+                index,
+                type_id,
+                struct_view: is_view.then_some(StructViewBinding {
+                    index: index + 1,
+                    len: index + 2,
+                }),
+                owned_fixed: None,
+            },
+        );
+    }
+
+    // The body's own locals and temporaries.
+    let mut declarations = Vec::new();
+    collect_locals(&body.statements, &mut declarations)?;
+    let mut declared_types = Vec::new();
+    let mut declaration_bindings = BTreeMap::new();
+    let mut cursor = state.add_locals(&[])?;
+    bind_declared_locals(
+        &declarations,
+        &mut cursor,
+        &mut declared_types,
+        &mut declaration_bindings,
+        context.types,
+        context.named_structs,
+    )?;
+    state.add_locals(&declared_types)?;
+    let scratch = ScratchLocals::starting_at(state.add_locals(&ScratchLocals::TYPES)?);
+
+    let mut inner = context.clone();
+    inner.locals = locals;
+    inner.declaration_bindings = &declaration_bindings;
+    inner.return_type = body.return_type;
+    inner.scratch = scratch;
+    inner.foreach = BTreeMap::new();
+    inner.continue_depth = None;
+    inner.return_depth = Some(0);
+    inner.inline_stack.push(function_id);
+
+    out.push(0x02);
+    out.push(if body.return_type == TYPE_ID_VOID {
+        0x40
+    } else {
+        wasm_value_type(body.return_type)?
+    });
+    encode_statements(&body.statements, &mut inner, out)?;
+    if body.return_type != TYPE_ID_VOID && !ends_with_explicit_return(&body.statements) {
+        // Every path returned through a branch; the block still needs a value
+        // for the path the validator cannot rule out.
+        encode_zero(body.return_type, out)?;
+    }
+    out.push(0x0b);
+    Ok(true)
+}
+
 fn is_inline_intrinsic(target: &str) -> bool {
     matches!(
         target,
@@ -7234,6 +7468,10 @@ fn is_inline_intrinsic(target: &str) -> bool {
             | "f32_to_i32"
             | "f32_sqrt"
             | "f32_abs"
+            | "f32_floor"
+            | "f32_ceil"
+            | "f64_floor"
+            | "f64_ceil"
             | "f32_min"
             | "f32_max"
             | "f64_sqrt"
@@ -7334,11 +7572,16 @@ fn encode_inline_intrinsic(
             out.push(0x91);
             Ok(TYPE_ID_F32)
         }
-        "f32_abs" | "f32_min" | "f32_max" | "f64_sqrt" | "f64_abs" | "f64_min" | "f64_max" => {
+        "f32_abs" | "f32_floor" | "f32_ceil" | "f32_min" | "f32_max" | "f64_sqrt" | "f64_abs"
+        | "f64_floor" | "f64_ceil" | "f64_min" | "f64_max" => {
             // The Wasm instruction for each has the same IEEE 754 result as
             // the native one: NaN-propagating min/max that order -0 below +0.
             let (lane, opcode) = match target {
                 "f32_abs" => (TYPE_ID_F32, 0x8b),
+                "f32_ceil" => (TYPE_ID_F32, 0x8d),
+                "f32_floor" => (TYPE_ID_F32, 0x8e),
+                "f64_ceil" => (TYPE_ID_F64, 0x9b),
+                "f64_floor" => (TYPE_ID_F64, 0x9c),
                 "f32_min" => (TYPE_ID_F32, 0x96),
                 "f32_max" => (TYPE_ID_F32, 0x97),
                 "f64_abs" => (TYPE_ID_F64, 0x99),
