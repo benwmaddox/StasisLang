@@ -3412,6 +3412,32 @@ fn direct_storage_slot_address(
     Ok(slot.as_ref() as *const JitStorageSlot as usize)
 }
 
+fn view_descriptors() -> &'static Mutex<HashMap<Vec<u64>, Box<[u64]>>> {
+    static TABLE: OnceLock<Mutex<HashMap<Vec<u64>, Box<[u64]>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Words a view descriptor keeps before its first field entry: kind, length and
+/// the instance's path hash (see docs/view_slot_tables.md).
+pub const VIEW_DESCRIPTOR_HEADER_WORDS: usize = 3;
+
+/// Interns an immutable struct-view descriptor and returns the address of its
+/// first field entry. Identical words always return the same address, so code
+/// compiled for an unchanged layout keeps a valid descriptor; the table is only
+/// cleared together with the storage slots its entries point to.
+pub fn intern_view_descriptor(words: &[u64]) -> Result<usize, String> {
+    if words.len() < VIEW_DESCRIPTOR_HEADER_WORDS {
+        return Err("view descriptor is missing its header".to_string());
+    }
+    let mut table = view_descriptors()
+        .lock()
+        .expect("view descriptor table mutex poisoned");
+    let stored = table
+        .entry(words.to_vec())
+        .or_insert_with(|| words.to_vec().into_boxed_slice());
+    Ok(stored.as_ptr() as usize + VIEW_DESCRIPTOR_HEADER_WORDS * std::mem::size_of::<u64>())
+}
+
 pub fn provision_direct_scalar_storage(kind: JitStorageKind, path_hash: i32) -> Result<(), String> {
     provision_direct_scalar_storage_with_default(kind, path_hash, None)
 }
@@ -4295,6 +4321,11 @@ fn clear_registered_global_storage_unlocked() {
     direct_storage_slots()
         .lock()
         .expect("direct storage slot table mutex poisoned")
+        .clear();
+    // Descriptors hold slot addresses, so they share the slots' lifetime.
+    view_descriptors()
+        .lock()
+        .expect("view descriptor table mutex poisoned")
         .clear();
     direct_array_required_lengths()
         .lock()

@@ -214,6 +214,288 @@ pub(crate) enum DirectStorageBinding {
 pub(crate) struct DirectStorageBindings {
     pub(crate) scalars: BTreeMap<String, DirectStorageBinding>,
     pub(crate) arrays: BTreeMap<(String, String), DirectArrayStorageBinding>,
+    /// Struct-view descriptor plans by instance path (docs/view_slot_tables.md).
+    pub(crate) view_descriptors: BTreeMap<String, ViewDescriptorPlan>,
+    /// JIT only: each plan interned in the runtime, as the address of its first entry.
+    pub(crate) view_descriptor_addresses: BTreeMap<String, usize>,
+}
+
+/// One global struct instance (`collection == false`, `len == 1`) or struct
+/// collection. `entries[k]` describes the struct type's k-th leaf field in sorted
+/// order.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewDescriptorPlan {
+    pub(crate) collection: bool,
+    pub(crate) len: u64,
+    pub(crate) hash: i32,
+    pub(crate) entries: Vec<ViewDescriptorEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ViewDescriptorEntry {
+    /// Scalar or array storage: a JIT slot address, or an AOT data symbol.
+    Storage(DirectStorageBinding),
+    /// An array of structs inside a whole struct: that collection's descriptor.
+    Child(String),
+    /// No direct storage. Stored as 0; lowering never reads it as an address.
+    Missing,
+}
+
+pub(crate) const VIEW_DESCRIPTOR_HEADER_BYTES: i32 =
+    (stasis_dynload::VIEW_DESCRIPTOR_HEADER_WORDS * 8) as i32;
+
+/// Builds a descriptor plan for every global struct instance and struct collection.
+pub(crate) fn attach_view_descriptor_plans(
+    bindings: &mut DirectStorageBindings,
+    global_path_types: &GlobalPathTypeMap,
+    collection_infos: &CollectionInfoMap,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    type_table: &TypeTable,
+) {
+    let mut plans = BTreeMap::new();
+    for (path, type_id) in global_path_types {
+        let (collection, len, fields) = if let Some(info) = collection_infos.get(path) {
+            let Some(fields) = type_table
+                .indexed_element_type_id(*type_id)
+                .and_then(|element| named_struct_field_types.get(&element))
+            else {
+                continue;
+            };
+            (true, u64::try_from(info.len).unwrap_or(0), fields)
+        } else if let Some(fields) = named_struct_field_types.get(type_id) {
+            (false, 1, fields)
+        } else {
+            continue;
+        };
+        let entries = fields
+            .iter()
+            .map(|(leaf, leaf_type)| {
+                let storage = if collection {
+                    bindings
+                        .arrays
+                        .get(&(path.clone(), leaf.clone()))
+                        .map(|array| array.slot.clone())
+                } else {
+                    let leaf_path = format!("{path}.{leaf}");
+                    if struct_collection_element(*leaf_type, type_table, named_struct_field_types)
+                        .is_some()
+                        && collection_infos.contains_key(&leaf_path)
+                    {
+                        return ViewDescriptorEntry::Child(leaf_path);
+                    }
+                    bindings.scalars.get(&leaf_path).cloned().or_else(|| {
+                        bindings
+                            .arrays
+                            .get(&(leaf_path, String::new()))
+                            .map(|array| array.slot.clone())
+                    })
+                };
+                storage.map_or(ViewDescriptorEntry::Missing, ViewDescriptorEntry::Storage)
+            })
+            .collect();
+        plans.insert(
+            path.clone(),
+            ViewDescriptorPlan {
+                collection,
+                len,
+                hash: hash_global_path(path),
+                entries,
+            },
+        );
+    }
+    bindings.view_descriptors = plans;
+}
+
+/// AOT: the data object for `path`'s descriptor in the current function's object,
+/// defining it (and any child descriptors) on first use.
+fn aot_view_descriptor_data(
+    mode: &mut DirectCallMode<'_>,
+    path: &str,
+    plans: &BTreeMap<String, ViewDescriptorPlan>,
+    depth: usize,
+) -> Result<cranelift_module::DataId, String> {
+    if let Some(data_id) = mode.aot_view_descriptor_data.get(path) {
+        return Ok(*data_id);
+    }
+    if depth > 16 {
+        return Err(format!("view descriptor for '{path}' nests too deeply"));
+    }
+    let plan = plans
+        .get(path)
+        .ok_or_else(|| format!("no struct view descriptor for '{path}'"))?;
+    let name = format!(
+        "stasis_view_desc_{}_{}_{:08x}",
+        mode.self_function_id,
+        mode.aot_view_descriptor_data.len(),
+        plan.hash as u32
+    );
+    let data_id = mode
+        .module
+        .declare_data(&name, Linkage::Local, false, false)
+        .map_err(|error| format!("failed to declare view descriptor for '{path}': {error}"))?;
+    mode.aot_view_descriptor_data
+        .insert(path.to_string(), data_id);
+    let words = 3 + plan.entries.len();
+    let mut bytes = Vec::with_capacity(words * 8);
+    bytes.extend_from_slice(&u64::from(plan.collection).to_le_bytes());
+    bytes.extend_from_slice(&plan.len.to_le_bytes());
+    bytes.extend_from_slice(&u64::from(plan.hash as u32).to_le_bytes());
+    bytes.resize(words * 8, 0);
+    let mut description = cranelift_module::DataDescription::new();
+    description.define(bytes.into_boxed_slice());
+    description.set_align(8);
+    for (entry, binding) in plan.entries.iter().enumerate() {
+        let offset = u32::try_from((3 + entry) * 8)
+            .map_err(|_| format!("view descriptor for '{path}' is too large"))?;
+        match binding {
+            ViewDescriptorEntry::Storage(DirectStorageBinding::Symbol(symbol)) => {
+                let target = mode
+                    .module
+                    .declare_data(symbol, Linkage::Import, true, false)
+                    .map_err(|error| {
+                        format!("failed to declare storage symbol '{symbol}': {error}")
+                    })?;
+                let global = mode.module.declare_data_in_data(target, &mut description);
+                description.write_data_addr(offset, global, 0);
+            }
+            ViewDescriptorEntry::Child(child) => {
+                let target = aot_view_descriptor_data(mode, child, plans, depth + 1)?;
+                let global = mode.module.declare_data_in_data(target, &mut description);
+                description.write_data_addr(
+                    offset,
+                    global,
+                    i64::from(VIEW_DESCRIPTOR_HEADER_BYTES),
+                );
+            }
+            ViewDescriptorEntry::Storage(DirectStorageBinding::Absolute(_)) => {
+                return Err(format!(
+                    "AOT view descriptor for '{path}' cannot use a JIT slot address"
+                ))
+            }
+            ViewDescriptorEntry::Missing => {}
+        }
+    }
+    mode.module
+        .define_data(data_id, &description)
+        .map_err(|error| format!("failed to define view descriptor for '{path}': {error}"))?;
+    Ok(data_id)
+}
+
+/// Address of `path`'s view descriptor (its first entry), as an i64.
+pub(crate) fn emit_view_descriptor(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    internal_calls: &mut InternalCallMode<'_>,
+    path: &str,
+) -> Result<Value, String> {
+    let storage = runtime_call_refs
+        .direct_storage
+        .as_ref()
+        .ok_or_else(|| format!("struct view of '{path}' requires direct storage"))?;
+    if let Some(address) = storage.view_descriptor_addresses.get(path) {
+        return Ok(builder.ins().iconst(types::I64, *address as i64));
+    }
+    if !storage.view_descriptors.contains_key(path) {
+        return Err(format!("no struct view descriptor for '{path}'"));
+    }
+    let global =
+        internal_calls.aot_view_descriptor(builder.func, path, &storage.view_descriptors)?;
+    let start = builder.ins().global_value(types::I64, global);
+    Ok(builder
+        .ins()
+        .iadd_imm(start, i64::from(VIEW_DESCRIPTOR_HEADER_BYTES)))
+}
+
+/// Descriptor of the struct collection or instance whose path hashes to `hash`.
+pub(crate) fn emit_view_descriptor_for_hash(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    internal_calls: &mut InternalCallMode<'_>,
+    hash: i32,
+) -> Result<Value, String> {
+    let path = runtime_call_refs
+        .direct_storage
+        .as_ref()
+        .and_then(|storage| {
+            storage
+                .view_descriptors
+                .iter()
+                .find(|(_, plan)| plan.hash == hash)
+                .map(|(path, _)| path.clone())
+        })
+        .ok_or_else(|| format!("no struct view descriptor for collection hash {hash}"))?;
+    emit_view_descriptor(builder, runtime_call_refs, internal_calls, &path)
+}
+
+/// The element count a descriptor records (`desc[-2]`), as an i32.
+pub(crate) fn emit_view_descriptor_len(builder: &mut FunctionBuilder<'_>, desc: Value) -> Value {
+    let len = builder.ins().load(
+        types::I64,
+        MemFlags::trusted().with_readonly(),
+        desc,
+        -2 * 8,
+    );
+    builder.ins().ireduce(types::I32, len)
+}
+
+/// The path hash a descriptor records (`desc[-1]`), for host-bound externs.
+pub(crate) fn emit_view_descriptor_hash(builder: &mut FunctionBuilder<'_>, desc: Value) -> Value {
+    builder
+        .ins()
+        .load(types::I32, MemFlags::trusted().with_readonly(), desc, -8)
+}
+
+/// Interns every plan in the JIT runtime. Entries hold slot addresses.
+pub(crate) fn materialize_jit_view_descriptors(
+    bindings: &mut DirectStorageBindings,
+) -> Result<(), String> {
+    fn intern(
+        path: &str,
+        plans: &BTreeMap<String, ViewDescriptorPlan>,
+        addresses: &mut BTreeMap<String, usize>,
+        depth: usize,
+    ) -> Result<usize, String> {
+        if let Some(address) = addresses.get(path) {
+            return Ok(*address);
+        }
+        if depth > 16 {
+            return Err(format!("view descriptor for '{path}' nests too deeply"));
+        }
+        let plan = plans
+            .get(path)
+            .ok_or_else(|| format!("no view descriptor plan for '{path}'"))?;
+        let mut words = vec![
+            u64::from(plan.collection),
+            plan.len,
+            u64::from(plan.hash as u32),
+        ];
+        for entry in &plan.entries {
+            words.push(match entry {
+                ViewDescriptorEntry::Storage(DirectStorageBinding::Absolute(address)) => {
+                    *address as u64
+                }
+                ViewDescriptorEntry::Child(child) => {
+                    intern(child, plans, addresses, depth + 1)? as u64
+                }
+                ViewDescriptorEntry::Missing => 0,
+                ViewDescriptorEntry::Storage(DirectStorageBinding::Symbol(symbol)) => {
+                    return Err(format!(
+                        "JIT view descriptor for '{path}' cannot use AOT symbol '{symbol}'"
+                    ))
+                }
+            });
+        }
+        let address = stasis_dynload::intern_view_descriptor(&words)?;
+        addresses.insert(path.to_string(), address);
+        Ok(address)
+    }
+
+    let mut addresses = BTreeMap::new();
+    for path in bindings.view_descriptors.keys() {
+        intern(path, &bindings.view_descriptors, &mut addresses, 0)?;
+    }
+    bindings.view_descriptor_addresses = addresses;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +515,10 @@ pub(crate) enum DirectStorageRef {
 pub(crate) struct DirectStorageRefs {
     pub(crate) scalars: BTreeMap<String, DirectStorageRef>,
     pub(crate) arrays: BTreeMap<(String, String), DirectArrayStorageRef>,
-    pub(crate) arrays_by_hash: BTreeMap<(i32, i32), DirectArrayStorageRef>,
+    pub(crate) view_descriptors: BTreeMap<String, ViewDescriptorPlan>,
+    pub(crate) view_descriptor_addresses: BTreeMap<String, usize>,
+    /// JIT descriptor entries point at `{data, len}` slots; AOT entries point at data.
+    pub(crate) view_entries_are_slots: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +540,9 @@ pub(crate) struct DirectCallMode<'a> {
     /// it is never materialized as an ABI value or a runtime helper object.
     typed_collection_guard_capture: Option<TypedCollectionGuardCapture>,
     typed_collection_guard_proofs: Vec<TypedCollectionGuardProof>,
+    /// AOT: view descriptors this function's object defines, by instance path.
+    aot_view_descriptors: HashMap<String, cranelift_codegen::ir::GlobalValue>,
+    aot_view_descriptor_data: HashMap<String, cranelift_module::DataId>,
 }
 
 pub(crate) enum InternalCallMode<'a> {
@@ -329,6 +617,24 @@ struct TypedCollectionGuardProof {
 }
 
 impl InternalCallMode<'_> {
+    /// AOT: defines `path`'s descriptor once in this function's object (private
+    /// linkage; every object that needs it keeps its own immutable copy).
+    fn aot_view_descriptor(
+        &mut self,
+        func: &mut cranelift_codegen::ir::Function,
+        path: &str,
+        plans: &BTreeMap<String, ViewDescriptorPlan>,
+    ) -> Result<cranelift_codegen::ir::GlobalValue, String> {
+        let Self::Direct(mode) = self;
+        if let Some(global) = mode.aot_view_descriptors.get(path) {
+            return Ok(*global);
+        }
+        let data_id = aot_view_descriptor_data(mode, path, plans, 0)?;
+        let global = mode.module.declare_data_in_func(data_id, func);
+        mode.aot_view_descriptors.insert(path.to_string(), global);
+        Ok(global)
+    }
+
     fn begin_typed_collection_guard_capture(&mut self, target: &str, args: &[SimpleExpr]) {
         let InternalCallMode::Direct(mode) = self;
         mode.typed_collection_guard_capture = Some(TypedCollectionGuardCapture {
@@ -527,7 +833,6 @@ pub(crate) struct StructViewValue {
     pub(crate) len: Value,
     pub(crate) len_non_negative: bool,
     pub(crate) storage_kind: StructViewStorageKind,
-    pub(crate) known_collection_hash: Option<i32>,
     pub(crate) bounds_proven: bool,
 }
 
@@ -562,7 +867,6 @@ pub(crate) struct StructViewBinding {
     pub(crate) len_var: Variable,
     pub(crate) len_non_negative: bool,
     pub(crate) storage_kind: StructViewStorageKind,
-    pub(crate) known_collection_hash: Option<i32>,
     pub(crate) bounds_proven: bool,
 }
 
@@ -665,9 +969,13 @@ where
         let entry = builder.create_block();
         for param_type in &meta.params {
             if is_struct_view_type(*param_type, named_struct_field_types) {
-                for _ in 0..STRUCT_VIEW_ABI_WORDS {
-                    builder.append_block_param(entry, types::I32);
-                }
+                builder.append_block_param(entry, types::I64);
+                builder.append_block_param(entry, types::I32);
+                builder.append_block_param(entry, types::I32);
+            } else if struct_collection_element(*param_type, type_table, named_struct_field_types)
+                .is_some()
+            {
+                builder.append_block_param(entry, types::I64);
             } else {
                 builder.append_block_param(entry, clif_type_for_type_id(*param_type, type_table)?);
             }
@@ -723,13 +1031,8 @@ where
                         })?;
                     block_param_cursor += STRUCT_VIEW_ABI_WORDS;
 
-                    let base_var = declare_new_variable(
-                        &mut builder,
-                        &mut next_variable,
-                        base_value,
-                        param_type,
-                        type_table,
-                    )?;
+                    let base_var =
+                        declare_new_pointer_variable(&mut builder, &mut next_variable, base_value)?;
                     let index_var = declare_new_variable(
                         &mut builder,
                         &mut next_variable,
@@ -756,7 +1059,6 @@ where
                                     ParameterStorageKind::Aos => StructViewStorageKind::Aos,
                                     ParameterStorageKind::Soa => StructViewStorageKind::Soa,
                                 }),
-                            known_collection_hash: None,
                             len_non_negative: false,
                             bounds_proven: false,
                         }),
@@ -772,16 +1074,24 @@ where
                             )
                         })?;
                     block_param_cursor = block_param_cursor.saturating_add(1);
-                    (
+                    let variable = if struct_collection_element(
+                        param_type,
+                        type_table,
+                        named_struct_field_types,
+                    )
+                    .is_some()
+                    {
+                        declare_new_pointer_variable(&mut builder, &mut next_variable, value)?
+                    } else {
                         declare_new_variable(
                             &mut builder,
                             &mut next_variable,
                             value,
                             param_type,
                             type_table,
-                        )?,
-                        None,
-                    )
+                        )?
+                    };
+                    (variable, None)
                 };
             if values_by_name.contains_key(name) {
                 return Err(format!("parameter '{}' shadows existing variable", name));
@@ -823,6 +1133,8 @@ where
             force_far_nonself_calls,
             typed_collection_guard_capture: None,
             typed_collection_guard_proofs: Vec::new(),
+            aot_view_descriptors: HashMap::new(),
+            aot_view_descriptor_data: HashMap::new(),
         });
         if let Some(debug) = runtime_call_refs.debug.as_ref() {
             if hir.debug_statements.len() != hir.statements.len() {
@@ -1292,7 +1604,7 @@ pub(crate) fn declare_extern_call_imports(
             }
             let mut clif_signature = module.make_signature();
             for param in &signature.params {
-                append_abi_params_for_type_id(
+                append_host_abi_params_for_type_id(
                     &mut clif_signature.params,
                     *param,
                     type_table,
@@ -1321,6 +1633,21 @@ pub(crate) fn declare_extern_call_imports(
     Ok(out)
 }
 
+/// A local holding a struct view's descriptor address.
+pub(crate) fn declare_new_pointer_variable(
+    builder: &mut FunctionBuilder<'_>,
+    next_variable: &mut u32,
+    initial_value: Value,
+) -> Result<Variable, String> {
+    let variable = Variable::from_u32(*next_variable);
+    *next_variable = next_variable
+        .checked_add(1)
+        .ok_or_else(|| "too many local variables".to_string())?;
+    builder.declare_var(variable, types::I64);
+    builder.def_var(variable, initial_value);
+    Ok(variable)
+}
+
 pub(crate) fn declare_new_variable(
     builder: &mut FunctionBuilder<'_>,
     next_variable: &mut u32,
@@ -1340,10 +1667,52 @@ pub(crate) fn declare_new_variable(
 }
 
 pub(crate) const STRUCT_VIEW_ABI_WORDS: usize = 3;
+/// Host-bound externs still receive a whole struct as index -1, length 0.
 pub(crate) const STRUCT_VIEW_AOS_INDEX_SENTINEL: i32 = -1;
 pub(crate) const STRUCT_VIEW_AOS_LEN_SENTINEL: i32 = 0;
 
+/// Guest ABI: a struct view is `{descriptor: i64, index: i32, len: i32}`.
 pub(crate) fn append_abi_params_for_type_id(
+    params: &mut Vec<AbiParam>,
+    type_id: TypeId,
+    type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Result<(), String> {
+    if is_struct_view_type(type_id, named_struct_field_types) {
+        params.push(AbiParam::new(types::I64));
+        params.push(AbiParam::new(types::I32));
+        params.push(AbiParam::new(types::I32));
+        Ok(())
+    } else if struct_collection_element(type_id, type_table, named_struct_field_types).is_some() {
+        params.push(AbiParam::new(types::I64));
+        Ok(())
+    } else {
+        params.push(AbiParam::new(clif_type_for_type_id(type_id, type_table)?));
+        Ok(())
+    }
+}
+
+/// The struct element type of an array of structs (`Enemy[4]`, `Enemy[]`).
+/// Such an array is passed as its collection descriptor's address.
+pub(crate) fn struct_collection_element(
+    type_id: TypeId,
+    type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Option<TypeId> {
+    let info = type_table.type_info(type_id)?;
+    if !matches!(
+        info.category,
+        TypeCategory::ArrayFixed | TypeCategory::ArrayView
+    ) {
+        return None;
+    }
+    type_table
+        .indexed_element_type_id(type_id)
+        .filter(|element| named_struct_field_types.contains_key(element))
+}
+
+/// Host-bound extern ABI: a struct view is `{path hash, index, len}`, all i32.
+pub(crate) fn append_host_abi_params_for_type_id(
     params: &mut Vec<AbiParam>,
     type_id: TypeId,
     type_table: &TypeTable,
@@ -1478,10 +1847,14 @@ pub(crate) fn emit_extern_call_for_signature(
     runtime_call_refs: &RuntimeCallRefs,
     signature: &CallSignature,
     arg_values: &[Value],
+    named_struct_field_types: &NamedStructFieldTypeMap,
 ) -> Result<Option<Value>, String> {
     let Some(symbol) = signature.extern_symbol.as_ref() else {
         return Err("extern dispatch requested for internal call signature".to_string());
     };
+    let host_args =
+        host_extern_arguments(builder, signature, arg_values, named_struct_field_types)?;
+    let arg_values = host_args.as_slice();
     let key = ExternImportKey {
         symbol: symbol.clone(),
         params: signature.params.clone(),
@@ -1505,6 +1878,55 @@ pub(crate) fn emit_extern_call_for_signature(
         })?;
         Ok(Some(value))
     }
+}
+
+/// Host-bound externs keep the `(path hash, index, len)` view ABI: the hash comes
+/// from the descriptor header, and a whole struct is index -1, length 0.
+fn host_extern_arguments(
+    builder: &mut FunctionBuilder<'_>,
+    signature: &CallSignature,
+    arg_values: &[Value],
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::with_capacity(arg_values.len());
+    let mut cursor = 0usize;
+    for param in &signature.params {
+        if is_struct_view_type(*param, named_struct_field_types) {
+            let [desc, index, len] = arg_values
+                .get(cursor..cursor + STRUCT_VIEW_ABI_WORDS)
+                .and_then(|words| <[Value; 3]>::try_from(words).ok())
+                .ok_or_else(|| "struct view extern argument is missing ABI words".to_string())?;
+            cursor += STRUCT_VIEW_ABI_WORDS;
+            let hash = emit_view_descriptor_hash(builder, desc);
+            let kind = builder.ins().load(
+                types::I64,
+                MemFlags::trusted().with_readonly(),
+                desc,
+                -3 * 8,
+            );
+            let whole = builder.ins().icmp_imm(IntCC::Equal, kind, 0);
+            let host_index = builder
+                .ins()
+                .iconst(types::I32, i64::from(STRUCT_VIEW_AOS_INDEX_SENTINEL));
+            let host_len = builder
+                .ins()
+                .iconst(types::I32, i64::from(STRUCT_VIEW_AOS_LEN_SENTINEL));
+            let index = builder.ins().select(whole, host_index, index);
+            let len = builder.ins().select(whole, host_len, len);
+            out.extend([hash, index, len]);
+        } else {
+            out.push(
+                *arg_values
+                    .get(cursor)
+                    .ok_or_else(|| "extern argument count mismatch".to_string())?,
+            );
+            cursor += 1;
+        }
+    }
+    if cursor != arg_values.len() {
+        return Err("extern argument count mismatch".to_string());
+    }
+    Ok(out)
 }
 
 pub(crate) fn emit_internal_call_for_signature(
@@ -2353,13 +2775,8 @@ pub(crate) fn emit_simple_statements(
                         );
                         view_bounds_proven = true;
                     }
-                    let variable = declare_new_variable(
-                        builder,
-                        next_variable,
-                        struct_view.base,
-                        local_type_id,
-                        type_table,
-                    )?;
+                    let variable =
+                        declare_new_pointer_variable(builder, next_variable, struct_view.base)?;
                     let index_var = declare_new_variable(
                         builder,
                         next_variable,
@@ -2384,7 +2801,6 @@ pub(crate) fn emit_simple_statements(
                                 len_var,
                                 len_non_negative: struct_view.len_non_negative,
                                 storage_kind: struct_view.storage_kind,
-                                known_collection_hash: struct_view.known_collection_hash,
                                 bounds_proven: view_bounds_proven,
                             }),
                             owned_fixed: None,
@@ -2893,6 +3309,8 @@ pub(crate) fn emit_simple_statements(
                                             builder,
                                             runtime_call_refs,
                                             type_table,
+                                            named_struct_field_types,
+                                            local.type_id,
                                             struct_view,
                                             base_hash,
                                             suffix,
@@ -2903,141 +3321,8 @@ pub(crate) fn emit_simple_statements(
                                         continue;
                                     }
 
-                                    let path_hash = emit_local_struct_field_path_hash(
-                                        base_hash, suffix, builder,
-                                    );
-                                    if is_i32_scalar_lane_type(field_type, type_table) {
-                                        let lhs = if *op == AssignOp::Set {
-                                            None
-                                        } else {
-                                            let call = builder.ins().call(
-                                                runtime_call_refs.global_i32_load,
-                                                &[path_hash],
-                                            );
-                                            Some(builder.inst_results(call)[0])
-                                        };
-                                        let value = emit_integer_assignment_value(
-                                            builder, lhs, rhs.value, *op, type_table, field_type,
-                                        );
-                                        builder.ins().call(
-                                            runtime_call_refs.global_i32_store,
-                                            &[path_hash, value],
-                                        );
-                                        continue;
-                                    }
-                                    if field_type == TYPE_ID_BOOL {
-                                        if *op != AssignOp::Set {
-                                            return Err(format!(
-                                                "bool local struct field assignment only supports '=' for '{}.{}'",
-                                                base, suffix
-                                            ));
-                                        }
-                                        builder.ins().call(
-                                            runtime_call_refs.global_i32_store,
-                                            &[path_hash, rhs.value],
-                                        );
-                                        continue;
-                                    }
-                                    if field_type == TYPE_ID_F32 {
-                                        let value = match op {
-                                            AssignOp::Set => rhs.value,
-                                            AssignOp::Add => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f32_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fadd(lhs, rhs.value)
-                                            }
-                                            AssignOp::Sub => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f32_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fsub(lhs, rhs.value)
-                                            }
-                                            AssignOp::Mul => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f32_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fmul(lhs, rhs.value)
-                                            }
-                                            AssignOp::Div => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f32_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fdiv(lhs, rhs.value)
-                                            }
-                                            AssignOp::Mod => {
-                                                return Err(format!(
-                                                    "'%=' is unsupported for f32 local struct field '{}.{}'",
-                                                    base, suffix
-                                                ));
-                                            }
-                                        };
-                                        builder.ins().call(
-                                            runtime_call_refs.global_f32_store,
-                                            &[path_hash, value],
-                                        );
-                                        continue;
-                                    }
-                                    if field_type == TYPE_ID_F64 {
-                                        let value = match op {
-                                            AssignOp::Set => rhs.value,
-                                            AssignOp::Add => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f64_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fadd(lhs, rhs.value)
-                                            }
-                                            AssignOp::Sub => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f64_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fsub(lhs, rhs.value)
-                                            }
-                                            AssignOp::Mul => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f64_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fmul(lhs, rhs.value)
-                                            }
-                                            AssignOp::Div => {
-                                                let call = builder.ins().call(
-                                                    runtime_call_refs.global_f64_load,
-                                                    &[path_hash],
-                                                );
-                                                let lhs = builder.inst_results(call)[0];
-                                                builder.ins().fdiv(lhs, rhs.value)
-                                            }
-                                            AssignOp::Mod => {
-                                                return Err(format!(
-                                                    "'%=' is unsupported for f64 local struct field '{}.{}'",
-                                                    base,
-                                                    suffix
-                                                ));
-                                            }
-                                        };
-                                        builder.ins().call(
-                                            runtime_call_refs.global_f64_store,
-                                            &[path_hash, value],
-                                        );
-                                        continue;
-                                    }
                                     return Err(format!(
-                                        "unsupported local struct field type {} for '{}.{}'",
-                                        field_type, base, suffix
+                                        "struct local '{base}' is missing struct view metadata in current jit path"
                                     ));
                                 }
                             }
@@ -3180,24 +3465,34 @@ pub(crate) fn emit_simple_statements(
                                             collection_path,
                                             type_table,
                                         )?;
-                                        let collection_hash = emit_local_struct_field_path_hash(
-                                            builder.use_var(local.var),
-                                            field,
+                                        let Some(struct_view) = local.struct_view else {
+                                            return Err(format!(
+                                                "struct local '{base}' is missing struct view metadata in current jit path"
+                                            ));
+                                        };
+                                        let desc = builder.use_var(local.var);
+                                        let (address, element_type) =
+                                            emit_view_field_array_address(
+                                                builder,
+                                                runtime_call_refs,
+                                                named_struct_field_types,
+                                                type_table,
+                                                local.type_id,
+                                                struct_view,
+                                                desc,
+                                                field,
+                                                collection_type,
+                                                index_binding.value,
+                                                suffix,
+                                            )?;
+                                        emit_assignment_at(
                                             builder,
-                                        );
-                                        emit_local_indexed_collection_assignment_for_handle(
-                                            builder,
-                                            runtime_call_refs,
-                                            type_table,
-                                            named_struct_field_types,
-                                            collection_path,
-                                            collection_type,
-                                            collection_hash,
-                                            suffix,
-                                            index_binding,
+                                            address,
+                                            element_type,
                                             *op,
                                             rhs,
-                                            true,
+                                            type_table,
+                                            collection_path,
                                         )?;
                                         continue;
                                     }
@@ -3638,6 +3933,20 @@ pub(crate) fn emit_simple_statements(
                             arg_types.push(struct_view.type_id);
                             continue;
                         }
+                        if let Some((value, type_id)) = try_emit_struct_collection_value(
+                            builder,
+                            arg,
+                            values_by_name,
+                            runtime_call_refs,
+                            internal_calls,
+                            global_path_types,
+                            type_table,
+                            named_struct_field_types,
+                        )? {
+                            arg_values.push(value);
+                            arg_types.push(type_id);
+                            continue;
+                        }
                         let binding = emit_simple_expression(
                             builder,
                             arg,
@@ -3672,6 +3981,7 @@ pub(crate) fn emit_simple_statements(
                                 runtime_call_refs,
                                 signature,
                                 &arg_values,
+                                named_struct_field_types,
                             )?;
                         } else {
                             let _ = emit_internal_call_for_signature(
@@ -4240,6 +4550,31 @@ pub(crate) fn emit_simple_statements(
                     f64_array_base_ptrs.insert(String::new(), base);
                 }
                 for (suffix, type_id) in &collection_info.field_types {
+                    // A struct-array parameter's lanes come from its descriptor.
+                    if let (ForeachCollectionHandle::LocalVar(var), Some(struct_type)) =
+                        (collection_handle, collection_struct_type_id)
+                    {
+                        let entry =
+                            view_field_entry(named_struct_field_types, struct_type, suffix)?;
+                        let desc = builder.use_var(var);
+                        let base = emit_view_field_data(builder, runtime_call_refs, desc, entry)?;
+                        if is_u8_lane(type_table, *type_id) {
+                            u8_array_base_ptrs.insert(suffix.clone(), base);
+                        } else if *type_id == TYPE_ID_U16 {
+                            u16_array_base_ptrs.insert(suffix.clone(), base);
+                        } else if *type_id == TYPE_ID_F32 {
+                            f32_array_base_ptrs.insert(suffix.clone(), base);
+                        } else if *type_id == TYPE_ID_F64 {
+                            f64_array_base_ptrs.insert(suffix.clone(), base);
+                        } else if is_i32_abi_compatible_type(*type_id, type_table) {
+                            i32_array_base_ptrs.insert(suffix.clone(), base);
+                        } else {
+                            return Err(format!(
+                                "foreach over '{collection_path}' cannot address field '{suffix}'"
+                            ));
+                        }
+                        continue;
+                    }
                     let field_hash = hash_foreach_field_suffix(suffix);
                     let field_hash_value = builder.ins().iconst(types::I32, i64::from(field_hash));
                     let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
@@ -4853,6 +5188,71 @@ fn collect_call_targets_from_hir(hir: &FunctionHIR) -> BTreeSet<String> {
     targets
 }
 
+/// An array of structs used as a value (a call argument): its collection
+/// descriptor. A global array names its own; a parameter already holds one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_emit_struct_collection_value(
+    builder: &mut FunctionBuilder<'_>,
+    expression: &SimpleExpr,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    runtime_call_refs: &RuntimeCallRefs,
+    internal_calls: &mut InternalCallMode<'_>,
+    global_path_types: &GlobalPathTypeMap,
+    type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Result<Option<(Value, TypeId)>, String> {
+    let SimpleExpr::Identifier(name) = expression else {
+        return Ok(None);
+    };
+    if let Some(local) = values_by_name.get(name) {
+        return Ok(
+            struct_collection_element(local.type_id, type_table, named_struct_field_types)
+                .map(|_| (builder.use_var(local.var), local.type_id)),
+        );
+    }
+    let Some(type_id) = global_path_types.get(name).copied() else {
+        return Ok(None);
+    };
+    if struct_collection_element(type_id, type_table, named_struct_field_types).is_none() {
+        return Ok(None);
+    }
+    let desc = emit_view_descriptor(builder, runtime_call_refs, internal_calls, name)?;
+    Ok(Some((desc, type_id)))
+}
+
+/// Address of `collection[index].suffix` for an array-of-structs value held as a
+/// descriptor, with the index checked against the descriptor's length.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_struct_collection_element_address(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    type_table: &TypeTable,
+    element_type: TypeId,
+    desc: Value,
+    index: Value,
+    suffix: &str,
+) -> Result<(Value, TypeId), String> {
+    if suffix.is_empty() {
+        return Err(
+            "local indexed collection access requires field path for struct elements".to_string(),
+        );
+    }
+    let field_type = named_struct_field_types
+        .get(&element_type)
+        .and_then(|fields| fields.get(suffix))
+        .copied()
+        .ok_or_else(|| format!("unknown local indexed collection field path '{suffix}'"))?;
+    let width = view_field_width(field_type, type_table)?;
+    let entry = view_field_entry(named_struct_field_types, element_type, suffix)?;
+    let len = emit_view_descriptor_len(builder, desc);
+    emit_array_bounds_trap(builder, index, len, true);
+    let data = emit_view_field_data(builder, runtime_call_refs, desc, entry)?;
+    let index = builder.ins().sextend(types::I64, index);
+    let offset = builder.ins().imul_imm(index, width);
+    Ok((builder.ins().iadd(data, offset), field_type))
+}
+
 pub(crate) fn try_emit_struct_view_value(
     builder: &mut FunctionBuilder<'_>,
     expression: &SimpleExpr,
@@ -4884,15 +5284,22 @@ pub(crate) fn try_emit_struct_view_value(
                         len: builder.use_var(struct_view.len_var),
                         len_non_negative: struct_view.len_non_negative,
                         storage_kind: struct_view.storage_kind,
-                        known_collection_hash: struct_view.known_collection_hash,
                         bounds_proven: struct_view.bounds_proven,
                     }));
                 }
             }
             if let Some(binding) = foreach_bindings.get(name) {
                 if let Some(struct_type_id) = binding.struct_type_id {
-                    let base =
-                        emit_foreach_collection_handle_value(builder, binding.collection_handle);
+                    let base = match binding.collection_handle {
+                        ForeachCollectionHandle::PathHash(hash) => emit_view_descriptor_for_hash(
+                            builder,
+                            runtime_call_refs,
+                            internal_calls,
+                            hash,
+                        )?,
+                        // A struct-array parameter already holds its collection descriptor.
+                        ForeachCollectionHandle::LocalVar(var) => builder.use_var(var),
+                    };
                     let index = builder.use_var(binding.index_var);
                     let len = builder.ins().iconst(types::I32, i64::from(binding.len));
                     return Ok(Some(StructViewValue {
@@ -4902,25 +5309,17 @@ pub(crate) fn try_emit_struct_view_value(
                         len,
                         len_non_negative: true,
                         storage_kind: StructViewStorageKind::Soa,
-                        known_collection_hash: match binding.collection_handle {
-                            ForeachCollectionHandle::PathHash(hash) => Some(hash),
-                            ForeachCollectionHandle::LocalVar(_) => None,
-                        },
                         bounds_proven: true,
                     }));
                 }
             }
             if let Some(path_type) = global_path_types.get(name).copied() {
                 if is_struct_view_type(path_type, named_struct_field_types) {
-                    let base = builder
-                        .ins()
-                        .iconst(types::I32, i64::from(hash_global_path(name)));
-                    let index = builder
-                        .ins()
-                        .iconst(types::I32, i64::from(STRUCT_VIEW_AOS_INDEX_SENTINEL));
-                    let len = builder
-                        .ins()
-                        .iconst(types::I32, i64::from(STRUCT_VIEW_AOS_LEN_SENTINEL));
+                    let base =
+                        emit_view_descriptor(builder, runtime_call_refs, internal_calls, name)?;
+                    // A whole struct is a collection of one element.
+                    let index = builder.ins().iconst(types::I32, 0);
+                    let len = builder.ins().iconst(types::I32, 1);
                     return Ok(Some(StructViewValue {
                         type_id: path_type,
                         base,
@@ -4928,7 +5327,6 @@ pub(crate) fn try_emit_struct_view_value(
                         len,
                         len_non_negative: true,
                         storage_kind: StructViewStorageKind::Aos,
-                        known_collection_hash: None,
                         bounds_proven: true,
                     }));
                 }
@@ -4949,7 +5347,7 @@ pub(crate) fn try_emit_struct_view_value(
                 if let Some(local_collection) = values_by_name.get(collection_path).copied() {
                     let len = type_table.fixed_collection_len(local_collection.type_id);
                     (
-                        builder.use_var(local_collection.var),
+                        Some(builder.use_var(local_collection.var)),
                         local_collection.type_id,
                         len,
                     )
@@ -4962,13 +5360,7 @@ pub(crate) fn try_emit_struct_view_value(
                         .get(collection_path)
                         .map(|info| info.len)
                         .or_else(|| type_table.fixed_collection_len(collection_type_id));
-                    (
-                        builder
-                            .ins()
-                            .iconst(types::I32, i64::from(hash_global_path(collection_path))),
-                        collection_type_id,
-                        len,
-                    )
+                    (None, collection_type_id, len)
                 };
 
             let Some(element_type_id) = type_table.indexed_element_type_id(collection_type_id)
@@ -4978,6 +5370,15 @@ pub(crate) fn try_emit_struct_view_value(
             if !is_struct_view_type(element_type_id, named_struct_field_types) {
                 return Ok(None);
             }
+            let collection_handle = match collection_handle {
+                Some(handle) => handle,
+                None => emit_view_descriptor(
+                    builder,
+                    runtime_call_refs,
+                    internal_calls,
+                    collection_path,
+                )?,
+            };
 
             let index_binding = emit_simple_expression(
                 builder,
@@ -4999,14 +5400,7 @@ pub(crate) fn try_emit_struct_view_value(
             let len_value = if let Some(known_len) = known_len {
                 builder.ins().iconst(types::I32, i64::from(known_len))
             } else {
-                let kind_value = builder
-                    .ins()
-                    .iconst(types::I32, i64::from(CollectionMetaKind::MaxLength as i32));
-                let call = builder.ins().call(
-                    runtime_call_refs.collection_i32_load,
-                    &[collection_handle, kind_value],
-                );
-                builder.inst_results(call)[0]
+                emit_view_descriptor_len(builder, collection_handle)
             };
 
             Ok(Some(StructViewValue {
@@ -5016,8 +5410,6 @@ pub(crate) fn try_emit_struct_view_value(
                 len: len_value,
                 len_non_negative: known_len.is_some(),
                 storage_kind: StructViewStorageKind::Soa,
-                known_collection_hash: (!values_by_name.contains_key(collection_path))
-                    .then(|| hash_global_path(collection_path)),
                 bounds_proven: known_len.is_some_and(|len| {
                     static_index_bounds_proven(index, len as usize, values_by_name)
                 }),
@@ -11360,6 +11752,20 @@ fn emit_resolved_call(
             arg_types.push(struct_view.type_id);
             continue;
         }
+        if let Some((value, type_id)) = try_emit_struct_collection_value(
+            builder,
+            arg,
+            values_by_name,
+            runtime_call_refs,
+            internal_calls,
+            global_path_types,
+            type_table,
+            named_struct_field_types,
+        )? {
+            arg_values.push(value);
+            arg_types.push(type_id);
+            continue;
+        }
         let binding = emit_simple_expression(
             builder,
             arg,
@@ -11387,7 +11793,13 @@ fn emit_resolved_call(
     )?;
 
     let result = if signature.extern_symbol.is_some() {
-        emit_extern_call_for_signature(builder, runtime_call_refs, signature, &arg_values)?
+        emit_extern_call_for_signature(
+            builder,
+            runtime_call_refs,
+            signature,
+            &arg_values,
+            named_struct_field_types,
+        )?
     } else {
         emit_internal_call_for_signature(
             builder,
@@ -11548,6 +11960,20 @@ pub(crate) fn emit_simple_expression(
                                 type_id: TYPE_ID_I32,
                             });
                         }
+                        if kind == CollectionMetaKind::MaxLength
+                            && struct_collection_element(
+                                local.type_id,
+                                type_table,
+                                named_struct_field_types,
+                            )
+                            .is_some()
+                        {
+                            let desc = builder.use_var(local.var);
+                            return Ok(ValueBinding {
+                                value: emit_view_descriptor_len(builder, desc),
+                                type_id: TYPE_ID_I32,
+                            });
+                        }
                         if is_collection_handle_type(local.type_id, type_table) {
                             let base_value = builder.use_var(local.var);
                             let kind_value =
@@ -11575,6 +12001,8 @@ pub(crate) fn emit_simple_expression(
                                 builder,
                                 runtime_call_refs,
                                 type_table,
+                                named_struct_field_types,
+                                local.type_id,
                                 struct_view,
                                 base_hash,
                                 suffix,
@@ -11582,44 +12010,8 @@ pub(crate) fn emit_simple_expression(
                             );
                         }
 
-                        let path_hash =
-                            emit_local_struct_field_path_hash(base_hash, suffix, builder);
-                        if is_collection_handle_type(field_type, type_table) {
-                            return Ok(ValueBinding {
-                                value: path_hash,
-                                type_id: field_type,
-                            });
-                        }
-                        if is_i32_abi_compatible_type(field_type, type_table) {
-                            let call = builder
-                                .ins()
-                                .call(runtime_call_refs.global_i32_load, &[path_hash]);
-                            return Ok(ValueBinding {
-                                value: builder.inst_results(call)[0],
-                                type_id: field_type,
-                            });
-                        }
-                        if field_type == TYPE_ID_F32 {
-                            let call = builder
-                                .ins()
-                                .call(runtime_call_refs.global_f32_load, &[path_hash]);
-                            return Ok(ValueBinding {
-                                value: builder.inst_results(call)[0],
-                                type_id: TYPE_ID_F32,
-                            });
-                        }
-                        if field_type == TYPE_ID_F64 {
-                            let call = builder
-                                .ins()
-                                .call(runtime_call_refs.global_f64_load, &[path_hash]);
-                            return Ok(ValueBinding {
-                                value: builder.inst_results(call)[0],
-                                type_id: TYPE_ID_F64,
-                            });
-                        }
                         return Err(format!(
-                            "unsupported local struct field type {} for '{}.{}'",
-                            field_type, base, suffix
+                            "struct local '{base}' is missing struct view metadata in current jit path"
                         ));
                     }
                 }
@@ -11766,23 +12158,29 @@ pub(crate) fn emit_simple_expression(
                                 collection_path,
                                 type_table,
                             )?;
-                            let collection_hash = emit_local_struct_field_path_hash(
-                                builder.use_var(local.var),
-                                field,
-                                builder,
-                            );
-                            return emit_local_indexed_collection_load_for_handle(
+                            let Some(struct_view) = local.struct_view else {
+                                return Err(format!(
+                                    "struct local '{base}' is missing struct view metadata in current jit path"
+                                ));
+                            };
+                            let desc = builder.use_var(local.var);
+                            let (address, element_type) = emit_view_field_array_address(
                                 builder,
                                 runtime_call_refs,
-                                type_table,
                                 named_struct_field_types,
-                                collection_path,
+                                type_table,
+                                local.type_id,
+                                struct_view,
+                                desc,
+                                field,
                                 collection_type,
-                                collection_hash,
+                                index_binding.value,
                                 suffix,
-                                index_binding,
-                                true,
-                            );
+                            )?;
+                            return Ok(ValueBinding {
+                                value: emit_load_at(builder, address, element_type, type_table)?,
+                                type_id: element_type,
+                            });
                         }
                     }
                 }
@@ -12101,6 +12499,20 @@ pub(crate) fn emit_simple_expression(
                     arg_types.push(struct_view.type_id);
                     continue;
                 }
+                if let Some((value, type_id)) = try_emit_struct_collection_value(
+                    builder,
+                    arg,
+                    values_by_name,
+                    runtime_call_refs,
+                    internal_calls,
+                    global_path_types,
+                    type_table,
+                    named_struct_field_types,
+                )? {
+                    arg_values.push(value);
+                    arg_types.push(type_id);
+                    continue;
+                }
 
                 let binding = emit_simple_expression(
                     builder,
@@ -12295,6 +12707,7 @@ pub(crate) fn emit_simple_expression(
                     runtime_call_refs,
                     signature,
                     &arg_values,
+                    named_struct_field_types,
                 )?;
                 let value = result.ok_or_else(|| {
                     format!(
@@ -14102,29 +14515,272 @@ pub(crate) fn hash_foreach_field_suffix(suffix: &str) -> i32 {
     }
 }
 
-pub(crate) fn emit_local_struct_field_path_hash(
-    base_hash: Value,
+/// Position of `suffix` among the struct type's sorted leaf fields: its entry in a
+/// view descriptor.
+pub(crate) fn view_field_entry(
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    view_type: TypeId,
     suffix: &str,
-    builder: &mut FunctionBuilder<'_>,
-) -> Value {
-    let mut hash_value = base_hash;
-    let dot = builder.ins().iconst(types::I32, i64::from(b'.'));
-    hash_value = builder.ins().bxor(hash_value, dot);
-    hash_value = builder.ins().imul_imm(hash_value, 16_777_619);
-    for byte in suffix.bytes() {
-        let byte_value = builder.ins().iconst(types::I32, i64::from(byte));
-        hash_value = builder.ins().bxor(hash_value, byte_value);
-        hash_value = builder.ins().imul_imm(hash_value, 16_777_619);
-    }
-    hash_value
+) -> Result<usize, String> {
+    named_struct_field_types
+        .get(&view_type)
+        .and_then(|fields| fields.keys().position(|leaf| leaf == suffix))
+        .ok_or_else(|| format!("unknown struct view field '{suffix}' for type {view_type}"))
 }
 
+/// Bytes one value of a scalar field occupies in its storage lane.
+pub(crate) fn view_field_width(field_type: TypeId, type_table: &TypeTable) -> Result<i64, String> {
+    match type_table.unsigned_integer_bits(field_type) {
+        Some(8) => Ok(1),
+        Some(16) => Ok(2),
+        _ if field_type == TYPE_ID_F64 => Ok(8),
+        _ if field_type == TYPE_ID_F32 || is_i32_abi_compatible_type(field_type, type_table) => {
+            Ok(4)
+        }
+        _ => Err(format!("unsupported struct view field type {field_type}")),
+    }
+}
+
+/// Data pointer of descriptor entry `entry`: through the slot in JIT, directly in AOT.
+fn emit_view_field_data(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    desc: Value,
+    entry: usize,
+) -> Result<Value, String> {
+    let storage = runtime_call_refs
+        .direct_storage
+        .as_ref()
+        .ok_or_else(|| "struct view access requires direct storage".to_string())?;
+    let offset = i32::try_from(entry * 8).map_err(|_| "struct has too many fields".to_string())?;
+    // Descriptors never change after they are built.
+    let entry_value = builder.ins().load(
+        types::I64,
+        MemFlags::trusted().with_readonly(),
+        desc,
+        offset,
+    );
+    Ok(if storage.view_entries_are_slots {
+        builder.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            entry_value,
+            stasis_dynload::JitStorageSlot::DATA_OFFSET,
+        )
+    } else {
+        entry_value
+    })
+}
+
+/// Address of the viewed element's `suffix` value, plus `inner` elements further
+/// along the lane (field arrays). Checks the view's index unless it is proven.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_view_field_address(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    view_type: TypeId,
+    binding: StructViewBinding,
+    desc: Value,
+    suffix: &str,
+    width: i64,
+    inner: Option<(Value, i64)>,
+) -> Result<Value, String> {
+    let entry = view_field_entry(named_struct_field_types, view_type, suffix)?;
+    let data = emit_view_field_data(builder, runtime_call_refs, desc, entry)?;
+    // A whole struct is a collection of one: index 0, so only elements add an offset.
+    let element = if binding.storage_kind == StructViewStorageKind::Aos {
+        None
+    } else {
+        let index = builder.use_var(binding.index_var);
+        if !binding.bounds_proven {
+            let len = builder.use_var(binding.len_var);
+            emit_array_bounds_trap(builder, index, len, binding.len_non_negative);
+        }
+        Some(index)
+    };
+    let slots = match (element, inner) {
+        (None, None) => return Ok(data),
+        (Some(index), None) => builder.ins().sextend(types::I64, index),
+        (None, Some((position, _))) => builder.ins().sextend(types::I64, position),
+        (Some(index), Some((position, inner_len))) => {
+            let index = builder.ins().sextend(types::I64, index);
+            let position = builder.ins().sextend(types::I64, position);
+            let row = builder.ins().imul_imm(index, inner_len);
+            builder.ins().iadd(row, position)
+        }
+    };
+    let offset = builder.ins().imul_imm(slots, width);
+    Ok(builder.ins().iadd(data, offset))
+}
+
+/// Address of `field[position]` in the viewed element, for a fixed-array field.
+/// Each element's array occupies one row of the field's lane.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_view_field_array_address(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    type_table: &TypeTable,
+    view_type: TypeId,
+    binding: StructViewBinding,
+    desc: Value,
+    field: &str,
+    collection_type: TypeId,
+    position: Value,
+    suffix: &str,
+) -> Result<(Value, TypeId), String> {
+    if let Some(element_type) =
+        struct_collection_element(collection_type, type_table, named_struct_field_types)
+    {
+        if binding.storage_kind != StructViewStorageKind::Aos {
+            return Err(format!(
+                "array-of-structs field '{field}' is only addressable through a whole-struct view"
+            ));
+        }
+        let entry = view_field_entry(named_struct_field_types, view_type, field)?;
+        let offset =
+            i32::try_from(entry * 8).map_err(|_| "struct has too many fields".to_string())?;
+        let child = builder.ins().load(
+            types::I64,
+            MemFlags::trusted().with_readonly(),
+            desc,
+            offset,
+        );
+        return emit_struct_collection_element_address(
+            builder,
+            runtime_call_refs,
+            named_struct_field_types,
+            type_table,
+            element_type,
+            child,
+            position,
+            suffix,
+        );
+    }
+    if !suffix.is_empty() {
+        return Err(format!(
+            "struct elements of array field '{field}' are not addressable through a struct view ('{field}[...].{suffix}')"
+        ));
+    }
+    let element_type = type_table
+        .indexed_element_type_id(collection_type)
+        .ok_or_else(|| format!("struct view field '{field}' is not an array"))?;
+    let inner_len = type_table
+        .fixed_collection_len(collection_type)
+        .ok_or_else(|| format!("struct view array field '{field}' has no fixed length"))?;
+    let width = view_field_width(element_type, type_table)?;
+    let address = emit_view_field_address(
+        builder,
+        runtime_call_refs,
+        named_struct_field_types,
+        view_type,
+        binding,
+        desc,
+        field,
+        width,
+        Some((position, i64::from(inner_len))),
+    )?;
+    Ok((address, element_type))
+}
+
+/// `*address op= rhs` for a scalar of `field_type`.
+pub(crate) fn emit_assignment_at(
+    builder: &mut FunctionBuilder<'_>,
+    address: Value,
+    field_type: TypeId,
+    op: AssignOp,
+    rhs: ValueBinding,
+    type_table: &TypeTable,
+    described: &str,
+) -> Result<(), String> {
+    if !are_assignment_types_compatible(field_type, rhs.type_id, type_table) {
+        return Err(format!(
+            "assignment type mismatch for '{}': target type {}, expression type {}",
+            described, field_type, rhs.type_id
+        ));
+    }
+    let float = field_type == TYPE_ID_F32 || field_type == TYPE_ID_F64;
+    if float && op == AssignOp::Mod {
+        return Err(format!(
+            "'%=' is unsupported for floating-point '{described}'"
+        ));
+    }
+    if field_type == TYPE_ID_BOOL && op != AssignOp::Set {
+        return Err(format!(
+            "bool assignment only supports '=' for '{described}'"
+        ));
+    }
+    let lhs = if op == AssignOp::Set {
+        None
+    } else {
+        Some(emit_load_at(builder, address, field_type, type_table)?)
+    };
+    let value = if float {
+        let lhs = lhs.unwrap_or(rhs.value);
+        match op {
+            AssignOp::Set => rhs.value,
+            AssignOp::Add => builder.ins().fadd(lhs, rhs.value),
+            AssignOp::Sub => builder.ins().fsub(lhs, rhs.value),
+            AssignOp::Mul => builder.ins().fmul(lhs, rhs.value),
+            AssignOp::Div => builder.ins().fdiv(lhs, rhs.value),
+            AssignOp::Mod => unreachable!("rejected above"),
+        }
+    } else {
+        emit_integer_assignment_value(builder, lhs, rhs.value, op, type_table, field_type)
+    };
+    emit_store_at(builder, address, value, field_type, type_table);
+    Ok(())
+}
+
+pub(crate) fn emit_load_at(
+    builder: &mut FunctionBuilder<'_>,
+    address: Value,
+    field_type: TypeId,
+    type_table: &TypeTable,
+) -> Result<Value, String> {
+    Ok(match type_table.unsigned_integer_bits(field_type) {
+        Some(8) => {
+            let byte = builder.ins().load(types::I8, MemFlags::new(), address, 0);
+            builder.ins().uextend(types::I32, byte)
+        }
+        Some(16) => {
+            let word = builder.ins().load(types::I16, MemFlags::new(), address, 0);
+            builder.ins().uextend(types::I32, word)
+        }
+        _ => builder.ins().load(
+            clif_type_for_type_id(field_type, type_table)?,
+            MemFlags::new(),
+            address,
+            0,
+        ),
+    })
+}
+
+pub(crate) fn emit_store_at(
+    builder: &mut FunctionBuilder<'_>,
+    address: Value,
+    value: Value,
+    field_type: TypeId,
+    type_table: &TypeTable,
+) {
+    let value = match type_table.unsigned_integer_bits(field_type) {
+        Some(8) => builder.ins().ireduce(types::I8, value),
+        Some(16) => builder.ins().ireduce(types::I16, value),
+        _ => value,
+    };
+    builder.ins().store(MemFlags::new(), value, address, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_struct_view_field_load(
     builder: &mut FunctionBuilder<'_>,
     runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    view_type: TypeId,
     binding: StructViewBinding,
-    base_hash: Value,
+    desc: Value,
     suffix: &str,
     field_type: TypeId,
 ) -> Result<ValueBinding, String> {
@@ -14134,193 +14790,38 @@ pub(crate) fn emit_struct_view_field_load(
             suffix, field_type
         ));
     }
-    let index_value = builder.use_var(binding.index_var);
-    let direct_array = binding.known_collection_hash.and_then(|collection_hash| {
-        runtime_call_refs
-            .direct_storage
-            .as_ref()
-            .and_then(|storage| {
-                storage
-                    .arrays_by_hash
-                    .get(&(collection_hash, hash_foreach_field_suffix(suffix)))
-                    .copied()
-            })
-    });
-    if binding.storage_kind == StructViewStorageKind::Aos {
-        return emit_struct_view_field_load_for_storage(
-            builder,
-            runtime_call_refs,
-            type_table,
-            true,
-            base_hash,
-            index_value,
-            suffix,
-            field_type,
-            None,
-            true,
-        );
-    }
-    if binding.storage_kind == StructViewStorageKind::Soa {
-        return emit_struct_view_field_load_for_storage(
-            builder,
-            runtime_call_refs,
-            type_table,
-            false,
-            base_hash,
-            index_value,
-            suffix,
-            field_type,
-            direct_array,
-            binding.bounds_proven,
-        );
-    }
-    let aos_condition = builder
-        .ins()
-        .icmp_imm(IntCC::SignedLessThan, index_value, 0);
-
-    let aos_block = builder.create_block();
-    let soa_block = builder.create_block();
-    let merge_block = builder.create_block();
-    builder.append_block_param(merge_block, clif_type_for_type_id(field_type, type_table)?);
-
-    builder
-        .ins()
-        .brif(aos_condition, aos_block, &[], soa_block, &[]);
-
-    builder.switch_to_block(aos_block);
-    let aos_value = emit_struct_view_field_load_for_storage(
+    let width = view_field_width(field_type, type_table).map_err(|_| {
+        format!(
+            "unsupported struct view field type {} for suffix '{}'",
+            field_type, suffix
+        )
+    })?;
+    let address = emit_view_field_address(
         builder,
         runtime_call_refs,
-        type_table,
-        true,
-        base_hash,
-        index_value,
+        named_struct_field_types,
+        view_type,
+        binding,
+        desc,
         suffix,
-        field_type,
+        width,
         None,
-        true,
-    )?
-    .value;
-    builder.ins().jump(merge_block, &[aos_value]);
-    builder.seal_block(aos_block);
-
-    builder.switch_to_block(soa_block);
-    let soa_value = emit_struct_view_field_load_for_storage(
-        builder,
-        runtime_call_refs,
-        type_table,
-        false,
-        base_hash,
-        index_value,
-        suffix,
-        field_type,
-        direct_array,
-        binding.bounds_proven,
-    )?
-    .value;
-    builder.ins().jump(merge_block, &[soa_value]);
-    builder.seal_block(soa_block);
-
-    builder.seal_block(merge_block);
-    builder.switch_to_block(merge_block);
-    let value = builder
-        .block_params(merge_block)
-        .first()
-        .copied()
-        .ok_or_else(|| "struct view merge block missing value param".to_string())?;
+    )?;
     Ok(ValueBinding {
-        value,
+        value: emit_load_at(builder, address, field_type, type_table)?,
         type_id: field_type,
     })
 }
 
-fn emit_struct_view_field_load_for_storage(
-    builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
-    type_table: &TypeTable,
-    aos: bool,
-    base_hash: Value,
-    index_value: Value,
-    suffix: &str,
-    field_type: TypeId,
-    direct_array: Option<DirectArrayStorageRef>,
-    bounds_proven: bool,
-) -> Result<ValueBinding, String> {
-    let value = if aos {
-        let path_hash = emit_local_struct_field_path_hash(base_hash, suffix, builder);
-        if is_i32_abi_compatible_type(field_type, type_table) {
-            let call = builder
-                .ins()
-                .call(runtime_call_refs.global_i32_load, &[path_hash]);
-            builder.inst_results(call)[0]
-        } else if field_type == TYPE_ID_F32 {
-            let call = builder
-                .ins()
-                .call(runtime_call_refs.global_f32_load, &[path_hash]);
-            builder.inst_results(call)[0]
-        } else if field_type == TYPE_ID_F64 {
-            let call = builder
-                .ins()
-                .call(runtime_call_refs.global_f64_load, &[path_hash]);
-            builder.inst_results(call)[0]
-        } else {
-            return Err(format!(
-                "unsupported struct view field type {} for suffix '{}'",
-                field_type, suffix
-            ));
-        }
-    } else if let Some(direct) = direct_array {
-        emit_direct_array_load(
-            builder,
-            direct.slot,
-            index_value,
-            field_type,
-            type_table,
-            direct.storage_bytes,
-            direct.static_len,
-            bounds_proven,
-        )?
-    } else {
-        let field_hash = builder
-            .ins()
-            .iconst(types::I32, i64::from(hash_foreach_field_suffix(suffix)));
-        if is_i32_abi_compatible_type(field_type, type_table) {
-            let call = builder.ins().call(
-                runtime_call_refs.global_i32_array_load,
-                &[base_hash, field_hash, index_value],
-            );
-            builder.inst_results(call)[0]
-        } else if field_type == TYPE_ID_F32 {
-            let call = builder.ins().call(
-                runtime_call_refs.global_f32_array_load,
-                &[base_hash, field_hash, index_value],
-            );
-            builder.inst_results(call)[0]
-        } else if field_type == TYPE_ID_F64 {
-            let call = builder.ins().call(
-                runtime_call_refs.global_f64_array_load,
-                &[base_hash, field_hash, index_value],
-            );
-            builder.inst_results(call)[0]
-        } else {
-            return Err(format!(
-                "unsupported struct view field type {} for suffix '{}'",
-                field_type, suffix
-            ));
-        }
-    };
-    Ok(ValueBinding {
-        value,
-        type_id: field_type,
-    })
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_struct_view_field_assignment(
     builder: &mut FunctionBuilder<'_>,
     runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    view_type: TypeId,
     binding: StructViewBinding,
-    base_hash: Value,
+    desc: Value,
     suffix: &str,
     field_type: TypeId,
     op: AssignOp,
@@ -14338,315 +14839,41 @@ pub(crate) fn emit_struct_view_field_assignment(
             suffix, field_type, rhs.type_id
         ));
     }
-
-    let index_value = builder.use_var(binding.index_var);
-    let direct_array = binding.known_collection_hash.and_then(|collection_hash| {
-        runtime_call_refs
-            .direct_storage
-            .as_ref()
-            .and_then(|storage| {
-                storage
-                    .arrays_by_hash
-                    .get(&(collection_hash, hash_foreach_field_suffix(suffix)))
-                    .copied()
-            })
-    });
-    match binding.storage_kind {
-        StructViewStorageKind::Aos => {
-            return emit_struct_view_field_assignment_for_storage(
-                builder,
-                runtime_call_refs,
-                type_table,
-                true,
-                base_hash,
-                index_value,
-                suffix,
-                field_type,
-                op,
-                rhs,
-                None,
-                true,
-            );
-        }
-        StructViewStorageKind::Soa => {
-            return emit_struct_view_field_assignment_for_storage(
-                builder,
-                runtime_call_refs,
-                type_table,
-                false,
-                base_hash,
-                index_value,
-                suffix,
-                field_type,
-                op,
-                rhs,
-                direct_array,
-                binding.bounds_proven,
-            );
-        }
-        StructViewStorageKind::Dynamic => {}
+    if field_type == TYPE_ID_BOOL && op != AssignOp::Set {
+        return Err(format!(
+            "bool assignment only supports '=' in current jit path for struct view field '{}'",
+            suffix
+        ));
     }
-    let aos_condition = builder
-        .ins()
-        .icmp_imm(IntCC::SignedLessThan, index_value, 0);
-    let aos_block = builder.create_block();
-    let soa_block = builder.create_block();
-    let merge_block = builder.create_block();
-    builder
-        .ins()
-        .brif(aos_condition, aos_block, &[], soa_block, &[]);
-
-    builder.switch_to_block(aos_block);
-    emit_struct_view_field_assignment_for_storage(
+    if op == AssignOp::Mod && (field_type == TYPE_ID_F32 || field_type == TYPE_ID_F64) {
+        let name = if field_type == TYPE_ID_F32 {
+            "f32"
+        } else {
+            "f64"
+        };
+        return Err(format!(
+            "'%=' is unsupported for {name} struct view field '{}'",
+            suffix
+        ));
+    }
+    let width = view_field_width(field_type, type_table).map_err(|_| {
+        format!(
+            "unsupported struct view field type {} for suffix '{}'",
+            field_type, suffix
+        )
+    })?;
+    let address = emit_view_field_address(
         builder,
         runtime_call_refs,
-        type_table,
-        true,
-        base_hash,
-        index_value,
+        named_struct_field_types,
+        view_type,
+        binding,
+        desc,
         suffix,
-        field_type,
-        op,
-        rhs,
+        width,
         None,
-        true,
     )?;
-    builder.ins().jump(merge_block, &[]);
-    builder.seal_block(aos_block);
-
-    builder.switch_to_block(soa_block);
-    emit_struct_view_field_assignment_for_storage(
-        builder,
-        runtime_call_refs,
-        type_table,
-        false,
-        base_hash,
-        index_value,
-        suffix,
-        field_type,
-        op,
-        rhs,
-        direct_array,
-        binding.bounds_proven,
-    )?;
-    builder.ins().jump(merge_block, &[]);
-    builder.seal_block(soa_block);
-
-    builder.seal_block(merge_block);
-    builder.switch_to_block(merge_block);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_struct_view_field_assignment_for_storage(
-    builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
-    type_table: &TypeTable,
-    aos: bool,
-    base_hash: Value,
-    index_value: Value,
-    suffix: &str,
-    field_type: TypeId,
-    op: AssignOp,
-    rhs: ValueBinding,
-    direct_array: Option<DirectArrayStorageRef>,
-    bounds_proven: bool,
-) -> Result<(), String> {
-    let field_key = if aos {
-        emit_local_struct_field_path_hash(base_hash, suffix, builder)
-    } else {
-        builder
-            .ins()
-            .iconst(types::I32, i64::from(hash_foreach_field_suffix(suffix)))
-    };
-
-    if let Some(direct) = direct_array {
-        let lhs = if op == AssignOp::Set {
-            None
-        } else {
-            Some(emit_direct_array_load(
-                builder,
-                direct.slot,
-                index_value,
-                field_type,
-                type_table,
-                direct.storage_bytes,
-                direct.static_len,
-                bounds_proven,
-            )?)
-        };
-        let value = if is_i32_abi_compatible_type(field_type, type_table) {
-            emit_integer_assignment_value(builder, lhs, rhs.value, op, type_table, field_type)
-        } else {
-            match op {
-                AssignOp::Set => rhs.value,
-                AssignOp::Add => builder
-                    .ins()
-                    .fadd(lhs.expect("compound assignment lhs"), rhs.value),
-                AssignOp::Sub => builder
-                    .ins()
-                    .fsub(lhs.expect("compound assignment lhs"), rhs.value),
-                AssignOp::Mul => builder
-                    .ins()
-                    .fmul(lhs.expect("compound assignment lhs"), rhs.value),
-                AssignOp::Div => builder
-                    .ins()
-                    .fdiv(lhs.expect("compound assignment lhs"), rhs.value),
-                AssignOp::Mod => {
-                    return Err(format!(
-                        "'%=' is unsupported for floating-point struct view field '{}'",
-                        suffix
-                    ))
-                }
-            }
-        };
-        return emit_direct_array_store(
-            builder,
-            direct.slot,
-            index_value,
-            value,
-            field_type,
-            direct.storage_bytes,
-            direct.static_len,
-            bounds_proven,
-        );
-    }
-
-    if is_i32_scalar_lane_type(field_type, type_table) {
-        let lhs = if op == AssignOp::Set {
-            None
-        } else if aos {
-            let call = builder
-                .ins()
-                .call(runtime_call_refs.global_i32_load, &[field_key]);
-            Some(builder.inst_results(call)[0])
-        } else {
-            let call = builder.ins().call(
-                runtime_call_refs.global_i32_array_load,
-                &[base_hash, field_key, index_value],
-            );
-            Some(builder.inst_results(call)[0])
-        };
-        let value =
-            emit_integer_assignment_value(builder, lhs, rhs.value, op, type_table, field_type);
-        if aos {
-            builder
-                .ins()
-                .call(runtime_call_refs.global_i32_store, &[field_key, value]);
-        } else {
-            builder.ins().call(
-                runtime_call_refs.global_i32_array_store,
-                &[base_hash, field_key, index_value, value],
-            );
-        }
-        return Ok(());
-    }
-
-    if field_type == TYPE_ID_BOOL {
-        if op != AssignOp::Set {
-            return Err(format!(
-                "bool assignment only supports '=' in current jit path for struct view field '{}'",
-                suffix
-            ));
-        }
-        if aos {
-            builder
-                .ins()
-                .call(runtime_call_refs.global_i32_store, &[field_key, rhs.value]);
-        } else {
-            builder.ins().call(
-                runtime_call_refs.global_i32_array_store,
-                &[base_hash, field_key, index_value, rhs.value],
-            );
-        }
-        return Ok(());
-    }
-
-    let lhs = match (field_type, op) {
-        (_, AssignOp::Set) => None,
-        (TYPE_ID_F32, AssignOp::Mod) => {
-            return Err(format!(
-                "'%=' is unsupported for f32 struct view field '{}'",
-                suffix
-            ));
-        }
-        (TYPE_ID_F64, AssignOp::Mod) => {
-            return Err(format!(
-                "'%=' is unsupported for f64 struct view field '{}'",
-                suffix
-            ));
-        }
-        (TYPE_ID_F32, _) => {
-            let call = if aos {
-                builder
-                    .ins()
-                    .call(runtime_call_refs.global_f32_load, &[field_key])
-            } else {
-                builder.ins().call(
-                    runtime_call_refs.global_f32_array_load,
-                    &[base_hash, field_key, index_value],
-                )
-            };
-            Some(builder.inst_results(call)[0])
-        }
-        (TYPE_ID_F64, _) => {
-            let call = if aos {
-                builder
-                    .ins()
-                    .call(runtime_call_refs.global_f64_load, &[field_key])
-            } else {
-                builder.ins().call(
-                    runtime_call_refs.global_f64_array_load,
-                    &[base_hash, field_key, index_value],
-                )
-            };
-            Some(builder.inst_results(call)[0])
-        }
-        _ => {
-            return Err(format!(
-                "unsupported struct view field type {} for suffix '{}'",
-                field_type, suffix
-            ));
-        }
-    };
-    let value = match op {
-        AssignOp::Set => rhs.value,
-        AssignOp::Add => builder
-            .ins()
-            .fadd(lhs.expect("compound assignment lhs"), rhs.value),
-        AssignOp::Sub => builder
-            .ins()
-            .fsub(lhs.expect("compound assignment lhs"), rhs.value),
-        AssignOp::Mul => builder
-            .ins()
-            .fmul(lhs.expect("compound assignment lhs"), rhs.value),
-        AssignOp::Div => builder
-            .ins()
-            .fdiv(lhs.expect("compound assignment lhs"), rhs.value),
-        AssignOp::Mod => unreachable!(),
-    };
-    if field_type == TYPE_ID_F32 {
-        if aos {
-            builder
-                .ins()
-                .call(runtime_call_refs.global_f32_store, &[field_key, value]);
-        } else {
-            builder.ins().call(
-                runtime_call_refs.global_f32_array_store,
-                &[base_hash, field_key, index_value, value],
-            );
-        }
-    } else if aos {
-        builder
-            .ins()
-            .call(runtime_call_refs.global_f64_store, &[field_key, value]);
-    } else {
-        builder.ins().call(
-            runtime_call_refs.global_f64_array_store,
-            &[base_hash, field_key, index_value, value],
-        );
-    }
-    Ok(())
+    emit_assignment_at(builder, address, field_type, op, rhs, type_table, suffix)
 }
 
 pub(crate) fn emit_foreach_collection_handle_value(
@@ -14761,6 +14988,28 @@ pub(crate) fn emit_local_indexed_collection_load(
         return Ok(ValueBinding {
             value,
             type_id: owned.element_type,
+        });
+    }
+    if let Some(element_type) = struct_collection_element(
+        collection_binding.type_id,
+        type_table,
+        named_struct_field_types,
+    ) {
+        let index_binding = normalize_index_binding(index_binding, type_table)?;
+        let desc = builder.use_var(collection_binding.var);
+        let (address, field_type) = emit_struct_collection_element_address(
+            builder,
+            runtime_call_refs,
+            named_struct_field_types,
+            type_table,
+            element_type,
+            desc,
+            index_binding.value,
+            suffix,
+        )?;
+        return Ok(ValueBinding {
+            value: emit_load_at(builder, address, field_type, type_table)?,
+            type_id: field_type,
         });
     }
     let collection_handle = builder.use_var(collection_binding.var);
@@ -14881,6 +15130,28 @@ pub(crate) fn emit_local_indexed_collection_assignment(
     op: AssignOp,
     rhs: ValueBinding,
 ) -> Result<(), String> {
+    if let Some(element_type) = struct_collection_element(
+        collection_binding.type_id,
+        type_table,
+        named_struct_field_types,
+    ) {
+        let index_binding = normalize_index_binding(index_binding, type_table)?;
+        let desc = builder.use_var(collection_binding.var);
+        let (address, field_type) = emit_struct_collection_element_address(
+            builder,
+            runtime_call_refs,
+            named_struct_field_types,
+            type_table,
+            element_type,
+            desc,
+            index_binding.value,
+            suffix,
+        )?;
+        let described = format!("{collection_name}[...].{suffix}");
+        return emit_assignment_at(
+            builder, address, field_type, op, rhs, type_table, &described,
+        );
+    }
     if let Some(owned) = collection_binding.owned_fixed {
         if !suffix.is_empty() {
             return Err(format!(
@@ -16859,19 +17130,12 @@ fn resolve_direct_storage_refs(
                 ))
             })
             .collect::<Result<_, String>>()?,
-        arrays_by_hash: bindings
-            .arrays
-            .iter()
-            .map(|((path, field), binding)| {
-                Ok((
-                    (hash_global_path(path), hash_foreach_field_suffix(field)),
-                    DirectArrayStorageRef {
-                        slot: resolve(module, func, &binding.slot)?,
-                        storage_bytes: binding.storage_bytes,
-                        static_len: binding.static_len,
-                    },
-                ))
-            })
-            .collect::<Result<_, String>>()?,
+        view_descriptors: bindings.view_descriptors.clone(),
+        view_descriptor_addresses: bindings.view_descriptor_addresses.clone(),
+        view_entries_are_slots: bindings
+            .scalars
+            .values()
+            .chain(bindings.arrays.values().map(|array| &array.slot))
+            .any(|binding| matches!(binding, DirectStorageBinding::Absolute(_))),
     })
 }
