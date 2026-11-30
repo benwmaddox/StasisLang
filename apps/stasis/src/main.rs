@@ -2025,7 +2025,7 @@ fn write_mobile_aot_engine_bundle(
         profile_warmup_frames,
         profile_sample_frames,
         replay_state_snapshot.as_ref(),
-        Some(&snapshot),
+        &snapshot,
     )?;
     let font_subsetting = if !development_build && project_dir.join("stasis.json").is_file() {
         toolchain_cli::load_release_font_subsetting(project_dir)?

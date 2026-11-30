@@ -69,3 +69,9 @@ function render(): i32 {
     button_presentation.replay();
     return 0;
 }
+
+// Sprite flip and tint (graphics-and-assets.md).
+function draw_walker(walker: Sprite, x: f32, y: f32, walking_left: bool): void {
+    let tint: i32 = sprite_tint(255, 200, 120, 255);
+    walker.draw_styled(x, y, 96.0, 128.0, 0.0, walking_left, false, tint);
+}

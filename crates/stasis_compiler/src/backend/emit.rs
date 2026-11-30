@@ -209,6 +209,8 @@ pub(crate) struct RuntimeCallRefs {
 pub(crate) enum DirectStorageBinding {
     Absolute(usize),
     Symbol(String),
+    /// AOT: `offset` bytes into a state block's data symbol.
+    SymbolOffset(String, usize),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -359,6 +361,21 @@ fn aot_view_descriptor_data(
                 let global = mode.module.declare_data_in_data(target, &mut description);
                 description.write_data_addr(offset, global, 0);
             }
+            ViewDescriptorEntry::Storage(DirectStorageBinding::SymbolOffset(
+                symbol,
+                field_offset,
+            )) => {
+                let target = mode
+                    .module
+                    .declare_data(symbol, Linkage::Import, true, false)
+                    .map_err(|error| {
+                        format!("failed to declare state block symbol '{symbol}': {error}")
+                    })?;
+                let global = mode.module.declare_data_in_data(target, &mut description);
+                let addend = i64::try_from(*field_offset)
+                    .map_err(|_| format!("state block offset in '{symbol}' is too large"))?;
+                description.write_data_addr(offset, global, addend);
+            }
             ViewDescriptorEntry::Child(child) => {
                 let target = aot_view_descriptor_data(mode, child, plans, depth + 1)?;
                 let global = mode.module.declare_data_in_data(target, &mut description);
@@ -479,7 +496,10 @@ pub(crate) fn materialize_jit_view_descriptors(
                     intern(child, plans, addresses, depth + 1)? as u64
                 }
                 ViewDescriptorEntry::Missing => 0,
-                ViewDescriptorEntry::Storage(DirectStorageBinding::Symbol(symbol)) => {
+                ViewDescriptorEntry::Storage(
+                    DirectStorageBinding::Symbol(symbol)
+                    | DirectStorageBinding::SymbolOffset(symbol, _),
+                ) => {
                     return Err(format!(
                         "JIT view descriptor for '{path}' cannot use AOT symbol '{symbol}'"
                     ))
@@ -17053,6 +17073,23 @@ fn resolve_direct_storage_refs(
                 Ok(DirectStorageRef::Symbol(
                     module.declare_data_in_func(data_id, func),
                 ))
+            }
+            DirectStorageBinding::SymbolOffset(symbol, offset) => {
+                let data_id = module
+                    .declare_data(symbol, Linkage::Import, true, false)
+                    .map_err(|error| {
+                        format!("failed to declare state block symbol '{symbol}': {error}")
+                    })?;
+                let base = module.declare_data_in_func(data_id, func);
+                let offset = i64::try_from(*offset)
+                    .map_err(|_| format!("state block offset in '{symbol}' is too large"))?;
+                Ok(DirectStorageRef::Symbol(func.create_global_value(
+                    cranelift_codegen::ir::GlobalValueData::IAddImm {
+                        base,
+                        offset: offset.into(),
+                        global_type: types::I64,
+                    },
+                )))
             }
         }
     }

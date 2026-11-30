@@ -115,6 +115,7 @@ pub enum AotProbeStorageDescriptor {
         symbol: String,
         path_hash: i32,
         kind: AotProbeStorageKind,
+        place: Option<(String, usize)>,
     },
     Array {
         symbol: String,
@@ -122,6 +123,7 @@ pub enum AotProbeStorageDescriptor {
         field_hash: i32,
         kind: AotProbeStorageKind,
         len: usize,
+        place: Option<(String, usize)>,
     },
 }
 
@@ -131,6 +133,7 @@ impl AotProbeStorageDescriptor {
             symbol: symbol.into(),
             path_hash,
             kind,
+            place: None,
         }
     }
 
@@ -147,6 +150,28 @@ impl AotProbeStorageDescriptor {
             field_hash,
             kind,
             len,
+            place: None,
+        }
+    }
+
+    /// Stores the field `offset` bytes into the image symbol `block` (a state
+    /// block) instead of at its own symbol, which then only names the field.
+    pub fn in_block(mut self, block: impl Into<String>, offset: usize) -> Self {
+        match &mut self {
+            Self::Scalar { place, .. } | Self::Array { place, .. } => {
+                *place = Some((block.into(), offset));
+            }
+        }
+        self
+    }
+
+    /// The image symbol holding the storage and the byte offset inside it.
+    fn image_place(&self) -> (&str, usize) {
+        match self {
+            Self::Scalar { symbol, place, .. } | Self::Array { symbol, place, .. } => match place {
+                Some((block, offset)) => (block, *offset),
+                None => (symbol, 0),
+            },
         }
     }
 
@@ -156,6 +181,7 @@ impl AotProbeStorageDescriptor {
                 symbol,
                 path_hash,
                 kind,
+                ..
             } => {
                 if matches!(kind, AotProbeStorageKind::U8 | AotProbeStorageKind::U16) {
                     return Err(format!(
@@ -170,6 +196,7 @@ impl AotProbeStorageDescriptor {
                 field_hash,
                 kind,
                 len,
+                ..
             } => {
                 if *len > i32::MAX as usize {
                     return Err(format!(
@@ -340,9 +367,12 @@ impl AotProbeSession {
         let mut resolved = HashMap::new();
         for descriptor in descriptors {
             let (symbol, kind, _, _, len, _) = descriptor.details()?;
+            let (image_symbol, offset) = descriptor.image_place();
             let address = guest
-                .symbol_address(symbol)
-                .map_err(|error| format!("resolve AOT storage {symbol}: {error}"))?;
+                .symbol_address(image_symbol)
+                .map_err(|error| format!("resolve AOT storage {symbol}: {error}"))?
+                .checked_add(offset)
+                .ok_or_else(|| format!("AOT storage address overflow for {symbol}"))?;
             validate_image_storage(guest, symbol, address, kind, len)?;
             resolved.insert(symbol.to_string(), ResolvedStorage { kind, address, len });
         }
