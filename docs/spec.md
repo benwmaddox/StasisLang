@@ -787,7 +787,10 @@ stickers[i].load_from(STICKERS.path(i), 128, 128);
   relative to the project root, spelled with the exact case used on disk. It
   cannot contain `.` or `..` segments, empty segments, backslashes, or `:`.
 - `pattern` is a file-name pattern with exactly one `*`. Matching is
-  case-sensitive. Subfolders are not searched.
+  case-sensitive. Subfolders are not searched. Dot-files (such as `.DS_Store`
+  and `.gitkeep`), `Thumbs.db`, and `desktop.ini` never match.
+- Symbolic links and Windows junctions are not followed: a linked file is
+  skipped, and a folder path that goes through a link is a compile error.
 
 The compiler lists the folder at compile time. The result is the byte-ordered
 list of `assets/...` paths. No matching file, more than 1024 matching files, a

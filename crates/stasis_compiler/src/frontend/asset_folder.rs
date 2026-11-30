@@ -128,14 +128,25 @@ fn file_names_on_disk(project_root: &str, folder: &str) -> Result<Vec<String>, S
     // Match every segment by exact case so a Windows or macOS build cannot
     // accept a folder spelling that fails on Linux, Android, or the web.
     for segment in folder.split('/') {
+        // `DirEntry::file_type` does not follow links, so a symbolic link or
+        // Windows junction cannot pull files from outside the project.
         let found = std::fs::read_dir(&directory)
             .map_err(|error| format!("cannot list asset folder '{folder}': {error}"))?
             .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_str() == Some(segment) && entry.path().is_dir());
-        if !found {
-            return Err(format!(
-                "asset folder '{folder}' does not exist under the project root (names are case-sensitive)"
-            ));
+            .find(|entry| entry.file_name().to_str() == Some(segment))
+            .and_then(|entry| entry.file_type().ok());
+        match found {
+            Some(kind) if kind.is_dir() => {}
+            Some(kind) if kind.is_symlink() => {
+                return Err(format!(
+                    "asset folder '{folder}' goes through a link at '{segment}'; asset folders must be real directories"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "asset folder '{folder}' does not exist under the project root (names are case-sensitive)"
+                ));
+            }
         }
         directory.push(segment);
     }
@@ -145,7 +156,8 @@ fn file_names_on_disk(project_root: &str, folder: &str) -> Result<Vec<String>, S
     {
         let entry =
             entry.map_err(|error| format!("cannot list asset folder '{folder}': {error}"))?;
-        if !entry.path().is_file() {
+        // Links are skipped rather than followed, like subfolders.
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let name = entry
@@ -155,6 +167,14 @@ fn file_names_on_disk(project_root: &str, folder: &str) -> Result<Vec<String>, S
         names.push(name);
     }
     Ok(names)
+}
+
+/// Dot-files (`.DS_Store`, `.gitkeep`) and Windows folder metadata are never
+/// game assets, even when a pattern such as `*` would match them.
+fn is_hidden_or_os_metadata(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
 }
 
 /// Byte-sorted `assets/...` paths of the direct children matching `pattern`.
@@ -182,7 +202,8 @@ pub(crate) fn list_asset_folder(
     let mut paths = names
         .into_iter()
         .filter(|name| {
-            name.len() >= prefix.len() + suffix.len()
+            !is_hidden_or_os_metadata(name)
+                && name.len() >= prefix.len() + suffix.len()
                 && name.starts_with(prefix)
                 && name.ends_with(suffix)
         })
@@ -335,6 +356,21 @@ mod tests {
             list_asset_folder(source, "assets/s", "a*").unwrap(),
             ["assets/s/a.PNG", "assets/s/a.png"]
         );
+        let cluttered = injected(&[
+            "assets/c/a.png",
+            "assets/c/.DS_Store",
+            "assets/c/.gitkeep",
+            "assets/c/Thumbs.db",
+            "assets/c/desktop.ini",
+        ]);
+        let source = AssetFolderSource {
+            injected: Some(&cluttered),
+            project_root: None,
+        };
+        assert_eq!(
+            list_asset_folder(source, "assets/c", "*").unwrap(),
+            ["assets/c/a.png"]
+        );
     }
 
     #[test]
@@ -408,6 +444,36 @@ mod tests {
         );
         let error = list_asset_folder(source, "assets/stickers", "*").unwrap_err();
         assert!(error.contains("does not exist"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_listing_does_not_follow_links() {
+        let root =
+            std::env::temp_dir().join(format!("stasis_asset_folder_links_{}", std::process::id()));
+        let outside = root.join("outside");
+        std::fs::create_dir_all(root.join("project/assets/s")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.png"), b"x").unwrap();
+        std::fs::write(root.join("project/assets/s/a.png"), b"a").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.png"),
+            root.join("project/assets/s/b.png"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("project/assets/linked")).unwrap();
+        let root_text = root.join("project").to_string_lossy().into_owned();
+        let source = AssetFolderSource {
+            injected: None,
+            project_root: Some(&root_text),
+        };
+        assert_eq!(
+            list_asset_folder(source, "assets/s", "*.png").unwrap(),
+            ["assets/s/a.png"]
+        );
+        let error = list_asset_folder(source, "assets/linked", "*.png").unwrap_err();
+        assert!(error.contains("goes through a link"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

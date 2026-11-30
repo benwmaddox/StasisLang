@@ -411,9 +411,7 @@ impl Compiler {
 
     /// Lists every declared asset folder again and folds each listing into its
     /// declaring file's hash, so added and removed files invalidate that file.
-    /// Returns the paths whose listing changed since the previous analysis.
-    fn resolve_asset_folders(&mut self) -> CompileResult<BTreeSet<String>> {
-        let mut changed = BTreeSet::new();
+    fn resolve_asset_folders(&mut self) -> CompileResult<()> {
         for file in &mut self.files {
             let source = crate::frontend::asset_folder::AssetFolderSource {
                 injected: self.asset_folder_listing.as_ref(),
@@ -436,15 +434,12 @@ impl Compiler {
                     return Err(CompileError::Frontend(error.message));
                 }
             };
-            if listings != file.asset_folders {
-                changed.insert(file.path.clone());
-            }
             if !listings.is_empty() {
                 file.hash = hash_text(&format!("{}\n{listings:?}", file.content));
             }
             file.asset_folders = listings;
         }
-        Ok(changed)
+        Ok(())
     }
 
     pub fn retain_files(&mut self, paths: &BTreeSet<String>) {
@@ -667,7 +662,7 @@ impl Compiler {
             CompileError::Frontend(error.message)
         })?;
         self.types.replace_source_type_origins(source_type_origins);
-        let relisted_paths = self.resolve_asset_folders()?;
+        self.resolve_asset_folders()?;
         let changed_paths: Vec<String> = self
             .files
             .iter()
@@ -679,8 +674,16 @@ impl Compiler {
             .flat_map(|path| self.module_graph.invalidation_closure(path))
             .filter(|path| !changed_paths.contains(path))
             .collect();
-        // A listing change alters no function text, so the declaring file's
-        // own functions must be invalidated along with its importers.
+        // A listing change alters no function text, so a changed file that
+        // declares asset folders invalidates its own functions with its
+        // importers. Comparing against the indexed hash (not the previous
+        // listing) keeps this right after a failed analysis.
+        let relisted_paths: Vec<&str> = self
+            .files
+            .iter()
+            .filter(|file| !file.asset_folders.is_empty() && changed_paths.contains(&file.path))
+            .map(|file| file.path.as_str())
+            .collect();
         reverse_invalidated.extend(
             relisted_paths
                 .iter()

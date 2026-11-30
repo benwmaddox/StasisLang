@@ -1063,7 +1063,12 @@ fn asset_paths_constant(
     let shadowed = local_roots.contains(root)
         || context.globals.contains(root)
         || context.path_types.contains_key(root);
-    evaluator.asset_paths_constant(&context.caller_path, identifier, shadowed)
+    // Flat lookup ignores lexical shadowing, so a local, parameter, or global
+    // with the constant's name must not resolve to the constant.
+    if shadowed {
+        return Ok(None);
+    }
+    evaluator.asset_paths_constant(&context.caller_path, identifier, false)
 }
 
 fn reject_asset_paths_value(

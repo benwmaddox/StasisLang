@@ -39,6 +39,49 @@ fn count_and_path_are_accepted_for_flat_and_group_constants() {
 }
 
 #[test]
+fn a_local_or_parameter_named_like_the_constant_shadows_it() {
+    let source = format!(
+        "{DECLARATION}function twice(S: i32): i32 {{ return S * 2; }}
+         function main(): i32 {{ let S: i32 = 20; return twice(S) + 1; }}
+"
+    );
+    let root = std::env::temp_dir().join(format!("stasis_asset_shadow_{}", std::process::id()));
+    std::fs::create_dir_all(root.join("assets/s")).expect("asset folder");
+    std::fs::write(root.join("assets/s/a.png"), "a").expect("asset");
+    let mut jit = JitProcess::new();
+    jit.set_project_root(root.to_string_lossy().into_owned())
+        .expect("project root");
+    jit.upsert_file("main.stasis", source);
+    jit.compile().expect("shadowed AssetPaths name");
+    assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(41));
+    std::fs::remove_dir_all(root).expect("remove project");
+}
+
+#[test]
+fn a_listing_change_after_a_failed_check_still_dirties_the_declaring_file() {
+    let file = |main_body: &str| {
+        format!(
+            "{DECLARATION}function size(): i32 {{ return S.count(); }}
+             function main(): i32 {{ {main_body} }}
+"
+        )
+    };
+    let good = file("return size();");
+    let mut compiler = compiler(&good, &["assets/s/a.png"]);
+    compiler.check().expect("initial listing");
+    compiler
+        .emit_pass_with(&mut |_, _, _| Ok(()))
+        .expect("initial emit");
+    compiler.set_asset_folder_listing(["assets/s/a.png".to_string(), "assets/s/b.png".to_string()]);
+    compiler.upsert_file("main.stasis", file("return missing();"));
+    compiler.check().expect_err("broken edit");
+    compiler.upsert_file("main.stasis", good);
+    let repaired = compiler.check().expect("repaired edit");
+    // `size` folds the new count even though its text never changed.
+    assert_eq!(repaired.dirty_functions, 2);
+}
+
+#[test]
 fn count_folds_to_the_number_of_listed_files() {
     let mut jit = JitProcess::new();
     let root = std::env::temp_dir().join(format!("stasis_asset_count_{}", std::process::id()));
