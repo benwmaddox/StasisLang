@@ -42,7 +42,6 @@
 typedef int (*stasis_entry_fn)(void);
 typedef int (*stasis_tick_fn)(void);
 typedef void (*stasis_aot_bind_runtime_globals_fn)(void);
-typedef void (*stasis_sys_set_args_fn)(int argc, const char *const *argv);
 typedef void (*stasis_host_get_frame_fn)(int32_t *out_i32, float *out_f32);
 typedef void (*stasis_gfx_submit_u8_fn)(int32_t *cmd_i32, const float *cmd_f32, const uint8_t *cmd_u8);
 typedef int (*stasis_atlas_optimize_fn)(uintptr_t query, uintptr_t stage, uintptr_t commit);
@@ -1095,26 +1094,6 @@ static HMODULE stasis_load_program_library(const char *path)
 }
 #endif
 
-#ifdef _WIN32
-static void stasis_try_set_sys_args(HMODULE lib, int argc, char **argv)
-{
-    FARPROC sym = GetProcAddress(lib, "stasis_sys_set_args");
-    if (sym)
-    {
-        ((stasis_sys_set_args_fn)sym)(argc, (const char *const *)argv);
-    }
-}
-#else
-static void stasis_try_set_sys_args(void *lib, int argc, char **argv)
-{
-    void *sym = dlsym(lib, "stasis_sys_set_args");
-    if (sym)
-    {
-        ((stasis_sys_set_args_fn)sym)(argc, (const char *const *)argv);
-    }
-}
-#endif
-
 static int read_state_map(const char *path, uint64_t *out_hash, stasis_state_symbol **out_syms, uint32_t *out_count, uint32_t *out_total)
 {
     FILE *f = fopen(path, "rb");
@@ -2003,7 +1982,6 @@ int main(int argc, char **argv)
                 continue;
             }
 
-            stasis_try_set_sys_args(lib, argc, argv);
             stasis_entry_fn entry = (stasis_entry_fn)symbol;
             int result = entry();
             FreeLibrary(lib);
@@ -2029,7 +2007,6 @@ int main(int argc, char **argv)
                 continue;
             }
 
-            stasis_try_set_sys_args(lib, argc, argv);
             stasis_entry_fn entry = (stasis_entry_fn)symbol;
             int result = entry();
             dlclose(lib);
@@ -2415,7 +2392,6 @@ int main(int argc, char **argv)
         host_bulk_init(host_req_seq);
     }
 
-    stasis_try_set_sys_args(lib, argc, argv);
     stasis_entry_fn entry = (stasis_entry_fn)symbol;
     if (runner_diag)
     {
@@ -2737,7 +2713,6 @@ int main(int argc, char **argv)
                             }
                             tick = (stasis_tick_fn)new_tick_sym;
                             render = (stasis_tick_fn)new_render_sym;
-                            stasis_try_set_sys_args(lib, argc, argv);
                             stasis_rebind_bulk_pointers(
                                 lib,
                                 &bulk_active,
@@ -3189,7 +3164,6 @@ int main(int argc, char **argv)
             fprintf(stderr, "warning: failed to register data binding\n");
         }
     }
-    stasis_try_set_sys_args(lib, argc, argv);
 
     /* Capture the guest request sequence before main(), matching Windows and JIT.
        The initial pointer rebind below must not replace this baseline after main(). */
@@ -3502,7 +3476,6 @@ int main(int argc, char **argv)
                     }
                     tick = (stasis_tick_fn)new_tick_sym;
                     render = (stasis_tick_fn)new_render_sym;
-                    stasis_try_set_sys_args(lib, argc, argv);
                     stasis_data_set_dll(new_lib);
                     bulk_active = stasis_rebind_bulk_pointers_linux(
                         lib,

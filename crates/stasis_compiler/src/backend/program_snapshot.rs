@@ -736,11 +736,6 @@ impl ProgramSnapshot {
     pub fn function_by_id(&self, id: FunctionId) -> Option<&ProgramFunction> {
         self.functions.iter().find(|function| function.id == id)
     }
-    pub fn function_by_symbol_id(&self, symbol_id: &SymbolId) -> Option<&ProgramFunction> {
-        self.functions
-            .iter()
-            .find(|function| &function.symbol_id == symbol_id)
-    }
     pub fn reachable_function_ids(&self) -> &BTreeSet<FunctionId> {
         &self.reachable_function_ids
     }
@@ -917,13 +912,6 @@ pub fn canonical_layout_digest_for_files(
     files: impl IntoIterator<Item = (String, String)>,
 ) -> Result<[u8; 32], String> {
     canonical_layout_digest_with_root(None, files)
-}
-
-pub fn canonical_layout_digest_for_project(
-    project_root: impl Into<String>,
-    files: impl IntoIterator<Item = (String, String)>,
-) -> Result<[u8; 32], String> {
-    canonical_layout_digest_with_root(Some(project_root.into()), files)
 }
 
 fn canonical_layout_digest_with_root(

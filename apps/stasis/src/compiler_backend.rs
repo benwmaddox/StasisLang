@@ -1894,21 +1894,6 @@ impl IncrementalCompilerBackend {
     }
 }
 
-#[allow(dead_code)]
-fn expand_layout_hash(layout_hash: i32) -> LayoutHash {
-    let as_u32 = layout_hash as u32;
-    let mut out = [0u8; 32];
-    out[0..4].copy_from_slice(&as_u32.to_le_bytes());
-    out[4..8].copy_from_slice(&(as_u32.rotate_left(13)).to_le_bytes());
-    out[8..12].copy_from_slice(&(as_u32.rotate_left(21)).to_le_bytes());
-    out[12..16].copy_from_slice(&(as_u32.rotate_left(5)).to_le_bytes());
-    out[16..20].copy_from_slice(&(as_u32.wrapping_mul(16777619)).to_le_bytes());
-    out[20..24].copy_from_slice(&(as_u32 ^ 0x9e3779b9).to_le_bytes());
-    out[24..28].copy_from_slice(&(as_u32.wrapping_add(0x85ebca6b)).to_le_bytes());
-    out[28..32].copy_from_slice(&(as_u32 ^ 0xc2b2ae35).to_le_bytes());
-    LayoutHash(out)
-}
-
 fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path)
         .map_err(|error| format!("failed to open {}: {error}", path.display()))?;

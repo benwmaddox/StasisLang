@@ -77,20 +77,6 @@ impl fmt::Display for SymbolId {
     }
 }
 
-pub fn normalize_source_path(path: &str) -> String {
-    let mut components = Vec::new();
-    let replaced = path.replace('\\', "/");
-    let path = replaced.strip_prefix("//?/").unwrap_or(&replaced);
-    for component in path.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => components.push(component),
-            component => components.push(component),
-        }
-    }
-    components.join("/")
-}
-
 /// Converts a source path into the project-relative, host-independent path used
 /// by SymbolId. Absolute inputs require an absolute project root and must remain
 /// inside it. Canonical identity is case-sensitive on every host.

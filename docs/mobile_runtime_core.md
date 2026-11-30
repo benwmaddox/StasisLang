@@ -69,7 +69,6 @@ set(STASIS_BUILD_MOBILE_RUNTIME ON CACHE BOOL "" FORCE)
 set(STASIS_GRAPHICS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(STASIS_GRAPHICS_BUILD_STATIC OFF CACHE BOOL "" FORCE)
 set(STASIS_BUILD_RUNNER OFF CACHE BOOL "" FORCE)
-set(STASIS_BUILD_SYS OFF CACHE BOOL "" FORCE)
 add_subdirectory(path/to/stasis/runtime stasis-runtime)
 target_link_libraries(my_mobile_shell PRIVATE stasis_mobile_runtime)
 ```

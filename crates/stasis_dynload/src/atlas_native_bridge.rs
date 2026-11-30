@@ -1,5 +1,4 @@
 //! Optional, versioned SDL atlas inventory. An absent native export keeps conventional placement.
-use std::ffi::c_void;
 
 pub const NATIVE_ATLAS_MAX_SPRITES: usize = 65_536;
 pub const NATIVE_ATLAS_MAX_PAIRS: usize = 8_192;
@@ -594,9 +593,6 @@ pub fn optimize_native_atlas_v1(exports: NativeAtlasExportsV1) -> bool {
 pub extern "C" fn stasis_atlas_optimize_v1(query: usize, stage: usize, commit: usize) -> i32 {
     native_atlas_exports_v1(Some(query), Some(stage), Some(commit))
         .is_some_and(optimize_native_atlas_v1) as i32
-}
-pub fn native_atlas_export_address(address: *const c_void) -> Option<usize> {
-    (!address.is_null()).then_some(address as usize)
 }
 #[cfg(test)]
 mod tests {

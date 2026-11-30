@@ -110,10 +110,6 @@ impl DevHotSwapPipeline {
         }
     }
 
-    pub fn watcher_sender(&self) -> Sender<FileChangeEvent> {
-        self.file_change_tx.clone()
-    }
-
     pub fn set_host_set_contract(
         &mut self,
         host_set_id: Option<String>,

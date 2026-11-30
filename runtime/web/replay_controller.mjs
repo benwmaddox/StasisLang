@@ -502,15 +502,6 @@ export function decodeReplay(source) {
   return decodeCompactDocument(root);
 }
 
-export async function decodeReplayInput(source) {
-  if (source && typeof source.text === "function" && !(source instanceof String)) {
-    const value = await source.text();
-    return decodeReplay(value);
-  }
-  if (source && typeof source.arrayBuffer === "function") return decodeReplay(await source.arrayBuffer());
-  return decodeReplay(source);
-}
-
 const normalizeHash = value => {
   if (typeof value === "string") {
     if (!HASH_RE.test(value)) throw new Error("canonical state hash ABI returned a non-sha256 value");

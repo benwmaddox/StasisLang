@@ -188,11 +188,6 @@ pub fn replace_hot_render_metadata_v4(
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
 }
 
-/// Captures the currently accepted policy for transactional host publication.
-pub fn snapshot_hot_render_metadata() -> Vec<HotRenderRuntimeImage> {
-    snapshot_hot_render_runtime_metadata().images
-}
-
 pub fn snapshot_hot_render_runtime_metadata() -> HotRenderRuntimeMetadata {
     let state = hot_render_policy_state()
         .read()
@@ -1831,12 +1826,6 @@ fn verify_graphics_runtime_abi(lib: &Library, path: &Path) -> Result<(), String>
     Ok(())
 }
 
-pub fn graphics_runtime_release_id(path: &Path) -> Result<String, String> {
-    let lib = Library::load(path)?;
-    verify_graphics_runtime_abi(&lib, path)?;
-    read_graphics_runtime_string(&lib, path, "stasis_graphics_release_id", "release identity")
-}
-
 pub fn graphics_runtime_build_fingerprint(path: &Path) -> Result<String, String> {
     let lib = Library::load(path)?;
     verify_graphics_runtime_abi(&lib, path)?;
@@ -1862,29 +1851,11 @@ pub fn graphics_runtime_identity(path: &Path) -> Result<(String, String), String
     Ok((release_id, fingerprint))
 }
 
-/// Returns the fingerprint compiled into the Rust side of this toolchain.
-///
-/// An absent value is expected for ordinary source-tree development builds and
-/// is deliberately not treated as an installed-toolchain identity.
-pub fn compiled_build_fingerprint() -> Option<&'static str> {
-    option_env!("STASIS_BUILD_FINGERPRINT")
-        .map(str::trim)
-        .filter(|value| is_verified_build_fingerprint(value))
-}
-
 pub fn is_verified_build_fingerprint(value: &str) -> bool {
     let value = value.trim();
     value.len() == 64
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
         && !value.eq_ignore_ascii_case("development")
-}
-
-pub fn verify_graphics_runtime_build_fingerprint(
-    path: &Path,
-    expected: &str,
-) -> Result<(), String> {
-    let lib = Library::load(path)?;
-    verify_graphics_runtime_build_fingerprint_on_library(&lib, path, expected)
 }
 
 fn verify_graphics_runtime_build_fingerprint_on_library(
@@ -3724,10 +3695,6 @@ pub fn intern_view_descriptor(words: &[u64]) -> Result<usize, String> {
         .entry(words.to_vec())
         .or_insert_with(|| words.to_vec().into_boxed_slice());
     Ok(stored.as_ptr() as usize + VIEW_DESCRIPTOR_HEADER_WORDS * std::mem::size_of::<u64>())
-}
-
-pub fn provision_direct_scalar_storage(kind: JitStorageKind, path_hash: i32) -> Result<(), String> {
-    provision_direct_scalar_storage_with_default(kind, path_hash, None)
 }
 
 /// Provision direct scalar storage, using `default_bits` only when this runtime
@@ -6831,10 +6798,6 @@ thread_local! {
 
 pub fn set_embedded_graphics_host(host: Option<EmbeddedGraphicsHost>) {
     EMBEDDED_GRAPHICS_HOST.with(|slot| slot.set(host));
-}
-
-pub fn embedded_graphics_host_is_set() -> bool {
-    EMBEDDED_GRAPHICS_HOST.with(|slot| slot.get().is_some())
 }
 
 fn embedded_graphics_host() -> Option<EmbeddedGraphicsHost> {

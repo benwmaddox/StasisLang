@@ -120,26 +120,6 @@ if /I "%STASIS_OVERWRITE_CHECKED_IN_RUNTIME_LIBS%"=="1" (
         copy "%BUILD_DIR%\\Release\\stasis_graphics_static.lib" "%REPO_ROOT%\\build" >NUL 2>&1
     )
 )
-echo Copying sys runtime lib to repo root and build/ for auto-discovery...
-if exist "%BUILD_DIR%\\Release\\stasis_sys_static.lib" (
-    if /I "%STASIS_OVERWRITE_CHECKED_IN_RUNTIME_LIBS%"=="1" (
-        copy /Y "%BUILD_DIR%\\Release\\stasis_sys_static.lib" "%REPO_ROOT%" >NUL 2>&1
-        if not exist "%REPO_ROOT%\\build" (
-            mkdir "%REPO_ROOT%\\build" >NUL 2>&1
-        )
-        copy /Y "%BUILD_DIR%\\Release\\stasis_sys_static.lib" "%REPO_ROOT%\\build" >NUL 2>&1
-    ) else (
-        if not exist "%REPO_ROOT%\\stasis_sys_static.lib" (
-            copy "%BUILD_DIR%\\Release\\stasis_sys_static.lib" "%REPO_ROOT%" >NUL 2>&1
-        )
-        if not exist "%REPO_ROOT%\\build" (
-            mkdir "%REPO_ROOT%\\build" >NUL 2>&1
-        )
-        if not exist "%REPO_ROOT%\\build\\stasis_sys_static.lib" (
-            copy "%BUILD_DIR%\\Release\\stasis_sys_static.lib" "%REPO_ROOT%\\build" >NUL 2>&1
-        )
-    )
-)
 echo.
 echo To run Asteroids demo with static runtime:
 echo   cd ..\..

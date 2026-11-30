@@ -561,11 +561,6 @@ def literal_array(text: str, name: str) -> int | str:
     return "missing"
 
 
-def literal_index_write(text: str, name: str, index: int) -> int | str:
-    match = re.search(rf"\b{name}\s*\[\s*{index}\s*\]\s*=\s*([0-9_]+)\s*;", text)
-    return int(match.group(1).replace("_", "")) if match else "missing"
-
-
 def array_matches(actual: int | str, expected: int, name: str) -> bool:
     if actual == expected:
         return True

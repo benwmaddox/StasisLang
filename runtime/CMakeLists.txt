@@ -37,7 +37,7 @@ option(
     OFF
 )
 option(STASIS_BUILD_RUNNER "Build the stasis DLL runner executable" ${STASIS_DESKTOP_TARGET_DEFAULT})
-option(STASIS_BUILD_SYS "Build the sys runtime (file/argv/exec)" ${STASIS_DESKTOP_TARGET_DEFAULT})
+option(STASIS_BUILD_SYS "Removed sys runtime; accepted and ignored so existing configure commands keep working" OFF)
 option(STASIS_BUILD_MONOLITH "Build one direct-bound production AOT executable" OFF)
 set(STASIS_MONOLITH_AOT_DIR "" CACHE PATH "Generated direct-bound AOT bundle")
 set(STASIS_MONOLITH_MAIN_SOURCE "" CACHE FILEPATH "Generated production host source")
@@ -81,7 +81,6 @@ if(STASIS_BUILD_MONOLITH)
     set(STASIS_GRAPHICS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     set(STASIS_GRAPHICS_BUILD_STATIC OFF CACHE BOOL "" FORCE)
     set(STASIS_BUILD_RUNNER OFF CACHE BOOL "" FORCE)
-    set(STASIS_BUILD_SYS OFF CACHE BOOL "" FORCE)
     set(STASIS_BUILD_MOBILE_RUNTIME ON CACHE BOOL "" FORCE)
 endif()
 
@@ -916,21 +915,6 @@ if(STASIS_MOBILE_RUNTIME_BUILD_TESTS)
         target_include_directories(stasis_platform_storage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME stasis_platform_storage_contract COMMAND stasis_platform_storage_test)
     endif()
-endif()
-
-if(STASIS_BUILD_SYS)
-    add_library(stasis_sys_static STATIC stasis_sys.c)
-    if(NOT WIN32)
-        set_target_properties(stasis_sys_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    endif()
-    if(WIN32)
-        target_compile_definitions(stasis_sys_static PRIVATE _CRT_SECURE_NO_WARNINGS)
-    endif()
-    set_target_properties(stasis_sys_static PROPERTIES
-        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release"
-        ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/Release"
-        ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug"
-    )
 endif()
 
 if(STASIS_BUILD_RUNNER)

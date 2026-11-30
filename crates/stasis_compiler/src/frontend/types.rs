@@ -522,10 +522,6 @@ impl TypeTable {
         i32::try_from(raw).ok()
     }
 
-    pub fn void_id(&self) -> TypeId {
-        TYPE_ID_VOID
-    }
-
     pub fn is_argument_compatible_with_param(&self, argument: TypeId, parameter: TypeId) -> bool {
         if argument == parameter {
             return true;

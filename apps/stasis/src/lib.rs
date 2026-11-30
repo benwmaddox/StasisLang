@@ -3287,31 +3287,6 @@ fn run_guest_main_with_initial_host_requests(
     Ok(result)
 }
 
-pub fn run_play_in_process(
-    watch_file: &Path,
-    watch_dir: Option<&Path>,
-    data_bind_json: Option<&Path>,
-    data_bind_struct_meta: Option<&Path>,
-    tick_sleep_micros: u64,
-    max_ticks: Option<u64>,
-) -> Result<(), String> {
-    run_play_in_process_inner(
-        watch_file,
-        watch_dir,
-        data_bind_json,
-        data_bind_struct_meta,
-        None,
-        tick_sleep_micros,
-        max_ticks,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-}
-
 fn resolve_play_window_title(watch_file: &Path, configured_title: Option<&str>) -> String {
     configured_title
         .filter(|title| !title.is_empty())
@@ -3322,33 +3297,6 @@ fn resolve_play_window_title(watch_file: &Path, configured_title: Option<&str>) 
                 .map(|name| name.to_string_lossy().to_string())
         })
         .unwrap_or_else(|| "stasis".to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_play_in_process_with_window_title(
-    watch_file: &Path,
-    watch_dir: Option<&Path>,
-    data_bind_json: Option<&Path>,
-    data_bind_struct_meta: Option<&Path>,
-    tick_sleep_micros: u64,
-    max_ticks: Option<u64>,
-    window_title: &str,
-) -> Result<(), String> {
-    run_play_in_process_inner(
-        watch_file,
-        watch_dir,
-        data_bind_json,
-        data_bind_struct_meta,
-        None,
-        tick_sleep_micros,
-        max_ticks,
-        Some(window_title),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3379,27 +3327,6 @@ pub fn run_play_in_process_with_window_title_and_project_configuration(
     )
 }
 
-pub fn run_play_in_process_with_input_script(
-    watch_file: &Path,
-    watch_dir: Option<&Path>,
-    data_bind_json: Option<&Path>,
-    data_bind_struct_meta: Option<&Path>,
-    input_script: Option<&Path>,
-    tick_sleep_micros: u64,
-    max_ticks: Option<u64>,
-) -> Result<(), String> {
-    run_play_in_process_with_input_script_and_window_title(
-        watch_file,
-        watch_dir,
-        data_bind_json,
-        data_bind_struct_meta,
-        input_script,
-        tick_sleep_micros,
-        max_ticks,
-        None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run_play_in_process_with_input_script_and_window_title(
     watch_file: &Path,
@@ -3420,36 +3347,6 @@ pub fn run_play_in_process_with_input_script_and_window_title(
         tick_sleep_micros,
         max_ticks,
         window_title,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_play_in_process_with_input_script_window_title_profile_and_capture(
-    watch_file: &Path,
-    watch_dir: Option<&Path>,
-    data_bind_json: Option<&Path>,
-    data_bind_struct_meta: Option<&Path>,
-    input_script: Option<&Path>,
-    tick_sleep_micros: u64,
-    max_ticks: Option<u64>,
-    window_title: Option<&str>,
-    profile: Option<PlayProfileConfig>,
-    capture: PlayFrameCaptureConfig,
-) -> Result<(), String> {
-    run_play_in_process_inner(
-        watch_file,
-        watch_dir,
-        data_bind_json,
-        data_bind_struct_meta,
-        input_script,
-        tick_sleep_micros,
-        max_ticks,
-        window_title,
-        profile,
-        None,
-        Some(capture),
-        None,
         None,
     )
 }
