@@ -15,16 +15,22 @@ The math routines are implemented in shared Stasis source, so target parity
 checks use the same edge behavior and accuracy limits for JIT, native AOT,
 Wasm, Android, and iOS consumers.
 
-`math_abs`, `math_min`, `math_max` and `math_sqrt` are thin wrappers over
-compiler built-ins that are one machine instruction each: `f32_abs`,
-`f64_abs`, `f32_min`, `f32_max`, `f64_min`, `f64_max`, `f32_sqrt` and
-`f64_sqrt`. Each is the IEEE 754 operation, with the same result on every
-target: `abs` clears the sign bit (so the sign of a NaN is cleared too),
-`min` and `max` return NaN when either input is NaN and order negative zero
-below positive zero, and `sqrt` is correctly rounded. Games may call the
-built-ins directly; the `math_` forms add the documented edge behavior for
-`math_sqrt` (negative inputs return zero). Floor, ceiling and rounding are
-still computed in Stasis source.
+`math_abs`, `math_min`, `math_max`, `math_floor`, `math_ceil` and `math_sqrt`
+are thin wrappers over compiler built-ins that are one machine instruction
+each: `f32_abs`, `f64_abs`, `f32_min`, `f32_max`, `f64_min`, `f64_max`,
+`f32_floor`, `f64_floor`, `f32_ceil`, `f64_ceil`, `f32_sqrt` and `f64_sqrt`.
+Each is the IEEE 754 operation, with the same result on every target: `abs`
+clears the sign bit (so the sign of a NaN is cleared too), `min` and `max`
+return NaN when either input is NaN and order negative zero below positive
+zero, `floor` and `ceil` return NaN, infinities and signed zero unchanged, and
+`sqrt` is correctly rounded. Games may call the built-ins directly; the
+`math_` forms add the documented edge behavior for `math_sqrt` (negative
+inputs return zero). `math_round` is computed in Stasis source on top of
+`math_floor`.
+
+On x86-64 the rounding instructions are part of SSE4.1, which ahead-of-time
+builds require (Intel CPUs from 2008, AMD from 2011). ARM64 and WebAssembly
+have them in their base instruction sets.
 
 | Function | Result and units | Edge behavior |
 | --- | --- | --- |
