@@ -401,6 +401,7 @@ mod tests {
             original_content: "function @tick_budget_us(250) tick(): i32 { return 0; }".to_string(),
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         assert_eq!(tick_budget_us(&files), Ok(Some(250)));
 
@@ -411,6 +412,7 @@ mod tests {
                 .to_string(),
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         assert!(tick_budget_us(&invalid)
             .expect_err("non-tick annotation must fail")
@@ -431,6 +433,7 @@ mod tests {
                 original_content: source.to_string(),
                 hash: 0,
                 functions: Vec::new(),
+                asset_folders: Default::default(),
             }])
         };
         assert_eq!(

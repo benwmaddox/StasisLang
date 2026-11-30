@@ -31,6 +31,8 @@ pub(crate) enum ResolvedConstantValue {
         nominal_origin: Option<SourceTypeOrigin>,
     },
     String(String),
+    /// Sorted `assets/...` paths of one `asset_folder` constant.
+    AssetPaths(std::sync::Arc<[String]>),
 }
 
 /// Stable identity of a source extern declaration before a backend selects one
@@ -311,6 +313,26 @@ impl SimpleExpr {
             } => lhs.is_contextual_integer_expression(),
             _ => false,
         }
+    }
+}
+
+/// `PATHS.path(index)` after name resolution: the folder's paths and the index.
+/// Only semantic resolution produces an `AssetPaths` constant, and only as the
+/// receiver of this call.
+pub(crate) fn asset_path_call<'a>(
+    target: &str,
+    args: &'a [SimpleExpr],
+) -> Option<(&'a [String], &'a SimpleExpr)> {
+    match args {
+        [SimpleExpr::ResolvedConstant {
+            value: ResolvedConstantValue::AssetPaths(paths),
+            ..
+        }, index]
+            if target == "path" =>
+        {
+            Some((paths, index))
+        }
+        _ => None,
     }
 }
 

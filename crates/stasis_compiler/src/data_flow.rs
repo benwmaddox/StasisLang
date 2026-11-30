@@ -19,7 +19,8 @@ use crate::frontend::types::{
 };
 use crate::ir::hir::{
     eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueOwner, ConversionKind,
-    ExprBinaryOp, ExprUnaryOp, ResolvedCallTarget, ResolvedConstantValue, SimpleCondition,
+    asset_path_call, CompileTimeValueId, ExprBinaryOp, ExprUnaryOp, ResolvedCallTarget,
+    ResolvedConstantValue, SimpleCondition,
     SimpleExpr, SimpleStmt,
 };
 
@@ -349,6 +350,18 @@ pub(crate) fn validate_program_semantics_with_index(
     candidate_targets_by_function: &BTreeMap<u32, Arc<BTreeMap<String, Vec<VisibleCallTarget>>>>,
 ) -> Result<(), (u32, String)> {
     for function in functions {
+        if std::iter::once(&function.return_type)
+            .chain(&function.params)
+            .any(|type_id| type_mentions_asset_paths(types, *type_id))
+        {
+            return Err((
+                function.storage_index,
+                format!(
+                    "function '{}' cannot accept or return AssetPaths; AssetPaths is only a constant type",
+                    function.name
+                ),
+            ));
+        }
         if types.is_typed_collection_type(function.return_type) {
             return Err((
                 function.storage_index,
@@ -428,6 +441,12 @@ pub(crate) fn validate_program_semantics_with_index(
     Ok(())
 }
 
+fn type_mentions_asset_paths(types: &TypeTable, type_id: TypeId) -> bool {
+    types
+        .type_info(type_id)
+        .is_some_and(|info| crate::frontend::asset_folder::mentions_asset_paths(&info.name))
+}
+
 fn resolve_visible_calls_in_statements(
     statements: &mut [SimpleStmt],
     context: &AnalysisContext<'_>,
@@ -444,6 +463,11 @@ fn resolve_visible_calls_in_statements(
                 type_id,
                 expression,
             } => {
+                if type_id.is_some_and(|type_id| type_mentions_asset_paths(context.types, type_id)) {
+                    return Err(format!(
+                        "local '{name}' cannot store AssetPaths; AssetPaths is only a constant type"
+                    ));
+                }
                 resolve_visible_calls_in_expression(
                     expression,
                     context,
@@ -651,6 +675,11 @@ fn resolve_visible_calls_in_statements(
                 )?;
             }
         }
+        if let SimpleStmt::Expr(SimpleExpr::Call { target, args, .. }) = statement {
+            if asset_path_call(target, args).is_some() {
+                return Err("AssetPaths path(index) must be used as a value".to_string());
+            }
+        }
     }
     Ok(())
 }
@@ -668,6 +697,15 @@ fn validate_compile_time_assignment_target(
         } => collection_path,
     };
     let root = path.split('.').next().unwrap_or(path);
+    if !local_roots.contains(root)
+        && !context.globals.contains(root)
+        && context
+            .constant_types
+            .get(root)
+            .is_some_and(|type_id| context.types.is_asset_paths(*type_id))
+    {
+        return Err(format!("cannot assign to AssetPaths constant '{root}'"));
+    }
     let lexical_root_shadowed = shadowed_compile_time_root(root, context, local_roots);
     if let Some(error) =
         evaluator.unresolved_group_value_error(&context.caller_path, root, lexical_root_shadowed)
@@ -1006,6 +1044,81 @@ fn semantic_builtin_call_result(
     Ok(None)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AssetPathsOperation {
+    Count,
+    Path,
+}
+
+type AssetPathsConstant = (CompileTimeValueId, TypeId, std::sync::Arc<[String]>);
+
+fn asset_paths_constant(
+    identifier: &str,
+    context: &AnalysisContext<'_>,
+    local_roots: &BTreeSet<String>,
+    evaluator: &mut ScalarConstantEvaluator<'_>,
+) -> Result<Option<AssetPathsConstant>, String> {
+    let root = identifier.split('.').next().unwrap_or(identifier);
+    // A flat constant is its own root, so `constant_types` does not shadow it.
+    let shadowed = local_roots.contains(root)
+        || context.globals.contains(root)
+        || context.path_types.contains_key(root);
+    evaluator.asset_paths_constant(&context.caller_path, identifier, shadowed)
+}
+
+fn reject_asset_paths_value(
+    identifier: &str,
+    context: &AnalysisContext<'_>,
+    local_roots: &BTreeSet<String>,
+    evaluator: &mut ScalarConstantEvaluator<'_>,
+) -> Result<(), String> {
+    if asset_paths_constant(identifier, context, local_roots, evaluator)?.is_some() {
+        return Err(format!(
+            "AssetPaths constant '{identifier}' can only be used as {identifier}.count() or {identifier}.path(index)"
+        ));
+    }
+    Ok(())
+}
+
+/// `count`/`path` are claimed by receiver type, before visible-call lookup.
+fn asset_paths_operation(
+    target: &str,
+    args: &[SimpleExpr],
+    context: &AnalysisContext<'_>,
+    local_roots: &BTreeSet<String>,
+    evaluator: &mut ScalarConstantEvaluator<'_>,
+) -> Result<
+    Option<(
+        AssetPathsOperation,
+        CompileTimeValueId,
+        TypeId,
+        std::sync::Arc<[String]>,
+    )>,
+    String,
+> {
+    let (operation, arity) = match target {
+        "count" => (AssetPathsOperation::Count, 1),
+        "path" => (AssetPathsOperation::Path, 2),
+        _ => return Ok(None),
+    };
+    let Some(SimpleExpr::Identifier(receiver)) = args.first() else {
+        return Ok(None);
+    };
+    let Some((id, type_id, paths)) =
+        asset_paths_constant(receiver, context, local_roots, evaluator)?
+    else {
+        return Ok(None);
+    };
+    if args.len() != arity {
+        return Err(format!(
+            "AssetPaths {target} expects {} argument(s), got {}",
+            arity - 1,
+            args.len() - 1
+        ));
+    }
+    Ok(Some((operation, id, type_id, paths)))
+}
+
 fn resolve_visible_calls_in_expression(
     expression: &mut SimpleExpr,
     context: &AnalysisContext<'_>,
@@ -1026,10 +1139,12 @@ fn resolve_visible_calls_in_expression(
             )?;
         }
         SimpleExpr::IndexedPath {
+            collection_path,
             index,
             nested_index,
             ..
         } => {
+            reject_asset_paths_value(collection_path, context, local_roots, evaluator)?;
             resolve_visible_calls_in_expression(
                 index,
                 context,
@@ -1055,6 +1170,52 @@ fn resolve_visible_calls_in_expression(
             resolved_target,
             ..
         } => {
+            if let Some((operation, id, type_id, paths)) =
+                asset_paths_operation(target, args, context, local_roots, evaluator)?
+            {
+                match operation {
+                    AssetPathsOperation::Count => {
+                        // A distinct identity keeps the folded count and the
+                        // receiver of `path` separate in lowering contracts.
+                        *expression = SimpleExpr::ResolvedConstant {
+                            id: CompileTimeValueId {
+                                member: format!("{}.count()", id.member),
+                                ..id
+                            },
+                            type_id: TYPE_ID_I32,
+                            value: ResolvedConstantValue::Scalar {
+                                bits: paths.len() as u64,
+                                nominal_origin: None,
+                            },
+                        };
+                    }
+                    AssetPathsOperation::Path => {
+                        resolve_visible_calls_in_expression(
+                            &mut args[1],
+                            context,
+                            local_types,
+                            local_roots,
+                            visible_targets,
+                            evaluator,
+                        )?;
+                        args[0] = SimpleExpr::ResolvedConstant {
+                            id,
+                            type_id,
+                            value: ResolvedConstantValue::AssetPaths(paths),
+                        };
+                    }
+                }
+                return Ok(());
+            }
+            if target == crate::frontend::asset_folder::ASSET_FOLDER_BUILTIN
+                && !visible_targets.contains_key(target.as_str())
+                && !context.extern_functions.contains(target.as_str())
+            {
+                return Err(
+                    "asset_folder(...) is only allowed as the initializer of an AssetPaths constant"
+                        .to_string(),
+                );
+            }
             for argument in args.iter_mut() {
                 resolve_visible_calls_in_expression(
                     argument,
@@ -1242,6 +1403,7 @@ fn resolve_visible_calls_in_expression(
             )?;
         }
         SimpleExpr::Identifier(identifier) => {
+            reject_asset_paths_value(identifier, context, local_roots, evaluator)?;
             let root = identifier.split('.').next().unwrap_or(identifier);
             let lexical_root_shadowed = shadowed_compile_time_root(root, context, local_roots);
             if let Some((id, type_id, value)) = evaluator.materialize_identifier(
@@ -2394,7 +2556,9 @@ fn collect_internal_calls_in_expression(
             }
         }
         SimpleExpr::Call { target, args, .. } => {
-            if typed_collection_operation_for_call(target, args, context, local_types).is_none() {
+            if typed_collection_operation_for_call(target, args, context, local_types).is_none()
+                && asset_path_call(target, args).is_none()
+            {
                 if let Some(target_id) =
                     resolve_internal_call(target, args, context, local_types, aliases)
                 {
@@ -4139,6 +4303,18 @@ fn validate_expression_access_with_expected(
             validate_property_access(path, context, local_types)
         }
         SimpleExpr::Call { target, args, .. } => {
+            if let Some((_, index)) = asset_path_call(target, args) {
+                validate_expression_access_with_expected(
+                    index,
+                    Some(TYPE_ID_I32),
+                    context,
+                    local_types,
+                )?;
+                if semantic_expression_type(index, context, local_types) != Some(TYPE_ID_I32) {
+                    return Err("AssetPaths path(index) requires an i32 index".to_string());
+                }
+                return Ok(());
+            }
             if typed_collection_operation_for_call(target, args, context, local_types).is_some() {
                 for (index, argument) in args.iter().enumerate() {
                     if index == 0 && matches!(argument, SimpleExpr::Identifier(_)) {
@@ -5028,6 +5204,10 @@ fn hash_expression_shape(expression: &SimpleExpr, hasher: &mut DefaultHasher) {
                     1_u8.hash(hasher);
                     value.hash(hasher);
                 }
+                ResolvedConstantValue::AssetPaths(paths) => {
+                    2_u8.hash(hasher);
+                    paths.hash(hasher);
+                }
             }
         }
         SimpleExpr::Condition(condition) => hash_condition_shape(condition, hasher),
@@ -5095,9 +5275,9 @@ fn build_semantic_context<'a>(
         .iter()
         .map(|(name, value)| {
             let type_id = match value {
-                ConstantValue::I32 { type_id, .. } | ConstantValue::String { type_id, .. } => {
-                    *type_id
-                }
+                ConstantValue::I32 { type_id, .. }
+                | ConstantValue::String { type_id, .. }
+                | ConstantValue::AssetPaths { type_id, .. } => *type_id,
                 ConstantValue::F32(_) => TYPE_ID_F32,
                 ConstantValue::F64(_) => TYPE_ID_F64,
                 ConstantValue::Bool(_) => TYPE_ID_BOOL,
@@ -6205,6 +6385,10 @@ fn analyze_expression(
             }
         }
         SimpleExpr::Call { target, args, .. } => {
+            if let Some((_, index)) = asset_path_call(target, args) {
+                analyze_expression(index, context, locals, local_types, aliases, effects);
+                return;
+            }
             if analyze_typed_collection_operation(
                 target,
                 args,
@@ -6519,6 +6703,9 @@ fn expression_type(
                         .map(|signature| signature.return_type);
                 }
                 None => {}
+            }
+            if asset_path_call(target, args).is_some() {
+                return context.types.resolve("string");
             }
             if let Some(operation) =
                 typed_collection_operation_for_call(target, args, context, local_types)
@@ -7521,6 +7708,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         let mut types = TypeTable::new();
         let enum_type = types
@@ -7639,6 +7827,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         };
         (types, vec![file])
     }
@@ -7668,6 +7857,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         };
         (types, vec![file])
     }
@@ -7692,6 +7882,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         };
         (types, vec![file])
     }
@@ -7721,6 +7912,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         };
         (types, vec![file])
     }
@@ -7753,6 +7945,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         };
         (types, vec![file])
     }
@@ -7786,6 +7979,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         };
         (types, vec![file])
     }
@@ -7815,6 +8009,7 @@ mod tests {
             original_content: source,
             hash: 0,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         };
         (types, vec![file])
     }

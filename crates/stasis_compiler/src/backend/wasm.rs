@@ -28,7 +28,8 @@ use crate::frontend::types::{
 use crate::ir::hir::FunctionHIR;
 use crate::ir::hir::{
     AssignOp, AssignTarget, ComparisonOp, ExprBinaryOp, ExprUnaryOp, ExternCallIdentity,
-    ResolvedCallTarget, ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
+    asset_path_call, ResolvedCallTarget, ResolvedConstantValue, SimpleCondition, SimpleExpr,
+    SimpleStmt,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2242,7 +2243,9 @@ fn collect_calls(
                 resolved_target,
                 ..
             } => {
-                out.insert(target.clone());
+                if asset_path_call(target, args).is_none() {
+                    out.insert(target.clone());
+                }
                 if resolved_target.is_some() {
                     resolved_call_names.insert(target.clone());
                 }
@@ -6283,7 +6286,8 @@ fn infer_web_call_argument_type(value: &SimpleExpr, context: &EncodeContext<'_>)
             .or_else(|| context.memory.get(name).map(|binding| binding.type_id))
             .or_else(|| match context.constants.get(name) {
                 Some(ConstantValue::I32 { type_id, .. })
-                | Some(ConstantValue::String { type_id, .. }) => Some(*type_id),
+                | Some(ConstantValue::String { type_id, .. })
+                | Some(ConstantValue::AssetPaths { type_id, .. }) => Some(*type_id),
                 Some(ConstantValue::F32(_)) => Some(TYPE_ID_F32),
                 Some(ConstantValue::F64(_)) => Some(TYPE_ID_F64),
                 Some(ConstantValue::Bool(_)) => Some(TYPE_ID_BOOL),
@@ -6883,6 +6887,10 @@ fn encode_expr_as(
             Ok(*type_id)
         }
         SimpleExpr::ResolvedConstant {
+            value: ResolvedConstantValue::AssetPaths(_),
+            ..
+        } => Err("AssetPaths has no runtime value; use count() or path(index)".to_string()),
+        SimpleExpr::ResolvedConstant {
             type_id,
             value: ResolvedConstantValue::String(value),
             ..
@@ -7017,8 +7025,13 @@ fn encode_expr_as(
             resolved_target,
             ..
         } => {
-            if resolved_target.is_none() && is_inline_intrinsic(target) {
-                return encode_inline_intrinsic(target, args, context, out);
+            if resolved_target.is_none() {
+                if let Some((paths, index)) = asset_path_call(target, args) {
+                    return encode_asset_path_select(paths, index, context, out);
+                }
+                if is_inline_intrinsic(target) {
+                    return encode_inline_intrinsic(target, args, context, out);
+                }
             }
             let (index, encoded_args) =
                 resolve_call(target, args, expected, resolved_target.as_ref(), context)?;
@@ -7229,6 +7242,46 @@ fn is_inline_intrinsic(target: &str) -> bool {
     )
 }
 
+/// `PATHS.path(index)`: a `br_table` evaluates the index once and yields the
+/// indexed literal handle. Every other index, including negative ones, takes
+/// the default label and traps like an array access.
+fn encode_asset_path_select(
+    paths: &[String],
+    index: &SimpleExpr,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<TypeId, String> {
+    const BLOCK: u8 = 0x02;
+    const VOID: u8 = 0x40;
+    const I32_RESULT: u8 = 0x7f;
+    const END: u8 = 0x0b;
+    let count = u32::try_from(paths.len()).map_err(|_| "too many asset paths".to_string())?;
+    // One result block, one trap block, then one block per path.
+    out.extend([BLOCK, I32_RESULT, BLOCK, VOID]);
+    for _ in 0..count {
+        out.extend([BLOCK, VOID]);
+    }
+    encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
+    out.push(0x0e);
+    uleb(count, out);
+    for label in 0..=count {
+        uleb(label, out);
+    }
+    for (position, path) in (0..count).zip(paths) {
+        out.push(END);
+        out.push(0x41);
+        sleb(hash_string_literal(path), out);
+        // Skip the remaining path blocks and the trap block.
+        out.push(0x0c);
+        uleb(count - position, out);
+    }
+    out.extend([END, 0x00, END]);
+    context
+        .types
+        .string_literal_type_id()
+        .ok_or_else(|| "web string type is unavailable".to_string())
+}
+
 fn encode_inline_intrinsic(
     target: &str,
     args: &[SimpleExpr],
@@ -7348,6 +7401,9 @@ fn encode_constant(
             out.push(0x41);
             sleb(hash_string_literal(value), out);
             Ok(expected.unwrap_or(*type_id))
+        }
+        ConstantValue::AssetPaths { .. } => {
+            Err("AssetPaths has no runtime value; use count() or path(index)".to_string())
         }
     }
 }
@@ -7476,6 +7532,14 @@ fn collect_string_literals(
                 value: ResolvedConstantValue::String(value),
                 ..
             } => insert(out, value)?,
+            SimpleExpr::ResolvedConstant {
+                value: ResolvedConstantValue::AssetPaths(paths),
+                ..
+            } => {
+                for path in paths.iter() {
+                    insert(out, path)?;
+                }
+            }
             SimpleExpr::Identifier(name) => {
                 if let Some(ConstantValue::String { value, .. }) = constants.get(name) {
                     insert(out, value)?;

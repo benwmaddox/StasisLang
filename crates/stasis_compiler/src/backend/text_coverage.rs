@@ -719,7 +719,8 @@ impl Analyzer<'_> {
                 .or_else(|| self.analysis.global_path_types.get(name).copied())
                 .or_else(|| match self.analysis.constant_values.get(name) {
                     Some(ConstantValue::String { type_id, .. })
-                    | Some(ConstantValue::I32 { type_id, .. }) => Some(*type_id),
+                    | Some(ConstantValue::I32 { type_id, .. })
+                    | Some(ConstantValue::AssetPaths { type_id, .. }) => Some(*type_id),
                     Some(ConstantValue::F32(_)) => Some(TYPE_ID_F32),
                     Some(ConstantValue::F64(_)) => Some(crate::frontend::types::TYPE_ID_F64),
                     Some(ConstantValue::Bool(_)) => Some(TYPE_ID_BOOL),

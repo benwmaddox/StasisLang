@@ -1,0 +1,38 @@
+const STICKERS: AssetPaths = asset_folder("assets/stickers", "*.png");
+
+const FOLDERS {
+    BADGES: AssetPaths = asset_folder("assets/badges", "badge_*.png");
+}
+
+function @extern("stasis_jit_print_string") print_path(value: string): void;
+
+global selector: i32;
+global evaluations: i32;
+
+function next_index(): i32 {
+    evaluations += 1;
+    return selector;
+}
+
+function main(): i32 {
+    evaluations = 0;
+    for (let i: i32 = 0; i < STICKERS.count(); i += 1) {
+        selector = i;
+        print_path(STICKERS.path(next_index()));
+    }
+    let badge: string = FOLDERS.BADGES.path(1);
+    print_path(badge);
+    return STICKERS.count() * 40 + FOLDERS.BADGES.count() * 10 + evaluations;
+}
+
+function @host_export(trap_negative) trap_negative(): i32 {
+    selector = 0 - 1;
+    print_path(STICKERS.path(selector));
+    return 0;
+}
+
+function @host_export(trap_upper) trap_upper(): i32 {
+    selector = STICKERS.count();
+    print_path(STICKERS.path(selector));
+    return 0;
+}

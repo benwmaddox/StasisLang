@@ -1367,6 +1367,7 @@ mod tests {
             original_content: content.clone(),
             content,
             functions: Vec::new(),
+            asset_folders: Default::default(),
         }];
         let mut types = TypeTable::new();
         types.ensure_utf8_view_id().expect("utf8 view");
