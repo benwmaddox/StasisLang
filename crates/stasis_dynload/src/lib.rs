@@ -3205,8 +3205,31 @@ pub fn upsert_jit_string_literal(id: i32, value: &str) {
     guard.insert(id, value.to_string());
 }
 
+/// Stops the process, with a message, on an x86-64 CPU that lacks SSE4.1.
+///
+/// Ahead-of-time compiled Stasis code for x86-64 uses SSE4.1 instructions
+/// (`AOT_X86_64_FEATURES` in the compiler). Every such program registers its
+/// state or its string literals with this runtime before it runs guest code,
+/// so the first registration is where an unsupported CPU is reported, instead
+/// of the program dying later on an illegal instruction.
+fn require_aot_cpu_features() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static CHECKED: std::sync::Once = std::sync::Once::new();
+        CHECKED.call_once(|| {
+            if !std::arch::is_x86_feature_detected!("sse4.1") {
+                eprintln!(
+                    "This program needs a CPU with SSE4.1 (Intel from 2008, AMD from 2011). This CPU does not have it."
+                );
+                std::process::exit(70);
+            }
+        });
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn stasis_jit_clear_string_literal_table() {
+    require_aot_cpu_features();
     clear_jit_string_literal_table();
 }
 
@@ -5210,16 +5233,19 @@ pub fn register_global_u8_array(collection_hash: i32, field_hash: i32, ptr: *mut
 
 #[no_mangle]
 pub extern "C" fn stasis_jit_register_global_i32_ptr(path_hash: i32, ptr: *mut i32) {
+    require_aot_cpu_features();
     register_global_i32_ptr(path_hash, ptr);
 }
 
 #[no_mangle]
 pub extern "C" fn stasis_jit_register_global_f32_ptr(path_hash: i32, ptr: *mut f32) {
+    require_aot_cpu_features();
     register_global_f32_ptr(path_hash, ptr);
 }
 
 #[no_mangle]
 pub extern "C" fn stasis_jit_register_global_f64_ptr(path_hash: i32, ptr: *mut f64) {
+    require_aot_cpu_features();
     register_global_f64_ptr(path_hash, ptr);
 }
 
@@ -5230,6 +5256,7 @@ pub extern "C" fn stasis_jit_register_global_i32_array(
     ptr: *mut i32,
     len: i32,
 ) {
+    require_aot_cpu_features();
     if len <= 0 {
         return;
     }
@@ -5243,6 +5270,7 @@ pub extern "C" fn stasis_jit_register_global_f32_array(
     ptr: *mut f32,
     len: i32,
 ) {
+    require_aot_cpu_features();
     if len <= 0 {
         return;
     }
@@ -5256,6 +5284,7 @@ pub extern "C" fn stasis_jit_register_global_f64_array(
     ptr: *mut f64,
     len: i32,
 ) {
+    require_aot_cpu_features();
     if len <= 0 {
         return;
     }
@@ -5269,6 +5298,7 @@ pub extern "C" fn stasis_jit_register_global_u8_array(
     ptr: *mut u8,
     len: i32,
 ) {
+    require_aot_cpu_features();
     if len <= 0 {
         return;
     }
@@ -5282,6 +5312,7 @@ pub extern "C" fn stasis_jit_register_global_u16_array(
     ptr: *mut u16,
     len: i32,
 ) {
+    require_aot_cpu_features();
     if len <= 0 {
         return;
     }

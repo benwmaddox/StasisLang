@@ -18,7 +18,9 @@ use crate::ir::hir::{
     ConversionKind, DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
     ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
-use crate::ir::inline::{walk_hir, HirNode, InlineBodies};
+use crate::ir::inline::{
+    walk_hir, HirNode, InlineBodies, INLINE_AUTO_DEPTH, INLINE_AUTO_FUNCTION_BUDGET,
+};
 use crate::ir::ranges::RangeFacts;
 use cranelift_codegen::ir::{
     condcodes::{FloatCC, IntCC},
@@ -99,6 +101,90 @@ fn integer_binary_result_type(
     } else {
         TYPE_ID_I32
     }
+}
+
+/// Which result of a division a caller wants.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DivisionResult {
+    Quotient,
+    Remainder,
+}
+
+/// Divides an i32 lane by a compile-time constant without a divide
+/// instruction, which is among the slowest a CPU has. Returns `None` when the
+/// divisor is not covered, and the caller emits the ordinary division.
+///
+/// Every sequence gives exactly the result of the division it replaces. A
+/// constant divisor of at least 2 can neither be zero nor overflow, so the
+/// traps of the divide instruction cannot occur either.
+///
+/// - Power of two, value known non-negative or lane unsigned: one shift, or
+///   one mask for the remainder.
+/// - Power of two, signed: the same after adding `divisor - 1` to negative
+///   values, because signed division rounds toward zero and a shift rounds
+///   down.
+/// - Any other signed divisor: multiply by a precomputed reciprocal in 64 bits
+///   and shift. With `l = ceil(log2 d)` and `m = ceil(2^(31+l) / d)`, the
+///   product `x * m >> (31 + l)` is `floor(x / d)` for `0 <= x < 2^31`, and one
+///   less than the truncated quotient for every negative i32.
+fn emit_division_by_constant(
+    builder: &mut FunctionBuilder<'_>,
+    wanted: DivisionResult,
+    unsigned: bool,
+    dividend_non_negative: bool,
+    dividend: Value,
+    divisor: i64,
+) -> Option<Value> {
+    if !(2..=i64::from(i32::MAX)).contains(&divisor)
+        || builder.func.dfg.value_type(dividend) != types::I32
+    {
+        return None;
+    }
+    if divisor & (divisor - 1) == 0 {
+        let shift = divisor.trailing_zeros() as i64;
+        if unsigned || dividend_non_negative {
+            return Some(match wanted {
+                DivisionResult::Quotient => builder.ins().ushr_imm(dividend, shift),
+                DivisionResult::Remainder => builder.ins().band_imm(dividend, divisor - 1),
+            });
+        }
+        // `bias` is `divisor - 1` for a negative dividend and 0 otherwise.
+        let sign = builder.ins().sshr_imm(dividend, 31);
+        let bias = builder.ins().ushr_imm(sign, 32 - shift);
+        let biased = builder.ins().iadd(dividend, bias);
+        return Some(match wanted {
+            DivisionResult::Quotient => builder.ins().sshr_imm(biased, shift),
+            DivisionResult::Remainder => {
+                let multiple = builder.ins().band_imm(biased, -divisor);
+                builder.ins().isub(dividend, multiple)
+            }
+        });
+    }
+    if unsigned {
+        // A full-width unsigned dividend needs a 65-bit product; left as a divide.
+        return None;
+    }
+    let bits = 64 - (divisor - 1).leading_zeros();
+    let shift = 31 + i64::from(bits);
+    let multiplier = (1u128 << shift).div_ceil(divisor as u128);
+    let multiplier = i64::try_from(multiplier).ok()?;
+    let wide = builder.ins().sextend(types::I64, dividend);
+    let product = builder.ins().imul_imm(wide, multiplier);
+    let floored = builder.ins().sshr_imm(product, shift);
+    let floored = builder.ins().ireduce(types::I32, floored);
+    let quotient = if dividend_non_negative {
+        floored
+    } else {
+        let negative = builder.ins().ushr_imm(dividend, 31);
+        builder.ins().iadd(floored, negative)
+    };
+    Some(match wanted {
+        DivisionResult::Quotient => quotient,
+        DivisionResult::Remainder => {
+            let multiple = builder.ins().imul_imm(quotient, divisor);
+            builder.ins().isub(dividend, multiple)
+        }
+    })
 }
 
 fn emit_integer_assignment_value(
@@ -572,11 +658,6 @@ pub(crate) struct DirectCallMode<'a> {
     inline: Option<InlineState<'a>>,
 }
 
-/// HIR nodes of unannotated bodies one function may absorb.
-const INLINE_AUTO_FUNCTION_BUDGET: usize = 256;
-/// Nesting limit for unannotated bodies.
-const INLINE_AUTO_DEPTH: usize = 2;
-
 struct InlineState<'a> {
     bodies: &'a InlineBodies,
     next_variable: &'a Cell<u32>,
@@ -930,6 +1011,18 @@ pub(crate) struct StructViewBinding {
     pub(crate) len_non_negative: bool,
     pub(crate) storage_kind: StructViewStorageKind,
     pub(crate) bounds_proven: bool,
+}
+
+/// Float built-ins that lower to a single machine instruction: the operand
+/// lane and the argument count. `f32_sqrt` predates this table.
+fn float_instruction_intrinsic(target: &str) -> Option<(TypeId, usize)> {
+    match target {
+        "f32_abs" | "f32_floor" | "f32_ceil" => Some((TYPE_ID_F32, 1)),
+        "f64_abs" | "f64_sqrt" | "f64_floor" | "f64_ceil" => Some((TYPE_ID_F64, 1)),
+        "f32_min" | "f32_max" => Some((TYPE_ID_F32, 2)),
+        "f64_min" | "f64_max" => Some((TYPE_ID_F64, 2)),
+        _ => None,
+    }
 }
 
 /// Compile-time names the range pass may read: i32 constants and the fixed
@@ -4505,7 +4598,11 @@ pub(crate) fn emit_simple_statements(
                     next_variable,
                 )?;
 
-                let condition_block = builder.create_block();
+                // The condition is tested once before the loop and again after
+                // each step, so an iteration ends in one conditional branch back
+                // to the body instead of a jump to a test at the top. It is
+                // evaluated exactly as often, and in the same order, as a test
+                // at the top would be.
                 let body_block = builder.create_block();
                 let step_block = builder.create_block();
                 let exit_block = builder.create_block();
@@ -4513,10 +4610,7 @@ pub(crate) fn emit_simple_statements(
                     continue_block: step_block,
                 };
 
-                builder.ins().jump(condition_block, &[]);
-                builder.switch_to_block(condition_block);
-
-                let condition_value = emit_simple_condition(
+                let enter_loop = emit_simple_condition(
                     builder,
                     condition,
                     &loop_values,
@@ -4532,9 +4626,8 @@ pub(crate) fn emit_simple_statements(
                 )?;
                 builder
                     .ins()
-                    .brif(condition_value, body_block, &[], exit_block, &[]);
+                    .brif(enter_loop, body_block, &[], exit_block, &[]);
 
-                builder.seal_block(body_block);
                 builder.switch_to_block(body_block);
                 let body_terminated = emit_simple_statements(
                     builder,
@@ -4581,8 +4674,24 @@ pub(crate) fn emit_simple_statements(
                     expected_return_type,
                     next_variable,
                 )?;
-                builder.ins().jump(condition_block, &[]);
-                builder.seal_block(condition_block);
+                let repeat_loop = emit_simple_condition(
+                    builder,
+                    condition,
+                    &loop_values,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
+                builder
+                    .ins()
+                    .brif(repeat_loop, body_block, &[], exit_block, &[]);
+                builder.seal_block(body_block);
 
                 builder.seal_block(exit_block);
                 builder.switch_to_block(exit_block);
@@ -4974,7 +5083,8 @@ pub(crate) fn emit_simple_statements(
                     },
                 );
 
-                let condition_block = builder.create_block();
+                // Tested once before the loop and again after each increment,
+                // as for `for` loops above.
                 let body_block = builder.create_block();
                 let step_block = builder.create_block();
                 let exit_block = builder.create_block();
@@ -4982,19 +5092,15 @@ pub(crate) fn emit_simple_statements(
                     continue_block: step_block,
                 };
 
-                builder.ins().jump(condition_block, &[]);
-                builder.switch_to_block(condition_block);
-
                 let index_value = builder.use_var(index_var);
-                let condition_value =
+                let enter_loop =
                     builder
                         .ins()
                         .icmp(IntCC::SignedLessThan, index_value, loop_len_value);
                 builder
                     .ins()
-                    .brif(condition_value, body_block, &[], exit_block, &[]);
+                    .brif(enter_loop, body_block, &[], exit_block, &[]);
 
-                builder.seal_block(body_block);
                 builder.switch_to_block(body_block);
                 let body_terminated = emit_simple_statements(
                     builder,
@@ -5026,8 +5132,14 @@ pub(crate) fn emit_simple_statements(
                 let current_index = builder.use_var(index_var);
                 let next_index = builder.ins().iadd_imm(current_index, 1);
                 builder.def_var(index_var, next_index);
-                builder.ins().jump(condition_block, &[]);
-                builder.seal_block(condition_block);
+                let repeat_loop =
+                    builder
+                        .ins()
+                        .icmp(IntCC::SignedLessThan, next_index, loop_len_value);
+                builder
+                    .ins()
+                    .brif(repeat_loop, body_block, &[], exit_block, &[]);
+                builder.seal_block(body_block);
 
                 builder.seal_block(exit_block);
                 builder.switch_to_block(exit_block);
@@ -12831,6 +12943,35 @@ pub(crate) fn emit_simple_expression(
                     type_id: TYPE_ID_F32,
                 });
             }
+            if let Some((lane, arity)) = float_instruction_intrinsic(target) {
+                if arg_values.len() != arity {
+                    return Err(format!(
+                        "math intrinsic '{target}' expects {arity} argument(s), found {}",
+                        arg_values.len()
+                    ));
+                }
+                if let Some(found) = arg_types.iter().copied().find(|found| *found != lane) {
+                    return Err(format!(
+                        "math intrinsic '{target}' requires type {lane} arguments, found type {found}"
+                    ));
+                }
+                // Each is one IEEE 754 operation: `abs` clears the sign bit, `sqrt`
+                // is correctly rounded, and `min`/`max` return NaN for a NaN
+                // operand and order negative zero below positive zero.
+                let value = match &target[4..] {
+                    "abs" => builder.ins().fabs(arg_values[0]),
+                    "sqrt" => builder.ins().sqrt(arg_values[0]),
+                    // Unchanged for NaN, infinities and signed zero.
+                    "floor" => builder.ins().floor(arg_values[0]),
+                    "ceil" => builder.ins().ceil(arg_values[0]),
+                    "min" => builder.ins().fmin(arg_values[0], arg_values[1]),
+                    _ => builder.ins().fmax(arg_values[0], arg_values[1]),
+                };
+                return Ok(ValueBinding {
+                    value,
+                    type_id: lane,
+                });
+            }
             if target == "f32_to_bits" {
                 if arg_values.len() != 1 {
                     return Err(format!(
@@ -13078,7 +13219,37 @@ pub(crate) fn emit_simple_expression(
                     type_table,
                 );
                 let unsigned = type_table.unsigned_integer_bits(result_type).is_some();
+                let by_constant = match op {
+                    ExprBinaryOp::Divide => Some(DivisionResult::Quotient),
+                    ExprBinaryOp::Remainder => Some(DivisionResult::Remainder),
+                    _ => None,
+                }
+                .and_then(|wanted| {
+                    emit_division_by_constant(
+                        builder,
+                        wanted,
+                        unsigned,
+                        internal_calls.range_facts().non_negative(lhs),
+                        lhs_value.value,
+                        eval_const_i64(rhs).or_else(|| match rhs.as_ref() {
+                            // A named i32 constant, unless a local hides it.
+                            SimpleExpr::Identifier(name)
+                                if !values_by_name.contains_key(name)
+                                    && !foreach_bindings.contains_key(name) =>
+                            {
+                                match constant_values.get(name) {
+                                    Some(ConstantValue::I32 { value, .. }) => {
+                                        Some(i64::from(*value))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        })?,
+                    )
+                });
                 let value = match op {
+                    _ if by_constant.is_some() => by_constant.expect("checked above"),
                     ExprBinaryOp::Add => builder.ins().iadd(lhs_value.value, rhs_value.value),
                     ExprBinaryOp::Subtract => builder.ins().isub(lhs_value.value, rhs_value.value),
                     ExprBinaryOp::Multiply => builder.ins().imul(lhs_value.value, rhs_value.value),

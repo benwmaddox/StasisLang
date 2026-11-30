@@ -10,7 +10,7 @@ use crate::data_flow::{
 use crate::frontend::body_parser::{find_struct_literal, parse_simple_statements_with_debug};
 use crate::frontend::indexer::{hash_text, index_file_with_diagnostic, IndexedCallDependency};
 use crate::frontend::module_graph::ModuleGraph;
-use crate::frontend::types::{TypeId, TypeTable};
+use crate::frontend::types::{TypeId, TypeTable, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8};
 use crate::identity::{overload_discriminator, FnId, SymbolId};
 use crate::ir::hir::{
     AssignTarget, DebugStatement, FunctionHIR, ParsedSimpleStatements, ResolvedCallTarget,
@@ -1643,6 +1643,22 @@ impl Compiler {
                 }
                 _ => continue,
             };
+            // Substituting the expression drops the call's conversions: an
+            // argument takes its own type instead of the parameter's, and the
+            // result takes the expression's type instead of the return type.
+            // The narrow unsigned lanes convert to and from i32 at a call, so a
+            // body such as `return value;` with a `u8` parameter and an `i32`
+            // result is not the same expression once it is pasted into the
+            // caller. Those functions are expanded by the native emitter, which
+            // binds typed parameters, and stay calls here.
+            let converts_at_the_call = candidate
+                .params
+                .iter()
+                .chain(std::iter::once(&candidate.return_type))
+                .any(|type_id| matches!(*type_id, TYPE_ID_U8 | TYPE_ID_U16 | TYPE_ID_U32));
+            if converts_at_the_call && candidate.requires_contract.is_none() {
+                continue;
+            }
             let expression = expression.clone();
             let qualified_name = format!("{}.{}", candidate.module_alias, candidate.name);
             let has_same_arity_overload = self.functions.iter().any(|other| {

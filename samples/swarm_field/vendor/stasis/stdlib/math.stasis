@@ -8,11 +8,11 @@ function math_sqrt(value: f32): f32 {
     return f32_sqrt(value);
 }
 
-function math_positive_infinity_f64(): f64 {
+function @inline math_positive_infinity_f64(): f64 {
     return 1.0 / 0.0;
 }
 
-function math_nan_f64(): f64 {
+function @inline math_nan_f64(): f64 {
     return 0.0 / 0.0;
 }
 
@@ -20,66 +20,18 @@ function math_sqrt(value: f64): f64 {
     if (value != value) {
         return value;
     }
-    let infinity: f64 = math_positive_infinity_f64();
-    if (value == infinity) {
-        return value;
-    }
     if (value <= 0.0) {
         return 0.0;
     }
-
-    let scaled: f64 = value;
-    let scale: f64 = 1.0;
-    let index: i32 = 0;
-    let two_to_64: f64 = 18446744073709551616.0;
-    let one_over_two_to_64: f64 = 0.00000000000000000005421010862427522;
-    for (index = 0; index < 20; index = index + 1) {
-        if (scaled >= two_to_64) {
-            scaled = scaled / two_to_64;
-            scale = scale * 4294967296.0;
-        }
-        if (scaled < one_over_two_to_64) {
-            scaled = scaled * two_to_64;
-            scale = scale / 4294967296.0;
-        }
-    }
-    for (index = 0; index < 80; index = index + 1) {
-        if (scaled >= 4.0) {
-            scaled = scaled / 4.0;
-            scale = scale * 2.0;
-        }
-        if (scaled < 1.0) {
-            scaled = scaled * 4.0;
-            scale = scale / 2.0;
-        }
-    }
-
-    let estimate: f64 =(scaled + 1.0) / 2.0;
-    let iteration: i32 = 0;
-    for (iteration = 0; iteration < 10; iteration = iteration + 1) {
-        estimate =(estimate + scaled / estimate) / 2.0;
-    }
-    return estimate * scale;
+    return f64_sqrt(value);
 }
 
-function math_abs(value: f32): f32 {
-    if (value == 0.0) {
-        return 0.0;
-    }
-    if (value < 0.0) {
-        return -value;
-    }
-    return value;
+function @inline math_abs(value: f32): f32 {
+    return f32_abs(value);
 }
 
-function math_abs(value: f64): f64 {
-    if (value == 0.0) {
-        return 0.0;
-    }
-    if (value < 0.0) {
-        return 0.0 - value;
-    }
-    return value;
+function @inline math_abs(value: f64): f64 {
+    return f64_abs(value);
 }
 
 function math_abs(value: i32): i32 {
@@ -92,60 +44,20 @@ function math_abs(value: i32): i32 {
     return value;
 }
 
-function math_floor(value: f64): f64 {
-    let infinity: f64 = math_positive_infinity_f64();
-    if (value != value || value == infinity || value == 0.0 - infinity || value == 0.0) {
-        return value;
-    }
-    if (value >= 4503599627370496.0 || value <= -4503599627370496.0) {
-        return value;
-    }
-
-    let negative: bool = value < 0.0;
-    let remainder: f64 = math_abs(value);
-    let integer: f64 = 0.0;
-    let place: f64 = 4503599627370496.0;
-    let step: i32 = 0;
-    for (step = 0; step < 53; step = step + 1) {
-        if (remainder >= place) {
-            remainder = remainder - place;
-            integer = integer + place;
-        }
-        place = place / 2.0;
-    }
-    if (negative) {
-        if (remainder > 0.0) {
-            return 0.0 - integer - 1.0;
-        }
-        return 0.0 - integer;
-    }
-    return integer;
+function @inline math_floor(value: f64): f64 {
+    return f64_floor(value);
 }
 
-function math_floor(value: f32): f32 {
-    let widened: f64 = 0.0;
-    widened.from_f32(value);
-    let floored: f64 = math_floor(widened);
-    let result: f32 = 0.0;
-    result.from_f64(floored);
-    return result;
+function @inline math_floor(value: f32): f32 {
+    return f32_floor(value);
 }
 
-function math_ceil(value: f64): f64 {
-    let infinity: f64 = math_positive_infinity_f64();
-    if (value != value || value == infinity || value == 0.0 - infinity || value == 0.0) {
-        return value;
-    }
-    return -1.0 * math_floor(0.0 - value);
+function @inline math_ceil(value: f64): f64 {
+    return f64_ceil(value);
 }
 
-function math_ceil(value: f32): f32 {
-    let widened: f64 = 0.0;
-    widened.from_f32(value);
-    let ceiled: f64 = math_ceil(widened);
-    let result: f32 = 0.0;
-    result.from_f64(ceiled);
-    return result;
+function @inline math_ceil(value: f32): f32 {
+    return f32_ceil(value);
 }
 
 function math_round(value: f64): f64 {
@@ -176,70 +88,20 @@ function math_round(value: f32): f32 {
     return result;
 }
 
-function math_min(left: f64, right: f64): f64 {
-    if (left != left) {
-        return left;
-    }
-    if (right != right) {
-        return right;
-    }
-    if (left == 0.0 && right == 0.0) {
-        if (1.0 / left < 0.0) {
-            return left;
-        }
-        if (1.0 / right < 0.0) {
-            return right;
-        }
-        return left;
-    }
-    if (left <= right) {
-        return left;
-    }
-    return right;
+function @inline math_min(left: f64, right: f64): f64 {
+    return f64_min(left, right);
 }
 
-function math_min(left: f32, right: f32): f32 {
-    let left64: f64 = 0.0;
-    let right64: f64 = 0.0;
-    left64.from_f32(left);
-    right64.from_f32(right);
-    let result64: f64 = math_min(left64, right64);
-    let result: f32 = 0.0;
-    result.from_f64(result64);
-    return result;
+function @inline math_min(left: f32, right: f32): f32 {
+    return f32_min(left, right);
 }
 
-function math_max(left: f64, right: f64): f64 {
-    if (left != left) {
-        return left;
-    }
-    if (right != right) {
-        return right;
-    }
-    if (left == 0.0 && right == 0.0) {
-        if (1.0 / left > 0.0) {
-            return left;
-        }
-        if (1.0 / right > 0.0) {
-            return right;
-        }
-        return left;
-    }
-    if (left >= right) {
-        return left;
-    }
-    return right;
+function @inline math_max(left: f64, right: f64): f64 {
+    return f64_max(left, right);
 }
 
-function math_max(left: f32, right: f32): f32 {
-    let left64: f64 = 0.0;
-    let right64: f64 = 0.0;
-    left64.from_f32(left);
-    right64.from_f32(right);
-    let result64: f64 = math_max(left64, right64);
-    let result: f32 = 0.0;
-    result.from_f64(result64);
-    return result;
+function @inline math_max(left: f32, right: f32): f32 {
+    return f32_max(left, right);
 }
 
 function math_clamp(value: f64, lower: f64, upper: f64): f64 {
@@ -268,16 +130,28 @@ function math_clamp(value: f64, lower: f64, upper: f64): f64 {
 }
 
 function math_clamp(value: f32, lower: f32, upper: f32): f32 {
-    let value64: f64 = 0.0;
-    let lower64: f64 = 0.0;
-    let upper64: f64 = 0.0;
-    value64.from_f32(value);
-    lower64.from_f32(lower);
-    upper64.from_f32(upper);
-    let result64: f64 = math_clamp(value64, lower64, upper64);
-    let result: f32 = 0.0;
-    result.from_f64(result64);
-    return result;
+    if (value != value) {
+        return value;
+    }
+    if (lower != lower) {
+        return lower;
+    }
+    if (upper != upper) {
+        return upper;
+    }
+    let minimum: f32 = lower;
+    let maximum: f32 = upper;
+    if (minimum > maximum) {
+        minimum = upper;
+        maximum = lower;
+    }
+    if (value < minimum) {
+        return minimum;
+    }
+    if (value > maximum) {
+        return maximum;
+    }
+    return value;
 }
 
 function math_exp(value: f64): f64 {
@@ -426,7 +300,7 @@ function math_ln(value: f32): f32 {
     return result;
 }
 
-function math_log10(value: f64): f64 {
+function @inline math_log10(value: f64): f64 {
     return math_ln(value) * 0.43429448190325182765;
 }
 
@@ -698,7 +572,7 @@ function math_sin_degrees(angle: f32): f32 {
     );
 }
 
-function math_cos_degrees(angle: f32): f32 {
+function @inline math_cos_degrees(angle: f32): f32 {
     return math_sin_degrees(math_wrap_degrees(angle) + 90.0);
 }
 
@@ -761,11 +635,11 @@ function next_unit(self: Random): f32 {
 }
 
 // Uniform float in [low, high).
-function next_float(self: Random, low: f32, high: f32): f32 {
+function @inline next_float(self: Random, low: f32, high: f32): f32 {
     return low +(high - low) * self.next_unit();
 }
 
 // True with the given probability in [0, 1].
-function chance(self: Random, probability: f32): bool {
+function @inline chance(self: Random, probability: f32): bool {
     return self.next_unit() < probability;
 }

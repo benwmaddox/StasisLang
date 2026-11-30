@@ -89,11 +89,11 @@ function configure(
     self.follow(world_min_x, world_min_y);
 }
 
-function visible_world_width(self: WorldCamera): f32 {
+function @inline visible_world_width(self: WorldCamera): f32 {
     return self.viewport_w / self.scale;
 }
 
-function visible_world_height(self: WorldCamera): f32 {
+function @inline visible_world_height(self: WorldCamera): f32 {
     return self.viewport_h / self.scale;
 }
 
@@ -115,43 +115,43 @@ function follow(self: WorldCamera, world_x: f32, world_y: f32): void {
     }
 }
 
-function world_to_view_x(self: WorldCamera, world_x: f32): f32 {
+function @inline world_to_view_x(self: WorldCamera, world_x: f32): f32 {
     return self.viewport_x +(world_x - self.origin_x) * self.scale;
 }
 
-function world_to_view_y(self: WorldCamera, world_y: f32): f32 {
+function @inline world_to_view_y(self: WorldCamera, world_y: f32): f32 {
     return self.viewport_y +(world_y - self.origin_y) * self.scale;
 }
 
-function view_to_world_x(self: WorldCamera, view_x: f32): f32 {
+function @inline view_to_world_x(self: WorldCamera, view_x: f32): f32 {
     return self.origin_x +(view_x - self.viewport_x) / self.scale;
 }
 
-function view_to_world_y(self: WorldCamera, view_y: f32): f32 {
+function @inline view_to_world_y(self: WorldCamera, view_y: f32): f32 {
     return self.origin_y +(view_y - self.viewport_y) / self.scale;
 }
 
-function visible_world_min_x(self: WorldCamera): f32 {
+function @inline visible_world_min_x(self: WorldCamera): f32 {
     return self.origin_x;
 }
 
-function visible_world_min_y(self: WorldCamera): f32 {
+function @inline visible_world_min_y(self: WorldCamera): f32 {
     return self.origin_y;
 }
 
-function visible_world_max_x(self: WorldCamera): f32 {
+function @inline visible_world_max_x(self: WorldCamera): f32 {
     return self.origin_x + self.visible_world_width();
 }
 
-function visible_world_max_y(self: WorldCamera): f32 {
+function @inline visible_world_max_y(self: WorldCamera): f32 {
     return self.origin_y + self.visible_world_height();
 }
 
-function clip_begin(self: WorldCamera): void {
+function @inline clip_begin(self: WorldCamera): void {
     gfx_push_clip(self.viewport_x, self.viewport_y, self.viewport_w, self.viewport_h);
 }
 
-function clip_end(self: WorldCamera): void {
+function @inline clip_end(self: WorldCamera): void {
     gfx_pop_clip();
 }
 

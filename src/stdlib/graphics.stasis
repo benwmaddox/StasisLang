@@ -26,11 +26,11 @@ function @internal @effects(graphics)@extern("stasis_jit_font_status") gfx_font_
 
 extern function @effects(graphics) measure_text(font: i32, text: string): f32;
 
-function font_status(font: i32): AssetState {
+function @inline font_status(font: i32): AssetState {
     return gfx_font_status(font);
 }
 
-function release_font(font: i32): void {
+function @inline release_font(font: i32): void {
     if (font > 0) {
         gfx_release_font(font);
     }
@@ -106,7 +106,7 @@ struct PresentationList {
     count: i32;
 }
 
-function reset(self: PresentationList): void {
+function @inline reset(self: PresentationList): void {
     self.count = 0;
 }
 
@@ -201,7 +201,7 @@ struct LineBatch {
     count: i32;
 }
 
-function reset(self: LineBatch): void {
+function @inline reset(self: LineBatch): void {
     self.count = 0;
 }
 
@@ -408,11 +408,11 @@ function draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void {
     gfx_cmd_sprite(self.sprite_ref, x, y, width, height, rotation, alpha);
 }
 
-function valid(self: Sprite): bool {
+function @inline valid(self: Sprite): bool {
     return self.sprite_ref != SpriteRef.Invalid;
 }
 
-function reference(self: Sprite): SpriteRef {
+function @inline reference(self: Sprite): SpriteRef {
     return self.sprite_ref;
 }
 
@@ -559,11 +559,11 @@ function animation_finished(frame_count: i32, ticks_per_frame: i32, playback_mod
     return playback_mode == ANIMATION_PLAYBACK_MODE.ONCE && elapsed_ticks >= 0 && elapsed_ticks / ticks_per_frame >= frame_count;
 }
 
-function frame_at(self: AnimationClip, elapsed_ticks: i32): i32 {
+function @inline frame_at(self: AnimationClip, elapsed_ticks: i32): i32 {
     return animation_frame_at(self.first_frame, self.frame_count, self.ticks_per_frame, self.playback_mode, elapsed_ticks);
 }
 
-function finished(self: AnimationClip, elapsed_ticks: i32): bool {
+function @inline finished(self: AnimationClip, elapsed_ticks: i32): bool {
     return animation_finished(self.frame_count, self.ticks_per_frame, self.playback_mode, elapsed_ticks);
 }
 
@@ -573,7 +573,7 @@ function @effects(graphics)@extern("stasis_jit_text_run_replace_from") replace_t
 // Runtime-owned display text, such as a localized store price, uses the same cached
 // UTF-8 path as string literals. The named wrapper makes the bounded-buffer contract
 // explicit at call sites while preserving the existing source-compatible API.
-function load_utf8_from(self: TextRun, font: i32, text: utf8[]): bool {
+function @inline load_utf8_from(self: TextRun, font: i32, text: utf8[]): bool {
     return self.load_text_from(font, text);
 }
 
@@ -589,7 +589,7 @@ function init_window(width: i32, height: i32, title: string): bool {
     return true;
 }
 
-function set_window_size(width: i32, height: i32): void {
+function @inline set_window_size(width: i32, height: i32): void {
     host_request_windowed(width, height);
 }
 
@@ -608,19 +608,19 @@ function set_maximized_canvas(width: i32, height: i32): i32 {
     return 0;
 }
 
-function set_canvas_size(width: i32, height: i32): void {
+function @inline set_canvas_size(width: i32, height: i32): void {
     host_request_canvas(width, height);
 }
 
-function clear(r: f32, g: f32, b: f32, a: f32): void {
+function @inline clear(r: f32, g: f32, b: f32, a: f32): void {
     gfx_cmd_clear(r, g, b, a);
 }
 
-function draw_line(x1: f32, y1: f32, x2: f32, y2: f32, r: f32, g: f32, b: f32, a: f32): void {
+function @inline draw_line(x1: f32, y1: f32, x2: f32, y2: f32, r: f32, g: f32, b: f32, a: f32): void {
     gfx_cmd_line(x1, y1, x2, y2, r, g, b, a);
 }
 
-function draw_sprite(sprite_ref: SpriteRef, x: f32, y: f32, w: f32, h: f32, rotation: i32, alpha: i32): void {
+function @inline draw_sprite(sprite_ref: SpriteRef, x: f32, y: f32, w: f32, h: f32, rotation: i32, alpha: i32): void {
     gfx_cmd_sprite(sprite_ref, x, y, w, h, rotation, alpha);
 }
 
@@ -687,17 +687,17 @@ function draw_styled(self: Sprite, x: f32, y: f32, w: f32, h: f32, rotation: f32
     draw_sprite_styled(self.sprite_ref, x, y, w, h, rotation, flip_x, flip_y, tint);
 }
 
-function draw_text(font: i32, text: string, x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
+function @inline draw_text(font: i32, text: string, x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
     gfx_cmd_text(font, text, x, y, r, g, b, a);
 }
 
 // ASCII text, such as labels built with `append` and `append_i32`, draws
 // directly: its bytes are already valid UTF-8, so nothing is converted.
-function draw_text(font: i32, text: ascii[], x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
+function @inline draw_text(font: i32, text: ascii[], x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
     gfx_cmd_text(font, text, x, y, r, g, b, a);
 }
 
-function fill_rect(x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32, a: f32): void {
+function @inline fill_rect(x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32, a: f32): void {
     gfx_cmd_rect(x, y, w, h, r, g, b, a);
 }
 
@@ -737,10 +737,10 @@ function replay(self: PresentationList): void {
 
 // Ordered logical clipping.  Push/pop entries are interpreted by every
 // renderer in draw order, so nested clips restore the prior state exactly.
-function gfx_push_clip(x: f32, y: f32, w: f32, h: f32): void {
+function @inline gfx_push_clip(x: f32, y: f32, w: f32, h: f32): void {
     gfx_cmd_clip_push(x, y, w, h);
 }
 
-function gfx_pop_clip(): void {
+function @inline gfx_pop_clip(): void {
     gfx_cmd_clip_pop();
 }

@@ -205,8 +205,18 @@ try {
         if ($scalarBindings.Count -lt $MinimumScalarBindingOrdinal) {
             throw "$testId generated only $($scalarBindings.Count) scalar bindings; expected at least $MinimumScalarBindingOrdinal"
         }
+        # A struct field lives inside its instance's state block, so its binding
+        # registers the block address plus the field's offset. The generated file
+        # names that location once, in a #define for the field's symbol.
+        $bindingTarget = $RequiredScalarBindingSymbol
+        $blockDefine = @(Select-String -Path $publishedBindings -SimpleMatch `
+            -Pattern "#define $RequiredScalarBindingSymbol ")
+        if ($blockDefine.Count -eq 1 -and
+            $blockDefine[0].Line -match '\((stasis_state_block_[0-9a-f_]+ \+ \d+)\)\)\s*$') {
+            $bindingTarget = "($($Matches[1]))"
+        }
         $targetBindings = @($scalarBindings | Where-Object {
-            $_.Line.Contains($RequiredScalarBindingSymbol)
+            $_.Line.Contains($bindingTarget)
         })
         if ($targetBindings.Count -ne 1) {
             throw "$testId expected one scalar binding for '$RequiredScalarBindingSymbol', found $($targetBindings.Count)"

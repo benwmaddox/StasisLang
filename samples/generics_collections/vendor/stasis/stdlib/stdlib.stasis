@@ -9,23 +9,23 @@ import "memory.stasis";
 extern function @effects(code_swap) reject_code_swap(): void;
 
 // Bootstrap provides type-specific host functions behind one source-level overload family.
-function print(value: i32): void {
+function @inline print(value: i32): void {
     print_int(value);
 }
 
-function print(value: ascii[]): void {
+function @inline print(value: ascii[]): void {
     print_string(value);
 }
 
-function print(value: string): void {
+function @inline print(value: string): void {
     print_string(value);
 }
 
-function to_i32(value: u8): i32 {
+function @inline to_i32(value: u8): i32 {
     return value;
 }
 
-function to_u8_trunc(value: i32): u8 {
+function @inline to_u8_trunc(value: i32): u8 {
     let out: i32 = value % 256;
     if (out < 0) {
         out += 256;
@@ -33,23 +33,23 @@ function to_u8_trunc(value: i32): u8 {
     return out;
 }
 
-function char_is_digit(b: u8): bool {
+function @inline char_is_digit(b: u8): bool {
     return b >= 48 && b <= 57;
 }
 
-function char_is_upper(b: u8): bool {
+function @inline char_is_upper(b: u8): bool {
     return b >= 65 && b <= 90;
 }
 
-function char_is_lower(b: u8): bool {
+function @inline char_is_lower(b: u8): bool {
     return b >= 97 && b <= 122;
 }
 
-function char_is_alpha(b: u8): bool {
+function @inline char_is_alpha(b: u8): bool {
     return char_is_upper(b) || char_is_lower(b);
 }
 
-function char_is_alnum(b: u8): bool {
+function @inline char_is_alnum(b: u8): bool {
     return char_is_alpha(b) || char_is_digit(b);
 }
 
@@ -67,11 +67,11 @@ function char_is_hex(b: u8): bool {
     return b >= 97 && b <= 102;
 }
 
-function char_is_print(b: u8): bool {
+function @inline char_is_print(b: u8): bool {
     return b >= 32 && b <= 126;
 }
 
-function char_is_ascii(b: u8): bool {
+function @inline char_is_ascii(b: u8): bool {
     return b < 128;
 }
 
@@ -138,7 +138,7 @@ function length(s: ascii[]): i32 {
     return value;
 }
 
-function max_length(s: ascii[]): i32 {
+function @inline max_length(s: ascii[]): i32 {
     let value: i32 = s.max_length;
     if (value < 0) {
         return 0;
@@ -171,11 +171,11 @@ function set_len(s: ascii[], len: i32) {
     s.length = value;
 }
 
-function is_empty(s: ascii[]): bool {
+function @inline is_empty(s: ascii[]): bool {
     return length(s) == 0;
 }
 
-function get(s: ascii[], index: i32): u8 {
+function @inline get(s: ascii[], index: i32): u8 {
     return s[index];
 }
 
@@ -328,7 +328,7 @@ function write_i32(dst: ascii[], value: i32, base: i32): i32 {
     return result_length;
 }
 
-function from_i32(dst: ascii[], value: i32): i32 {
+function @inline from_i32(dst: ascii[], value: i32): i32 {
     return write_i32(dst, value, 0);
 }
 
@@ -336,11 +336,11 @@ function @internal ascii_from_i32(dst: ascii[], value: i32): i32 {
     return from_i32(dst, value);
 }
 
-function append_i32(dst: ascii[], value: i32): i32 {
+function @inline append_i32(dst: ascii[], value: i32): i32 {
     return write_i32(dst, value, length(dst));
 }
 
-function push_i32(dst: ascii[], value: i32): void {
+function @inline push_i32(dst: ascii[], value: i32): void {
     append_i32(dst, value);
 }
 
@@ -532,11 +532,11 @@ function write_f32_fixed(dst: ascii[], value: f32, decimals: i32, base: i32): i3
     return result_length;
 }
 
-function from_f32_fixed(dst: ascii[], value: f32, decimals: i32): i32 {
+function @inline from_f32_fixed(dst: ascii[], value: f32, decimals: i32): i32 {
     return write_f32_fixed(dst, value, decimals, 0);
 }
 
-function append_f32_fixed(dst: ascii[], value: f32, decimals: i32): i32 {
+function @inline append_f32_fixed(dst: ascii[], value: f32, decimals: i32): i32 {
     return write_f32_fixed(dst, value, decimals, length(dst));
 }
 
@@ -764,11 +764,11 @@ function write_f64_short(dst: ascii[], value: f64, decimals: i32, base: i32): i3
     return result_length;
 }
 
-function from_f64_short(dst: ascii[], value: f64, decimals: i32): i32 {
+function @inline from_f64_short(dst: ascii[], value: f64, decimals: i32): i32 {
     return write_f64_short(dst, value, decimals, 0);
 }
 
-function append_f64_short(dst: ascii[], value: f64, decimals: i32): i32 {
+function @inline append_f64_short(dst: ascii[], value: f64, decimals: i32): i32 {
     return write_f64_short(dst, value, decimals, length(dst));
 }
 
@@ -828,7 +828,7 @@ function cmp(a: ascii[], b: ascii[]): i32 {
     return 1;
 }
 
-function eq(a: ascii[], b: ascii[]): bool {
+function @inline eq(a: ascii[], b: ascii[]): bool {
     return cmp(a, b) == 0;
 }
 
@@ -925,7 +925,7 @@ function find(s: ascii[], needle: ascii[]): i32 {
     return -1;
 }
 
-function contains(s: ascii[], needle: ascii[]): bool {
+function @inline contains(s: ascii[], needle: ascii[]): bool {
     return find(s, needle) >= 0;
 }
 
@@ -937,7 +937,7 @@ function contains(s: ascii[], needle: ascii[]): bool {
 // Note: `set_len_ascii` assumes the payload contains only ASCII bytes, so
 // `char_length == byte_length`.
 
-function max_length(s: utf8[]): i32 {
+function @inline max_length(s: utf8[]): i32 {
     let value: i32 = s.max_length;
     if (value < 0) {
         return 0;
@@ -1051,7 +1051,7 @@ function @internal utf8_write_i32(dst: utf8[], value: i32): i32 {
     return result_length;
 }
 
-function from_i32(dst: utf8[], value: i32): i32 {
+function @inline from_i32(dst: utf8[], value: i32): i32 {
     return utf8_write_i32(dst, value);
 }
 
