@@ -1521,9 +1521,9 @@ Expansion never weakens live-update correctness. An edited callee invalidates it
 closure before a JIT patch is published, and an AOT object records the body hash of every function
 it absorbed and is rebuilt when one of them changes.
 
-The Web backend has its own emitter and does not perform this expansion yet. It substitutes only a
-one-expression `@inline` body whose arguments can be repeated without duplicating a call, and
-leaves other calls to the Wasm optimizer.
+The Web backend has its own emitter and applies the same rules and limits: the body runs inside one
+Wasm block whose result is the return value, with its own locals, and each `return` branches to the
+end of that block.
 
 ### 14.4 Development File-Change Boundary Contracts
 

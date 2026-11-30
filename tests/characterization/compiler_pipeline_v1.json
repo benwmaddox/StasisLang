@@ -1228,7 +1228,6 @@
         "imports": [],
         "memory_count": 1,
         "opcode_families": [
-          "call",
           "constant",
           "control",
           "else",

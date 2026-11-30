@@ -18,7 +18,9 @@ use crate::ir::hir::{
     ConversionKind, DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
     ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
-use crate::ir::inline::{walk_hir, HirNode, InlineBodies};
+use crate::ir::inline::{
+    walk_hir, HirNode, InlineBodies, INLINE_AUTO_DEPTH, INLINE_AUTO_FUNCTION_BUDGET,
+};
 use crate::ir::ranges::RangeFacts;
 use cranelift_codegen::ir::{
     condcodes::{FloatCC, IntCC},
@@ -571,11 +573,6 @@ pub(crate) struct DirectCallMode<'a> {
     /// Bodies that may replace a direct call, and the expansions in progress.
     inline: Option<InlineState<'a>>,
 }
-
-/// HIR nodes of unannotated bodies one function may absorb.
-const INLINE_AUTO_FUNCTION_BUDGET: usize = 256;
-/// Nesting limit for unannotated bodies.
-const INLINE_AUTO_DEPTH: usize = 2;
 
 struct InlineState<'a> {
     bodies: &'a InlineBodies,
