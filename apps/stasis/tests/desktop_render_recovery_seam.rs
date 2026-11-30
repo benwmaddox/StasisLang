@@ -376,6 +376,144 @@ fn assert_submission_delta(
     assert_eq!(actual[3], expected_validation, "{label} validation result");
 }
 
+const HUD_WINDOW_WIDTH: i32 = 800;
+const HUD_WINDOW_HEIGHT: i32 = 240;
+const HUD_LINE_COUNT: u32 = 5;
+
+/// Counts HUD text pixels on one overlay line (12 px left inset, 18 px line pitch, 8 px glyphs).
+fn hud_line_text_pixels(image: &RgbaImage, line: u32) -> usize {
+    let scale = image.height() as f32 / HUD_WINDOW_HEIGHT as f32;
+    let top = ((11 + 18 * line) as f32 * scale).floor() as u32;
+    let bottom = (((19 + 18 * line) as f32 * scale).ceil() as u32).min(image.height());
+    (top..bottom)
+        .flat_map(|y| (0..image.width()).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let pixel = image.get_pixel(x, y).0;
+            // Every budget color of the HUD text is bright in all channels; the scene is not.
+            pixel[..3].iter().any(|&channel| channel > 180)
+                && pixel[..3].iter().all(|&channel| channel > 80)
+        })
+        .count()
+}
+
+fn hud_text_pixels_by_line(screenshot: &Path) -> Vec<usize> {
+    let image = image::open(screenshot)
+        .expect("open performance HUD screenshot")
+        .to_rgba8();
+    (0..HUD_LINE_COUNT)
+        .map(|line| hud_line_text_pixels(&image, line))
+        .collect()
+}
+
+#[test]
+fn performance_hud_keeps_its_lines_while_the_profiler_rearms_every_frame() {
+    let runtime_path = PathBuf::from(
+        std::env::var_os("STASIS_RUNTIME_DLL_PATH")
+            .expect("STASIS_RUNTIME_DLL_PATH must name the runtime DLL under test"),
+    );
+    std::env::set_var("STASIS_ENABLE_TEST_INPUT", "1");
+    let gfx = StasisGraphicsApi::load(&runtime_path).expect("load graphics runtime");
+    assert!(gfx
+        .init_window(
+            HUD_WINDOW_WIDTH,
+            HUD_WINDOW_HEIGHT,
+            "Stasis performance HUD during profiling"
+        )
+        .expect("initialize native window"));
+    let native = NativeRecoveryHarness::load(&runtime_path);
+    let submit = |label: &str| {
+        let (mut i32s, f32s, u8s) = valid_frame();
+        gfx.gfx_submit_u8(&mut i32s, &f32s, &u8s)
+            .unwrap_or_else(|error| panic!("submit {label}: {error}"));
+    };
+
+    let mut host_i32 = vec![0; 768];
+    let mut host_f32 = vec![0.0; 64];
+    native.push_f3(true);
+    gfx.host_get_frame(&mut host_i32, &mut host_f32)
+        .expect("turn performance HUD on");
+    (native.set_guest_metrics)(111, 222);
+    submit("the first HUD frame");
+
+    // Plain play: the HUD shows the sample the previous frame published.
+    let plain_screenshot = evidence_root().join("performance-hud-plain-play.png");
+    fs::create_dir_all(plain_screenshot.parent().expect("screenshot parent"))
+        .expect("create evidence directory");
+    (native.set_guest_metrics)(111, 222);
+    native.screenshot(&plain_screenshot);
+    submit("the plain-play HUD frame");
+    let plain_lines = hud_text_pixels_by_line(&plain_screenshot);
+    assert!(
+        plain_lines.iter().all(|&pixels| pixels > 0),
+        "plain play must draw every HUD line, text pixels per line: {plain_lines:?}"
+    );
+
+    // Profiled play: `stasis play --profile-functions` re-arms before every submission.
+    let profiled_screenshot = evidence_root().join("performance-hud-profiled-play.png");
+    let mut profiled_lines = Vec::new();
+    for frame in 0..3u32 {
+        (native.set_metrics_enabled)(1);
+        assert_eq!(
+            native.metrics().frame_work_us,
+            STASIS_PERF_UNAVAILABLE,
+            "re-arm must leave no stale sample for the profiler"
+        );
+        (native.set_guest_metrics)(333 + u64::from(frame), 444);
+        native.screenshot(&profiled_screenshot);
+        submit("a profiled HUD frame");
+        let fresh = native.metrics();
+        assert_eq!(fresh.tick_us, 333 + frame, "profiler reads this frame's sample");
+        assert_eq!(fresh.guest_render_us, 444);
+        profiled_lines = hud_text_pixels_by_line(&profiled_screenshot);
+        assert!(
+            profiled_lines.iter().all(|&pixels| pixels > 0),
+            "profiled frame {frame} must draw every HUD line, text pixels per line: {profiled_lines:?}"
+        );
+    }
+
+    // Turning the HUD off and on again must not show numbers from before it was hidden.
+    native.push_f3(false);
+    gfx.host_get_frame(&mut host_i32, &mut host_f32)
+        .expect("release F3 key");
+    submit("the F3 key-up frame");
+    native.push_f3(true);
+    gfx.host_get_frame(&mut host_i32, &mut host_f32)
+        .expect("turn performance HUD off");
+    submit("the HUD-off frame");
+    native.push_f3(false);
+    gfx.host_get_frame(&mut host_i32, &mut host_f32)
+        .expect("release F3 key again");
+    submit("the second F3 key-up frame");
+    native.push_f3(true);
+    gfx.host_get_frame(&mut host_i32, &mut host_f32)
+        .expect("turn performance HUD back on");
+    let reopened_screenshot = evidence_root().join("performance-hud-reopened.png");
+    native.screenshot(&reopened_screenshot);
+    submit("the HUD-reopened frame");
+    let reopened_lines = hud_text_pixels_by_line(&reopened_screenshot);
+    assert!(
+        reopened_lines[0] > 0 && reopened_lines[1..].iter().all(|&pixels| pixels == 0),
+        "a reopened HUD shows only its backend line until a new sample is published: {reopened_lines:?}"
+    );
+    (native.set_metrics_enabled)(0);
+
+    let evidence = json!({
+        "schema": "stasis.seam_test.v1",
+        "test_id": "performance-hud-profiled-play",
+        "status": "passed",
+        "target": "windows-sdl-native",
+        "plain_play": {"text_pixels_by_line": plain_lines, "screenshot": plain_screenshot},
+        "profiled_play": {"text_pixels_by_line": profiled_lines, "screenshot": profiled_screenshot},
+        "reopened": {"text_pixels_by_line": reopened_lines, "screenshot": reopened_screenshot},
+    });
+    fs::write(
+        evidence_root().join("performance-hud-profiled-play.json"),
+        serde_json::to_vec_pretty(&evidence).expect("serialize HUD evidence"),
+    )
+    .expect("write HUD evidence");
+    eprintln!("Performance HUD evidence: {evidence}");
+}
+
 #[test]
 fn present_only_frames_capture_through_the_installed_runtime_abi() {
     let runtime_path = PathBuf::from(
