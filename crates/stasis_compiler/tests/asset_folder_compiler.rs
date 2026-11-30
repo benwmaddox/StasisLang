@@ -2,6 +2,9 @@
 
 use stasis_compiler::backend::jit::JitProcess;
 use stasis_compiler::compiler::Compiler;
+use stasis_compiler::frontend::workshop::{
+    workshop_call_hierarchy, workshop_inlay_hints, WorkshopSourceFile,
+};
 
 const DECLARATION: &str = "const S: AssetPaths = asset_folder(\"assets/s\", \"*.png\");\n";
 
@@ -196,4 +199,47 @@ fn a_listing_change_dirties_the_declaring_file_and_its_importers() {
     compiler.set_asset_folder_listing(["assets/s/a.png".to_string()]);
     compiler.check().expect("removed file");
     assert_eq!(revision(&compiler), initial);
+}
+
+#[test]
+fn an_imported_constant_works_qualified_and_in_editor_analyses() {
+    let root = std::env::temp_dir().join(format!("stasis_asset_import_{}", std::process::id()));
+    std::fs::create_dir_all(root.join("assets/s")).expect("asset folder");
+    for name in ["a.png", "b.png"] {
+        std::fs::write(root.join("assets/s").join(name), name).expect("asset");
+    }
+    let main = r#"import "./lib.stasis";
+function @asset_path(path) open_art(path: string): i32 { return 1; }
+function main(): i32 { return open_art(lib.S.path(1)) + lib.S.count() + open_art(S.path(0)); }
+"#;
+    let files = [("lib.stasis", DECLARATION), ("main.stasis", main)];
+    let mut jit = JitProcess::new();
+    jit.set_project_root(root.to_string_lossy().into_owned())
+        .expect("project root");
+    for (path, source) in files {
+        jit.upsert_file(path, source);
+    }
+    jit.compile().expect("compile imported AssetPaths");
+    assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(4));
+    let referenced = jit
+        .program_snapshot()
+        .expect("snapshot")
+        .asset_references()
+        .iter()
+        .filter_map(|reference| reference.logical_path.clone())
+        .collect::<Vec<_>>();
+    // Two loads of a two-file folder.
+    assert_eq!(referenced.len(), 4, "{referenced:?}");
+
+    let editor_files = files
+        .iter()
+        .map(|(path, source)| WorkshopSourceFile {
+            path: path.to_string(),
+            source: source.to_string(),
+        })
+        .collect::<Vec<_>>();
+    let root_text = root.to_string_lossy().into_owned();
+    workshop_call_hierarchy(Some(&root_text), &editor_files).expect("call hierarchy");
+    workshop_inlay_hints(Some(&root_text), &editor_files).expect("inlay hints");
+    std::fs::remove_dir_all(root).expect("remove project");
 }

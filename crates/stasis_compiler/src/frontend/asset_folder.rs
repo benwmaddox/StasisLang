@@ -49,25 +49,25 @@ fn declarations(file: &SourceFile) -> Vec<Declaration> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    // Diagnostics point at the initializer in the original source.
+    let mut declare = |key: String, value_text: String| {
+        let text = value_text.trim();
+        let start = file.original_content.find(text).unwrap_or(0);
+        out.push(Declaration {
+            range: start..start + text.len(),
+            key,
+            value_text,
+        });
+    };
     for constant in layout.constants {
         if constant.type_name.trim() == ASSET_PATHS_TYPE_NAME {
-            let start = file.original_content.find(&constant.name).unwrap_or(0);
-            out.push(Declaration {
-                range: start..start + constant.name.len(),
-                key: constant.name,
-                value_text: constant.value_text,
-            });
+            declare(constant.name, constant.value_text);
         }
     }
     for group in layout.const_groups {
         for member in group.members {
             if member.type_name.trim() == ASSET_PATHS_TYPE_NAME {
-                let start = file.original_content.find(&member.name).unwrap_or(0);
-                out.push(Declaration {
-                    range: start..start + member.name.len(),
-                    key: format!("{}.{}", group.name, member.name),
-                    value_text: member.value_text,
-                });
+                declare(format!("{}.{}", group.name, member.name), member.value_text);
             }
         }
     }

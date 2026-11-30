@@ -2071,7 +2071,7 @@ impl LanguageService {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            match workshop_inlay_hints(&files) {
+            match workshop_inlay_hints(Some(&self.project_root), &files) {
                 Ok(hints) => {
                     self.inlay_index = Some(LanguageInlayIndex {
                         revision,
@@ -2313,8 +2313,10 @@ impl LanguageService {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let project_root = self.project_root.as_str();
             let rebuilt = (|| {
-                let (call_hierarchy_items, call_hierarchy_edges) = workshop_call_hierarchy(&files)?;
+                let (call_hierarchy_items, call_hierarchy_edges) =
+                    workshop_call_hierarchy(Some(project_root), &files)?;
                 let (type_hierarchy_items, type_hierarchy_edges) = workshop_type_hierarchy(&files)?;
                 Ok::<_, String>(LanguageHierarchyIndex {
                     revision,
