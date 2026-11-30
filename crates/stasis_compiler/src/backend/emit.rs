@@ -4598,7 +4598,11 @@ pub(crate) fn emit_simple_statements(
                     next_variable,
                 )?;
 
-                let condition_block = builder.create_block();
+                // The condition is tested once before the loop and again after
+                // each step, so an iteration ends in one conditional branch back
+                // to the body instead of a jump to a test at the top. It is
+                // evaluated exactly as often, and in the same order, as a test
+                // at the top would be.
                 let body_block = builder.create_block();
                 let step_block = builder.create_block();
                 let exit_block = builder.create_block();
@@ -4606,10 +4610,7 @@ pub(crate) fn emit_simple_statements(
                     continue_block: step_block,
                 };
 
-                builder.ins().jump(condition_block, &[]);
-                builder.switch_to_block(condition_block);
-
-                let condition_value = emit_simple_condition(
+                let enter_loop = emit_simple_condition(
                     builder,
                     condition,
                     &loop_values,
@@ -4625,9 +4626,8 @@ pub(crate) fn emit_simple_statements(
                 )?;
                 builder
                     .ins()
-                    .brif(condition_value, body_block, &[], exit_block, &[]);
+                    .brif(enter_loop, body_block, &[], exit_block, &[]);
 
-                builder.seal_block(body_block);
                 builder.switch_to_block(body_block);
                 let body_terminated = emit_simple_statements(
                     builder,
@@ -4674,8 +4674,24 @@ pub(crate) fn emit_simple_statements(
                     expected_return_type,
                     next_variable,
                 )?;
-                builder.ins().jump(condition_block, &[]);
-                builder.seal_block(condition_block);
+                let repeat_loop = emit_simple_condition(
+                    builder,
+                    condition,
+                    &loop_values,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
+                builder
+                    .ins()
+                    .brif(repeat_loop, body_block, &[], exit_block, &[]);
+                builder.seal_block(body_block);
 
                 builder.seal_block(exit_block);
                 builder.switch_to_block(exit_block);
@@ -5067,7 +5083,8 @@ pub(crate) fn emit_simple_statements(
                     },
                 );
 
-                let condition_block = builder.create_block();
+                // Tested once before the loop and again after each increment,
+                // as for `for` loops above.
                 let body_block = builder.create_block();
                 let step_block = builder.create_block();
                 let exit_block = builder.create_block();
@@ -5075,19 +5092,15 @@ pub(crate) fn emit_simple_statements(
                     continue_block: step_block,
                 };
 
-                builder.ins().jump(condition_block, &[]);
-                builder.switch_to_block(condition_block);
-
                 let index_value = builder.use_var(index_var);
-                let condition_value =
+                let enter_loop =
                     builder
                         .ins()
                         .icmp(IntCC::SignedLessThan, index_value, loop_len_value);
                 builder
                     .ins()
-                    .brif(condition_value, body_block, &[], exit_block, &[]);
+                    .brif(enter_loop, body_block, &[], exit_block, &[]);
 
-                builder.seal_block(body_block);
                 builder.switch_to_block(body_block);
                 let body_terminated = emit_simple_statements(
                     builder,
@@ -5119,8 +5132,14 @@ pub(crate) fn emit_simple_statements(
                 let current_index = builder.use_var(index_var);
                 let next_index = builder.ins().iadd_imm(current_index, 1);
                 builder.def_var(index_var, next_index);
-                builder.ins().jump(condition_block, &[]);
-                builder.seal_block(condition_block);
+                let repeat_loop =
+                    builder
+                        .ins()
+                        .icmp(IntCC::SignedLessThan, next_index, loop_len_value);
+                builder
+                    .ins()
+                    .brif(repeat_loop, body_block, &[], exit_block, &[]);
+                builder.seal_block(body_block);
 
                 builder.seal_block(exit_block);
                 builder.switch_to_block(exit_block);
