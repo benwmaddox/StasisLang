@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "support/cargo_layout.rs"]
+mod cargo_layout;
+
 use stasis_compiler::backend::aot::AotProcess;
 use stasis_compiler::backend::jit::JitProcess;
 use stasis_compiler::backend::state_layout::{aot_storage_symbol, AotStorageSymbolKind};
@@ -99,11 +102,7 @@ fn linker_path() -> PathBuf {
 }
 
 fn dynload_artifacts() -> (PathBuf, PathBuf) {
-    let deps = std::env::current_exe()
-        .expect("test executable")
-        .parent()
-        .expect("deps directory")
-        .to_path_buf();
+    let deps = cargo_layout::cargo_deps_dir();
     let artifacts = [&deps, deps.parent().expect("profile directory")]
         .into_iter()
         .find_map(|directory| {
