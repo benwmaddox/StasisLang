@@ -322,10 +322,11 @@ fn assert_final_packet(i32s: &[i32], f32s: &[f32], u8s: &[u8]) {
             0,
             303,
             -66,
-            0,
+            // Whole-image draws carry GFX_SPRITE_INSTANCE_FULL_SOURCE.
+            1,
             404,
             -239,
-            0,
+            1,
         ]
     );
     assert_eq!(
