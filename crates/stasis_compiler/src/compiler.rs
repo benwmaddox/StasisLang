@@ -4029,6 +4029,77 @@ function @effects(graphics) render(): void { draw(state.score); helper(); }
     }
 
     #[test]
+    fn effect_contracts_follow_overloads_called_with_string_literals() {
+        // Both overloads stay reachable, so the literal alone cannot pick one;
+        // the receiver's type does, and the call is Stasis code, not a host effect.
+        let mut compiler = Compiler::new();
+        compiler.upsert_file(
+            "effects.stasis",
+            r#"
+struct Batch { count: i32; }
+struct State { label: ascii[16]; batch: Batch; }
+global state: State;
+function append(dst: ascii[], src: ascii[]): i32 { dst[0] = src[0]; return 1; }
+function append(self: Batch, value: i32): bool { self.count += value; return true; }
+function @effects(state.label, state.batch) tick(): i32 { state.label.append("Wave "); state.batch.append(1); return 0; }
+"#,
+        );
+        compiler
+            .check()
+            .expect("overloaded Stasis call with a literal has no host effect");
+    }
+
+    #[test]
+    fn effect_contracts_follow_imported_overloads_called_with_string_literals() {
+        let mut compiler = Compiler::new();
+        compiler.upsert_file(
+            "text.stasis",
+            r#"
+struct Batch { count: i32; }
+function append(dst: ascii[], src: ascii[]): i32 { dst[0] = src[0]; return 1; }
+function append(self: Batch, value: i32): bool { self.count += value; return true; }
+"#,
+        );
+        compiler.upsert_file(
+            "main.stasis",
+            r#"
+import "text.stasis";
+struct State { label: ascii[16]; batch: Batch; }
+global state: State;
+function hud_update(): void { state.label.append("Wave "); state.batch.append(1); }
+function @effects(state.label, state.batch) tick(): i32 { hud_update(); return 0; }
+"#,
+        );
+        compiler
+            .check()
+            .expect("imported overloaded call with a literal has no host effect");
+    }
+
+    #[test]
+    fn effect_contracts_resolve_literal_overloads_before_semantic_validation_reaches_them() {
+        // A type error in `broken` stops semantic validation before it resolves
+        // `hud_update`'s calls. Contracts are still judged, so the analysis must
+        // pick the ascii overload from the receiver; then the real error shows.
+        let mut compiler = Compiler::new();
+        compiler.upsert_file(
+            "effects.stasis",
+            r#"
+struct Batch { count: i32; }
+struct State { label: ascii[16]; batch: Batch; }
+global state: State;
+function append(dst: ascii[], src: ascii[]): i32 { dst[0] = src[0]; return 1; }
+function append(self: Batch, value: i32): bool { self.count += value; return true; }
+function broken(): void { let flag: i32 = true; }
+function hud_update(): void { state.label.append("Wave "); state.batch.append(1); }
+function @effects(state.label, state.batch) tick(): i32 { broken(); hud_update(); return 0; }
+"#,
+        );
+        let error = compiler.check().expect_err("broken must fail");
+        let message = compile_error_message(&error);
+        assert!(!message.contains("effect contract"), "{message}");
+    }
+
+    #[test]
     fn effect_contract_diagnostic_follows_the_rejected_effect_branch() {
         let mut compiler = Compiler::new();
         compiler.upsert_file(

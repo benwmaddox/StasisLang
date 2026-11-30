@@ -1,6 +1,6 @@
 use crate::build_aot_direct_storage_source;
 use crate::compiler_backend::{
-    append_replay_state_snapshot_bridge_source, replay_snapshot_bridge_can_emit,
+    append_replay_state_snapshot_bridge_source, replay_snapshot_bridge_can_emit, state_block_places,
 };
 use stasis_assets::{load_project_asset_manifest, AssetFormat, AssetLimits, ResolvedAssetManifest};
 use stasis_compiler::backend::program_snapshot::{ProgramReplayStateSnapshot, ProgramSnapshot};
@@ -11,12 +11,14 @@ use std::path::Path;
 pub fn write_mobile_aot_bindings_source(
     manifest: &serde_json::Value,
     state_layout: &StateLayout,
+    program: &ProgramSnapshot,
     project_dir: &Path,
     output_path: &Path,
 ) -> Result<(), String> {
     write_mobile_aot_bindings_source_with_profile(
         manifest,
         state_layout,
+        program,
         project_dir,
         output_path,
         &[],
@@ -28,6 +30,7 @@ pub fn write_mobile_aot_bindings_source(
 pub fn write_mobile_aot_bindings_source_with_profile(
     manifest: &serde_json::Value,
     state_layout: &StateLayout,
+    program: &ProgramSnapshot,
     project_dir: &Path,
     output_path: &Path,
     profile_functions: &[String],
@@ -43,7 +46,7 @@ pub fn write_mobile_aot_bindings_source_with_profile(
         profile_warmup_frames,
         profile_sample_frames,
         None,
-        None,
+        program,
     )
 }
 
@@ -56,7 +59,7 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_snapshot(
     profile_warmup_frames: u32,
     profile_sample_frames: u32,
     replay_state_snapshot: Option<&ProgramReplayStateSnapshot>,
-    state_defaults: Option<&ProgramSnapshot>,
+    program: &ProgramSnapshot,
 ) -> Result<(), String> {
     let assets = load_project_asset_manifest(project_dir, AssetLimits::default())
         .map_err(|error| format!("failed to resolve mobile AOT assets: {error}"))?;
@@ -69,13 +72,14 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_snapshot(
         profile_warmup_frames,
         profile_sample_frames,
         replay_state_snapshot,
-        state_defaults,
+        program,
     )
 }
 
 pub fn write_mobile_aot_bindings_source_with_profile_and_assets(
     manifest: &serde_json::Value,
     state_layout: &StateLayout,
+    program: &ProgramSnapshot,
     assets: &ResolvedAssetManifest,
     output_path: &Path,
     profile_functions: &[String],
@@ -91,12 +95,12 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets(
         profile_warmup_frames,
         profile_sample_frames,
         None,
-        None,
+        program,
     )
 }
 
-/// `state_defaults` supplies declared struct field defaults for the generated
-/// storage; without it every state slot starts zeroed.
+/// `program` supplies the state blocks and declared struct field defaults the
+/// generated storage must define; compiled code addresses fields inside them.
 pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
     manifest: &serde_json::Value,
     state_layout: &StateLayout,
@@ -106,7 +110,7 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
     profile_warmup_frames: u32,
     profile_sample_frames: u32,
     replay_state_snapshot: Option<&ProgramReplayStateSnapshot>,
-    state_defaults: Option<&ProgramSnapshot>,
+    program: &ProgramSnapshot,
 ) -> Result<(), String> {
     let functions = manifest
         .get("functions")
@@ -123,12 +127,16 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
 #if defined(_WIN32)\n#define STASIS_EXPORT __declspec(dllexport)\n#else\n#define STASIS_EXPORT __attribute__((visibility(\"default\")))\n#endif\n\n",
     );
     let (direct_storage_source, direct_storage_register_lines) =
-        build_aot_direct_storage_source(state_layout, state_defaults)?;
+        build_aot_direct_storage_source(state_layout, Some(program))?;
     out.push_str(&direct_storage_source);
     if let Some(snapshot) =
         replay_state_snapshot.filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot))
     {
-        append_replay_state_snapshot_bridge_source(&mut out, snapshot)?;
+        append_replay_state_snapshot_bridge_source(
+            &mut out,
+            snapshot,
+            &state_block_places(&program.state_blocks()?),
+        )?;
     }
     for function in functions {
         let name = function

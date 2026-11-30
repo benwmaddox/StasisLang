@@ -501,13 +501,23 @@ function gfx_cmd_sprite(sprite_ref: SpriteRef, x: f32, y: f32, w: f32, h: f32, r
 }
 
 function gfx_cmd_text(font: i32, text: utf8[], x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
+    gfx_cmd_text_bytes(font, text, length_bytes(text), x, y, r, g, b, a);
+}
+
+// ASCII is a subset of UTF-8, so its bytes go into the command buffer unchanged.
+function gfx_cmd_text(font: i32, text: ascii[], x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
+    gfx_cmd_text_bytes(font, text, length(text), x, y, r, g, b, a);
+}
+
+// Copies `text_len` UTF-8 bytes into the frame's text buffer and records the draw.
+function @internal gfx_cmd_text_bytes(font: i32, text: u8[], text_len: i32, x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void {
     let i: i32 = gfx_cmd_i32[GFX_I_TEXT_COUNT];
     if (i >= GFX_MAX_TEXT) {
         gfx_cmd_i32[GFX_I_DROPPED_TEXT] = gfx_cmd_i32[GFX_I_DROPPED_TEXT] + 1;
         return;
     }
 
-    let byte_len: i32 = length_bytes(text);
+    let byte_len: i32 = text_len;
     if (byte_len < 0) {
         byte_len = 0;
     }

@@ -163,6 +163,7 @@ fn generated_aot_objects_and_bindings_run_through_real_mobile_runtime() {
     write_mobile_aot_bindings_source_with_profile(
         &manifest,
         &process.state_layout(),
+        process.program_snapshot().expect("program snapshot"),
         &project,
         &bindings_path,
         &["render".to_string()],
@@ -178,12 +179,15 @@ fn generated_aot_objects_and_bindings_run_through_real_mobile_runtime() {
     );
     assert!(bindings.contains("stasis_jit_profile_register_function"));
     assert!(bindings.contains("stasis_jit_profile_configure(1, 2);"));
+    // Collection metadata keeps its own symbols; a struct field named `length`
+    // lives in its collection's state block, so the two never share storage.
     assert!(bindings.contains("stasis_state_scalar__fixed_walls__length"));
     assert!(bindings.contains("stasis_state_scalar__fixed_walls__max_length"));
-    assert!(bindings.contains("stasis_state_array__fixed_walls__length"));
+    assert!(!bindings.contains("stasis_state_array__fixed_walls__length"));
     assert!(bindings.contains("stasis_state_scalar__generic_walls__runs__length"));
     assert!(bindings.contains("stasis_state_scalar__generic_walls__runs__max_length"));
-    assert!(bindings.contains("stasis_state_array__generic_walls__runs__length"));
+    assert!(!bindings.contains("stasis_state_array__generic_walls__runs__length"));
+    assert!(bindings.contains("(int32_t*)(stasis_state_block_"));
 
     let (tick_symbol, _) = mobile_aot_function_for(&manifest, "tick").expect("tick symbol");
     let declaration = format!("extern int32_t {tick_symbol}(void);");

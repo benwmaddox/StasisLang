@@ -338,6 +338,25 @@ pub struct ProjectConfiguration {
     pub libraries_digest: [u8; 32],
 }
 
+/// One AOT state block (docs/state_blocks.md): its data symbol, initial bytes,
+/// and the fields stored in it. Generated C storage defines the block and
+/// registers each field at its offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateBlockExport {
+    pub symbol: String,
+    pub bytes: Vec<u8>,
+    pub fields: Vec<StateBlockExportField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateBlockExportField {
+    /// A scalar's state path, or a lane's collection path.
+    pub path: String,
+    /// `Some(field)` for a lane (`""` for an array's element lane).
+    pub field: Option<String>,
+    pub offset: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProgramSnapshot {
     reachability_policy: ReachabilityPolicy,
@@ -655,6 +674,46 @@ impl ProgramSnapshot {
     pub fn module_graph(&self) -> &ModuleGraph {
         &self.module_graph
     }
+    /// Every state block, as AOT storage must define it.
+    #[cfg(feature = "native")]
+    pub fn state_blocks(&self) -> Result<Vec<StateBlockExport>, String> {
+        use crate::backend::state_blocks::LeafDefault;
+        crate::backend::state_blocks::plan_instance_blocks(
+            &self.analysis.global_path_types,
+            &self.analysis.collection_infos,
+            &self.analysis.struct_block_layouts,
+            &self.types,
+        )
+        .iter()
+        .map(|plan| {
+            Ok(StateBlockExport {
+                symbol: plan.symbol(),
+                bytes: crate::backend::aot::aot_state_block_bytes(
+                    plan,
+                    &self.state_layout,
+                    Some(self.state_initialization_plan()),
+                )?,
+                fields: plan
+                    .leaves
+                    .iter()
+                    .map(|leaf| match &leaf.default {
+                        LeafDefault::Scalar(path) => StateBlockExportField {
+                            path: path.clone(),
+                            field: None,
+                            offset: leaf.field.offset,
+                        },
+                        LeafDefault::Lane { collection, field } => StateBlockExportField {
+                            path: collection.clone(),
+                            field: Some(field.clone()),
+                            offset: leaf.field.offset,
+                        },
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+    }
+
     pub(crate) fn state_initialization_plan(
         &self,
     ) -> &crate::backend::state_initialization::StateInitializationPlan {

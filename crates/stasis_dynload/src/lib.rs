@@ -9317,6 +9317,15 @@ fn jit_string_literal_table() -> &'static Mutex<JitStringLiteralMap> {
 
 #[cfg(test)]
 mod tests {
+    /// Spins past the clock's resolution (100 ns on Windows) so a profiled
+    /// region always measures a nonzero time.
+    fn spend_one_clock_tick() {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_micros(2) {
+            std::hint::spin_loop();
+        }
+    }
+
     use super::*;
     use std::sync::MutexGuard;
 
@@ -11172,7 +11181,7 @@ mod tests {
             let _tick = JitProfileRootGuard::enter(JitProfileRoot::Tick);
             for _ in 0..2 {
                 stasis_jit_profile_frame_enter(44);
-                std::hint::black_box(44);
+                spend_one_clock_tick();
                 stasis_jit_profile_frame_leave(44);
             }
             drop(_tick);
@@ -11187,7 +11196,7 @@ mod tests {
             let frame = JitProfileFrameGuard::enter(2);
             let _render = JitProfileRootGuard::enter(JitProfileRoot::Render);
             stasis_jit_profile_frame_enter(44);
-            std::hint::black_box(44);
+            spend_one_clock_tick();
             stasis_jit_profile_frame_leave(44);
             drop(_render);
             let frame_samples = frame.commit();
@@ -11231,7 +11240,7 @@ mod tests {
             let frame = JitProfileFrameGuard::enter(8);
             let _root = JitProfileRootGuard::enter(JitProfileRoot::Render);
             stasis_jit_profile_frame_enter(55);
-            std::hint::black_box(55);
+            spend_one_clock_tick();
             stasis_jit_profile_frame_leave(55);
             let frame_samples = frame.commit();
             assert_eq!(frame_samples.len(), 1);
@@ -11331,7 +11340,7 @@ mod tests {
                 std::thread::spawn(|| {
                     for _ in 0..25 {
                         stasis_jit_profile_frame_enter(33);
-                        std::hint::black_box(33);
+                        spend_one_clock_tick();
                         stasis_jit_profile_frame_leave(33);
                     }
                 })

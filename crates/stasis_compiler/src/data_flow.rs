@@ -294,6 +294,8 @@ struct AnalysisContext<'a> {
     external_function_sources: BTreeMap<String, BTreeSet<String>>,
     extern_effects: BTreeMap<String, Option<Vec<String>>>,
     internal_function_targets: BTreeMap<String, Vec<u32>>,
+    /// Storage index of each function, for calls semantic validation resolved.
+    function_storage_indexes: BTreeMap<FunctionId, u32>,
     function_return_types: BTreeMap<FunctionId, TypeId>,
     visible_paths: BTreeSet<String>,
     caller_path: String,
@@ -5565,9 +5567,11 @@ fn build_context<'a>(
         }
     }
     let mut internal_function_targets = BTreeMap::<String, Vec<u32>>::new();
+    let mut function_storage_indexes = BTreeMap::new();
     let mut function_return_types = BTreeMap::new();
     for function in functions {
         function_return_types.insert(function.id, function.return_type);
+        function_storage_indexes.insert(function.id, function.storage_index);
         internal_function_targets
             .entry(function.name.clone())
             .or_default()
@@ -5608,6 +5612,7 @@ fn build_context<'a>(
         external_function_sources,
         extern_effects,
         internal_function_targets,
+        function_storage_indexes,
         function_return_types,
         visible_paths: BTreeSet::new(),
         caller_path: String::new(),
@@ -6413,7 +6418,12 @@ fn analyze_expression(
                 effects.insert_read(indexed_state_path(&path, suffix));
             }
         }
-        SimpleExpr::Call { target, args, .. } => {
+        SimpleExpr::Call {
+            target,
+            args,
+            resolved_target,
+            ..
+        } => {
             if let Some((_, index)) = asset_path_call(target, args) {
                 analyze_expression(index, context, locals, local_types, aliases, effects);
                 return;
@@ -6429,7 +6439,16 @@ fn analyze_expression(
             ) {
                 return;
             }
-            let mut target_id = resolve_internal_call(target, args, context, local_types, aliases);
+            // Use the overload semantic validation chose. Contracts are also
+            // judged when validation stopped early, so otherwise resolve from
+            // argument types, typing literals by the receiver's overload.
+            let mut target_id = match resolved_target {
+                Some(ResolvedCallTarget::Function(function_id)) => {
+                    context.function_storage_indexes.get(function_id).copied()
+                }
+                _ => None,
+            }
+            .or_else(|| resolve_internal_call(target, args, context, local_types, aliases));
             if let Some(target_id) = target_id {
                 effects.calls.insert(
                     target
@@ -6630,6 +6649,44 @@ fn resolve_internal_call(
     resolved.ok()?.function_id
 }
 
+/// Parameter types of the one overload the non-literal arguments select, as
+/// the language resolves overloads by receiver type. String literals are left
+/// open because their type comes from that parameter.
+fn receiver_selected_call_params(
+    target: &str,
+    args: &[SimpleExpr],
+    context: &AnalysisContext<'_>,
+    local_types: &BTreeMap<String, TypeId>,
+    aliases: &BTreeMap<String, String>,
+) -> Option<Vec<TypeId>> {
+    let known = args
+        .iter()
+        .map(|argument| match argument {
+            SimpleExpr::StringLiteral(_) => None,
+            argument => expression_type(argument, context, local_types, aliases),
+        })
+        .collect::<Vec<_>>();
+    let mut matches = context
+        .call_signatures
+        .get(target)?
+        .iter()
+        .filter(|signature| {
+            signature.params.len() == args.len()
+                && known
+                    .iter()
+                    .zip(&signature.params)
+                    .all(|(argument, parameter)| {
+                        argument.is_none_or(|argument| {
+                            context
+                                .types
+                                .is_argument_compatible_with_param(argument, *parameter)
+                        })
+                    })
+        });
+    let selected = matches.next()?;
+    matches.next().is_none().then(|| selected.params.clone())
+}
+
 fn call_argument_types(
     target: &str,
     args: &[SimpleExpr],
@@ -6637,7 +6694,8 @@ fn call_argument_types(
     local_types: &BTreeMap<String, TypeId>,
     aliases: &BTreeMap<String, String>,
 ) -> Option<Vec<TypeId>> {
-    let contextual_params = unambiguous_call_params(target, args.len(), &context.call_signatures);
+    let contextual_params = unambiguous_call_params(target, args.len(), &context.call_signatures)
+        .or_else(|| receiver_selected_call_params(target, args, context, local_types, aliases));
     args.iter()
         .enumerate()
         .map(|(index, argument)| {

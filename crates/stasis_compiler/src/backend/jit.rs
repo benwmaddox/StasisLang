@@ -3427,7 +3427,6 @@ fn provision_jit_state_blocks(
     type_table: &TypeTable,
     initialization: Option<&StateInitializationPlan>,
 ) -> Result<Vec<(crate::backend::state_blocks::InstanceBlockPlan, usize)>, String> {
-    use crate::backend::state_blocks::LeafDefault;
     let plans = crate::backend::state_blocks::plan_instance_blocks(
         &analysis.global_path_types,
         &analysis.collection_infos,
@@ -3438,32 +3437,14 @@ fn provision_jit_state_blocks(
     for plan in plans {
         let base = stasis_dynload::reserve_state_block(plan.key, plan.bytes);
         if let Some(initialization) = initialization {
-            let mut bytes = vec![0u8; plan.bytes];
-            for leaf in &plan.leaves {
-                let (default, described) = match &leaf.default {
-                    LeafDefault::Scalar(path) => (
-                        initialization.scalar_default(path),
-                        format!("scalar path '{path}'"),
-                    ),
-                    LeafDefault::Lane { collection, field } => (
-                        initialization.collection_lane_default(collection, field),
-                        format!("array lane '{collection}.{field}'"),
-                    ),
-                };
-                let Some(default) = default else {
-                    continue;
-                };
-                let bits =
-                    checked_initialization_default_bits(default, leaf.field.kind, &described)?;
-                let value = &bits.to_le_bytes()[..leaf.width];
-                for index in 0..leaf.count {
-                    let start = leaf.field.offset + index * leaf.width;
-                    bytes
-                        .get_mut(start..start + leaf.width)
-                        .ok_or_else(|| format!("{described} lies outside its state block"))?
-                        .copy_from_slice(value);
-                }
-            }
+            let bytes = plan.initial_bytes(initialization, |leaf, default, described| {
+                let bits = checked_initialization_default_bits(
+                    default,
+                    leaf.field.kind,
+                    &format!("'{described}'"),
+                )?;
+                Ok(bits.to_le_bytes()[..leaf.width].to_vec())
+            })?;
             let fields = plan
                 .leaves
                 .iter()
@@ -12296,8 +12277,10 @@ function main(): i32 { return read(0); }
             .expect("render shared-helper cost");
         assert_eq!(tick_helper.calls, 2);
         assert_eq!(render_helper.calls, 1);
-        assert!(tick_helper.inclusive_ns > 0);
-        assert!(render_helper.inclusive_ns > 0);
+        // One `value + 1` call can take less than one clock tick (100 ns on
+        // Windows), so a cost may be zero; it is never below its exclusive part.
+        assert!(tick_helper.inclusive_ns >= tick_helper.exclusive_ns);
+        assert!(render_helper.inclusive_ns >= render_helper.exclusive_ns);
 
         let aggregate_samples = stasis_dynload::jit_profile_snapshot();
         for (root, name, calls) in [
@@ -12311,7 +12294,10 @@ function main(): i32 { return read(0); }
                 .find(|sample| sample.root == root && sample.function_id == functions[name])
                 .unwrap_or_else(|| panic!("missing {root:?} profile for {name}"));
             assert_eq!(sample.calls, calls, "{root:?} {name} call count");
-            assert!(sample.inclusive_ns > 0, "{root:?} {name} timing");
+            assert!(
+                sample.inclusive_ns >= sample.exclusive_ns,
+                "{root:?} {name} timing"
+            );
         }
         stasis_dynload::reset_jit_profile();
     }

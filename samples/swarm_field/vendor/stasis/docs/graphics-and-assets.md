@@ -70,8 +70,10 @@ pass `SPRITE_TINT_NONE`. These write the same canonical sprite command as
 and Android draw them identically.
 
 ```stasis
-let tint: i32 = sprite_tint(255, 200, 120, 255);
-walker.draw_styled(x, y, 96.0, 128.0, 0.0, walking_left, false, tint);
+function draw_walker(walker: Sprite, x: f32, y: f32, walking_left: bool): void {
+    let tint: i32 = sprite_tint(255, 200, 120, 255);
+    walker.draw_styled(x, y, 96.0, 128.0, 0.0, walking_left, false, tint);
+}
 ```
 
 ## Audio readiness
@@ -82,15 +84,15 @@ walker.draw_styled(x, y, 96.0, 128.0, 0.0, walking_left, false, tint);
 still loading, so a sound started once on scene entry can be silently missed.
 For ambient loops, call `play_loop_when_ready` every tick: it starts the loop
 as soon as the asset is ready and does nothing while the voice already plays.
+Call a helper like this one from `tick`:
 
 ```stasis
-function tick(): i32 {
+function update_pond_audio(): void {
     if (in_pond_scene) {
         pond_voice.play_loop_when_ready(pond_ambience, 0.6, 0.0);
     } else {
         pond_voice.stop();
     }
-    return 0;
 }
 ```
 

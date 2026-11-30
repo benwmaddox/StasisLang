@@ -56,6 +56,7 @@ function release(self: Sprite): void;
 function load_text_from(self: TextRun, font: i32, text: string): bool;
 function draw(self: TextRun, x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void;
 function draw_text(font: i32, text: string, x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void;
+function draw_text(font: i32, text: ascii[], x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void;
 ```
 
 Representative use:
@@ -208,6 +209,9 @@ Future work may add explicit downscale, fit, or intentionally upscaled operation
 
 `draw_text` is the public immediate command for genuinely dynamic or teaching
 UI text; stable labels should still use a cached `TextRun`.
+The `ascii[]` form draws labels built with `append` and `append_i32` directly:
+ASCII bytes are already UTF-8, so they are copied once into the frame like
+`string` text, with no conversion.
 
 TextRun and font ownership intentionally remain unchanged in this slice. The
 existing host text cache retains font bytes and prepared runs through surface
