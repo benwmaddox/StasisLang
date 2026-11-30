@@ -641,7 +641,10 @@ pub(crate) struct DirectArrayStorageBinding {
 pub(crate) enum DirectStorageRef {
     Absolute(usize),
     /// JIT: a slot whose data lives in a state block, at a fixed address.
-    Block { slot: usize, data: usize },
+    Block {
+        slot: usize,
+        data: usize,
+    },
     Symbol(cranelift_codegen::ir::GlobalValue),
 }
 
@@ -17441,12 +17444,7 @@ fn resolve_direct_storage_refs(
                 Ok((
                     key.clone(),
                     DirectArrayStorageRef {
-                        slot: resolve(
-                            module,
-                            func,
-                            &binding.slot,
-                            &bindings.block_data_addresses,
-                        )?,
+                        slot: resolve(module, func, &binding.slot, &bindings.block_data_addresses)?,
                         storage_bytes: binding.storage_bytes,
                         static_len: binding.static_len,
                     },

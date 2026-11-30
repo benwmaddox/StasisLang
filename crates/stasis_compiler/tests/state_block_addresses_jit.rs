@@ -67,14 +67,21 @@ fn source(enemies: i32, bias: i32) -> String {
 
 fn compile(enemies: i32) -> JitProcess {
     let mut process = JitProcess::new();
-    process.set_required_emit_roots(&ROOTS.iter().map(|root| root.to_string()).collect::<Vec<_>>());
+    process.set_required_emit_roots(
+        &ROOTS
+            .iter()
+            .map(|root| root.to_string())
+            .collect::<Vec<_>>(),
+    );
     process.upsert_file("main.stasis", source(enemies, 0));
     process.compile().expect("compile state block fixture");
     process
 }
 
 fn pointer_loads(clif: &str) -> usize {
-    clif.lines().filter(|line| line.contains("load.i64")).count()
+    clif.lines()
+        .filter(|line| line.contains("load.i64"))
+        .count()
 }
 
 #[test]
@@ -112,7 +119,10 @@ fn a_struct_global_field_is_reached_without_loading_its_address() {
 fn compiled_code_and_the_host_share_block_storage() {
     let _lock = jit_test_lock();
     let process = compile(4);
-    assert_eq!(process.execute_i32_onearg_by_name("set_player_x", 40), Ok(84));
+    assert_eq!(
+        process.execute_i32_onearg_by_name("set_player_x", 40),
+        Ok(84)
+    );
     assert_eq!(
         process.read_global_scalar("player.x"),
         Ok(JitScalarValue::I32(40))
@@ -170,7 +180,10 @@ fn a_layout_change_moves_code_to_the_new_block_and_keeps_values() {
     // and still reach the same block.
     process.upsert_file("main.stasis", source(9, 1000));
     process.compile().expect("compile body change");
-    assert_eq!(process.execute_i32_noarg_by_name("third_enemy_hp"), Ok(1102));
+    assert_eq!(
+        process.execute_i32_noarg_by_name("third_enemy_hp"),
+        Ok(1102)
+    );
     assert_eq!(process.execute_i32_onearg_by_name("enemy_hp", 8), Ok(55));
     assert_eq!(process.execute_i32_noarg_by_name("player_x"), Ok(12));
 }
