@@ -20,66 +20,18 @@ function math_sqrt(value: f64): f64 {
     if (value != value) {
         return value;
     }
-    let infinity: f64 = math_positive_infinity_f64();
-    if (value == infinity) {
-        return value;
-    }
     if (value <= 0.0) {
         return 0.0;
     }
-
-    let scaled: f64 = value;
-    let scale: f64 = 1.0;
-    let index: i32 = 0;
-    let two_to_64: f64 = 18446744073709551616.0;
-    let one_over_two_to_64: f64 = 0.00000000000000000005421010862427522;
-    for (index = 0; index < 20; index = index + 1) {
-        if (scaled >= two_to_64) {
-            scaled = scaled / two_to_64;
-            scale = scale * 4294967296.0;
-        }
-        if (scaled < one_over_two_to_64) {
-            scaled = scaled * two_to_64;
-            scale = scale / 4294967296.0;
-        }
-    }
-    for (index = 0; index < 80; index = index + 1) {
-        if (scaled >= 4.0) {
-            scaled = scaled / 4.0;
-            scale = scale * 2.0;
-        }
-        if (scaled < 1.0) {
-            scaled = scaled * 4.0;
-            scale = scale / 2.0;
-        }
-    }
-
-    let estimate: f64 =(scaled + 1.0) / 2.0;
-    let iteration: i32 = 0;
-    for (iteration = 0; iteration < 10; iteration = iteration + 1) {
-        estimate =(estimate + scaled / estimate) / 2.0;
-    }
-    return estimate * scale;
+    return f64_sqrt(value);
 }
 
-function math_abs(value: f32): f32 {
-    if (value == 0.0) {
-        return 0.0;
-    }
-    if (value < 0.0) {
-        return -value;
-    }
-    return value;
+function @inline math_abs(value: f32): f32 {
+    return f32_abs(value);
 }
 
-function math_abs(value: f64): f64 {
-    if (value == 0.0) {
-        return 0.0;
-    }
-    if (value < 0.0) {
-        return 0.0 - value;
-    }
-    return value;
+function @inline math_abs(value: f64): f64 {
+    return f64_abs(value);
 }
 
 function math_abs(value: i32): i32 {
@@ -176,70 +128,20 @@ function math_round(value: f32): f32 {
     return result;
 }
 
-function math_min(left: f64, right: f64): f64 {
-    if (left != left) {
-        return left;
-    }
-    if (right != right) {
-        return right;
-    }
-    if (left == 0.0 && right == 0.0) {
-        if (1.0 / left < 0.0) {
-            return left;
-        }
-        if (1.0 / right < 0.0) {
-            return right;
-        }
-        return left;
-    }
-    if (left <= right) {
-        return left;
-    }
-    return right;
+function @inline math_min(left: f64, right: f64): f64 {
+    return f64_min(left, right);
 }
 
-function math_min(left: f32, right: f32): f32 {
-    let left64: f64 = 0.0;
-    let right64: f64 = 0.0;
-    left64.from_f32(left);
-    right64.from_f32(right);
-    let result64: f64 = math_min(left64, right64);
-    let result: f32 = 0.0;
-    result.from_f64(result64);
-    return result;
+function @inline math_min(left: f32, right: f32): f32 {
+    return f32_min(left, right);
 }
 
-function math_max(left: f64, right: f64): f64 {
-    if (left != left) {
-        return left;
-    }
-    if (right != right) {
-        return right;
-    }
-    if (left == 0.0 && right == 0.0) {
-        if (1.0 / left > 0.0) {
-            return left;
-        }
-        if (1.0 / right > 0.0) {
-            return right;
-        }
-        return left;
-    }
-    if (left >= right) {
-        return left;
-    }
-    return right;
+function @inline math_max(left: f64, right: f64): f64 {
+    return f64_max(left, right);
 }
 
-function math_max(left: f32, right: f32): f32 {
-    let left64: f64 = 0.0;
-    let right64: f64 = 0.0;
-    left64.from_f32(left);
-    right64.from_f32(right);
-    let result64: f64 = math_max(left64, right64);
-    let result: f32 = 0.0;
-    result.from_f64(result64);
-    return result;
+function @inline math_max(left: f32, right: f32): f32 {
+    return f32_max(left, right);
 }
 
 function math_clamp(value: f64, lower: f64, upper: f64): f64 {
@@ -268,16 +170,28 @@ function math_clamp(value: f64, lower: f64, upper: f64): f64 {
 }
 
 function math_clamp(value: f32, lower: f32, upper: f32): f32 {
-    let value64: f64 = 0.0;
-    let lower64: f64 = 0.0;
-    let upper64: f64 = 0.0;
-    value64.from_f32(value);
-    lower64.from_f32(lower);
-    upper64.from_f32(upper);
-    let result64: f64 = math_clamp(value64, lower64, upper64);
-    let result: f32 = 0.0;
-    result.from_f64(result64);
-    return result;
+    if (value != value) {
+        return value;
+    }
+    if (lower != lower) {
+        return lower;
+    }
+    if (upper != upper) {
+        return upper;
+    }
+    let minimum: f32 = lower;
+    let maximum: f32 = upper;
+    if (minimum > maximum) {
+        minimum = upper;
+        maximum = lower;
+    }
+    if (value < minimum) {
+        return minimum;
+    }
+    if (value > maximum) {
+        return maximum;
+    }
+    return value;
 }
 
 function math_exp(value: f64): f64 {

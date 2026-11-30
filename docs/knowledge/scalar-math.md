@@ -15,9 +15,20 @@ The math routines are implemented in shared Stasis source, so target parity
 checks use the same edge behavior and accuracy limits for JIT, native AOT,
 Wasm, Android, and iOS consumers.
 
+`math_abs`, `math_min`, `math_max` and `math_sqrt` are thin wrappers over
+compiler built-ins that are one machine instruction each: `f32_abs`,
+`f64_abs`, `f32_min`, `f32_max`, `f64_min`, `f64_max`, `f32_sqrt` and
+`f64_sqrt`. Each is the IEEE 754 operation, with the same result on every
+target: `abs` clears the sign bit (so the sign of a NaN is cleared too),
+`min` and `max` return NaN when either input is NaN and order negative zero
+below positive zero, and `sqrt` is correctly rounded. Games may call the
+built-ins directly; the `math_` forms add the documented edge behavior for
+`math_sqrt` (negative inputs return zero). Floor, ceiling and rounding are
+still computed in Stasis source.
+
 | Function | Result and units | Edge behavior |
 | --- | --- | --- |
-| `math_sqrt(f32)` / `math_sqrt(f64)` | Square root in the input's scale | Negative values and either signed zero return positive zero. Positive infinity is preserved; negative infinity returns positive zero; NaN propagates. The `f32` overload uses the correctly rounded f32 square-root primitive. |
+| `math_sqrt(f32)` / `math_sqrt(f64)` | Square root in the input's scale | Negative values and either signed zero return positive zero. Positive infinity is preserved; negative infinity returns positive zero; NaN propagates. Both overloads use the correctly rounded square-root instruction. |
 | `math_pow(base, exponent)` | Power in the base's result lane | The base selects `f32` or `f64` result precision; the exponent may be `i32`, `f32`, or `f64`. Any zero exponent returns one, including for zero or NaN bases. A finite negative nonzero base with a finite non-integral floating exponent returns NaN. Integer powers preserve odd/even sign behavior, including signed zero; negative integer powers invert the factor before repeated squaring, including the minimum i32 exponent. |
 | `math_exp(f32/f64)` | Natural exponential; dimensionless | NaN propagates; positive infinity stays positive infinity and negative infinity becomes positive zero. Finite overflow and underflow produce the corresponding infinity, subnormal, or zero result. |
 | `math_ln(f32/f64)` | Natural logarithm; dimensionless | Positive finite values, including subnormals, are accepted. Zero returns negative infinity; negative values return NaN; positive infinity is preserved; NaN propagates. |
@@ -65,7 +76,7 @@ The current accuracy oracle uses these limits:
   zero/subnormal classification is checked separately. For subnormal powers,
   the absolute allowance is the larger of `3e-6 * abs(expected)` and the
   minimum positive f32 subnormal.
-- Positive finite `f64` square roots use relative error at most `1e-12`.
+- `f64` square root is correctly rounded.
   `f64` exponential checks over `[-700, 700]` use relative error at most
   `1e-9`; subnormal results use an absolute allowance of one minimum positive
   f64 subnormal, with zero/subnormal classification checked separately.
