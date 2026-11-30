@@ -25,7 +25,7 @@ pub(crate) struct InlineBody {
 pub(crate) type InlineBodies = HashMap<FnId, InlineBody>;
 
 /// Largest unannotated body (in HIR nodes) expanded at a call site.
-pub(crate) const INLINE_AUTO_BODY_WEIGHT: usize = 48;
+pub(crate) const INLINE_AUTO_BODY_WEIGHT: usize = 16;
 
 /// HIR nodes in a body: every statement and every expression.
 pub(crate) fn hir_weight(statements: &[SimpleStmt]) -> usize {

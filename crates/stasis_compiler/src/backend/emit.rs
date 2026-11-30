@@ -573,9 +573,9 @@ pub(crate) struct DirectCallMode<'a> {
 }
 
 /// HIR nodes of unannotated bodies one function may absorb.
-const INLINE_AUTO_FUNCTION_BUDGET: usize = 2048;
+const INLINE_AUTO_FUNCTION_BUDGET: usize = 256;
 /// Nesting limit for unannotated bodies.
-const INLINE_AUTO_DEPTH: usize = 4;
+const INLINE_AUTO_DEPTH: usize = 2;
 
 struct InlineState<'a> {
     bodies: &'a InlineBodies,

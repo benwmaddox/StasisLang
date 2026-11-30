@@ -1476,10 +1476,12 @@ Stasis code receives its body, whatever its size. A function that can reach itse
 directly or through other functions, has no finite expansion, so `@inline` on it is a compile
 error. It is never kept quietly as a call.
 
-Without the annotation the compiler expands small bodies on its own. The limits are a body of at
-most 48 HIR nodes, at most four expansions deep, and at most 2048 absorbed nodes per function.
-Larger bodies and recursive calls stay direct calls. These limits are tuning, not language
-semantics, and a program must not depend on them.
+Without the annotation the compiler expands only very small bodies on its own: at most 16 HIR nodes
+(roughly a one- or two-statement helper), at most two expansions deep, and at most 256 absorbed
+nodes per function. Larger bodies and recursive calls stay direct calls. The limits were chosen from
+measurements on shipped games, where they gave most of the speedup for about a fifth more generated
+code; wider limits more than doubled it. They are tuning, not language semantics, and a program
+must not depend on them. Use `@inline` where expansion is required.
 
 Two build modes keep calls so their reports stay per function: a debug-instrumented build expands
 nothing, and a function named for profiling is never expanded into its callers.

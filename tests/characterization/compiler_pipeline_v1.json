@@ -775,16 +775,15 @@
       ],
       "clif_main": {
         "blocks": [
-          "block0"
+          "block0",
+          "block1"
         ],
-        "call_targets": [
-          "fn21(v0)"
-        ],
+        "call_targets": [],
         "opcodes": [
-          "call",
           "iadd",
           "iconst",
           "ishl_imm",
+          "jump",
           "load",
           "return",
           "sextend",
