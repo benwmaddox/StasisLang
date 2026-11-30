@@ -14,9 +14,9 @@ use crate::frontend::types::{
     TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8, TYPE_ID_VOID,
 };
 use crate::ir::hir::{
-    eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId, ConversionKind,
-    DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
-    asset_path_call, ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
+    asset_path_call, eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
+    ConversionKind, DebugStatement, ExprBinaryOp, ExprUnaryOp, FunctionHIR, ResolvedCallTarget,
+    ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
 use cranelift_codegen::ir::{
     condcodes::{FloatCC, IntCC},

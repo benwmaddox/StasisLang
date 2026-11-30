@@ -3,9 +3,9 @@
 
 #[cfg(feature = "native")]
 use crate::backend::hash::hash_string_literal;
-use crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME;
 use crate::backend::runtime_exports::is_aot_runtime_export_symbol;
 use crate::compiler::{FunctionId, FunctionMeta, SourceFile};
+use crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME;
 use crate::frontend::body_parser::*;
 use crate::frontend::constant_evaluation::ScalarConstantEvaluator;
 use crate::frontend::constant_index::CompileTimeDeclarationIndex;
@@ -192,7 +192,10 @@ pub(crate) fn normalized_source_type_layouts(
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ConstantValue {
-    I32 { value: i32, type_id: TypeId },
+    I32 {
+        value: i32,
+        type_id: TypeId,
+    },
     F32(f32),
     F64(f64),
     Bool(bool),

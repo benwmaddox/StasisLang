@@ -18,10 +18,9 @@ use crate::frontend::types::{
     TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_VOID,
 };
 use crate::ir::hir::{
-    eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueOwner, ConversionKind,
-    asset_path_call, CompileTimeValueId, ExprBinaryOp, ExprUnaryOp, ResolvedCallTarget,
-    ResolvedConstantValue, SimpleCondition,
-    SimpleExpr, SimpleStmt,
+    asset_path_call, eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
+    CompileTimeValueOwner, ConversionKind, ExprBinaryOp, ExprUnaryOp, ResolvedCallTarget,
+    ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
 
 mod effect_contracts;
@@ -463,7 +462,8 @@ fn resolve_visible_calls_in_statements(
                 type_id,
                 expression,
             } => {
-                if type_id.is_some_and(|type_id| type_mentions_asset_paths(context.types, type_id)) {
+                if type_id.is_some_and(|type_id| type_mentions_asset_paths(context.types, type_id))
+                {
                     return Err(format!(
                         "local '{name}' cannot store AssetPaths; AssetPaths is only a constant type"
                     ));

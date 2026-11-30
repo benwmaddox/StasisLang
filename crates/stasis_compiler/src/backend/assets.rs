@@ -15,8 +15,8 @@ use crate::frontend::parser::{
 };
 use crate::frontend::types::{TypeCategory, TypeId, TypeTable, TYPE_ID_VOID};
 use crate::ir::hir::{
-    asset_path_call, AssignTarget, ExternCallIdentity, FunctionHIR, ResolvedCallTarget, ResolvedConstantValue,
-    SimpleCondition, SimpleExpr, SimpleStmt,
+    asset_path_call, AssignTarget, ExternCallIdentity, FunctionHIR, ResolvedCallTarget,
+    ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
 
 const ASSET_ANNOTATION: &str = "asset_path";
@@ -691,21 +691,18 @@ fn discover_function_references(
         let expression_start = body_offset + start;
         // One path per reference. `AssetPaths.path(index)` may select any file
         // of its folder, so it references every one of them.
-        let logical_paths = match resolved_path_operand(
-            resolved_call,
-            path_operand,
-            arguments.len(),
-        ) {
-            Some(paths) => paths.iter().cloned().map(Some).collect(),
-            None => vec![static_string(expression, constants, |name| {
-                parameter_names.iter().any(|parameter| parameter == name)
-                    || local_declarations.iter().any(|declaration| {
-                        declaration.function_name == function_name
-                            && declaration.name == name
-                            && declaration.visibility_range.contains(&expression_start)
-                    })
-            })?],
-        };
+        let logical_paths =
+            match resolved_path_operand(resolved_call, path_operand, arguments.len()) {
+                Some(paths) => paths.iter().cloned().map(Some).collect(),
+                None => vec![static_string(expression, constants, |name| {
+                    parameter_names.iter().any(|parameter| parameter == name)
+                        || local_declarations.iter().any(|declaration| {
+                            declaration.function_name == function_name
+                                && declaration.name == name
+                                && declaration.visibility_range.contains(&expression_start)
+                        })
+                })?],
+            };
         // A receiver call passes `self` implicitly, shifting explicit arguments.
         let logical_size = matching.iter().find_map(|(_, size, receiver_shift)| {
             let size = (*size)?;
@@ -729,14 +726,18 @@ fn discover_function_references(
                 )),
             }
         });
-        out.extend(logical_paths.into_iter().map(|logical_path| AssetReference {
-            api: name.to_string(),
-            source_path: source_path.to_string(),
-            start: body_offset + start,
-            end: body_offset + end,
-            logical_path,
-            logical_size,
-        }));
+        out.extend(
+            logical_paths
+                .into_iter()
+                .map(|logical_path| AssetReference {
+                    api: name.to_string(),
+                    source_path: source_path.to_string(),
+                    start: body_offset + start,
+                    end: body_offset + end,
+                    logical_path,
+                    logical_size,
+                }),
+        );
     }
     Ok(())
 }

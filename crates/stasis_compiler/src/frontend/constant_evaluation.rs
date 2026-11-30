@@ -318,9 +318,9 @@ impl<'a> ScalarConstantEvaluator<'a> {
                 )
             })?;
             if self.types.is_asset_paths(type_id) {
-                let paths = self.asset_paths_listing(id).ok_or_else(|| {
-                    format!("asset folder for '{}' was not listed", id.member)
-                })?;
+                let paths = self
+                    .asset_paths_listing(id)
+                    .ok_or_else(|| format!("asset folder for '{}' was not listed", id.member))?;
                 return Ok((
                     id.clone(),
                     type_id,

@@ -942,9 +942,8 @@ impl TypeTable {
     /// `AssetPaths` is a compiler-owned constant-only type. It has no runtime
     /// lane, so it is never interchangeable with another type.
     pub(crate) fn is_asset_paths(&self, type_id: TypeId) -> bool {
-        self.type_info(type_id).is_some_and(|info| {
-            info.name == crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME
-        })
+        self.type_info(type_id)
+            .is_some_and(|info| info.name == crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME)
     }
 
     pub(crate) fn is_i32_abi_compatible(&self, type_id: TypeId) -> bool {

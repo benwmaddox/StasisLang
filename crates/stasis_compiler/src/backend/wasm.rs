@@ -27,8 +27,8 @@ use crate::frontend::types::{
 };
 use crate::ir::hir::FunctionHIR;
 use crate::ir::hir::{
-    AssignOp, AssignTarget, ComparisonOp, ExprBinaryOp, ExprUnaryOp, ExternCallIdentity,
-    asset_path_call, ResolvedCallTarget, ResolvedConstantValue, SimpleCondition, SimpleExpr,
+    asset_path_call, AssignOp, AssignTarget, ComparisonOp, ExprBinaryOp, ExprUnaryOp,
+    ExternCallIdentity, ResolvedCallTarget, ResolvedConstantValue, SimpleCondition, SimpleExpr,
     SimpleStmt,
 };
 use std::collections::{BTreeMap, BTreeSet};

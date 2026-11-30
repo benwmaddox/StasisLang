@@ -226,9 +226,7 @@ pub(crate) fn resolve_file_asset_folders(
 /// `AssetPaths` exists only as a constant type. Struct fields, globals, and
 /// extern lanes are rejected here; function and local lanes are rejected by
 /// semantic validation.
-pub(crate) fn validate_no_asset_paths_storage(
-    file: &SourceFile,
-) -> Result<(), AssetFolderError> {
+pub(crate) fn validate_no_asset_paths_storage(file: &SourceFile) -> Result<(), AssetFolderError> {
     if !file.content.contains(ASSET_PATHS_TYPE_NAME) {
         return Ok(());
     }
@@ -236,7 +234,10 @@ pub(crate) fn validate_no_asset_paths_storage(
         return Ok(());
     };
     let error = |symbol: String, message: String| {
-        let start = file.original_content.find(ASSET_PATHS_TYPE_NAME).unwrap_or(0);
+        let start = file
+            .original_content
+            .find(ASSET_PATHS_TYPE_NAME)
+            .unwrap_or(0);
         AssetFolderError {
             path: file.path.clone(),
             range: start..start + ASSET_PATHS_TYPE_NAME.len(),
@@ -288,9 +289,7 @@ pub(crate) fn validate_no_asset_paths_storage(
         if mentions_asset_paths(&type_name) {
             return Err(error(
                 name.clone(),
-                format!(
-                    "'{name}' cannot store AssetPaths; AssetPaths is only a constant type"
-                ),
+                format!("'{name}' cannot store AssetPaths; AssetPaths is only a constant type"),
             ));
         }
     }

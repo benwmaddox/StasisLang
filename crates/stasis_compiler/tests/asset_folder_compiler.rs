@@ -188,10 +188,7 @@ fn a_listing_change_dirties_the_declaring_file_and_its_importers() {
     assert_eq!(unchanged.dirty_functions, 0);
     assert_eq!(revision(&compiler), initial);
 
-    compiler.set_asset_folder_listing([
-        "assets/s/a.png".to_string(),
-        "assets/s/b.png".to_string(),
-    ]);
+    compiler.set_asset_folder_listing(["assets/s/a.png".to_string(), "assets/s/b.png".to_string()]);
     let changed = compiler.check().expect("added file");
     assert_eq!(changed.dirty_functions, 2);
     assert_ne!(revision(&compiler), initial);

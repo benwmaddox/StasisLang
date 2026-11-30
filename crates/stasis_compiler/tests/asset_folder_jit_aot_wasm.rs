@@ -178,9 +178,7 @@ fn run_wasm(wasm: &WasmProcess) {
     let table = wasm
         .string_literal_metadata()
         .iter()
-        .map(|(handle, literal)| {
-            format!("{handle}:{}:{}", literal.offset, literal.byte_length)
-        })
+        .map(|(handle, literal)| format!("{handle}:{}:{}", literal.offset, literal.byte_length))
         .collect::<Vec<_>>()
         .join(";");
     let node = std::env::var_os("STASIS_NODE").unwrap_or_else(|| "node".into());

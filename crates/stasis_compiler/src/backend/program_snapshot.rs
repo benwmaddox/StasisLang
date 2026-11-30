@@ -846,7 +846,9 @@ fn collect_program_literals(files: &[SourceFile]) -> Result<BTreeMap<i32, String
             if token.kind != TokenKind::StringLiteral {
                 continue;
             }
-            insert(parse_string_literal_text(&file.content[token.start..token.end])?)?;
+            insert(parse_string_literal_text(
+                &file.content[token.start..token.end],
+            )?)?;
         }
     }
     Ok(literals)
