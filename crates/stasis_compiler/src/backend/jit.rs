@@ -11337,6 +11337,156 @@ function main(): i32 { return read(0); }
         );
     }
 
+    /// Compiles `probe` and reports whether its CLIF keeps a bounds trap, after
+    /// checking that `main` returns `expected`.
+    #[cfg(windows)]
+    fn range_probe_keeps_trap(name: &str, probe: &str, expected: i32) -> bool {
+        let source = format!(
+            "const LIMIT: i32 = 8;\nconst SMALL: i32 = 5;\nstruct Batch {{ count: i32; x: i32[8]; }}\nstruct State {{ count: i32; }}\nglobal values: i32[8];\nglobal batch: Batch;\nglobal state: State;\n{probe}\nfunction main(): i32 {{\n    for (let k: i32 = 0; k < 8; k += 1) {{ values[k] = k + 1; batch.x[k] = k + 1; }}\n    batch.count = 20;\n    state.count = 3;\n    return probe(3);\n}}\n"
+        );
+        let mut process = JitProcess::new();
+        process.upsert_file("ranges.stasis", source);
+        process
+            .compile()
+            .unwrap_or_else(|error| panic!("{name}: compile failed: {error:?}"));
+        assert_eq!(
+            process.execute_i32_noarg_by_name("main"),
+            Ok(expected),
+            "{name}: wrong result"
+        );
+        let clif = process
+            .clif_for_function_name("probe")
+            .unwrap_or_else(|| panic!("{name}: probe CLIF"));
+        clif.contains("trapz")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_range_facts_elide_only_provable_loop_and_mask_indexes() {
+        // values[k] == k + 1, so a full pass sums to 36.
+        let proven = [
+            ("let index under constant capacity", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < LIMIT; i += 1) { total += values[i]; } return total; }", 36),
+            ("constant below capacity", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < SMALL; i += 1) { total += values[i]; } return total; }", 15),
+            ("inferred index type", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i = 0; i < 8; i += 1) { total += values[i]; } return total; }", 36),
+            ("clamped count over struct field array", "function probe(seed: i32): i32 { let total: i32 = 0; let n: i32 = batch.count; if (n < 0) { n = 0; } if (n > 8) { n = 8; } for (let i: i32 = 0; i < n; i += 1) { total += batch.x[i]; } return total; }", 36),
+            ("upper clamp alone", "function probe(seed: i32): i32 { let total: i32 = 0; let n: i32 = seed; if (n > 8) { n = 8; } for (let i: i32 = 0; i < n; i += 1) { total += values[i]; } return total; }", 6),
+            ("downward loop", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = LIMIT - 1; i >= 0; i -= 1) { total += values[i]; } return total; }", 36),
+            ("nested bound on outer index", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < 8; i += 1) { for (let j: i32 = 0; j <= i; j += 1) { total += values[j]; } } return total; }", 120),
+            ("non-negative mask", "function probe(seed: i32): i32 { return values[seed & 7]; }", 4),
+            ("offset inside loop", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < 7; i += 1) { total += values[i + 1]; } return total; }", 35),
+            ("continue keeps index range", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < 8; i += 1) { if (i == 2) { continue; } total += values[i]; } return total; }", 33),
+        ];
+        for (name, probe, expected) in proven {
+            assert!(
+                !range_probe_keeps_trap(name, probe, expected),
+                "{name}: provable index kept its bounds trap"
+            );
+        }
+        let unproven = [
+            ("inclusive capacity bound", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i <= LIMIT - 1; i += 1) { total += values[i]; } if (seed > 100) { for (let j: i32 = 0; j <= LIMIT; j += 1) { total += values[j]; } } return total; }", 36),
+            ("bound above capacity", "function probe(seed: i32): i32 { let total: i32 = 0; if (seed > 100) { for (let i: i32 = 0; i < 9; i += 1) { total += values[i]; } } return total; }", 0),
+            ("lower clamp alone", "function probe(seed: i32): i32 { let total: i32 = 0; let n: i32 = seed; if (n < 0) { n = 0; } for (let i: i32 = 0; i < n; i += 1) { total += values[i]; } return total; }", 6),
+            ("negative start", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0 - seed; i < 8; i += 1) { if (i >= 0) { total += 1; } } return values[0 - seed + 3]; }", 1),
+            ("bound written in body", "function probe(seed: i32): i32 { let total: i32 = 0; let n: i32 = 4; for (let i: i32 = 0; i < n; i += 1) { total += values[i]; if (seed > 100) { n += 1; } } return total; }", 10),
+            ("index written in body", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < 8; i += 1) { total += values[i]; if (seed > 100) { i += 1; } } return total; }", 36),
+            ("index converted in body", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < 8; i += 1) { total += values[i]; if (seed > 100) { i.from_f32(1.0); } } return total; }", 36),
+            ("global count bound", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < state.count; i += 1) { total += values[i]; } return total; }", 6),
+            ("step that can wrap", "function probe(seed: i32): i32 { let total: i32 = 0; for (let i: i32 = 0; i < 8; i += 2147483647) { total += values[i]; } return total; }", 1),
+            ("downward from capacity", "function probe(seed: i32): i32 { let total: i32 = 0; if (seed > 100) { for (let i: i32 = LIMIT; i >= 0; i -= 1) { total += values[i]; } } return total; }", 0),
+            ("parameter index", "function probe(seed: i32): i32 { return values[seed]; }", 4),
+        ];
+        for (name, probe, expected) in unproven {
+            assert!(
+                range_probe_keeps_trap(name, probe, expected),
+                "{name}: unprovable index lost its bounds trap"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_completed_access_proves_later_accesses_with_the_same_index() {
+        fn traps(name: &str, probe: &str, expected: i32) -> usize {
+            let source = format!(
+                "global values: i32[8];\nglobal small: i32[4];\n{probe}\nfunction main(): i32 {{\n    for (let k: i32 = 0; k < 8; k += 1) {{ values[k] = k + 1; }}\n    for (let k: i32 = 0; k < 4; k += 1) {{ small[k] = 10 * (k + 1); }}\n    return probe(3);\n}}\n"
+            );
+            let mut process = JitProcess::new();
+            process.upsert_file("checked.stasis", source);
+            process
+                .compile()
+                .unwrap_or_else(|error| panic!("{name}: compile failed: {error:?}"));
+            assert_eq!(
+                process.execute_i32_noarg_by_name("main"),
+                Ok(expected),
+                "{name}: wrong result"
+            );
+            process
+                .clif_for_function_name("probe")
+                .unwrap_or_else(|| panic!("{name}: probe CLIF"))
+                .matches("trapz")
+                .count()
+        }
+        let cases = [
+            ("same parameter index three times", "function probe(seed: i32): i32 { let a: i32 = values[seed]; let b: i32 = values[seed]; return a + b + values[seed]; }", 12, 1),
+            ("store then load", "function probe(seed: i32): i32 { values[seed] = 9; return values[seed]; }", 9, 1),
+            ("check survives a branch", "function probe(seed: i32): i32 { let a: i32 = values[seed]; if (a > 100) { a = 0; } return a + values[seed]; }", 8, 1),
+            ("smaller collection proves larger", "function probe(seed: i32): i32 { let a: i32 = small[seed]; return a + values[seed]; }", 44, 1),
+            ("larger collection does not prove smaller", "function probe(seed: i32): i32 { let a: i32 = values[seed]; return a + small[seed]; }", 44, 2),
+            ("right side of && may not run", "function probe(seed: i32): i32 { let a: i32 = 0; if (seed > 100 && values[seed] > 0) { a = 1; } return a + values[seed]; }", 4, 2),
+            ("left side of && always runs", "function probe(seed: i32): i32 { let a: i32 = 0; if (values[seed] > 0 && seed > 100) { a = 1; } return a + values[seed]; }", 4, 1),
+            ("access inside a branch", "function probe(seed: i32): i32 { let a: i32 = 0; if (seed > 100) { a = values[seed]; } return a + values[seed]; }", 4, 2),
+            ("index written between", "function probe(seed: i32): i32 { let k: i32 = seed; let a: i32 = values[k]; k += 1; return a + values[k]; }", 9, 2),
+            ("index assigned from its own access", "function probe(seed: i32): i32 { let k: i32 = seed; k = values[k]; return values[k]; }", 5, 2),
+        ];
+        for (name, probe, expected, expected_traps) in cases {
+            assert_eq!(
+                traps(name, probe, expected),
+                expected_traps,
+                "{name}: bounds trap count"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_direct_array_check_is_one_unsigned_comparison() {
+        let mut process = JitProcess::new();
+        process.upsert_file(
+            "direct_check.stasis",
+            "global values: i32[8];\nfunction probe(seed: i32): i32 { return values[seed]; }\nfunction outside(): i32 { return probe(0 - 1); }\nfunction main(): i32 { values[2] = 5; if (values[0] < 0) { return outside(); } return probe(2); }\n",
+        );
+        process.compile().expect("compile direct check fixture");
+        assert_eq!(process.execute_i32_noarg_by_name("main"), Ok(5));
+        let clif = process.clif_for_function_name("probe").expect("probe CLIF");
+        assert_eq!(clif.matches("trapz").count(), 1, "{clif}");
+        assert_eq!(clif.matches("icmp").count(), 1, "{clif}");
+        assert!(clif.contains("icmp ult"), "{clif}");
+        assert!(!clif.contains("band"), "{clif}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_constant_edit_restores_bounds_trap_it_proved_away() {
+        fn source(limit: i32) -> String {
+            format!(
+                "const LIMIT: i32 = {limit};\nglobal values: i32[8];\nfunction probe(): i32 {{ let total: i32 = 0; if (values[0] == 0) {{ return 0; }} for (let i: i32 = 0; i < LIMIT; i += 1) {{ total += values[i]; }} return total; }}\nfunction main(): i32 {{ return probe(); }}\n"
+            )
+        }
+        let mut process = JitProcess::new();
+        process.upsert_file("ranges_swap.stasis", source(8));
+        process.compile().expect("baseline compiles");
+        let clif = process.clif_for_function_name("probe").expect("probe CLIF");
+        assert!(!clif.contains("trapz"), "LIMIT 8 is provable:\n{clif}");
+
+        process.upsert_file("ranges_swap.stasis", source(9));
+        process.compile().expect("constant edit compiles");
+        let clif = process.clif_for_function_name("probe").expect("probe CLIF");
+        assert!(
+            clif.contains("trapz"),
+            "raising LIMIT past capacity must recompile probe with its trap:\n{clif}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn jit_keeps_view_max_length_dynamic() {

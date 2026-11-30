@@ -18,10 +18,11 @@ use crate::frontend::types::{
     TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_VOID,
 };
 use crate::ir::hir::{
-    asset_path_call, eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
+    asset_path_call, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
     CompileTimeValueOwner, ConversionKind, ExprBinaryOp, ExprUnaryOp, ResolvedCallTarget,
     ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
+use crate::ir::ranges::RangeFacts;
 
 mod effect_contracts;
 
@@ -5019,6 +5020,25 @@ fn analyze_function_effects(
         .filter(|(index, _)| view_parameters.is_some_and(|positions| positions.contains(index)))
         .map(|(index, name)| (name.clone(), format!("${index}")))
         .collect();
+    let ranges = RangeFacts::analyze(
+        statements,
+        function
+            .param_names
+            .iter()
+            .map(String::as_str)
+            .zip(function.params.iter().copied()),
+        &|name| match name.strip_suffix(".max_length") {
+            Some(collection) => context
+                .collection_capacities
+                .get(collection)
+                .and_then(|capacity| i64::try_from(*capacity).ok()),
+            // Only i32 constants: arithmetic is followed in i32.
+            None if context.constant_types.get(name) == Some(&TYPE_ID_I32) => {
+                context.constants.get(name).copied()
+            }
+            None => None,
+        },
+    );
     analyze_statements(
         statements,
         function.storage_index,
@@ -5030,6 +5050,7 @@ fn analyze_function_effects(
         &mut effects,
         0,
         Some(1),
+        &ranges,
     );
     effects.bounded_iterations = effects
         .bounded_iterations
@@ -5710,6 +5731,7 @@ fn analyze_statements(
     effects: &mut EffectSets,
     nesting_depth: u32,
     parent_iteration_product: Option<u64>,
+    ranges: &RangeFacts,
 ) {
     for statement in statements {
         match statement {
@@ -5774,6 +5796,7 @@ fn analyze_statements(
                     effects,
                     nesting_depth,
                     parent_iteration_product,
+                    ranges,
                 );
                 if let Some(else_statements) = else_statements {
                     analyze_nested_statements(
@@ -5787,6 +5810,7 @@ fn analyze_statements(
                         effects,
                         nesting_depth,
                         parent_iteration_product,
+                        ranges,
                     );
                 }
             }
@@ -5809,6 +5833,7 @@ fn analyze_statements(
                     effects,
                     nesting_depth,
                     parent_iteration_product,
+                    ranges,
                 );
                 let mut bound_reads = EffectSets::default();
                 analyze_condition(
@@ -5819,13 +5844,7 @@ fn analyze_statements(
                     aliases,
                     &mut bound_reads,
                 );
-                let max_iterations = static_for_max_iterations(
-                    init,
-                    condition,
-                    step,
-                    body_statements,
-                    &context.constants,
-                );
+                let max_iterations = ranges.max_iterations(statement);
                 let max_iteration_product = parent_iteration_product
                     .zip(max_iterations)
                     .and_then(|(parent, current)| parent.checked_mul(current));
@@ -5865,6 +5884,7 @@ fn analyze_statements(
                     effects,
                     nesting_depth.saturating_add(1),
                     max_iteration_product,
+                    ranges,
                 );
                 analyze_statements(
                     std::slice::from_ref(step.as_ref()),
@@ -5877,6 +5897,7 @@ fn analyze_statements(
                     effects,
                     nesting_depth.saturating_add(1),
                     max_iteration_product,
+                    ranges,
                 );
                 effects.active_iterations.pop();
             }
@@ -5963,6 +5984,7 @@ fn analyze_statements(
                     effects,
                     nesting_depth.saturating_add(1),
                     max_iteration_product,
+                    ranges,
                 );
                 effects.active_iterations.pop();
             }
@@ -5984,6 +6006,7 @@ fn analyze_nested_statements(
     effects: &mut EffectSets,
     nesting_depth: u32,
     parent_iteration_product: Option<u64>,
+    ranges: &RangeFacts,
 ) {
     analyze_statements(
         statements,
@@ -5996,6 +6019,7 @@ fn analyze_nested_statements(
         effects,
         nesting_depth,
         parent_iteration_product,
+        ranges,
     );
 }
 
@@ -7279,112 +7303,6 @@ fn symbolic_parameter_index(path: &str) -> Option<usize> {
     let symbolic = path.strip_prefix('$')?;
     let digit_count = symbolic.bytes().take_while(u8::is_ascii_digit).count();
     symbolic[..digit_count].parse().ok()
-}
-
-fn static_for_max_iterations(
-    init: &SimpleStmt,
-    condition: &SimpleCondition,
-    step: &SimpleStmt,
-    body_statements: &[SimpleStmt],
-    constants: &BTreeMap<String, i64>,
-) -> Option<u64> {
-    let (variable, start) = match init {
-        SimpleStmt::Let {
-            name, expression, ..
-        } => (name.as_str(), eval_integer(expression, constants)?),
-        SimpleStmt::Assign {
-            target: AssignTarget::Local(name),
-            op: AssignOp::Set,
-            expression,
-        } => (name.as_str(), eval_integer(expression, constants)?),
-        _ => return None,
-    };
-    if statements_write_local(body_statements, variable) {
-        return None;
-    }
-    let (op, end) = match condition {
-        SimpleCondition::Comparison {
-            lhs: SimpleExpr::Identifier(name),
-            op,
-            rhs,
-        } if name == variable => (*op, eval_integer(rhs, constants)?),
-        _ => return None,
-    };
-    let increment = match step {
-        SimpleStmt::Assign {
-            target: AssignTarget::Local(name),
-            op: AssignOp::Add,
-            expression,
-        } if name == variable => eval_integer(expression, constants)?,
-        SimpleStmt::Assign {
-            target: AssignTarget::Local(name),
-            op: AssignOp::Set,
-            expression:
-                SimpleExpr::Binary {
-                    lhs,
-                    op: ExprBinaryOp::Add,
-                    rhs,
-                },
-        } if name == variable
-            && matches!(lhs.as_ref(), SimpleExpr::Identifier(value) if value == variable) =>
-        {
-            eval_integer(rhs, constants)?
-        }
-        _ => return None,
-    };
-    if increment <= 0 {
-        return None;
-    }
-    let distance = match op {
-        ComparisonOp::Lt => end.saturating_sub(start),
-        ComparisonOp::Le => end.saturating_sub(start).saturating_add(1),
-        _ => return None,
-    };
-    if distance <= 0 {
-        return Some(0);
-    }
-    let distance = u64::try_from(distance).ok()?;
-    let increment = u64::try_from(increment).ok()?;
-    Some((distance + increment - 1) / increment)
-}
-
-fn statements_write_local(statements: &[SimpleStmt], name: &str) -> bool {
-    statements.iter().any(|statement| match statement {
-        SimpleStmt::Assign { target, .. } | SimpleStmt::Convert { target, .. } => {
-            matches!(target, AssignTarget::Local(path) if path == name)
-        }
-        SimpleStmt::If {
-            then_statements,
-            else_statements,
-            ..
-        } => {
-            statements_write_local(then_statements, name)
-                || else_statements
-                    .as_deref()
-                    .is_some_and(|statements| statements_write_local(statements, name))
-        }
-        SimpleStmt::For {
-            init,
-            step,
-            body_statements,
-            ..
-        } => {
-            statements_write_local(std::slice::from_ref(init.as_ref()), name)
-                || statements_write_local(std::slice::from_ref(step.as_ref()), name)
-                || statements_write_local(body_statements, name)
-        }
-        SimpleStmt::Foreach {
-            body_statements, ..
-        } => statements_write_local(body_statements, name),
-        _ => false,
-    })
-}
-
-fn eval_integer(expression: &SimpleExpr, constants: &BTreeMap<String, i64>) -> Option<i64> {
-    match expression {
-        SimpleExpr::Identifier(name) => constants.get(name).copied(),
-        _ => eval_const_i64(expression),
-    }
 }
 
 fn display_condition(condition: &SimpleCondition) -> String {
@@ -10035,6 +9953,38 @@ mod tests {
         assert_eq!(tick.direct.host_calls, vec!["print_i32"]);
         assert_eq!(tick.direct.bounded_iterations[0].max_iterations, Some(3));
         assert!(tick.aggregate.writes.contains(&"state.score".to_string()));
+    }
+
+    #[test]
+    fn loop_bounds_follow_clamps_capacities_and_downward_steps() {
+        let source = "const LIMIT: i32 = 8;\nstruct Batch { count: i32; x: i32[64]; }\nglobal batch: Batch;\nglobal values: i32[16];\nglobal state: Batch;\n\
+function clamped(): i32 { let total: i32 = 0; let n: i32 = batch.count; if (n < 0) { n = 0; } if (n > 64) { n = 64; } for (let i: i32 = 0; i < n; i += 1) { total += batch.x[i]; } return total; }\n\
+function capacity(): i32 { let total: i32 = 0; for (let i: i32 = 0; i < values.max_length; i += 1) { total += values[i]; } return total; }\n\
+function downward(): i32 { let total: i32 = 0; for (let i: i32 = LIMIT - 1; i >= 0; i -= 2) { total += values[i]; } return total; }\n\
+function unclamped(): i32 { let total: i32 = 0; for (let i: i32 = 0; i < state.count; i += 1) { total += 1; } return total; }\n\
+function tiny(): i32 { let total: i32 = 0; for (let i: u8 = 0; i < 255; i += 1) { total += 1; } if (batch.count > 1000) { for (let j: u8 = 0; j <= 255; j += 1) { total += 1; } } return total; }\n\
+function main(): i32 { return clamped() + capacity() + downward() + unclamped() + tiny(); }\n";
+        let mut jit = JitProcess::new();
+        jit.upsert_file("loop_bounds.stasis", source);
+        jit.compile().expect("compile loop-bound fixture");
+        assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(255));
+        let bounds = |function: &str| {
+            jit.function_data_flow_summaries()
+                .iter()
+                .find(|summary| summary.function == function)
+                .unwrap_or_else(|| panic!("{function} summary"))
+                .direct
+                .bounded_iterations
+                .iter()
+                .map(|iteration| iteration.max_iterations)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bounds("clamped"), vec![Some(64)]);
+        assert_eq!(bounds("capacity"), vec![Some(16)]);
+        assert_eq!(bounds("downward"), vec![Some(4)]);
+        assert_eq!(bounds("unclamped"), vec![None]);
+        // `j <= 255` never ends for a u8, so it has no bound.
+        assert_eq!(bounds("tiny"), vec![Some(255), None]);
     }
 
     #[test]

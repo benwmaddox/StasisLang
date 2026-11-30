@@ -588,6 +588,34 @@ algorithm needs a used prefix, reverse traversal, a stride, or another explicit
 range. `foreach` visits the entire declared capacity, so it is not a substitute
 for a loop over a separately tracked logical count.
 
+#### 6.5.0 Integer range proofs
+
+The compiler tracks, within one function, the smallest and largest value each
+integer local can hold. It follows constants, `.max_length` of statically named
+collections, clamping `if`s such as `if (n > 64) { n = 64; }`, `+ - * / %` in
+`i32`, and non-negative masks (`x & 63` lies in `0..=63` whatever `x` holds).
+A `for` loop is counted when its init sets an integer local, its step adds or
+subtracts a positive constant, its condition compares that local with `<`/`<=`
+(upward) or `>`/`>=` (downward), the body never writes the index, and the bound
+is not written in the loop. Inside the body the index then lies between its
+start and the bound. A step that could wrap the index's type makes the loop
+uncounted.
+
+A statement that completes has passed every bounds check it always runs, so
+after `values[index]` the local `index` lies in `0..values.max_length` until it
+is next written. Accesses inside `if` branches and on the right side of `&&` or
+`||` do not count, since they may not run. A second access with the same index
+to a collection at least as large needs no check.
+
+An index whose proven range lies inside the array omits its bounds check in JIT
+and AOT. An unproven index on directly bound storage is checked with one
+unsigned comparison: the sign-extended index, read as unsigned, is below the
+length only when it is in range. The cost report (section 14.3.2) uses the same count as the loop's
+iteration bound. Globals and parameters have no range, because other code can
+change them, so a loop to `state.count` keeps its checks and has no bound
+unless the function clamps a local copy first. Wasm still checks every
+non-literal index.
+
 #### 6.5.1 `for` loop
 
 Canonical form:
@@ -1398,6 +1426,8 @@ statement artifacts and state layout used by lowering. Each function reports bou
 zero-based nesting depth, the maximum nested iteration product, conservative field visits and bytes
 scanned across enclosing loop boundaries, pools iterated, and reachable host-call names. An unknown loop bound remains explicit and makes the
 function's structural bound incomplete; the compiler must not replace it with a guessed value.
+A `for` loop's bound is the proven count from section 6.5.0, an upper bound rather than an
+estimate.
 
 `function @tick_budget_us(N) tick(): i32` declares a positive runtime budget in microseconds.
 The annotation is valid only on `tick`, and duplicates or malformed values fail deterministically.
