@@ -287,6 +287,14 @@ impl AotProcess {
             &analysis_type_table,
         )
         .map_err(crate::compiler::CompileError::Backend)?;
+        let block_plans = crate::backend::state_blocks::plan_instance_blocks(
+            &analysis.global_path_types,
+            &analysis.collection_infos,
+            &analysis.struct_block_layouts,
+            &analysis_type_table,
+        );
+        bind_aot_fields_to_blocks(&mut direct_storage, &block_plans)
+            .map_err(crate::compiler::CompileError::Backend)?;
         crate::backend::emit::attach_view_descriptor_plans(
             &mut direct_storage,
             &analysis.global_path_types,
@@ -679,8 +687,51 @@ impl AotProcess {
             literal_registrations.push((data_id, id));
         }
 
+        // Every field a state block covers lives inside that block's data object.
+        let block_plans = self
+            .program_snapshot
+            .as_ref()
+            .map(|snapshot| {
+                crate::backend::state_blocks::plan_instance_blocks(
+                    &snapshot.analysis.global_path_types,
+                    &snapshot.analysis.collection_infos,
+                    &snapshot.analysis.struct_block_layouts,
+                    self.compiler.types(),
+                )
+            })
+            .unwrap_or_default();
+        let mut covered: BTreeMap<(String, String), (DataId, usize)> = BTreeMap::new();
+        for plan in &block_plans {
+            let bytes = aot_state_block_bytes(plan, &layout, initialization_plan)?;
+            let data_id = define_standalone_storage_data(&mut module, &plan.symbol(), bytes, 8)?;
+            for leaf in &plan.leaves {
+                let key = match &leaf.default {
+                    crate::backend::state_blocks::LeafDefault::Scalar(path) => {
+                        (path.clone(), String::new())
+                    }
+                    crate::backend::state_blocks::LeafDefault::Lane { collection, field } => {
+                        (collection.clone(), field.clone())
+                    }
+                };
+                covered.insert(key, (data_id, leaf.field.offset));
+            }
+        }
+
         for scalar in &layout.scalars {
             let storage_type_name = scalar.storage_type_name();
+            if let Some((data_id, offset)) =
+                covered.get(&(scalar.path.clone(), String::new())).copied()
+            {
+                registrations.push((
+                    data_id,
+                    offset,
+                    storage_type_name.to_string(),
+                    hash_global_path(&scalar.path),
+                    0,
+                    matches!(storage_type_name, "u8" | "u16").then_some(1),
+                ));
+                continue;
+            }
             let width = storage_width(storage_type_name)?;
             let mut bytes = vec![0; width];
             if let Some(collection_path) = scalar.path.strip_suffix(".max_length") {
@@ -706,6 +757,7 @@ impl AotProcess {
                 define_standalone_storage_data(&mut module, &symbol, bytes, width as u64)?;
             registrations.push((
                 data_id,
+                0,
                 storage_type_name.to_string(),
                 hash_global_path(&scalar.path),
                 0,
@@ -732,6 +784,25 @@ impl AotProcess {
                     )
                 })?;
                 let storage_type_name = field.storage_type_name();
+                if let Some((data_id, offset)) = covered
+                    .get(&(collection.path.clone(), field.field.clone()))
+                    .copied()
+                {
+                    registrations.push((
+                        data_id,
+                        offset,
+                        storage_type_name.to_string(),
+                        hash_global_path(&collection.path),
+                        hash_foreach_field_suffix(&field.field),
+                        Some(i32::try_from(element_count).map_err(|_| {
+                            format!(
+                                "standalone AOT field element count {element_count} for '{}.{}' exceeds i32",
+                                collection.path, field.field
+                            )
+                        })?),
+                    ));
+                    continue;
+                }
                 let width = storage_width(storage_type_name)?;
                 let size = len.checked_mul(width).ok_or_else(|| {
                     format!(
@@ -763,6 +834,7 @@ impl AotProcess {
                 )?;
                 registrations.push((
                     data_id,
+                    0,
                     storage_type_name.to_string(),
                     hash_global_path(&collection.path),
                     hash_foreach_field_suffix(&field.field),
@@ -823,7 +895,7 @@ impl AotProcess {
             .map_err(|error| format!("failed to declare standalone wrapper: {error}"))?;
 
         let mut register_functions = BTreeMap::new();
-        for (_, type_name, _, _, len) in &registrations {
+        for (_, _, type_name, _, _, len) in &registrations {
             let lane = if type_name == "f32" {
                 "f32"
             } else if type_name == "f64" {
@@ -874,9 +946,10 @@ impl AotProcess {
             .collect();
         let registration_refs: Vec<_> = registrations
             .into_iter()
-            .map(|(data_id, type_name, path_hash, field_hash, len)| {
+            .map(|(data_id, offset, type_name, path_hash, field_hash, len)| {
                 (
                     module.declare_data_in_func(data_id, &mut context.func),
+                    offset,
                     type_name,
                     path_hash,
                     field_hash,
@@ -902,7 +975,7 @@ impl AotProcess {
                     builder.ins().call(upsert_ref, &[literal_id, pointer]);
                 }
             }
-            for (data, type_name, path_hash, field_hash, len) in registration_refs {
+            for (data, offset, type_name, path_hash, field_hash, len) in registration_refs {
                 let lane = if type_name == "f32" {
                     "f32"
                 } else if type_name == "f64" {
@@ -916,7 +989,13 @@ impl AotProcess {
                 };
                 let function_ref = register_refs[&(lane, len.is_some())];
                 let path = builder.ins().iconst(types::I32, i64::from(path_hash));
-                let pointer = builder.ins().global_value(pointer_type, data);
+                let base = builder.ins().global_value(pointer_type, data);
+                // A state block field registers at its offset inside the block.
+                let pointer = if offset == 0 {
+                    base
+                } else {
+                    builder.ins().iadd_imm(base, offset as i64)
+                };
                 if let Some(len) = len {
                     let field = builder.ins().iconst(types::I32, i64::from(field_hash));
                     let length = builder.ins().iconst(types::I32, i64::from(len));
@@ -1274,6 +1353,47 @@ fn define_standalone_storage_data(
     Ok(data_id)
 }
 
+/// A state block's initial bytes, with each default encoded as AOT storage
+/// encodes it (`aot_typed_default_bytes`, by the field's storage type name).
+pub(crate) fn aot_state_block_bytes(
+    plan: &crate::backend::state_blocks::InstanceBlockPlan,
+    layout: &StateLayout,
+    initialization: Option<&crate::backend::state_initialization::StateInitializationPlan>,
+) -> Result<Vec<u8>, String> {
+    use crate::backend::state_blocks::LeafDefault;
+    let Some(initialization) = initialization else {
+        return Ok(vec![0; plan.bytes]);
+    };
+    let storage_names: BTreeMap<(String, String), &str> = layout
+        .scalars
+        .iter()
+        .map(|scalar| {
+            (
+                (scalar.path.clone(), String::new()),
+                scalar.storage_type_name(),
+            )
+        })
+        .chain(layout.collections.iter().flat_map(|collection| {
+            collection.fields.iter().map(|field| {
+                (
+                    (collection.path.clone(), field.field.clone()),
+                    field.storage_type_name(),
+                )
+            })
+        }))
+        .collect();
+    plan.initial_bytes(initialization, |leaf, default, described| {
+        let key = match &leaf.default {
+            LeafDefault::Scalar(path) => (path.clone(), String::new()),
+            LeafDefault::Lane { collection, field } => (collection.clone(), field.clone()),
+        };
+        let storage_type_name = storage_names
+            .get(&key)
+            .ok_or_else(|| format!("state block field '{described}' has no storage type"))?;
+        aot_typed_default_bytes(default, storage_type_name, leaf.width, described)
+    })
+}
+
 fn aot_typed_default_bytes(
     default: &TypedScalarDefault,
     storage_type_name: &str,
@@ -1319,6 +1439,41 @@ fn aot_typed_default_bytes(
         ));
     }
     Ok(bytes)
+}
+
+/// Points every field a state block covers at `block symbol + offset`.
+fn bind_aot_fields_to_blocks(
+    bindings: &mut DirectStorageBindings,
+    plans: &[crate::backend::state_blocks::InstanceBlockPlan],
+) -> Result<(), String> {
+    use crate::backend::state_blocks::LeafDefault;
+    for (default, plan, offset) in crate::backend::state_blocks::block_binding_keys(plans) {
+        let binding = DirectStorageBinding::SymbolOffset(plan.symbol(), offset);
+        match default {
+            LeafDefault::Scalar(path) => {
+                let slot = bindings.scalars.get_mut(&path).ok_or_else(|| {
+                    format!(
+                        "state block for '{}' has no storage for '{path}'",
+                        plan.path
+                    )
+                })?;
+                *slot = binding;
+            }
+            LeafDefault::Lane { collection, field } => {
+                let lane = bindings
+                    .arrays
+                    .get_mut(&(collection.clone(), field.clone()))
+                    .ok_or_else(|| {
+                        format!(
+                            "state block for '{}' has no storage for '{collection}.{field}'",
+                            plan.path
+                        )
+                    })?;
+                lane.slot = binding;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_aot_direct_storage_bindings(
@@ -2157,6 +2312,58 @@ mod tests {
              return fixed_walls[0].length + generic_walls.runs[0].length\n\
                  + fixed_walls.max_length + generic_walls.runs.max_length;\n\
          }\n";
+
+    /// The state block that holds `(path, field)` (field `""` for a scalar),
+    /// with the field's byte offset inside it.
+    fn state_block_place(
+        process: &AotProcess,
+        path: &str,
+        field: &str,
+    ) -> Option<(String, usize, usize)> {
+        use crate::backend::state_blocks::LeafDefault;
+        let snapshot = process.program_snapshot()?;
+        let plans = crate::backend::state_blocks::plan_instance_blocks(
+            &snapshot.analysis.global_path_types,
+            &snapshot.analysis.collection_infos,
+            &snapshot.analysis.struct_block_layouts,
+            process.compiler.types(),
+        );
+        plans.iter().find_map(|plan| {
+            plan.leaves.iter().find_map(|leaf| {
+                let matches = match &leaf.default {
+                    LeafDefault::Scalar(scalar) => field.is_empty() && scalar == path,
+                    LeafDefault::Lane {
+                        collection,
+                        field: lane,
+                    } => collection == path && lane == field,
+                };
+                matches.then(|| (plan.symbol(), plan.bytes, leaf.field.offset))
+            })
+        })
+    }
+
+    /// A field's initial bytes, read from its state block when one holds it.
+    fn standalone_field_bytes(
+        process: &AotProcess,
+        object: &File<'_>,
+        kind: AotStorageSymbolKind,
+        path: &str,
+        field: &str,
+        expected_len: usize,
+    ) -> Vec<u8> {
+        match state_block_place(process, path, field) {
+            Some((symbol, block_bytes, offset)) => {
+                standalone_storage_symbol_bytes(object, &symbol, block_bytes)
+                    [offset..offset + expected_len]
+                    .to_vec()
+            }
+            None => standalone_storage_symbol_bytes(
+                object,
+                &aot_storage_symbol(kind, path, field),
+                expected_len,
+            ),
+        }
+    }
 
     fn standalone_storage_symbol_bytes(
         object: &File<'_>,
@@ -3715,17 +3922,24 @@ mod tests {
             .expect("standalone storage object")
             .expect("field defaults require standalone storage");
         let object = File::parse(bytes.as_slice()).expect("parse field-default storage object");
+        // Struct fields live in their instance's state block.
         let scalar = |path: &str, expected_len: usize| {
-            standalone_storage_symbol_bytes(
+            standalone_field_bytes(
+                &process,
                 &object,
-                &aot_storage_symbol(AotStorageSymbolKind::Scalar, path, ""),
+                AotStorageSymbolKind::Scalar,
+                path,
+                "",
                 expected_len,
             )
         };
         let lane = |field: &str, expected_len: usize| {
-            standalone_storage_symbol_bytes(
+            standalone_field_bytes(
+                &process,
                 &object,
-                &aot_storage_symbol(AotStorageSymbolKind::Array, "actors", field),
+                AotStorageSymbolKind::Array,
+                "actors",
+                field,
                 expected_len,
             )
         };
@@ -3806,18 +4020,24 @@ mod tests {
             .expect("field defaults require standalone storage");
         let object = File::parse(bytes.as_slice()).expect("parse refreshed storage object");
         assert_eq!(
-            standalone_storage_symbol_bytes(
+            standalone_field_bytes(
+                &process,
                 &object,
-                &aot_storage_symbol(AotStorageSymbolKind::Scalar, "world.tuning.health", ""),
+                AotStorageSymbolKind::Scalar,
+                "world.tuning.health",
+                "",
                 4,
             ),
             21_i32.to_le_bytes(),
             "fresh standalone storage reflects the refreshed declaration default"
         );
         assert_eq!(
-            standalone_storage_symbol_bytes(
+            standalone_field_bytes(
+                &process,
                 &object,
-                &aot_storage_symbol(AotStorageSymbolKind::Array, "actors", "tuning.health"),
+                AotStorageSymbolKind::Array,
+                "actors",
+                "tuning.health",
                 8,
             ),
             [17, 0, 0, 0, 17, 0, 0, 0],
@@ -4012,8 +4232,8 @@ mod tests {
                     symbol,
                     &aot_storage_symbol(AotStorageSymbolKind::Array, "actors", "values")
                 ),
-                DirectStorageBinding::Absolute(_) => {
-                    panic!("AOT typed pool values lane must use a symbol binding")
+                DirectStorageBinding::Absolute(_) | DirectStorageBinding::SymbolOffset(..) => {
+                    panic!("AOT typed pool values lane must use its own symbol binding")
                 }
             }
             assert_eq!(values.static_len, Some(capacity as usize));
@@ -5595,10 +5815,17 @@ function zero_capacity(): i32 {
             .filter_map(|symbol| symbol.name().ok().map(str::to_string))
             .collect();
 
+        // Collection metadata keeps its own symbols; a struct field named `length`
+        // lives in its collection's state block, so the two never share storage.
+        let field_storage = |path: &str| {
+            state_block_place(&process, path, "length")
+                .map(|(symbol, _, _)| symbol)
+                .unwrap_or_else(|| aot_storage_symbol(AotStorageSymbolKind::Array, path, "length"))
+        };
         for expected in [
             aot_storage_symbol(AotStorageSymbolKind::Scalar, "fixed_walls.length", ""),
             aot_storage_symbol(AotStorageSymbolKind::Scalar, "fixed_walls.max_length", ""),
-            aot_storage_symbol(AotStorageSymbolKind::Array, "fixed_walls", "length"),
+            field_storage("fixed_walls"),
             aot_storage_symbol(
                 AotStorageSymbolKind::Scalar,
                 "generic_walls.runs.length",
@@ -5609,7 +5836,7 @@ function zero_capacity(): i32 {
                 "generic_walls.runs.max_length",
                 "",
             ),
-            aot_storage_symbol(AotStorageSymbolKind::Array, "generic_walls.runs", "length"),
+            field_storage("generic_walls.runs"),
         ] {
             assert!(
                 imported_symbols.contains(&expected),
