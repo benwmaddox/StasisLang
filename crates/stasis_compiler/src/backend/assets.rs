@@ -15,7 +15,7 @@ use crate::frontend::parser::{
 };
 use crate::frontend::types::{TypeCategory, TypeId, TypeTable, TYPE_ID_VOID};
 use crate::ir::hir::{
-    AssignTarget, ExternCallIdentity, FunctionHIR, ResolvedCallTarget, ResolvedConstantValue,
+    asset_path_call, AssignTarget, ExternCallIdentity, FunctionHIR, ResolvedCallTarget, ResolvedConstantValue,
     SimpleCondition, SimpleExpr, SimpleStmt,
 };
 
@@ -689,19 +689,22 @@ fn discover_function_references(
         let start = range.start + leading;
         let end = start + expression.len();
         let expression_start = body_offset + start;
-        let logical_path = if let Some(path) =
-            resolved_string_operand(resolved_call, path_operand, arguments.len())
-        {
-            Some(path.to_string())
-        } else {
-            static_string(expression, constants, |name| {
+        // One path per reference. `AssetPaths.path(index)` may select any file
+        // of its folder, so it references every one of them.
+        let logical_paths = match resolved_path_operand(
+            resolved_call,
+            path_operand,
+            arguments.len(),
+        ) {
+            Some(paths) => paths.iter().cloned().map(Some).collect(),
+            None => vec![static_string(expression, constants, |name| {
                 parameter_names.iter().any(|parameter| parameter == name)
                     || local_declarations.iter().any(|declaration| {
                         declaration.function_name == function_name
                             && declaration.name == name
                             && declaration.visibility_range.contains(&expression_start)
                     })
-            })?
+            })?],
         };
         // A receiver call passes `self` implicitly, shifting explicit arguments.
         let logical_size = matching.iter().find_map(|(_, size, receiver_shift)| {
@@ -726,14 +729,14 @@ fn discover_function_references(
                 )),
             }
         });
-        out.push(AssetReference {
+        out.extend(logical_paths.into_iter().map(|logical_path| AssetReference {
             api: name.to_string(),
             source_path: source_path.to_string(),
             start: body_offset + start,
             end: body_offset + end,
             logical_path,
             logical_size,
-        });
+        }));
     }
     Ok(())
 }
@@ -902,11 +905,11 @@ fn collect_calls_in_expression<'hir>(
     }
 }
 
-fn resolved_string_operand<'hir>(
+fn resolved_path_operand<'hir>(
     call: &ResolvedAssetCall<'hir>,
     path_operand: PathOperand,
     source_argument_count: usize,
-) -> Option<&'hir str> {
+) -> Option<&'hir [String]> {
     let implicit_argument_count = call.args.len().checked_sub(source_argument_count)?;
     if implicit_argument_count > 1 {
         return None;
@@ -920,7 +923,10 @@ fn resolved_string_operand<'hir>(
         SimpleExpr::ResolvedConstant {
             value: ResolvedConstantValue::String(value),
             ..
-        } => Some(value),
+        } => Some(std::slice::from_ref(value)),
+        SimpleExpr::Call { target, args, .. } => {
+            asset_path_call(target, args).map(|(paths, _)| paths)
+        }
         _ => None,
     }
 }
@@ -1992,6 +1998,102 @@ function main(): i32 { return helper(); }
                 .expect("AOT snapshot")
                 .asset_references()
         );
+    }
+
+    fn copy_directory(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("create directory");
+        for entry in std::fs::read_dir(from).expect("read directory") {
+            let entry = entry.expect("directory entry");
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_directory(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).expect("copy file");
+            }
+        }
+    }
+
+    #[test]
+    fn asset_folder_path_references_every_listed_file_with_the_load_size() {
+        let root = std::env::temp_dir().join(format!(
+            "stasis_asset_folder_references_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("assets/stickers")).expect("asset folder");
+        for name in ["b.png", "a.png", "note.txt"] {
+            std::fs::write(root.join("assets/stickers").join(name), name).expect("asset");
+        }
+        // Load sizes are read only from the toolchain's own graphics loaders.
+        copy_directory(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/stdlib"),
+            &root.join("vendor/stasis/stdlib"),
+        );
+        let source = r#"
+import "/vendor/stasis/stdlib/graphics.stasis";
+const STICKERS: AssetPaths = asset_folder("assets/stickers", "*.png");
+global chosen: i32;
+global stickers: Sprite[2];
+function main(): i32 { stickers[chosen].load_from(STICKERS.path(chosen), 128, 96); return 0; }
+"#;
+        let compile = |source: &str| {
+            let mut jit = JitProcess::new();
+            jit.set_project_root(root.to_string_lossy().into_owned())
+                .expect("project root");
+            jit.upsert_file("main.stasis", source);
+            jit.compile().expect("compile asset folder references");
+            jit.program_snapshot()
+                .expect("snapshot")
+                .asset_references()
+                .to_vec()
+        };
+        let references = compile(source);
+        assert_eq!(
+            references
+                .iter()
+                .map(|reference| (reference.logical_path.as_deref(), reference.logical_size))
+                .collect::<Vec<_>>(),
+            [
+                (Some("assets/stickers/a.png"), Some((128, 96))),
+                (Some("assets/stickers/b.png"), Some((128, 96))),
+            ]
+        );
+        for reference in &references {
+            assert_eq!(
+                &source[reference.start..reference.end],
+                "STICKERS.path(chosen)"
+            );
+        }
+
+        let folder = BTreeSet::from([
+            "assets/stickers/a.png".to_string(),
+            "assets/stickers/b.png".to_string(),
+        ]);
+        let validate = |references: &[AssetReference], manifest: Option<&BTreeSet<String>>| {
+            validate_asset_references(&root, &[], references, manifest, &BTreeSet::new())
+        };
+        let validation = validate(&references, None);
+        assert!(validation.diagnostics.is_empty(), "{validation:?}");
+        assert_eq!(validation.resolved_paths, folder);
+
+        // With a manifest, every folder file must be a declared asset.
+        let declared = validate(&references, Some(&folder));
+        assert!(declared.diagnostics.is_empty(), "{declared:?}");
+        let partial = BTreeSet::from(["assets/stickers/a.png".to_string()]);
+        let undeclared = validate(&references, Some(&partial));
+        assert_eq!(undeclared.diagnostics.len(), 1, "{undeclared:?}");
+
+        // Routing the path through a local is still a dynamic path.
+        let local = compile(&source.replace(
+            "stickers[chosen].load_from(STICKERS.path(chosen), 128, 96);",
+            "let p: string = STICKERS.path(chosen); stickers[chosen].load_from(p, 128, 96);",
+        ));
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].logical_path, None);
+        assert_eq!(
+            validate(&local, None).diagnostics[0].code,
+            "asset_dynamic_path_undeclared"
+        );
+        std::fs::remove_dir_all(root).expect("remove project");
     }
 
     #[test]
