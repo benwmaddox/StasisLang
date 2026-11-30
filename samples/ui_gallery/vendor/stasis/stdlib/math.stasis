@@ -44,60 +44,20 @@ function math_abs(value: i32): i32 {
     return value;
 }
 
-function math_floor(value: f64): f64 {
-    let infinity: f64 = math_positive_infinity_f64();
-    if (value != value || value == infinity || value == 0.0 - infinity || value == 0.0) {
-        return value;
-    }
-    if (value >= 4503599627370496.0 || value <= -4503599627370496.0) {
-        return value;
-    }
-
-    let negative: bool = value < 0.0;
-    let remainder: f64 = math_abs(value);
-    let integer: f64 = 0.0;
-    let place: f64 = 4503599627370496.0;
-    let step: i32 = 0;
-    for (step = 0; step < 53; step = step + 1) {
-        if (remainder >= place) {
-            remainder = remainder - place;
-            integer = integer + place;
-        }
-        place = place / 2.0;
-    }
-    if (negative) {
-        if (remainder > 0.0) {
-            return 0.0 - integer - 1.0;
-        }
-        return 0.0 - integer;
-    }
-    return integer;
+function @inline math_floor(value: f64): f64 {
+    return f64_floor(value);
 }
 
-function math_floor(value: f32): f32 {
-    let widened: f64 = 0.0;
-    widened.from_f32(value);
-    let floored: f64 = math_floor(widened);
-    let result: f32 = 0.0;
-    result.from_f64(floored);
-    return result;
+function @inline math_floor(value: f32): f32 {
+    return f32_floor(value);
 }
 
-function math_ceil(value: f64): f64 {
-    let infinity: f64 = math_positive_infinity_f64();
-    if (value != value || value == infinity || value == 0.0 - infinity || value == 0.0) {
-        return value;
-    }
-    return -1.0 * math_floor(0.0 - value);
+function @inline math_ceil(value: f64): f64 {
+    return f64_ceil(value);
 }
 
-function math_ceil(value: f32): f32 {
-    let widened: f64 = 0.0;
-    widened.from_f32(value);
-    let ceiled: f64 = math_ceil(widened);
-    let result: f32 = 0.0;
-    result.from_f64(ceiled);
-    return result;
+function @inline math_ceil(value: f32): f32 {
+    return f32_ceil(value);
 }
 
 function math_round(value: f64): f64 {

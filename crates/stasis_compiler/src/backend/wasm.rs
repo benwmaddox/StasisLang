@@ -7468,6 +7468,10 @@ fn is_inline_intrinsic(target: &str) -> bool {
             | "f32_to_i32"
             | "f32_sqrt"
             | "f32_abs"
+            | "f32_floor"
+            | "f32_ceil"
+            | "f64_floor"
+            | "f64_ceil"
             | "f32_min"
             | "f32_max"
             | "f64_sqrt"
@@ -7568,11 +7572,16 @@ fn encode_inline_intrinsic(
             out.push(0x91);
             Ok(TYPE_ID_F32)
         }
-        "f32_abs" | "f32_min" | "f32_max" | "f64_sqrt" | "f64_abs" | "f64_min" | "f64_max" => {
+        "f32_abs" | "f32_floor" | "f32_ceil" | "f32_min" | "f32_max" | "f64_sqrt" | "f64_abs"
+        | "f64_floor" | "f64_ceil" | "f64_min" | "f64_max" => {
             // The Wasm instruction for each has the same IEEE 754 result as
             // the native one: NaN-propagating min/max that order -0 below +0.
             let (lane, opcode) = match target {
                 "f32_abs" => (TYPE_ID_F32, 0x8b),
+                "f32_ceil" => (TYPE_ID_F32, 0x8d),
+                "f32_floor" => (TYPE_ID_F32, 0x8e),
+                "f64_ceil" => (TYPE_ID_F64, 0x9b),
+                "f64_floor" => (TYPE_ID_F64, 0x9c),
                 "f32_min" => (TYPE_ID_F32, 0x96),
                 "f32_max" => (TYPE_ID_F32, 0x97),
                 "f64_abs" => (TYPE_ID_F64, 0x99),
