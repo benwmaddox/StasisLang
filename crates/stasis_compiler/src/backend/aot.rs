@@ -719,19 +719,7 @@ impl AotProcess {
             })?;
         }
         let flags = settings::Flags::new(flag_builder);
-        let isa_builder = match self.target.object_triple() {
-            Some(triple_text) => {
-                let triple = Triple::from_str(triple_text).map_err(|error| {
-                    format!("failed to parse AOT target triple {triple_text}: {error}")
-                })?;
-                let triple_display = triple.to_string();
-                cranelift_codegen::isa::lookup(triple).map_err(|error| {
-                    format!("failed to construct ISA builder for {triple_display}: {error}")
-                })?
-            }
-            None => cranelift_native::builder()
-                .map_err(|error| format!("failed to construct native ISA builder: {error}"))?,
-        };
+        let isa_builder = aot_isa_builder(&self.target)?;
         let isa = isa_builder
             .finish(flags)
             .map_err(|error| format!("failed to finalize native ISA: {error}"))?;
@@ -1713,6 +1701,46 @@ fn aot_lane_bytes(lane: &str) -> u8 {
     }
 }
 
+/// x86-64 instruction-set features every AOT build may use, and therefore
+/// requires of the CPU it runs on. SSE4.1 (Intel 2008, AMD 2011) provides the
+/// float rounding instructions. Nothing newer is enabled, so a release does
+/// not depend on what the build machine happens to support.
+pub(crate) const AOT_X86_64_FEATURES: &[&str] = &["has_sse3", "has_ssse3", "has_sse41"];
+
+/// The Cranelift target for AOT code. x86-64 gets the fixed feature set above,
+/// whether it is this machine's architecture or a cross target; other
+/// architectures keep their baseline (or, for a native build, what Cranelift
+/// detects, which on ARM64 is ABI details and not optional instructions).
+fn aot_isa_builder(
+    target: &stasis_jit::AotTarget,
+) -> Result<cranelift_codegen::isa::Builder, String> {
+    let triple = match target.object_triple() {
+        Some(triple_text) => Triple::from_str(triple_text)
+            .map_err(|error| format!("failed to parse AOT target triple {triple_text}: {error}"))?,
+        None => Triple::host(),
+    };
+    if triple.architecture != target_lexicon::Architecture::X86_64 {
+        if target.object_triple().is_none() {
+            return cranelift_native::builder()
+                .map_err(|error| format!("failed to construct native ISA builder: {error}"));
+        }
+        let triple_display = triple.to_string();
+        return cranelift_codegen::isa::lookup(triple).map_err(|error| {
+            format!("failed to construct ISA builder for {triple_display}: {error}")
+        });
+    }
+    let triple_display = triple.to_string();
+    let mut builder = cranelift_codegen::isa::lookup(triple).map_err(|error| {
+        format!("failed to construct ISA builder for {triple_display}: {error}")
+    })?;
+    for feature in AOT_X86_64_FEATURES {
+        builder
+            .enable(feature)
+            .map_err(|error| format!("failed to enable x86-64 feature {feature}: {error}"))?;
+    }
+    Ok(builder)
+}
+
 fn compile_function_to_object_bytes(
     meta: &FunctionMeta,
     hir: &FunctionHIR,
@@ -1742,19 +1770,7 @@ fn compile_function_to_object_bytes(
             .map_err(|error| format!("failed to configure position-independent AOT: {error}"))?;
     }
     let flags = settings::Flags::new(flag_builder);
-    let isa_builder = match target.object_triple() {
-        Some(triple_text) => {
-            let triple = Triple::from_str(triple_text).map_err(|error| {
-                format!("failed to parse AOT target triple {triple_text}: {error}")
-            })?;
-            let triple_display = triple.to_string();
-            cranelift_codegen::isa::lookup(triple).map_err(|error| {
-                format!("failed to construct ISA builder for {triple_display}: {error}")
-            })?
-        }
-        None => cranelift_native::builder()
-            .map_err(|error| format!("failed to construct native ISA builder: {error}"))?,
-    };
+    let isa_builder = aot_isa_builder(target)?;
     let isa = isa_builder
         .finish(flags)
         .map_err(|error| format!("failed to finalize native ISA: {error}"))?;
