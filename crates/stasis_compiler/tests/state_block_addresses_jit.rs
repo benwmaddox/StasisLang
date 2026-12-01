@@ -187,3 +187,31 @@ fn a_layout_change_moves_code_to_the_new_block_and_keeps_values() {
     assert_eq!(process.execute_i32_onearg_by_name("enemy_hp", 8), Ok(55));
     assert_eq!(process.execute_i32_noarg_by_name("player_x"), Ok(12));
 }
+
+#[test]
+fn returning_to_an_earlier_layout_keeps_current_values() {
+    let _lock = jit_test_lock();
+    let mut process = compile(4);
+    process
+        .write_global_collection_scalar("enemies", "hp", 1, JitScalarValue::I32(10))
+        .expect("write under the first layout");
+
+    process.upsert_file("main.stasis", source(9, 0));
+    process.compile().expect("compile grown fixture");
+    process
+        .write_global_collection_scalar("enemies", "hp", 1, JitScalarValue::I32(20))
+        .expect("write under the grown layout");
+    process
+        .write_global_scalar("player.x", JitScalarValue::I32(7))
+        .expect("write player.x");
+
+    // The first layout's block still exists; it must not bring its old values back.
+    process.upsert_file("main.stasis", source(4, 0));
+    process.compile().expect("compile the first layout again");
+    assert_eq!(process.execute_i32_onearg_by_name("enemy_hp", 1), Ok(20));
+    assert_eq!(
+        process.read_global_collection_scalar("enemies", "hp", 1),
+        Ok(JitScalarValue::I32(20))
+    );
+    assert_eq!(process.execute_i32_noarg_by_name("player_x"), Ok(7));
+}
