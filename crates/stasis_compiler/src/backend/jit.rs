@@ -1805,6 +1805,13 @@ impl JitProcess {
         )
     }
 
+    /// What inline expansion does with each called function (`stasis inspect`).
+    pub fn inline_report(&mut self) -> Result<crate::performance::InlineReport, String> {
+        self.compiler
+            .inline_report(&self.required_emit_roots)
+            .map_err(|error| format!("inline report failed: {error:?}"))
+    }
+
     pub fn performance_cost_report(
         &self,
         memory: &JitStateMemoryReport,
