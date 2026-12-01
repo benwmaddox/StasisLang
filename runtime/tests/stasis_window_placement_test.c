@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
