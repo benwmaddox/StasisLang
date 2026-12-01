@@ -53,7 +53,8 @@ The block is aligned to 8 bytes.
   callers that pass only whole structs, the compiler knows `len = 1` and `index = 0`, and the
   address is `base + W_k`.
 - A nested view (`self.player`, `self.pointers[j]`) is plain arithmetic on the parent's base.
-- An array parameter is `{data, len}`: the first element's address and the element count.
+- An array parameter is `{data, len}`: the first element's address and the element count. For now
+  it also carries the array's name hash for host externs (see Status).
 
 ## Storage and the runtime
 
@@ -62,7 +63,10 @@ point into the blocks, so host seeding, inspection, replay, Android and migratio
 field by name. Only compiled guest code changes.
 
 - **JIT:** the runtime owns one allocation per instance. Each field's slot is set to the address
-  inside that allocation.
+  inside that allocation. Compiled code does not read the slot: it uses the field's address in the
+  block as a constant, so a field access is one load. This holds because a block never moves, a
+  block lane never grows in place, and a layout change gives a new block and re-lowers every
+  function. A global outside any struct is not in a block and still goes through its slot.
 - **AOT:** one data object per instance, initialized with the defaults at their offsets. Startup
   registration records each field's address inside it.
 - **Hot swap:** a layout change allocates new blocks and copies values field by field, as
@@ -86,6 +90,8 @@ is no hashed fallback.
    activates it with defaults when the generation goes live. A fresh block takes over each field's
    current values, so growth keeps the old rows. Snapshot and rollback copy whole blocks.
    Activation checks that every block field's registry entry and slot point into the block.
+   Compiled code uses block addresses as constants, and JIT view descriptor entries hold the
+   field's address in the block instead of its slot.
 2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<hash>_<digest>`) holding
    the defaults at their offsets. A covered field binds to `block symbol + offset`, and startup
    registration records it there. Standalone executables define the blocks in their storage
@@ -94,5 +100,12 @@ is no hashed fallback.
    writes a block-held field at its place inside the block.
 3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
    removed. Host-bound externs look the instance's path hash up from the base address.
-4. Array parameters as `{data, len}`: numeric arrays first, then text arrays once text headers
-   live in blocks.
+4. Array parameters by address. Done for arrays of `i32`, `bool`, `u32`, `f32` and `f64`: the
+   parameter is `{hash, data, len}`. The callee loads and stores at `data + index x width` after one
+   bounds check against `len`, and `.max_length` is `len`. The caller supplies `data` and `len`
+   from the array's storage, or passes its own parameter's words on. `hash` is the array's name
+   hash and is used only when the array goes to a host extern, which still takes it by name; it
+   goes away when host externs take addresses.
+   Still by name hash: `u8[]`, `u16[]` and text (`ascii[]`, `utf8[]`). Text and string literals are
+   passed where `u8[]` is expected, and a text value's length lives in separate scalars, so these
+   need text headers in blocks first.

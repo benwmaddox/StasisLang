@@ -101,6 +101,34 @@ function render(): i32 {
 }
 ```
 
+## Many assets: LoadingBatch
+
+For a game with many assets, `LoadingBatch` (in `asset_tasks.stasis`) does the
+polling, publishing, counting, and request limiting. Call it every tick until
+`progress.complete()`, as in the [batch example](examples/src/loading_batch.stasis):
+
+```stasis
+function step_loading(): void {
+    batch.start_count();
+    if (batch.count(hero_image, hero) && batch.request_slot()) {
+        hero_image.load("assets/hero.svg", 64, 64);
+    }
+    if (batch.count(music) && batch.request_slot()) {
+        music.load("assets/music.wav");
+    }
+    percent = batch.finish_count(progress);
+}
+```
+
+`count(image, sprite)` publishes a ready image into its `Sprite` and keeps
+counting it as loaded. `request_slot()` keeps at most 16 requests in flight;
+the native host has 64 task slots in total. Draw the bar in `render()` with
+`draw_loading_bar(percent, x, y, width, height)` from `graphics.stasis`.
+
+The Web and Android shells show their own loading page with a progress bar
+until startup loads settle, including requests made from early ticks, so the
+game-drawn bar is what players see on desktop.
+
 ## Bounded work and progress
 
 Start a small batch together when its measured cost is acceptable. For large

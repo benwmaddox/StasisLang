@@ -80,6 +80,8 @@ function draw_walker(walker: Sprite, x: f32, y: f32, walking_left: bool): void {
 
 `AudioAsset.load(path)` starts an asynchronous load. Poll `ready()` (or
 `status()` for the full `AssetState`) and `failed()`; there is no blocking wait.
+Loads finish in the background each frame whether or not you check them, so a
+clip you never check does not hold up the clips requested after it.
 `AudioVoice.play` and `AudioAsset.play_once` return `false` while the asset is
 still loading, so a sound started once on scene entry can be silently missed.
 For ambient loops, call `play_loop_when_ready` every tick: it starts the loop

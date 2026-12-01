@@ -9,6 +9,8 @@
 int stasis_init_window(int width, int height, const char* title);
 void stasis_shutdown(void);
 int stasis_gfx_load_sprite(const char* path, int max_w, int max_h);
+void stasis_gfx_release_sprite(int handle);
+int stasis_gfx_set_sprite_atlas_page_size(int page_size);
 void stasis_gfx_set_next_sprite_atlas_policy_v3(
     int eligible, uint64_t group_id, uint32_t member_count, uint64_t logical_pixel_area,
     uint32_t max_logical_width, uint32_t max_logical_height);
@@ -255,8 +257,11 @@ static void render_scene(
         cmd_f32[fbase + 0] = overlap_sprites ? 42.0f :
             8.0f + (float)i * (clip_barriers ? 64.0f : 40.0f);
         cmd_f32[fbase + 1] = overlap_sprites ? 24.0f : 8.0f;
-        cmd_f32[fbase + 2] = 50.0f;
-        cmd_f32[fbase + 3] = 72.0f;
+        /* Each draw shows one cell (half width and height) of the sheet. Drawing
+         * the cell at its own size keeps the sampling multiplier at 1, so frames
+         * never re-raster sprites onto other pages. */
+        cmd_f32[fbase + 2] = (float)residents[i]->logical_width * 0.5f;
+        cmd_f32[fbase + 3] = (float)residents[i]->logical_height * 0.5f;
         cmd_f32[fbase + 4] = 0.0f;
         cmd_f32[fbase + 5] = 0.0f;
         cmd_f32[fbase + 6] = (float)residents[i]->logical_width * 0.5f;
@@ -322,6 +327,8 @@ int main(void) {
     set_env("STASIS_ASSET_ROOT", STASIS_ATLAS_TEST_ASSET_ROOT);
     set_env("STASIS_GFX_WATCH_ASSETS", "0");
     CHECK(stasis_init_window(200, 120, "Atlas staging transaction") == 1);
+    /* Small pages let one group spill onto a second page below. */
+    CHECK(stasis_gfx_set_sprite_atlas_page_size(512) == 1);
 
     /* Querying initializes the procedural fallback in its protected page. */
     CHECK(query_native());
@@ -333,6 +340,25 @@ int main(void) {
         STASIS_ATLAS_TEST_SMALL_PATH, STASIS_ATLAS_TEST_SMALL_WIDTH,
         STASIS_ATLAS_TEST_SMALL_HEIGHT);
     CHECK(handles[0] > 0);
+    /* Fill the rest of the first page so the next members open a second one. */
+    CHECK(query_native());
+    const StasisSpriteAtlasResidentV1* small = resident_for(handles[0]);
+    CHECK(small != NULL);
+    const StasisSpriteAtlasPageV1* small_page = page_for(small->page_index);
+    CHECK(small_page != NULL);
+    const uint32_t small_page_index = small->page_index;
+    const uint32_t used_right = small->x - small->padding + small->allocation_width;
+    const uint32_t used_top = small->y - small->padding;
+    const uint32_t filler_w = small_page->width - used_right - 2u * small->padding;
+    const uint32_t filler_h = small_page->height - used_top - 2u * small->padding;
+    stasis_gfx_set_next_sprite_atlas_policy_v3(
+        1, UINT64_C(0x623a71), 2, 24u * 36u, 24u, 36u);
+    const int filler = stasis_gfx_load_sprite(
+        STASIS_ATLAS_TEST_SMALL_PATH,
+        (int)(filler_w * small->logical_width / small->width),
+        (int)(filler_h * small->logical_height / small->height));
+    CHECK(filler > 0);
+    CHECK(query_native() && resident_for(filler)->page_index == small_page_index);
     stasis_gfx_set_next_sprite_atlas_policy_v3(
         1, UINT64_C(0x623a71), 3, 12000u, 40u, 60u);
     handles[1] = stasis_gfx_load_sprite(
@@ -345,6 +371,7 @@ int main(void) {
         STASIS_ATLAS_TEST_DOG_RUN_PATH, STASIS_ATLAS_TEST_DOG_RUN_WIDTH,
         STASIS_ATLAS_TEST_DOG_RUN_HEIGHT);
     CHECK(handles[2] > 0);
+    stasis_gfx_release_sprite(filler);
 
     CHECK(query_native());
     CHECK(g_sprite_count == 3 && g_page_count >= 3);

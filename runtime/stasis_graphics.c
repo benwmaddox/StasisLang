@@ -279,6 +279,9 @@ static uint64_t g_perf_pending_guest_render_us = 0;
 static uint64_t g_perf_render_started_counter = 0;
 static SDL_SpinLock g_perf_metrics_lock;
 static StasisPerformanceMetrics g_perf_latest_metrics;
+/* The HUD's own copy of the last published sample. The profiler re-arms
+ * g_perf_latest_metrics before every submission; the HUD must not blank with it. */
+static StasisPerformanceMetrics g_perf_hud_metrics;
 static uint32_t g_perf_pending_lines = STASIS_PERF_UNAVAILABLE;
 static uint32_t g_perf_pending_rectangles = STASIS_PERF_UNAVAILABLE;
 static uint32_t g_perf_pending_sprites = STASIS_PERF_UNAVAILABLE;
@@ -348,6 +351,7 @@ STASIS_EXPORT int stasis_should_quit(void);
 STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32);
 STASIS_EXPORT int stasis_host_performance_metrics_enabled(void);
 STASIS_EXPORT void stasis_host_set_performance_metrics_enabled(int enabled);
+static void stasis_perf_reset_hud(void);
 STASIS_EXPORT int stasis_set_fullscreen(int fullscreen);
 STASIS_EXPORT void stasis_gfx_draw_sprite(int handle, float x, float y, float w, float h, int rot_degrees, int a);
 STASIS_EXPORT void stasis_gfx_release_sprite(int handle);
@@ -357,6 +361,7 @@ STASIS_EXPORT void stasis_audio_release(int asset_handle);
 STASIS_EXPORT void stasis_gfx_submit_u8(int32_t* cmd_i32, const float* cmd_f32, const uint8_t* cmd_u8);
 STASIS_EXPORT int stasis_test_get_render_submission_state(int32_t* out_i32, int32_t capacity);
 STASIS_EXPORT int stasis_test_get_sprite_state(int32_t handle, int32_t* out_i32, int32_t capacity);
+STASIS_EXPORT int stasis_test_count_decoded_asset_tasks(void);
 STASIS_EXPORT void stasis_draw_text(int font_handle, const char* text, float x, float y, float r, float g, float b, float a);
 
 /* Forward decls for internal helpers used before their definitions. */
@@ -379,6 +384,7 @@ static void stasis_reset_text_cache(void);
 static void stasis_invalidate_renderer_resources(int discard_gpu_handles);
 static int stasis_restore_renderer_resources(void);
 static void stasis_present_gpu_loading(void);
+static void stasis_asset_tasks_publish_decoded(void);
 static void stasis_report_runtime_errorf(const char* format, ...);
 static int stasis_mobile_prepare_presentation(void);
 static int stasis_mobile_composite_presentation(void);
@@ -1492,9 +1498,7 @@ static void stasis_pump_events(void) {
                 }
                 if (event.key.key == SDLK_F3 && !event.key.repeat) {
                     g_force_debug_overlay = !g_force_debug_overlay;
-                    g_perf_sample_count = 0;
-                    g_perf_sample_next = 0;
-                    g_perf_render_started_counter = 0;
+                    stasis_perf_reset_hud();
                     stasis_host_set_performance_metrics_enabled(
                         g_force_debug_overlay ? 1 : 0);
                     SDL_Log("performance HUD %s (F3 toggles)", g_force_debug_overlay ? "on" : "off");
@@ -1602,9 +1606,7 @@ static void stasis_pump_events(void) {
                     if (stasis_ios_active_finger_count() >= 3 && !g_ios_three_finger_latched) {
                         g_ios_three_finger_latched = true;
                         g_force_debug_overlay = !g_force_debug_overlay;
-                        g_perf_sample_count = 0;
-                        g_perf_sample_next = 0;
-                        g_perf_render_started_counter = 0;
+                        stasis_perf_reset_hud();
                         stasis_host_set_performance_metrics_enabled(
                             g_force_debug_overlay ? 1 : 0);
                     }
@@ -1840,33 +1842,50 @@ STASIS_EXPORT int stasis_host_performance_metrics_enabled(void)
         : 0;
 }
 
+static void stasis_perf_reset_metrics(StasisPerformanceMetrics* metrics)
+{
+    memset(metrics, 0, sizeof(*metrics));
+    metrics->version = STASIS_PERF_METRICS_VERSION;
+    metrics->size = (uint32_t)sizeof(*metrics);
+    metrics->tick_us = STASIS_PERF_UNAVAILABLE;
+    metrics->guest_render_us = STASIS_PERF_UNAVAILABLE;
+    metrics->host_replay_us = STASIS_PERF_UNAVAILABLE;
+    metrics->render_prep_us = STASIS_PERF_UNAVAILABLE;
+    metrics->gpu_submit_us = STASIS_PERF_UNAVAILABLE;
+    metrics->gpu_execution_us = STASIS_PERF_UNAVAILABLE;
+    metrics->frame_work_us = STASIS_PERF_UNAVAILABLE;
+    metrics->present_wait_us = STASIS_PERF_UNAVAILABLE;
+    metrics->commands = STASIS_PERF_UNAVAILABLE;
+    metrics->lines = STASIS_PERF_UNAVAILABLE;
+    metrics->rectangles = STASIS_PERF_UNAVAILABLE;
+    metrics->sprites = STASIS_PERF_UNAVAILABLE;
+    metrics->text = STASIS_PERF_UNAVAILABLE;
+    metrics->instances = STASIS_PERF_UNAVAILABLE;
+    metrics->batches = STASIS_PERF_UNAVAILABLE;
+    metrics->draw_calls = STASIS_PERF_UNAVAILABLE;
+    metrics->texture_switches = STASIS_PERF_UNAVAILABLE;
+    metrics->uploaded_bytes = STASIS_PERF_UNAVAILABLE;
+    snprintf(metrics->backend, sizeof(metrics->backend), "%s", "SDL");
+}
+
+/* Clears only the profiler-facing snapshot, so a sample read after a re-arm is
+ * never one published before it. The HUD keeps its last published sample. */
 STASIS_EXPORT void stasis_host_set_performance_metrics_enabled(int enabled)
 {
     SDL_SetAtomicInt(&g_performance_metrics_requested, enabled != 0);
     SDL_LockSpinlock(&g_perf_metrics_lock);
-    memset(&g_perf_latest_metrics, 0, sizeof(g_perf_latest_metrics));
-    g_perf_latest_metrics.version = STASIS_PERF_METRICS_VERSION;
-    g_perf_latest_metrics.size = (uint32_t)sizeof(g_perf_latest_metrics);
-    g_perf_latest_metrics.tick_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.guest_render_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.host_replay_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.render_prep_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.gpu_submit_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.gpu_execution_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.frame_work_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.present_wait_us = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.commands = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.lines = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.rectangles = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.sprites = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.text = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.instances = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.batches = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.draw_calls = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.texture_switches = STASIS_PERF_UNAVAILABLE;
-    g_perf_latest_metrics.uploaded_bytes = STASIS_PERF_UNAVAILABLE;
-    snprintf(g_perf_latest_metrics.backend, sizeof(g_perf_latest_metrics.backend), "%s",
-        "SDL");
+    stasis_perf_reset_metrics(&g_perf_latest_metrics);
+    SDL_UnlockSpinlock(&g_perf_metrics_lock);
+}
+
+/* A HUD toggle starts a new viewing session: drop the samples it displayed. */
+static void stasis_perf_reset_hud(void)
+{
+    g_perf_sample_count = 0;
+    g_perf_sample_next = 0;
+    g_perf_render_started_counter = 0;
+    SDL_LockSpinlock(&g_perf_metrics_lock);
+    stasis_perf_reset_metrics(&g_perf_hud_metrics);
     SDL_UnlockSpinlock(&g_perf_metrics_lock);
 }
 
@@ -1886,6 +1905,23 @@ STASIS_EXPORT int stasis_host_copy_runtime_error(char* output, size_t output_siz
     snprintf(output, output_size, "%s", g_runtime_error);
     SDL_UnlockSpinlock(&g_runtime_error_lock);
     return has_error;
+}
+
+// Loading progress for host shells. Every asset load counts as started when
+// requested and stays outstanding until it settles. The counters are atomic
+// because a shell reads them from its UI thread while main() may be blocked
+// inside a load on the runtime thread.
+static SDL_AtomicInt g_loading_started;
+static SDL_AtomicInt g_loading_blocking;
+static SDL_AtomicInt g_loading_tasks_outstanding;
+
+STASIS_EXPORT int stasis_host_read_loading_progress(int* started, int* outstanding)
+{
+    if (!started || !outstanding) return 0;
+    *started = SDL_GetAtomicInt(&g_loading_started);
+    *outstanding = SDL_GetAtomicInt(&g_loading_blocking)
+        + SDL_GetAtomicInt(&g_loading_tasks_outstanding);
+    return 1;
 }
 
 static void stasis_report_runtime_errorf(const char* format, ...)
@@ -3083,20 +3119,31 @@ static void stasis_asset_task_clear(StasisAssetTask* task) {
     memset(task, 0, sizeof(*task));
 }
 
+/* Decoded results waiting to be published may hold up to this many bytes
+ * before the worker pauses. Small assets then decode back to back instead of
+ * one per frame; a single large asset still pauses the worker, as before. */
+#define STASIS_ASSET_DECODED_BACKLOG_BYTES ((size_t)8 * 1024 * 1024)
+
+static size_t stasis_asset_task_decoded_bytes(const StasisAssetTask* task) {
+    if (task->kind == STASIS_ASSET_KIND_SPRITE) {
+        return (size_t)task->pixel_w * (size_t)task->pixel_h * 4u;
+    }
+    return (size_t)task->audio.frame_count * (size_t)task->audio.channels * sizeof(int16_t);
+}
+
 static int stasis_asset_task_worker(void* unused) {
     (void)unused;
     for (;;) {
         SDL_LockMutex(g_asset_task_mutex);
         int slot = -1;
         while (!g_asset_task_stop && slot < 0) {
-            int decoded_backlog = 0;
+            size_t decoded_backlog = 0;
             for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
                 if (g_asset_tasks[i].state == STASIS_ASSET_TASK_DECODED) {
-                    decoded_backlog = 1;
-                    break;
+                    decoded_backlog += stasis_asset_task_decoded_bytes(&g_asset_tasks[i]);
                 }
             }
-            if (!decoded_backlog) {
+            if (decoded_backlog < STASIS_ASSET_DECODED_BACKLOG_BYTES) {
                 for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
                     if (g_asset_tasks[i].state == STASIS_ASSET_TASK_PENDING) {
                         slot = i;
@@ -3187,6 +3234,22 @@ fail:
 
 static StasisAssetTask* stasis_asset_task_find_locked(int task_id);
 
+// Runs on the runtime thread after any call that can settle a task.
+static void stasis_loading_refresh_tasks(void) {
+    if (!g_asset_task_mutex) return;
+    int outstanding = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        const int state = g_asset_tasks[i].state;
+        if (state == STASIS_ASSET_TASK_PENDING || state == STASIS_ASSET_TASK_LOADING ||
+            state == STASIS_ASSET_TASK_DECODED || state == STASIS_ASSET_TASK_PUBLISHING) {
+            outstanding += 1;
+        }
+    }
+    SDL_UnlockMutex(g_asset_task_mutex);
+    SDL_SetAtomicInt(&g_loading_tasks_outstanding, outstanding);
+}
+
 static int stasis_asset_task_request(
     int kind,
     const char* path,
@@ -3267,6 +3330,8 @@ static int stasis_asset_task_request(
         if (task) SDL_SignalCondition(g_asset_task_condition);
         SDL_UnlockMutex(g_asset_task_mutex);
     }
+    SDL_AddAtomicInt(&g_loading_started, 1);
+    stasis_loading_refresh_tasks();
     return id;
 }
 
@@ -4610,6 +4675,7 @@ STASIS_EXPORT void stasis_begin_frame(void) {
     if (g_resource_frame_ready) {
         g_resource_frame_ready = stasis_mobile_prepare_presentation() != 0;
     }
+    stasis_asset_tasks_publish_decoded();
     g_line_count = 0;
     stasis_render_reset_clip();
     if (g_resource_frame_ready) {
@@ -4671,6 +4737,7 @@ static void stasis_perf_finish_render_sample(uint64_t host_replay_us,
         "SDL");
     SDL_LockSpinlock(&g_perf_metrics_lock);
     g_perf_latest_metrics = sample->metrics;
+    g_perf_hud_metrics = sample->metrics;
     SDL_UnlockSpinlock(&g_perf_metrics_lock);
     g_perf_sample_next = (g_perf_sample_next + 1) % STASIS_PERF_SAMPLE_CAPACITY;
     if (g_perf_sample_count < STASIS_PERF_SAMPLE_CAPACITY) {
@@ -4683,7 +4750,7 @@ static void stasis_perf_latest_snapshot(StasisPerformanceMetrics* output,
                                          uint32_t* worst_frame_work_us) {
     if (!output) return;
     SDL_LockSpinlock(&g_perf_metrics_lock);
-    *output = g_perf_latest_metrics;
+    *output = g_perf_hud_metrics;
     SDL_UnlockSpinlock(&g_perf_metrics_lock);
     uint32_t worst = output->frame_work_us;
     const uint64_t now = SDL_GetPerformanceCounter();
@@ -7838,7 +7905,17 @@ static void gfx_asset_watch_apply_pending_changes(void) {
  * The sprite will be rasterized to fit within max_w x max_h while preserving aspect ratio.
  * Returns an integer handle (stable for the lifetime of the process).
  */
+static int stasis_gfx_load_sprite_blocking(const char* path, int max_w, int max_h);
+
 STASIS_EXPORT int stasis_gfx_load_sprite(const char* path, int max_w, int max_h) {
+    SDL_AddAtomicInt(&g_loading_started, 1);
+    SDL_AddAtomicInt(&g_loading_blocking, 1);
+    const int handle = stasis_gfx_load_sprite_blocking(path, max_w, max_h);
+    SDL_AddAtomicInt(&g_loading_blocking, -1);
+    return handle;
+}
+
+static int stasis_gfx_load_sprite_blocking(const char* path, int max_w, int max_h) {
     const StasisSpriteAtlasPolicyV3 atlas_policy = g_next_sprite_atlas_policy_v3;
     g_next_sprite_atlas_policy_v3 = stasis_sprite_atlas_policy_v3_standalone();
     if (!path || !*path) return 0;
@@ -8092,7 +8169,15 @@ static StasisAssetTask* stasis_asset_task_find_locked(int task_id) {
     return NULL;
 }
 
+static int stasis_asset_task_poll_unobserved(int task_id);
+
 STASIS_EXPORT int stasis_asset_task_poll(int task_id) {
+    const int state = stasis_asset_task_poll_unobserved(task_id);
+    stasis_loading_refresh_tasks();
+    return state;
+}
+
+static int stasis_asset_task_poll_unobserved(int task_id) {
     if (!g_asset_task_mutex) return STASIS_ASSET_TASK_NONE;
     SDL_LockMutex(g_asset_task_mutex);
     StasisAssetTask* task = stasis_asset_task_find_locked(task_id);
@@ -8152,6 +8237,40 @@ STASIS_EXPORT int stasis_asset_task_poll(int task_id) {
     return state;
 }
 
+/* The worker decodes one asset at a time and waits while a decoded asset is
+ * unpublished. Publish those here once per frame so loading never depends on
+ * the game polling each asset; a game that requests every clip up front and
+ * checks one only when playing it would otherwise stall the whole queue.
+ * Sprites need a usable renderer, so they wait for a frame that has one. */
+static void stasis_asset_tasks_publish_decoded(void) {
+    if (!g_asset_task_mutex) return;
+    int decoded_ids[STASIS_ASSET_TASK_CAPACITY];
+    int decoded_count = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        const StasisAssetTask* task = &g_asset_tasks[i];
+        if (task->state != STASIS_ASSET_TASK_DECODED) continue;
+        if (task->kind == STASIS_ASSET_KIND_SPRITE && !g_resource_frame_ready) continue;
+        decoded_ids[decoded_count++] = task->id;
+    }
+    SDL_UnlockMutex(g_asset_task_mutex);
+    for (int i = 0; i < decoded_count; i++) {
+        (void)stasis_asset_task_poll(decoded_ids[i]);
+    }
+}
+
+/* Test seam: decoded tasks still waiting to be published. */
+STASIS_EXPORT int stasis_test_count_decoded_asset_tasks(void) {
+    if (!g_asset_task_mutex) return 0;
+    int count = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        if (g_asset_tasks[i].state == STASIS_ASSET_TASK_DECODED) count += 1;
+    }
+    SDL_UnlockMutex(g_asset_task_mutex);
+    return count;
+}
+
 STASIS_EXPORT int stasis_asset_task_take_handle(int task_id) {
     if (!g_asset_task_mutex) return 0;
     SDL_LockMutex(g_asset_task_mutex);
@@ -8167,7 +8286,14 @@ STASIS_EXPORT int stasis_asset_task_take_handle(int task_id) {
     return handle;
 }
 
+static void stasis_asset_task_cancel_unobserved(int task_id);
+
 STASIS_EXPORT void stasis_asset_task_cancel(int task_id) {
+    stasis_asset_task_cancel_unobserved(task_id);
+    stasis_loading_refresh_tasks();
+}
+
+static void stasis_asset_task_cancel_unobserved(int task_id) {
     if (!g_asset_task_mutex) return;
     int kind = 0;
     int handle = 0;
@@ -10168,7 +10294,17 @@ STASIS_EXPORT int stasis_test_font_raster_size(int font_handle) {
 }
 
 /* Load a TrueType font from disk */
+static int stasis_load_font_blocking(const char* path, int font_size);
+
 STASIS_EXPORT int stasis_load_font(const char* path, int font_size) {
+    SDL_AddAtomicInt(&g_loading_started, 1);
+    SDL_AddAtomicInt(&g_loading_blocking, 1);
+    const int handle = stasis_load_font_blocking(path, font_size);
+    SDL_AddAtomicInt(&g_loading_blocking, -1);
+    return handle;
+}
+
+static int stasis_load_font_blocking(const char* path, int font_size) {
     if (!path || font_size <= 0) return 0;
     if (!g_window) return 0;
 

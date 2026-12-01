@@ -260,6 +260,18 @@ updates that status, hides the shell after readiness, and leaves it visible with
 status when startup fails. The `stasis-loading` element retains `role="status"` and
 `aria-live="polite"` for assistive technology.
 
+The shell also shows a determinate `#stasis-loading-progress` bar by default; games need no code
+for it. The first 30% follows the streamed Wasm download against the size the packager records.
+The rest advances as each tracked asset settles: sprites and fonts loaded by `main()`, plus sprite
+and audio requests made from `tick()` while the shell is still up. The packaged asset count is
+the expected total, so the bar moves evenly when requests arrive one at a time. After startup the game runs
+behind the shell, which hides once no tracked request has been outstanding for 200 ms, so a game
+that requests assets from early ticks keeps the shell until they succeed, fail, or are cancelled.
+Pointer input passes through to the canvas during that hold. Requests made after the shell hides
+never bring it back, and audio loaded with the synchronous `main()` API does not delay startup.
+`document.body.dataset.ready` turns true when startup succeeds, before the page hides; tools that
+screenshot the game must also wait for `#stasis-loading` to have `data-hidden="true"`.
+
 Development packages include a performance HUD that is hidden by default. Press F3 to toggle it,
 or use `?stasis-hud=1` to start it visible for automation and mobile-browser testing. The HUD shows
 current and warmup-excluded worst observed `tick`, `wasm render`, `browser replay`, and total `frame

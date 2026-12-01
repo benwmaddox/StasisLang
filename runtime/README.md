@@ -171,7 +171,7 @@ host ABI details, not public guest calls.
 | `stasis_audio_play_effect(handle, volume)` | Start an overlapping centered one-shot |
 | `stasis_asset_request_sprite(path, width, height)` | Queue sprite I/O and rasterization; returns a task handle immediately |
 | `stasis_asset_request_audio(path)` | Queue bounded WAV/MP3 I/O and decoding; returns a task handle immediately |
-| `stasis_asset_task_poll(task)` | Poll `pending`, `loading`, `loaded`, `failed`, or `cancelled`; publishes completed host resources on the caller thread |
+| `stasis_asset_task_poll(task)` | Poll `pending`, `loading`, `loaded`, `failed`, or `cancelled`; publishes completed host resources on the caller thread. Each submitted frame also publishes decoded tasks, so unpolled tasks never stall the queue. The worker keeps decoding while up to 8 MiB of decoded results wait to be published, so small assets do not wait a frame each |
 | `stasis_asset_task_take_handle(task)` | Transfer a loaded sprite/audio handle to the caller and retire the task |
 | `stasis_asset_task_cancel(task)` | Cancel or retire a task and release an untaken resource |
 
@@ -198,6 +198,17 @@ in-progress counts and percentage for a loading screen. Failed work counts as fi
 can decide whether to continue or retry. `displayed_percent` advances by at most one percentage
 point per tick, while `complete()` always uses the real counts. An empty batch reports 0% and is
 already complete.
+
+`LoadingBatch` loads a group of assets in the background and counts it. Each tick call
+`start_count()`; then, for every asset, `count(asset)` (or `count(image, sprite)`, which also
+publishes a ready image into its `Sprite` and keeps counting it as loaded). `count` returns true
+while the asset has not been requested; request it only when `request_slot()` also returns true,
+which keeps at most `LOADING_BATCH_WINDOW` (16) requests in flight because the native host has
+64 task slots shared by the whole game. Finally `finish_count(progress)` feeds the
+`LoadingProgress` and returns the percentage to show.
+`draw_loading_bar(percent, x, y, width, height)` in `graphics.stasis` draws a bar in the colors of
+the host loading page. The Web and Android shells already show their own loading page while
+startup loads are outstanding, so a game-drawn bar is what players see on desktop.
 
 `play` and the native runner use HostFrame bulk snapshots for per-tick input/state now.
 Application code should read keyboard/pointer/quit state through the public wrappers in

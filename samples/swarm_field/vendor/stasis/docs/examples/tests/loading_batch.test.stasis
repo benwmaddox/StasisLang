@@ -1,0 +1,17 @@
+import "../src/loading_batch.stasis";
+
+test `an empty batch completes without requests`(): bool {
+    progress.reset();
+    batch.start_count();
+    let shown: i32 = batch.finish_count(progress);
+    return batch.total_count == 0 && progress.complete() && shown == 0;
+}
+
+test `a requested image counts as in flight`(): bool {
+    progress.reset();
+    hero_image.state = AssetState.Pending;
+    batch.start_count();
+    let needs_request: bool = batch.count(hero_image, hero);
+    let shown: i32 = batch.finish_count(progress);
+    return !needs_request && batch.in_flight_count == 1 && !progress.complete() && shown == 0;
+}

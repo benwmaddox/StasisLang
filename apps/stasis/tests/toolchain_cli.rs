@@ -692,6 +692,7 @@ fn assert_generated_knowledge(project: &Path) {
         "examples/src/pong_goal.stasis",
         "examples/src/snake_turn.stasis",
         "examples/src/loading_screen.stasis",
+        "examples/src/loading_batch.stasis",
         "examples/src/display_spaces.stasis",
         "examples/src/feature_reference.stasis",
         "examples/src/sdl_keyboard.stasis",
@@ -710,6 +711,7 @@ fn assert_generated_knowledge(project: &Path) {
         "examples/tests/pong_goal.test.stasis",
         "examples/tests/snake_turn.test.stasis",
         "examples/tests/loading_screen.test.stasis",
+        "examples/tests/loading_batch.test.stasis",
         "examples/tests/display_spaces.test.stasis",
         "examples/tests/feature_reference.test.stasis",
         "examples/tests/sdl_keyboard.test.stasis",
@@ -1772,6 +1774,10 @@ fn inspect_reports_nested_costs_tick_budget_layout_and_mobile_estimates() {
         String::from_utf8_lossy(&inspected.stderr)
     );
     let result = json_stdout(&inspected);
+    let inlining = &result["result"]["inlining"];
+    assert_eq!(inlining["schema_version"], 1);
+    assert_eq!(inlining["automatic_body_nodes"], 16);
+    assert!(inlining["functions"].is_array());
     let performance = &result["result"]["performance"];
     assert_eq!(performance["schema_version"], 1);
     assert_eq!(performance["tick_budget_us"], 1);

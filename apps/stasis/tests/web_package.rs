@@ -695,6 +695,10 @@ fn web_package_contains_runnable_static_bundle_without_standalone_html() {
     let runtime = fs::read_to_string(output.join("game.js"))
         .expect("game.js")
         .replace("\r\n", "\n");
+    assert!(
+        !runtime.contains("__STASIS_WASM_BYTES__"),
+        "loading progress needs the packaged Wasm size"
+    );
     let runtime_config = runtime_config(&runtime);
     assert_eq!(runtime_config["strings"], serde_json::json!({}));
     assert_eq!(runtime_config["portal"]["provider"], "none");
@@ -718,6 +722,7 @@ fn web_package_contains_runnable_static_bundle_without_standalone_html() {
     assert!(index.contains(r#"<title>web_export_smoke</title>"#));
     assert!(index.contains(r#"<h1 id="stasis-loading-title">web_export_smoke</h1>"#));
     assert!(index.contains(r#"id="stasis-loading-status">Preparing…</div>"#));
+    assert!(index.contains(r#"id="stasis-loading-progress" role="progressbar""#));
     assert_eq!(index.matches("viewport-fit=cover").count(), 1);
     let (page_and_loading_styles, ad_controls_styles) = index
         .split_once("#stasis-ad-controls {")

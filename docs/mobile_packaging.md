@@ -150,6 +150,23 @@ desktop, Workshop JIT preview, and the generated release shell. On Android, a
 three-finger tap toggles a rolling tick/render timing overlay in both Workshop
 and the generated release app.
 
+The generated Android release shell shows a loading page by default: the app
+label as the title, a status line, and a progress bar, drawn by the Activity
+over the SDL surface. Games need no code for it. The bar starts at 30% and
+advances as asset loads settle. The runtime counts blocking sprite and font
+loads made by `main()` and background sprite and audio requests, and exposes
+the counts through `stasis_host_read_loading_progress`. The number of packaged
+sprite, font, and audio files is the expected total, so the bar moves evenly
+when `main()` loads many assets one after another. The page hides once
+`main()` has returned and no load has been outstanding for 200 ms, so a game
+that requests assets from early ticks keeps the page until they succeed, fail,
+or are cancelled. Touches pass through to the game during that time. A runtime
+error hides the page, and seam-test and replay launches do not show it. The
+page appears after asset-cache preparation, which still runs before the first
+view is drawn. Until then the shell theme (`StasisGameTheme`) gives the launch
+window and the Android 12 splash the loading page's background color, so the
+wait reads as one loading screen. `docs/web_packaging.md` describes the matching Web behavior.
+
 The generated Android release shell reads the packaged asset manifest on every
 Activity creation but reuses a matching app-private extraction when its
 versioned package/release marker and file inventory still agree. Cold

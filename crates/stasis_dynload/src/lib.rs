@@ -3475,24 +3475,31 @@ pub fn activate_state_block(
     fields: &[StateBlockField],
 ) -> Result<usize, String> {
     let _rebind = acquire_rebind_guard()?;
-    let (fresh, block_bytes) = {
+    let (fresh, base, block_bytes) = {
         let blocks = state_blocks()
             .lock()
             .expect("state block table mutex poisoned");
         let block = blocks
             .get(&key)
             .ok_or_else(|| format!("state block {key:?} was not reserved"))?;
-        (!block.initialized, block.words.len() * 8)
+        (
+            !block.initialized,
+            block.words.as_ptr() as usize,
+            block.words.len() * 8,
+        )
     };
     if initial.len() > block_bytes {
         return Err(format!("state block {key:?} is smaller than its defaults"));
     }
-    // A fresh block takes over each field's current storage (an older block or
-    // per-field storage), keeping the overlapping prefix as in-place growth did.
-    // Lanes are row-major, so a prefix is whole rows.
+    // A block that is not the current storage of its fields takes over each
+    // field's current values (from an older block or per-field storage), keeping
+    // the overlapping prefix as in-place growth did. Lanes are row-major, so a
+    // prefix is whole rows. That covers a new block and one being used again
+    // after another layout was active in between.
+    let takes_over = fresh || !state_block_is_registered(base, fields);
     let mut bytes = initial.to_vec();
     bytes.resize(block_bytes, 0);
-    if fresh {
+    if takes_over {
         for field in fields {
             let width = state_block_field_width(field.kind);
             let Ok((address, len)) =
@@ -3522,7 +3529,7 @@ pub fn activate_state_block(
         let block = blocks
             .get_mut(&key)
             .ok_or_else(|| format!("state block {key:?} was not reserved"))?;
-        if !block.initialized {
+        if fresh {
             for field in fields.iter().filter(|field| field.len.is_none()) {
                 let value = match field.kind {
                     JitStorageKind::I32 => jit_i32_global_table()
@@ -3549,6 +3556,8 @@ pub fn activate_state_block(
                     }
                 }
             }
+        }
+        if takes_over {
             for (word, chunk) in block.words.iter_mut().zip(bytes.chunks(8)) {
                 let mut buffer = [0u8; 8];
                 buffer[..chunk.len()].copy_from_slice(chunk);
@@ -3659,37 +3668,84 @@ pub fn verify_state_block(key: StateBlockKey) -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot_state_blocks() -> HashMap<StateBlockKey, (Box<[u64]>, Vec<StateBlockField>)> {
-    state_blocks()
+/// Whether the block at `base` is the storage every one of `fields` is registered
+/// at. After a layout change the older block stays allocated for code compiled
+/// against it, but only the newer one is registered.
+fn state_block_is_registered(base: usize, fields: &[StateBlockField]) -> bool {
+    !fields.is_empty()
+        && fields.iter().all(|field| {
+            registered_storage(field.kind, field.collection_hash, field.field_hash)
+                .is_ok_and(|(address, _)| address == base + field.offset)
+        })
+}
+
+/// One block in a runtime snapshot.
+#[derive(Debug, Clone)]
+struct StateBlockSnapshot {
+    words: Box<[u64]>,
+    fields: Vec<StateBlockField>,
+    /// The block was its fields' registered storage when the snapshot was taken.
+    registered: bool,
+}
+
+fn snapshot_state_blocks() -> HashMap<StateBlockKey, StateBlockSnapshot> {
+    let blocks = state_blocks()
         .lock()
         .expect("state block table mutex poisoned")
         .iter()
         .filter(|(_, block)| block.initialized)
-        .map(|(key, block)| (*key, (block.words.clone(), block.fields.clone())))
+        .map(|(key, block)| {
+            (
+                *key,
+                block.words.as_ptr() as usize,
+                block.words.clone(),
+                block.fields.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    blocks
+        .into_iter()
+        .map(|(key, base, words, fields)| {
+            let registered = state_block_is_registered(base, &fields);
+            (
+                key,
+                StateBlockSnapshot {
+                    words,
+                    fields,
+                    registered,
+                },
+            )
+        })
         .collect()
 }
 
-/// Copies snapshot values back into the same blocks and re-registers their fields.
-/// Blocks keep their addresses, so compiled code that bakes them stays valid.
-fn restore_state_blocks(snapshot: &HashMap<StateBlockKey, (Box<[u64]>, Vec<StateBlockField>)>) {
-    let mut restored = Vec::new();
+/// Copies snapshot values back into the same blocks and registers the fields of
+/// the blocks that were registered when the snapshot was taken. Blocks keep their
+/// addresses, so compiled code that uses them as constants stays valid: the code
+/// live after a restore is the code whose blocks the snapshot had registered. A
+/// block first activated after the snapshot goes back to not activated.
+fn restore_state_blocks(snapshot: &HashMap<StateBlockKey, StateBlockSnapshot>) {
+    let mut registered = Vec::new();
     {
         let mut blocks = state_blocks()
             .lock()
             .expect("state block table mutex poisoned");
-        for (key, (words, fields)) in snapshot {
-            let Some(block) = blocks.get_mut(key) else {
+        for (key, block) in blocks.iter_mut() {
+            let Some(saved) = snapshot.get(key) else {
+                block.initialized = false;
                 continue;
             };
-            if block.words.len() == words.len() {
-                block.words.copy_from_slice(words);
+            if block.words.len() == saved.words.len() {
+                block.words.copy_from_slice(&saved.words);
             }
-            block.fields = fields.clone();
+            block.fields = saved.fields.clone();
             block.initialized = true;
-            restored.push((block.words.as_ptr() as usize, fields.clone()));
+            if saved.registered {
+                registered.push((block.words.as_ptr() as usize, saved.fields.clone()));
+            }
         }
     }
-    for (base, fields) in restored {
+    for (base, fields) in registered {
         register_state_block_fields(base, &fields);
     }
 }
@@ -4653,7 +4709,7 @@ pub struct JitRuntimeStateSnapshot {
     owned_f64_arrays: HashMap<ArrayKey, Vec<f64>>,
     owned_u8_arrays: HashMap<ArrayKey, Vec<u8>>,
     owned_u16_arrays: HashMap<ArrayKey, Vec<u16>>,
-    state_blocks: HashMap<StateBlockKey, (Box<[u64]>, Vec<StateBlockField>)>,
+    state_blocks: HashMap<StateBlockKey, StateBlockSnapshot>,
 }
 
 /// Captures state owned by the Stasis runtime.
