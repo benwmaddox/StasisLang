@@ -53,7 +53,8 @@ The block is aligned to 8 bytes.
   callers that pass only whole structs, the compiler knows `len = 1` and `index = 0`, and the
   address is `base + W_k`.
 - A nested view (`self.player`, `self.pointers[j]`) is plain arithmetic on the parent's base.
-- An array parameter is `{data, len}`: the first element's address and the element count.
+- An array parameter is `{data, len}`: the first element's address and the element count. For now
+  it also carries the array's name hash for host externs (see Status).
 
 ## Storage and the runtime
 
@@ -99,5 +100,12 @@ is no hashed fallback.
    writes a block-held field at its place inside the block.
 3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
    removed. Host-bound externs look the instance's path hash up from the base address.
-4. Array parameters as `{data, len}`: numeric arrays first, then text arrays once text headers
-   live in blocks.
+4. Array parameters by address. Done for arrays of `i32`, `bool`, `u32`, `f32` and `f64`: the
+   parameter is `{hash, data, len}`. The callee loads and stores at `data + index x width` after one
+   bounds check against `len`, and `.max_length` is `len`. The caller supplies `data` and `len`
+   from the array's storage, or passes its own parameter's words on. `hash` is the array's name
+   hash and is used only when the array goes to a host extern, which still takes it by name; it
+   goes away when host externs take addresses.
+   Still by name hash: `u8[]`, `u16[]` and text (`ascii[]`, `utf8[]`). Text and string literals are
+   passed where `u8[]` is expected, and a text value's length lives in separate scalars, so these
+   need text headers in blocks first.
