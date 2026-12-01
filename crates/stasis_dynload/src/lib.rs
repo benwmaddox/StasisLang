@@ -8790,15 +8790,10 @@ pub extern "C" fn stasis_jit_sys_memmove_f32(
 // Bulk byte operations over global `u8` storage
 // ============================================================
 
-/// Runs `operation` on `data[at..at + count]` of the registered global byte
-/// array `handle`. A range outside the array, or an array that is not global
-/// byte storage, is fatal before any byte is touched.
-fn with_global_byte_range<R>(
-    handle: i32,
-    at: i32,
-    count: i32,
-    operation: impl FnOnce(&mut [u8]) -> R,
-) -> R {
+/// The address of `data[at..at + count]` in the registered global byte array
+/// `handle`, and its length. A range outside the array, or an array that is not
+/// global byte storage, is fatal before any byte is touched.
+fn global_byte_range(handle: i32, at: i32, count: i32) -> (*mut u8, usize) {
     let registered = registered_u8_arrays()
         .lock()
         .expect("registered u8 array table mutex poisoned")
@@ -8815,10 +8810,22 @@ fn with_global_byte_range<R>(
         );
         std::process::abort();
     };
-    // Safety: the registration owns `len` bytes for the life of the program,
-    // and `start + count <= len` was checked above. Guest code is single
-    // threaded, so no other reference to these bytes is live during the call.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(start), count) };
+    // Safety: the registration owns `len` bytes, and `start <= len` was
+    // checked above.
+    (unsafe { (ptr as *mut u8).add(start) }, count)
+}
+
+fn with_global_byte_range<R>(
+    handle: i32,
+    at: i32,
+    count: i32,
+    operation: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    let (start, count) = global_byte_range(handle, at, count);
+    // Safety: the registration owns these bytes for the life of the program and
+    // the range was checked. Guest code is single threaded, so no other
+    // reference to them is live during the call.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(start, count) };
     operation(bytes)
 }
 
@@ -8854,6 +8861,15 @@ pub extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(data: i32, at: i32, count
         let position = bytes[skipped..].iter().position(|&b| b >= 128);
         global_byte_index(at, position.map(|offset| skipped + offset))
     })
+}
+
+#[no_mangle]
+pub extern "C" fn stasis_jit_sys_copy_u8(dst: i32, at: i32, src: i32, src_at: i32, count: i32) {
+    // Both ranges are checked before anything is written.
+    let (to, length) = global_byte_range(dst, at, count);
+    let (from, _) = global_byte_range(src, src_at, count);
+    // Safety: both ranges were checked; `ptr::copy` allows them to overlap.
+    unsafe { std::ptr::copy(from, to, length) };
 }
 
 #[no_mangle]

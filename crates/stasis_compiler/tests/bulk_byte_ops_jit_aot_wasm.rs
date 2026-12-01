@@ -138,7 +138,37 @@ function check_range(at: i32, count: i32): i32 {
     return 0;
 }
 
+function expected_after_copy(i: i32, to: i32, from: i32, count: i32): u8 {
+    if (i >= to && i < to + count) {
+        return from_pattern(i - to + from);
+    }
+    return from_pattern(i);
+}
+
+function from_pattern(i: i32): u8 {
+    return (i * 7 + 3) % 251;
+}
+
+// Overlapping copies within one array behave as a move.
+function check_copy(to: i32, from: i32, count: i32): bool {
+    for (let i: i32 = 0; i < 96; i += 1) {
+        data[i] = from_pattern(i);
+    }
+    data.copy_bytes(to, data, from, count);
+    for (let i: i32 = 0; i < 96; i += 1) {
+        if (data[i] != expected_after_copy(i, to, from, count)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function main(): i32 {
+    for (let count: i32 = 0; count < 36; count += 1) {
+        if (!check_copy(0, 5, count) || !check_copy(5, 0, count) || !check_copy(96 - count, 0, count)) {
+            return 800000 + count;
+        }
+    }
     for (let at: i32 = 0; at < 4; at += 1) {
         for (let count: i32 = 0; count < 36; count += 1) {
             let result: i32 = check_range(at, count);
@@ -204,6 +234,16 @@ function @host_export(trap_literal) trap_literal(): i32 {
     return index_of_byte("abc", 0, 1, 97);
 }
 
+function @host_export(trap_copy_destination) trap_copy_destination(): i32 {
+    data.copy_bytes(90, data, 0, 7);
+    return 0;
+}
+
+function @host_export(trap_copy_source) trap_copy_source(): i32 {
+    data.copy_bytes(90, holder.label, 38, 6);
+    return 0;
+}
+
 function @host_export(prepare_tail) prepare_tail(): i32 {
     for (let i: i32 = 90; i < 96; i += 1) {
         data[i] = 33;
@@ -222,13 +262,15 @@ function @host_export(check_tail) check_tail(): i32 {
 }
 "#;
 
-const TRAPS: [&str; 6] = [
+const TRAPS: [&str; 8] = [
     "trap_negative_at",
     "trap_negative_count",
     "trap_past_end",
     "trap_overflow",
     "trap_fill_past_end",
     "trap_literal",
+    "trap_copy_destination",
+    "trap_copy_source",
 ];
 const TRAP_CHILD: &str = "STASIS_BULK_BYTE_TRAP_CHILD";
 

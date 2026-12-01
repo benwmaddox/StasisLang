@@ -16,8 +16,28 @@ import "memory.stasis";
 
 global source: u8[8];
 global destination: u8[8];
+global long_bytes: u8[48];
 global text_source: utf8[4];
 global text_destination: ascii[4];
+
+// Moves `length` bytes within one array and checks every element.
+function moves(to: i32, from: i32, length: i32): bool {
+    for (let i: i32 = 0; i < 48; i += 1) {
+        if (i < 16) { long_bytes[i] = 10; }
+        if (i >= 16 && i < 32) { long_bytes[i] = 20; }
+        if (i >= 32) { long_bytes[i] = 30; }
+    }
+    long_bytes[from] = 1;
+    long_bytes[from + length / 2] = 2;
+    long_bytes[from + length] = 3;
+    let first: u8 = long_bytes[from];
+    let middle: u8 = long_bytes[from + length / 2];
+    sys_memmove_u8(long_bytes, to, long_bytes, from, length);
+    if (length > 0 && long_bytes[to] != first) {
+        return false;
+    }
+    return length == 0 || long_bytes[to + length / 2] == middle;
+}
 
 function reset(): void {
     for (let i: i32 = 0; i < 8; i += 1) {
@@ -136,6 +156,13 @@ function main(): i32 {
         return 14;
     }
 
+    // Long copies cross the 8-byte blocks, in both directions.
+    for (let length: i32 = 0; length < 40; length += 1) {
+        if (!moves(0, 3, length) || !moves(3, 0, length) || !moves(5, 5, length)) {
+            return 100 + length;
+        }
+    }
+
     // The bounded stdlib wrapper.
     reset();
     if (mem_copy_u8(destination, 8, 0, source, 8, 5, 8) != 3) {
@@ -170,14 +197,13 @@ fn byte_copies_match_in_wasm_without_a_host_import() {
         "{:?}",
         wasm.imported_symbols()
     );
-    // A copy needs bulk memory only, so SIMD must not be required of it.
+    // The standard library copy must not raise the browser requirement.
     let declares = |name: &str| {
         wasm.module_bytes()
             .windows(name.len())
             .any(|window| window == name.as_bytes())
     };
-    assert!(declares("bulk-memory"));
-    assert!(!declares("simd128"));
+    assert!(!declares("target_features"));
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

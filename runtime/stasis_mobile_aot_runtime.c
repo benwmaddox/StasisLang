@@ -1858,6 +1858,13 @@ int32_t stasis_jit_sys_index_of_non_ascii_u8(int32_t data, int32_t at, int32_t c
     return -1;
 }
 
+void stasis_jit_sys_copy_u8(int32_t dst, int32_t at, int32_t src, int32_t src_at, int32_t count) {
+    /* Both ranges are checked before anything is written. */
+    uint8_t *to = global_byte_range(dst, at, count);
+    const uint8_t *from = global_byte_range(src, src_at, count);
+    memmove(to, from, (size_t)count);
+}
+
 void stasis_jit_sys_fill_u8(int32_t data, int32_t at, int32_t count, int32_t value) {
     memset(global_byte_range(data, at, count), (uint8_t)value, (size_t)count);
 }

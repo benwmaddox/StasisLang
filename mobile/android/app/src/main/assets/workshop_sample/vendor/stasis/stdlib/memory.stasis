@@ -13,6 +13,7 @@ extern function @internal @effects(memory) sys_memmove_f32(dst: f32[], dst_index
 extern function @internal @effects(memory) sys_index_of_u8(data: u8[], at: i32, count: i32, value: u8): i32;
 extern function @internal @effects(memory) sys_index_of_non_ascii_u8(data: u8[], at: i32, count: i32): i32;
 extern function @internal @effects(memory) sys_fill_u8(data: u8[], at: i32, count: i32, value: u8): void;
+extern function @internal @effects(memory) sys_copy_u8(dst: u8[], at: i32, src: u8[], src_at: i32, count: i32): void;
 
 // Bulk byte operations over `data[at]` .. `data[at + count - 1]`.
 // `data` must be global storage: a global array or a field of a global struct.
@@ -34,6 +35,14 @@ function @inline index_of_non_ascii(data: u8[], at: i32, count: i32): i32 {
 // invariants, so this is for `u8[]` only.
 function @inline fill_bytes(data: u8[], at: i32, count: i32, value: u8): void {
     sys_fill_u8(data, at, count, value);
+}
+
+// Copy `count` bytes of `source`, starting at `source_at`, to `dst` at `at`.
+// The ranges may overlap. Much faster than `mem_copy_u8` for large copies, but
+// a Web program that calls it requires Wasm bulk memory. Both ranges must be
+// valid and global, as above; for `u8[]` only, like `fill_bytes`.
+function @inline copy_bytes(dst: u8[], at: i32, source: u8[], source_at: i32, count: i32): void {
+    sys_copy_u8(dst, at, source, source_at, count);
 }
 
 // Copy `count` bytes from src to dst, clamped to both buffers.

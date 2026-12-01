@@ -80,6 +80,7 @@ pub(crate) const AOT_RUNTIME_EXPORT_SYMBOLS: &[&str] = &[
     "stasis_jit_storage_load_i32",
     "stasis_jit_storage_save_ascii",
     "stasis_jit_storage_save_i32",
+    "stasis_jit_sys_copy_u8",
     "stasis_jit_sys_fill_u8",
     "stasis_jit_sys_index_of_non_ascii_u8",
     "stasis_jit_sys_index_of_u8",
