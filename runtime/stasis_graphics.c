@@ -1888,6 +1888,23 @@ STASIS_EXPORT int stasis_host_copy_runtime_error(char* output, size_t output_siz
     return has_error;
 }
 
+// Loading progress for host shells. Every asset load counts as started when
+// requested and stays outstanding until it settles. The counters are atomic
+// because a shell reads them from its UI thread while main() may be blocked
+// inside a load on the runtime thread.
+static SDL_AtomicInt g_loading_started;
+static SDL_AtomicInt g_loading_blocking;
+static SDL_AtomicInt g_loading_tasks_outstanding;
+
+STASIS_EXPORT int stasis_host_read_loading_progress(int* started, int* outstanding)
+{
+    if (!started || !outstanding) return 0;
+    *started = SDL_GetAtomicInt(&g_loading_started);
+    *outstanding = SDL_GetAtomicInt(&g_loading_blocking)
+        + SDL_GetAtomicInt(&g_loading_tasks_outstanding);
+    return 1;
+}
+
 static void stasis_report_runtime_errorf(const char* format, ...)
 {
     char message[512];
@@ -3187,6 +3204,22 @@ fail:
 
 static StasisAssetTask* stasis_asset_task_find_locked(int task_id);
 
+// Runs on the runtime thread after any call that can settle a task.
+static void stasis_loading_refresh_tasks(void) {
+    if (!g_asset_task_mutex) return;
+    int outstanding = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        const int state = g_asset_tasks[i].state;
+        if (state == STASIS_ASSET_TASK_PENDING || state == STASIS_ASSET_TASK_LOADING ||
+            state == STASIS_ASSET_TASK_DECODED || state == STASIS_ASSET_TASK_PUBLISHING) {
+            outstanding += 1;
+        }
+    }
+    SDL_UnlockMutex(g_asset_task_mutex);
+    SDL_SetAtomicInt(&g_loading_tasks_outstanding, outstanding);
+}
+
 static int stasis_asset_task_request(
     int kind,
     const char* path,
@@ -3267,6 +3300,8 @@ static int stasis_asset_task_request(
         if (task) SDL_SignalCondition(g_asset_task_condition);
         SDL_UnlockMutex(g_asset_task_mutex);
     }
+    SDL_AddAtomicInt(&g_loading_started, 1);
+    stasis_loading_refresh_tasks();
     return id;
 }
 
@@ -7838,7 +7873,17 @@ static void gfx_asset_watch_apply_pending_changes(void) {
  * The sprite will be rasterized to fit within max_w x max_h while preserving aspect ratio.
  * Returns an integer handle (stable for the lifetime of the process).
  */
+static int stasis_gfx_load_sprite_blocking(const char* path, int max_w, int max_h);
+
 STASIS_EXPORT int stasis_gfx_load_sprite(const char* path, int max_w, int max_h) {
+    SDL_AddAtomicInt(&g_loading_started, 1);
+    SDL_AddAtomicInt(&g_loading_blocking, 1);
+    const int handle = stasis_gfx_load_sprite_blocking(path, max_w, max_h);
+    SDL_AddAtomicInt(&g_loading_blocking, -1);
+    return handle;
+}
+
+static int stasis_gfx_load_sprite_blocking(const char* path, int max_w, int max_h) {
     const StasisSpriteAtlasPolicyV3 atlas_policy = g_next_sprite_atlas_policy_v3;
     g_next_sprite_atlas_policy_v3 = stasis_sprite_atlas_policy_v3_standalone();
     if (!path || !*path) return 0;
@@ -8092,7 +8137,15 @@ static StasisAssetTask* stasis_asset_task_find_locked(int task_id) {
     return NULL;
 }
 
+static int stasis_asset_task_poll_unobserved(int task_id);
+
 STASIS_EXPORT int stasis_asset_task_poll(int task_id) {
+    const int state = stasis_asset_task_poll_unobserved(task_id);
+    stasis_loading_refresh_tasks();
+    return state;
+}
+
+static int stasis_asset_task_poll_unobserved(int task_id) {
     if (!g_asset_task_mutex) return STASIS_ASSET_TASK_NONE;
     SDL_LockMutex(g_asset_task_mutex);
     StasisAssetTask* task = stasis_asset_task_find_locked(task_id);
@@ -8167,7 +8220,14 @@ STASIS_EXPORT int stasis_asset_task_take_handle(int task_id) {
     return handle;
 }
 
+static void stasis_asset_task_cancel_unobserved(int task_id);
+
 STASIS_EXPORT void stasis_asset_task_cancel(int task_id) {
+    stasis_asset_task_cancel_unobserved(task_id);
+    stasis_loading_refresh_tasks();
+}
+
+static void stasis_asset_task_cancel_unobserved(int task_id) {
     if (!g_asset_task_mutex) return;
     int kind = 0;
     int handle = 0;
@@ -10168,7 +10228,17 @@ STASIS_EXPORT int stasis_test_font_raster_size(int font_handle) {
 }
 
 /* Load a TrueType font from disk */
+static int stasis_load_font_blocking(const char* path, int font_size);
+
 STASIS_EXPORT int stasis_load_font(const char* path, int font_size) {
+    SDL_AddAtomicInt(&g_loading_started, 1);
+    SDL_AddAtomicInt(&g_loading_blocking, 1);
+    const int handle = stasis_load_font_blocking(path, font_size);
+    SDL_AddAtomicInt(&g_loading_blocking, -1);
+    return handle;
+}
+
+static int stasis_load_font_blocking(const char* path, int font_size) {
     if (!path || font_size <= 0) return 0;
     if (!g_window) return 0;
 
