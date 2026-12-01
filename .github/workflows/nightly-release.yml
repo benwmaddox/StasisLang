@@ -1104,11 +1104,8 @@ jobs:
             ext: zip
             executable: stasis.exe
             vsce_target: win32-x64
-          - os: macos-15
-            archive: stasis-nightly-osx-arm64
-            ext: tar.gz
-            executable: bin/stasis
-            vsce_target: darwin-arm64
+          # The macOS (darwin-arm64) editor lane is dropped for now: it repeatedly
+          # waited out its time limit without a runner and blocked publication.
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:

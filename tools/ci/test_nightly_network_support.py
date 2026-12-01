@@ -244,7 +244,8 @@ class NightlyNetworkSupportContractTests(unittest.TestCase):
             self.assertNotIn(marker, (ROOT / ".github/workflows/pr-ci.yml").read_text(encoding="utf-8"))
         for archive in ("stasis-nightly-linux-x64", "stasis-nightly-win-x64", "stasis-nightly-osx-arm64"):
             self.assertIn(f"archive: {archive}", self.workflow)
-        self.assertIn("vsce_target: darwin-arm64", self.workflow)
+        # The macOS editor lane is dropped for now; the macOS toolchain archive remains.
+        self.assertNotIn("vsce_target: darwin-arm64", self.workflow)
         self.assertIn("name: stasis-nightly-osx-arm64", self.workflow)
         self.assertIn("python3 tools/audit_release_bundle.py", self.workflow)
         self.assertIn("python tools/audit_release_bundle.py", self.workflow)
