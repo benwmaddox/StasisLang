@@ -9,19 +9,24 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.ActivityNotFoundException;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.stasislang.shell.StasisAssetCache;
+import com.stasislang.shell.StasisLoadingGate;
 import com.stasislang.shell.NetworkJoinPolicy;
 import com.stasislang.shell.StasisReplaySaf;
 import org.libsdl.app.SDLActivity;
@@ -35,6 +40,7 @@ public final class MainActivity extends SDLActivity {
     private static final String INVALID_ASSET_ROOT = ".stasis_asset_root_unavailable";
     private static final long HUD_UPDATE_INTERVAL_MS = 200L;
     private static final long REPLAY_RECEIPT_POLL_INTERVAL_MS = 16L;
+    private static final long LOADING_POLL_INTERVAL_MS = 33L;
     private static final double FRAME_BUDGET_MILLIS = 1000.0 / 60.0;
     private static final boolean STASIS_NETWORK_ENABLED = @STASIS_NETWORK_ENABLED@ != 0;
     private static final boolean STASIS_NETWORK_CLIENT_ENABLED =
@@ -55,6 +61,7 @@ public final class MainActivity extends SDLActivity {
     private static native boolean nativeReadPerformanceMetrics(float[] output);
     private static native void nativeSetPerformanceMetricsEnabled(boolean enabled);
     private static native String nativeReadRuntimeError();
+    private static native boolean nativeReadLoadingProgress(int[] output);
     private static native String nativeReadReplayReceipt();
     private static native String nativeReadNetworkJoinUrl();
     private static native int nativeProvisionNetworkClient(String joinUrl);
@@ -77,6 +84,11 @@ public final class MainActivity extends SDLActivity {
     private String joinUrlValue;
     private Runnable hudUpdater;
     private Runnable replayReceiptUpdater;
+    private StasisLoadingGate loadingGate = new StasisLoadingGate();
+    private final int[] nativeLoading = new int[3];
+    private View loadingPage;
+    private View loadingFill;
+    private Runnable loadingUpdater;
     private boolean terminalReplayResultLaunched;
     private String displayedRuntimeError;
     private String displayedReplayReceipt;
@@ -164,6 +176,7 @@ public final class MainActivity extends SDLActivity {
                 assetBase = assetBase.getCanonicalFile();
             }
             nativeSetAssetRoot(assetBase.getPath());
+            loadingGate = new StasisLoadingGate(StasisLoadingGate.countLoadableAssets(assetBase));
             if (BuildConfig.STASIS_SEAM_TESTS && "IT-021".equals(seamTestId)) {
                 nativeSetAssetManifestSha256(result.getManifestSha256());
             }
@@ -182,6 +195,11 @@ public final class MainActivity extends SDLActivity {
             startupError = "Asset verification failed\n" + diagnostic;
         }
         super.onCreate(state);
+        // Seam tests and replays capture the game's own first frames.
+        if (startupError == null && startupReplay == null
+                && !(BuildConfig.STASIS_SEAM_TESTS && seamTestId != null)) {
+            installLoadingPage();
+        }
         installDiagnosticOverlay();
         if (startupError != null) showRuntimeError(startupError);
         if (startupReplayDiagnostic != null) {
@@ -335,6 +353,7 @@ public final class MainActivity extends SDLActivity {
         showTerminalReplayResultIfAvailable();
         stopReplayReceiptUpdates();
         stopPerformanceHudUpdates();
+        hideLoadingPage();
         if (STASIS_NETWORK_CLIENT_ENABLED) nativeShutdownNetworkClient();
         super.onDestroy();
     }
@@ -524,6 +543,84 @@ public final class MainActivity extends SDLActivity {
             diagnosticLayer.addView(joinUrl, joinParams);
         }
         diagnosticLayer.requestApplyInsets();
+    }
+
+    // The loading page covers the game from launch until startup assets have
+    // settled. It takes no touches, so input still reaches the game beneath.
+    private void installLoadingPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setGravity(Gravity.CENTER);
+        page.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[] {
+                        Color.rgb(0x10, 0x2a, 0x24), Color.rgb(0x0b, 0x1d, 0x1a),
+                        Color.rgb(0x07, 0x13, 0x1d)
+                }));
+        page.setPadding(dp(32), dp(24), dp(32), dp(24));
+        page.setContentDescription("Loading");
+
+        int gold = Color.rgb(0xd8, 0xba, 0x70);
+        TextView title = new TextView(this);
+        title.setText(getApplicationInfo().loadLabel(getPackageManager()));
+        title.setAllCaps(true);
+        title.setTextColor(gold);
+        title.setTextSize(34.0f);
+        title.setTypeface(Typeface.SERIF);
+        title.setLetterSpacing(0.055f);
+        title.setGravity(Gravity.CENTER);
+        page.addView(title, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView status = new TextView(this);
+        status.setText("Loading assets…");
+        status.setAllCaps(true);
+        status.setTextColor(Color.rgb(0xb9, 0xc2, 0xb5));
+        status.setTextSize(12.0f);
+        status.setLetterSpacing(0.1f);
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        statusParams.setMargins(0, dp(18), 0, dp(14));
+        page.addView(status, statusParams);
+
+        GradientDrawable trackShape = new GradientDrawable();
+        trackShape.setColor(Color.argb(0x33, 0xc7, 0xb4, 0x7b));
+        trackShape.setCornerRadius(dp(2));
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(trackShape);
+        track.setClipToOutline(true);
+        loadingFill = new View(this);
+        loadingFill.setBackgroundColor(gold);
+        loadingFill.setPivotX(0.0f);
+        loadingFill.setScaleX(loadingGate.fraction());
+        track.addView(loadingFill, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        page.addView(track, new LinearLayout.LayoutParams(dp(320), dp(4)));
+
+        loadingPage = page;
+        addContentView(page, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        loadingUpdater = new Runnable() {
+            @Override public void run() {
+                if (loadingUpdater == null) return;
+                if (nativeReadLoadingProgress(nativeLoading)
+                        && loadingGate.update(nativeLoading[0], nativeLoading[1],
+                                nativeLoading[2] != 0, SystemClock.uptimeMillis())) {
+                    Log.i("Stasis", "Loading page hidden after asset_loads=" + nativeLoading[0]);
+                    hideLoadingPage();
+                    return;
+                }
+                loadingFill.setScaleX(loadingGate.fraction());
+                hudHandler.postDelayed(this, LOADING_POLL_INTERVAL_MS);
+            }
+        };
+        hudHandler.post(loadingUpdater);
+    }
+
+    private void hideLoadingPage() {
+        if (loadingUpdater != null) hudHandler.removeCallbacks(loadingUpdater);
+        loadingUpdater = null;
+        if (loadingPage != null) loadingPage.setVisibility(View.GONE);
     }
 
     private void togglePerformanceHud() {
@@ -730,6 +827,7 @@ public final class MainActivity extends SDLActivity {
     private void showRuntimeError(String message) {
         if (runtimeError == null || message == null || message.equals(displayedRuntimeError)) return;
         displayedRuntimeError = message;
+        hideLoadingPage();
         String displayMessage = "Release runtime error\n" + message;
         runtimeError.setText(displayMessage);
         runtimeError.setContentDescription("Stasis runtime error\n" + displayMessage);

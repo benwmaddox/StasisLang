@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The window behind the first frame matches the loading page, so launch
+     reads as one loading screen instead of a system splash followed by it. -->
+<resources>
+    <color name="stasis_loading_background">#0b1d1a</color>
+    <style name="StasisGameTheme" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@color/stasis_loading_background</item>
+    </style>
+</resources>

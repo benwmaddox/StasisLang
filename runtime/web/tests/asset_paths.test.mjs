@@ -62,6 +62,7 @@ export async function loadRuntime(game, options = {}) {
       if (id === "stasis-hud") return { textContent: "" };
       if (id === "stasis-audio") return { addEventListener() {}, disabled: false, textContent: "" };
       if (id === "stasis-error") return errorBox;
+      if (options.elements && id in options.elements) return options.elements[id];
       return null;
     },
     addEventListener() {},
@@ -99,7 +100,7 @@ export async function loadRuntime(game, options = {}) {
         return { instance };
       },
     },
-    fetch: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0) }),
+    fetch: options.fetch || (async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0) })),
     requestAnimationFrame: callback => {
       animationFrames.push(true);
       frameCallbacks.push(callback);
@@ -111,7 +112,7 @@ export async function loadRuntime(game, options = {}) {
     console,
     Image: class {
       addEventListener() {}
-      decode() { return Promise.resolve(); }
+      decode() { return options.imageDecode ? options.imageDecode(this) : Promise.resolve(); }
       set src(value) {
         this.value = value;
         imageSources.push(value);
@@ -421,4 +422,155 @@ test("unsupported host export ABI stops startup before main", async () => {
   assert.equal(mainCalls, 0);
   assert.equal(runtime.document.body.dataset.ready, "false");
   assert.match(runtime.errorBox.textContent, /host export ABI/);
+});
+
+const progressElements = () => {
+  const values = [];
+  const statuses = [];
+  const status = { set textContent(value) { statuses.push(value); } };
+  return {
+    values, statuses,
+    elements: {
+      "stasis-loading": { dataset: {}, textContent: "" },
+      "stasis-loading-status": status,
+      "stasis-loading-progress": {
+        setAttribute(name, value) { if (name === "aria-valuenow") values.push(Number(value)); },
+        style: { setProperty() {} },
+      },
+    },
+  };
+};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("web loading progress advances as each startup asset settles and fills only when the shell hides", async () => {
+  const releases = [];
+  const progress = progressElements();
+  const shell = progress.elements["stasis-loading"];
+  const runtime = await loadRuntime({
+    memory: {},
+    strings: { "7": "assets/first.ttf", "8": "assets/second.ttf" },
+  }, {
+    elements: progress.elements,
+    main: env => {
+      env.load_font(7, 20);
+      env.load_font(8, 24);
+    },
+    fontLoad: font => new Promise(resolve => releases.push(() => resolve(font))),
+  });
+
+  assert.deepEqual(progress.values, [30]);
+  assert.equal(progress.statuses.at(-1), "Loading assets…");
+  releases[0]();
+  await settle();
+  assert.deepEqual(progress.values, [30, 53]);
+  releases[1]();
+  await runtime.runtimePromise;
+  assert.deepEqual(progress.values, [30, 53, 77]);
+  assert.equal(shell.dataset.hidden, "false");
+  assert.equal(shell.dataset.holding, "true");
+
+  runtime.runFrame(0);
+  runtime.runFrame(199);
+  assert.equal(shell.dataset.hidden, "false");
+  runtime.runFrame(200);
+  assert.equal(shell.dataset.hidden, "true");
+  assert.deepEqual(progress.values, [30, 53, 77, 100]);
+});
+
+test("web loading progress measures one-at-a-time requests against the packaged asset count", async () => {
+  const progress = progressElements();
+  const decodes = [];
+  let ticks = 0;
+  const runtime = await loadRuntime({
+    memory: {},
+    strings: { "7": "assets/a.png", "8": "assets/b.png" },
+    asset_urls: {
+      "assets/a.png": "assets/a.png", "assets/b.png": "assets/b.png",
+      "assets/c.png": "assets/c.png", "assets/d.png": "assets/d.png",
+    },
+  }, {
+    elements: progress.elements,
+    imageDecode: () => new Promise((_resolve, reject) => decodes.push(reject)),
+    tick: env => {
+      ticks += 1;
+      if (ticks === 1) env.stasis_jit_asset_request_sprite(7, 32, 32);
+      if (ticks === 3) env.stasis_jit_asset_request_sprite(8, 32, 32);
+    },
+  });
+  await runtime.runtimePromise;
+
+  runtime.runFrame(0);
+  await settle();
+  decodes.shift()(new Error("decode failed"));
+  await settle();
+  assert.deepEqual(progress.values, [30, 48], "one of four packaged assets, not one of one");
+  runtime.runFrame(50);
+  runtime.runFrame(100);
+  await settle();
+  decodes.shift()(new Error("decode failed"));
+  await settle();
+  assert.deepEqual(progress.values, [30, 48, 65]);
+});
+
+test("web loading progress follows streamed Wasm bytes without moving backward", async () => {
+  const progress = progressElements();
+  const chunks = [new Uint8Array(25), new Uint8Array(25), new Uint8Array(50)];
+  const runtime = await loadRuntime({ memory: {}, strings: {} }, {
+    elements: progress.elements,
+    fetch: async () => ({
+      ok: true,
+      headers: { get: name => name === "content-length" ? "100" : null },
+      body: { getReader: () => ({ read: async () => chunks.length ? { done: false, value: chunks.shift() } : { done: true } }) },
+      arrayBuffer: async () => { throw new Error("streamed response must not be re-read"); },
+    }),
+  });
+  await runtime.runtimePromise;
+
+  assert.deepEqual(progress.values, [8, 15, 30]);
+});
+
+test("web loading shell stays up while assets requested from early ticks are outstanding", async () => {
+  const progress = progressElements();
+  const shell = progress.elements["stasis-loading"];
+  const decodes = [];
+  let ticks = 0;
+  let task = 0;
+  let lateTask = 0;
+  const runtime = await loadRuntime({
+    memory: {},
+    strings: { "7": "assets/hero.png", "8": "assets/late.png" },
+  }, {
+    elements: progress.elements,
+    imageDecode: () => new Promise((_resolve, reject) => decodes.push(reject)),
+    tick: env => {
+      ticks += 1;
+      if (ticks === 2) task = env.stasis_jit_asset_request_sprite(7, 32, 32);
+      if (ticks === 7) lateTask = env.stasis_jit_asset_request_sprite(8, 32, 32);
+    },
+  });
+  await runtime.runtimePromise;
+
+  runtime.runFrame(0);
+  runtime.runFrame(100);
+  await settle();
+  assert.equal(runtime.env.stasis_jit_asset_task_poll(task), 2);
+  runtime.runFrame(5000);
+  assert.equal(shell.dataset.hidden, "false", "an outstanding request keeps the shell regardless of elapsed time");
+  assert.deepEqual(progress.values, [30]);
+
+  decodes.shift()(new Error("decode failed"));
+  await settle();
+  assert.equal(runtime.env.stasis_jit_asset_task_poll(task), 4);
+  assert.deepEqual(progress.values, [30, 65], "a failed request is settled, so the game can show its own error");
+  runtime.runFrame(5100);
+  runtime.runFrame(5299);
+  assert.equal(shell.dataset.hidden, "false");
+  runtime.runFrame(5300);
+  assert.equal(shell.dataset.hidden, "true");
+  assert.deepEqual(progress.values, [30, 65, 100]);
+
+  runtime.runFrame(5400);
+  assert.equal(runtime.env.stasis_jit_asset_task_poll(lateTask), 2);
+  runtime.runFrame(5500);
+  assert.equal(shell.dataset.hidden, "true", "gameplay-time requests never bring the shell back");
 });

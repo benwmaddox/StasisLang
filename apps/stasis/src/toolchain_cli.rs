@@ -246,6 +246,7 @@ const KNOWLEDGE_FILES: &[&str] = &[
     "examples/src/pong_goal.stasis",
     "examples/src/snake_turn.stasis",
     "examples/src/loading_screen.stasis",
+    "examples/src/loading_batch.stasis",
     "examples/src/display_spaces.stasis",
     "examples/src/feature_reference.stasis",
     "examples/src/sdl_keyboard.stasis",
@@ -258,6 +259,7 @@ const KNOWLEDGE_FILES: &[&str] = &[
     "examples/tests/pong_goal.test.stasis",
     "examples/tests/snake_turn.test.stasis",
     "examples/tests/loading_screen.test.stasis",
+    "examples/tests/loading_batch.test.stasis",
     "examples/tests/display_spaces.test.stasis",
     "examples/tests/feature_reference.test.stasis",
     "examples/tests/sdl_keyboard.test.stasis",
@@ -7715,7 +7717,8 @@ fn package_web_workspace_with_portal(
             .any(|symbol| symbol.starts_with("stasis_web_network_"));
         let wasm_url = web_content_hash_url("game.wasm", &wasm.bytes);
         let linked_runtime = link_web_runtime(&process, audio_enabled, network_runtime_imported)?
-            .replace("__STASIS_WASM_URL__", &wasm_url);
+            .replace("__STASIS_WASM_URL__", &wasm_url)
+            .replace("__STASIS_WASM_BYTES__", &wasm.bytes.len().to_string());
         let packaged_runtime = if development_build {
             linked_runtime.clone()
         } else {

@@ -226,3 +226,64 @@ function failed(self: AudioAsset): bool {
     let current: AssetState = self.status();
     return current == AssetState.Failed || current == AssetState.Cancelled;
 }
+
+// Loads a batch of assets in the background and counts it for a loading bar.
+// Each tick: start_count(), then for every asset count() it and, while it has
+// not been requested, load() it only when request_slot() allows. Then
+// finish_count(progress) returns the percentage to display. request_slot()
+// keeps at most LOADING_BATCH_WINDOW requests in flight, because the native
+// host has a fixed number of task slots shared by the whole game.
+const LOADING_BATCH_WINDOW: i32 = 16;
+
+struct LoadingBatch {
+    total_count: i32;
+    loaded_count: i32;
+    failed_count: i32;
+    in_flight_count: i32;
+}
+
+function start_count(self: LoadingBatch): void {
+    self.total_count = 0;
+    self.loaded_count = 0;
+    self.failed_count = 0;
+    self.in_flight_count = 0;
+}
+
+function @internal count_state(self: LoadingBatch, state: AssetState): void {
+    self.total_count += 1;
+    if (state == AssetState.Loaded) {
+        self.loaded_count += 1;
+    } else if (state == AssetState.Failed || state == AssetState.Cancelled) {
+        self.failed_count += 1;
+    } else if (state == AssetState.Pending || state == AssetState.Loading) {
+        self.in_flight_count += 1;
+    }
+}
+
+// Returns true when the asset still needs to be requested.
+function count(self: LoadingBatch, asset: ImageAsset): bool {
+    let state: AssetState = asset.status();
+    self.count_state(state);
+    return state == AssetState.None;
+}
+
+// Returns true when the asset still needs to be requested.
+function count(self: LoadingBatch, asset: AudioAsset): bool {
+    let state: AssetState = asset.status();
+    self.count_state(state);
+    return state == AssetState.None;
+}
+
+// True when another request may start this tick. Call it only for an asset
+// that is about to be loaded.
+function request_slot(self: LoadingBatch): bool {
+    if (self.in_flight_count >= LOADING_BATCH_WINDOW) {
+        return false;
+    }
+    self.in_flight_count += 1;
+    return true;
+}
+
+function finish_count(self: LoadingBatch, progress: LoadingProgress): i32 {
+    return progress.advance(self.total_count, self.loaded_count, self.failed_count);
+}

@@ -1,0 +1,48 @@
+import "/vendor/stasis/stdlib/audio.stasis";
+
+global batch: LoadingBatch;
+global progress: LoadingProgress;
+global hero_image: ImageAsset;
+global hero: Sprite;
+global music: AudioAsset;
+global percent: i32;
+global loading: bool;
+
+function main(): i32 {
+    init_window(640, 360, "Loading batch example");
+    progress.reset();
+    percent = 0;
+    loading = true;
+    return 0;
+}
+
+function step_loading(): void {
+    batch.start_count();
+    if (batch.count(hero_image, hero) && batch.request_slot()) {
+        hero_image.load("assets/hero.svg", 64, 64);
+    }
+    if (batch.count(music) && batch.request_slot()) {
+        music.load("assets/music.wav");
+    }
+    percent = batch.finish_count(progress);
+}
+
+function tick(): i32 {
+    if (loading) {
+        step_loading();
+        if (progress.complete()) {
+            loading = false;
+        }
+    }
+    return 0;
+}
+
+function render(): i32 {
+    clear(0.04, 0.11, 0.10, 1.0);
+    if (loading) {
+        draw_loading_bar(percent, 120.0, 175.0, 400.0, 10.0);
+    } else {
+        draw_sprite(hero.reference(), 288.0, 148.0, 64.0, 64.0, 0, 255);
+    }
+    return 0;
+}
