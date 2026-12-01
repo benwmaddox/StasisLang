@@ -134,6 +134,38 @@ int main(void) {
     CHECK(stasis_asset_task_poll(sprite_task) == 0);
     CHECK(stasis_asset_task_poll(audio_task) == 0);
 
+    /* Frames publish decoded tasks, so an asset the game never polls does not
+     * stall the assets requested after it. */
+    int32_t* idle_i32 = (int32_t*)calloc(STASIS_RENDER_I32_COUNT, sizeof(int32_t));
+    float* idle_f32 = (float*)calloc(STASIS_RENDER_F32_COUNT, sizeof(float));
+    CHECK(idle_i32 && idle_f32);
+    idle_i32[STASIS_RENDER_I_MAGIC] = STASIS_RENDER_MAGIC;
+    idle_i32[STASIS_RENDER_I_VERSION] = STASIS_RENDER_VERSION;
+    int unpolled_audio_task = stasis_asset_request_audio(STASIS_TEST_AUDIO_PATH);
+    int later_audio_task = stasis_asset_request_audio(STASIS_TEST_AUDIO_PATH);
+    int later_sprite_task = stasis_asset_request_sprite(STASIS_TEST_SPRITE_PATH, 12, 12);
+    CHECK(unpolled_audio_task > 0 && later_audio_task > 0 && later_sprite_task > 0);
+    int later_audio_state = 0;
+    int later_sprite_state = 0;
+    for (int tick = 0; tick < 2000; tick++) {
+        stasis_gfx_submit(idle_i32, idle_f32);
+        later_audio_state = stasis_asset_task_poll(later_audio_task);
+        later_sprite_state = stasis_asset_task_poll(later_sprite_task);
+        if (later_audio_state == 3 && later_sprite_state == 3) break;
+        stasis_sleep_ms(1);
+    }
+    CHECK(later_audio_state == 3);
+    CHECK(later_sprite_state == 3);
+    int unpolled_audio = stasis_asset_task_take_handle(unpolled_audio_task);
+    int later_audio = stasis_asset_task_take_handle(later_audio_task);
+    int later_sprite = stasis_asset_task_take_handle(later_sprite_task);
+    CHECK(unpolled_audio > 0 && later_audio > 0 && later_sprite > 0);
+    stasis_audio_release(unpolled_audio);
+    stasis_audio_release(later_audio);
+    stasis_gfx_release_sprite(later_sprite);
+    free(idle_i32);
+    free(idle_f32);
+
     int sprite_state[7] = {0};
     CHECK(stasis_test_get_sprite_state(sprite, sprite_state, 5) == 1);
     CHECK(sprite_state[0] == 1 && sprite_state[1] == 1 && sprite_state[3] >= 1);
