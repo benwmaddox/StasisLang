@@ -1697,6 +1697,64 @@ impl Compiler {
         })
     }
 
+    /// Size and call-site count of every reachable function, for the inline report.
+    pub(crate) fn inline_report(
+        &mut self,
+        required_emit_roots: &[String],
+    ) -> CompileResult<crate::performance::InlineReport> {
+        let hirs = self.analysis_hirs(required_emit_roots)?;
+        let mut call_sites: BTreeMap<FunctionId, usize> = BTreeMap::new();
+        for function in &self.functions {
+            if hirs.contains_key(&function.id) {
+                for site in &function.call_sites {
+                    *call_sites.entry(site.callee).or_default() += 1;
+                }
+            }
+        }
+        let callees: BTreeMap<FunctionId, Vec<FunctionId>> = self
+            .functions
+            .iter()
+            .map(|function| {
+                let mut callees = function.dependencies.clone();
+                callees.extend(function.call_sites.iter().map(|site| site.callee));
+                (function.id, callees)
+            })
+            .collect();
+        let reaches_itself = |start: FunctionId| {
+            let mut seen = BTreeSet::new();
+            let mut pending = callees.get(&start).cloned().unwrap_or_default();
+            while let Some(next) = pending.pop() {
+                if next == start {
+                    return true;
+                }
+                if seen.insert(next) {
+                    pending.extend(callees.get(&next).into_iter().flatten().copied());
+                }
+            }
+            false
+        };
+        let facts = self
+            .functions
+            .iter()
+            .filter_map(|function| {
+                let hir = hirs.get(&function.id)?;
+                Some(crate::performance::InlineFunctionFacts {
+                    function: function.name.clone(),
+                    module: function.module_alias.clone(),
+                    body_nodes: hir_weight(&hir.statements),
+                    call_sites: call_sites.get(&function.id).copied().unwrap_or(0),
+                    marked_inline: function.inline,
+                    has_preflight_contract: function.requires_contract.is_some(),
+                    recursive: reaches_itself(function.id),
+                })
+            })
+            .collect();
+        Ok(crate::performance::build_inline_report(
+            INLINE_AUTO_BODY_WEIGHT,
+            facts,
+        ))
+    }
+
     /// Bodies the native emitter may expand while emitting `function_ids`:
     /// every `@inline` function and every small function reachable from them
     /// through calls that can themselves be expanded.

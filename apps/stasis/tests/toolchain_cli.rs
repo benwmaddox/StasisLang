@@ -1772,6 +1772,10 @@ fn inspect_reports_nested_costs_tick_budget_layout_and_mobile_estimates() {
         String::from_utf8_lossy(&inspected.stderr)
     );
     let result = json_stdout(&inspected);
+    let inlining = &result["result"]["inlining"];
+    assert_eq!(inlining["schema_version"], 1);
+    assert_eq!(inlining["automatic_body_nodes"], 16);
+    assert!(inlining["functions"].is_array());
     let performance = &result["result"]["performance"];
     assert_eq!(performance["schema_version"], 1);
     assert_eq!(performance["tick_budget_us"], 1);
