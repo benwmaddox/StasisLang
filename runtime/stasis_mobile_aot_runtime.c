@@ -1829,6 +1829,39 @@ static void copy_f32_values(int32_t dst, int32_t di, int32_t src, int32_t si, in
     }
 }
 
+/* Bulk byte operations: the range must lie inside global byte storage, or the
+ * call is fatal before any byte is touched. */
+static uint8_t *global_byte_range(int32_t data, int32_t at, int32_t count) {
+    StasisArray *entry = find_array(data, 0, STASIS_VALUE_U8, 0);
+    if (entry == NULL || entry->data == NULL || at < 0 || count < 0 ||
+        (size_t)at > entry->length || (size_t)count > entry->length - (size_t)at) {
+        fprintf(stderr,
+            "stasis: fatal: bulk byte operation needs a range inside a global byte array "
+            "(index %" PRId32 ", count %" PRId32 ")\n", at, count);
+        abort();
+    }
+    return (uint8_t *)entry->data + at;
+}
+
+int32_t stasis_jit_sys_index_of_u8(int32_t data, int32_t at, int32_t count, int32_t value) {
+    const uint8_t *start = global_byte_range(data, at, count);
+    const uint8_t *match = memchr(start, (uint8_t)value, (size_t)count);
+    return match == NULL ? -1 : at + (int32_t)(match - start);
+}
+
+int32_t stasis_jit_sys_index_of_non_ascii_u8(int32_t data, int32_t at, int32_t count) {
+    const uint8_t *start = global_byte_range(data, at, count);
+    int32_t index;
+    for (index = 0; index < count; index += 1) {
+        if (start[index] >= 128) return at + index;
+    }
+    return -1;
+}
+
+void stasis_jit_sys_fill_u8(int32_t data, int32_t at, int32_t count, int32_t value) {
+    memset(global_byte_range(data, at, count), (uint8_t)value, (size_t)count);
+}
+
 void stasis_jit_sys_memcpy_u8(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_u8_values(d, di, s, si, n); }
 void stasis_jit_sys_memcpy_i32(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_i32_values(d, di, s, si, n); }
 void stasis_jit_sys_memcpy_f32(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_f32_values(d, di, s, si, n); }

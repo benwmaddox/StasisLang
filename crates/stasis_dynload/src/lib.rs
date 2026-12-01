@@ -8787,6 +8787,81 @@ pub extern "C" fn stasis_jit_sys_memmove_f32(
 }
 
 // ============================================================
+// Bulk byte operations over global `u8` storage
+// ============================================================
+
+/// Runs `operation` on `data[at..at + count]` of the registered global byte
+/// array `handle`. A range outside the array, or an array that is not global
+/// byte storage, is fatal before any byte is touched.
+fn with_global_byte_range<R>(
+    handle: i32,
+    at: i32,
+    count: i32,
+    operation: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    let registered = registered_u8_arrays()
+        .lock()
+        .expect("registered u8 array table mutex poisoned")
+        .get(&(handle, 0))
+        .copied();
+    let range = registered.and_then(|(ptr, len)| {
+        let start = usize::try_from(at).ok()?;
+        let count = usize::try_from(count).ok()?;
+        (start.checked_add(count)? <= len).then_some((ptr, start, count))
+    });
+    let Some((ptr, start, count)) = range else {
+        eprintln!(
+            "stasis: fatal: bulk byte operation needs a range inside a global byte array (index {at}, count {count})"
+        );
+        std::process::abort();
+    };
+    // Safety: the registration owns `len` bytes for the life of the program,
+    // and `start + count <= len` was checked above. Guest code is single
+    // threaded, so no other reference to these bytes is live during the call.
+    let bytes = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(start), count) };
+    operation(bytes)
+}
+
+/// Absolute index of a position found inside a checked range, or -1.
+fn global_byte_index(at: i32, position: Option<usize>) -> i32 {
+    position.map_or(-1, |offset| at + offset as i32)
+}
+
+#[no_mangle]
+pub extern "C" fn stasis_jit_sys_index_of_u8(data: i32, at: i32, count: i32, value: i32) -> i32 {
+    with_global_byte_range(data, at, count, |bytes| {
+        // A plain `position` stops at the first match one byte at a time, so
+        // skip whole blocks that hold no match first.
+        let needle = value as u8;
+        let skipped = bytes
+            .chunks_exact(32)
+            .take_while(|block| block.iter().fold(true, |none, &b| none & (b != needle)))
+            .count()
+            * 32;
+        let position = bytes[skipped..].iter().position(|&b| b == needle);
+        global_byte_index(at, position.map(|offset| skipped + offset))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(data: i32, at: i32, count: i32) -> i32 {
+    with_global_byte_range(data, at, count, |bytes| {
+        let skipped = bytes
+            .chunks_exact(32)
+            .take_while(|block| block.iter().fold(0, |all, &b| all | b) < 128)
+            .count()
+            * 32;
+        let position = bytes[skipped..].iter().position(|&b| b >= 128);
+        global_byte_index(at, position.map(|offset| skipped + offset))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn stasis_jit_sys_fill_u8(data: i32, at: i32, count: i32, value: i32) {
+    with_global_byte_range(data, at, count, |bytes| bytes.fill(value as u8));
+}
+
+// ============================================================
 // Audio host API (JIT extern call bridge)
 // ============================================================
 

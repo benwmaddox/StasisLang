@@ -212,6 +212,33 @@ decimal places: 47 characters, requiring `ascii[48]`.
 Stasis has no source-level `i64` type, so the standard library exposes no
 `i64` text formatter.
 
+#### Bulk byte operations
+
+`memory.stasis` declares operations over the range `data[at]` through
+`data[at + count - 1]`, callable in receiver form:
+
+- `data.index_of_byte(at, count, value): i32` is the index of the first byte
+  equal to `value`, or `-1`.
+- `data.index_of_non_ascii(at, count): i32` is the index of the first byte of
+  128 or more, or `-1`.
+- `data.fill_bytes(at, count, value): void` sets every byte of the range.
+
+The returned index counts from the start of `data`, not from `at`.
+
+`data` must be global byte storage: a global `u8[N]`, `ascii[N]` or `utf8[N]`,
+or such a field of a global struct. The whole range is checked once, before any
+byte is read or written. `at < 0`, `count < 0`, a range past the capacity, or a
+string literal or other storage is a fatal runtime error. This differs from a
+byte loop, which would write the elements before the failing one. An empty
+range, including one at the capacity, is valid.
+
+The range is bounded by capacity, not by a text buffer's logical length.
+`fill_bytes` is meant for `u8[]`; using it on `ascii` or `utf8` storage does not
+maintain their header or encoding invariants.
+
+Native builds call the runtime. Web modules generate each operation inside the
+module with Wasm SIMD and bulk memory instructions and import nothing for them.
+
 ### 4.2.2 Generic Types and Compile-Time Value Parameters
 
 Generic structs declare ordered type and compile-time value parameters. A

@@ -10,6 +10,31 @@ extern function @internal @effects(memory) sys_memcpy_f32(dst: f32[], dst_index:
 extern function @internal @effects(memory) sys_memmove_u8(dst: u8[], dst_index: i32, src: u8[], src_index: i32, count: i32): void;
 extern function @internal @effects(memory) sys_memmove_i32(dst: i32[], dst_index: i32, src: i32[], src_index: i32, count: i32): void;
 extern function @internal @effects(memory) sys_memmove_f32(dst: f32[], dst_index: i32, src: f32[], src_index: i32, count: i32): void;
+extern function @internal @effects(memory) sys_index_of_u8(data: u8[], at: i32, count: i32, value: u8): i32;
+extern function @internal @effects(memory) sys_index_of_non_ascii_u8(data: u8[], at: i32, count: i32): i32;
+extern function @internal @effects(memory) sys_fill_u8(data: u8[], at: i32, count: i32, value: u8): void;
+
+// Bulk byte operations over `data[at]` .. `data[at + count - 1]`.
+// `data` must be global storage: a global array or a field of a global struct.
+// The whole range must lie inside it; otherwise, or for any other kind of
+// array, the call is fatal and nothing is read or written.
+// The read operations also accept `ascii` and `utf8` text.
+
+// Index of the first byte equal to `value`, or -1.
+function @inline index_of_byte(data: u8[], at: i32, count: i32, value: u8): i32 {
+    return sys_index_of_u8(data, at, count, value);
+}
+
+// Index of the first byte of 128 or more, or -1 when the range is all ASCII.
+function @inline index_of_non_ascii(data: u8[], at: i32, count: i32): i32 {
+    return sys_index_of_non_ascii_u8(data, at, count);
+}
+
+// Set every byte of the range to `value`. Text buffers keep their own
+// invariants, so this is for `u8[]` only.
+function @inline fill_bytes(data: u8[], at: i32, count: i32, value: u8): void {
+    sys_fill_u8(data, at, count, value);
+}
 
 // Copy `count` bytes from src to dst, clamped to both buffers.
 // Returns bytes copied.

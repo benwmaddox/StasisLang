@@ -40,6 +40,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod binary;
+mod bytes;
+
+use bytes::{append_target_features_section, encode_byte_op, ByteArray, ByteOp};
 
 use binary::{append_name_section, section, sleb, sleb64, string, uleb, F32, F64, I32};
 
@@ -1251,6 +1254,10 @@ fn collect_imports(
         if !called.contains(&signature.name) && !resolved_extern_calls.contains(&identity) {
             continue;
         }
+        // Generated inside the module instead of imported.
+        if ByteOp::from_extern_name(&signature.name).is_some() {
+            continue;
+        }
         let value = Signature {
             params: signature.params.clone(),
             result: signature.return_type,
@@ -1353,6 +1360,7 @@ fn encode_module(
         if !internal_by_name.contains_key(target)
             && !imported_names.contains(target)
             && !is_inline_intrinsic(target)
+            && ByteOp::from_extern_name(target).is_none()
         {
             return Err(format!("unresolved web call target '{target}'"));
         }
@@ -1502,6 +1510,46 @@ fn encode_module(
         (size, write, restore)
     });
     let replay_state_function_count = u32::from(replay_state_type_indices.is_some()) * 3;
+    // Bulk byte operations the program calls, in a stable order, placed after
+    // every other function.
+    let byte_ops = called
+        .iter()
+        .filter(|name| !internal_by_name.contains_key(*name))
+        .filter_map(|name| ByteOp::from_extern_name(name))
+        .collect::<BTreeSet<_>>();
+    let byte_op_base = (imports.len() + functions.len()) as u32 + 4 + replay_state_function_count;
+    let byte_op_indices = byte_ops
+        .iter()
+        .enumerate()
+        .map(|(offset, op)| (*op, byte_op_base + offset as u32))
+        .collect::<BTreeMap<_, _>>();
+    let byte_op_type_indices = byte_ops
+        .iter()
+        .map(|op| {
+            intern_wasm_signature(
+                WasmSignature {
+                    params: vec![I32; op.parameter_count()],
+                    result: op.returns_index().then_some(I32),
+                },
+                &mut wasm_signature_indices,
+                &mut wasm_signatures,
+            )
+        })
+        .collect::<Vec<_>>();
+    let byte_arrays = memory_bindings
+        .values()
+        .filter(|binding| {
+            !binding.scalar
+                && binding.type_id == TYPE_ID_U8
+                && binding.width == 1
+                && binding.stride == 1
+        })
+        .map(|binding| ByteArray {
+            handle: binding.handle,
+            offset: binding.offset,
+            len: binding.len,
+        })
+        .collect::<Vec<_>>();
 
     let import_indices = imports
         .iter()
@@ -1580,7 +1628,7 @@ fn encode_module(
     }
     let mut function_section = Vec::new();
     uleb(
-        functions.len() as u32 + 4 + replay_state_function_count,
+        functions.len() as u32 + 4 + replay_state_function_count + byte_ops.len() as u32,
         &mut function_section,
     );
     for index in 0..functions.len() {
@@ -1596,6 +1644,9 @@ fn encode_module(
         uleb(*size, &mut function_section);
         uleb(*write, &mut function_section);
         uleb(*restore, &mut function_section);
+    }
+    for type_index in byte_op_type_indices {
+        uleb(type_index, &mut function_section);
     }
     section(3, function_section, &mut module);
 
@@ -1707,7 +1758,7 @@ fn encode_module(
 
     let mut code_section = Vec::new();
     uleb(
-        functions.len() as u32 + 4 + replay_state_function_count,
+        functions.len() as u32 + 4 + replay_state_function_count + byte_ops.len() as u32,
         &mut code_section,
     );
     // Bodies the encoder expands at call sites: every `@inline` function and
@@ -1754,6 +1805,7 @@ fn encode_module(
             &resolved_function_indices,
             &signatures,
             &inline_bodies,
+            &byte_op_indices,
         )?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
@@ -1776,6 +1828,11 @@ fn encode_module(
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
         let body = encode_replay_state_restore(&replay_state_plan)?;
+        uleb(body.len() as u32, &mut code_section);
+        code_section.extend(body);
+    }
+    for op in &byte_ops {
+        let body = encode_byte_op(*op, &byte_arrays);
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
     }
@@ -1909,6 +1966,9 @@ fn encode_module(
             .collect()
     };
     append_name_section(&function_names, &mut module);
+    if !byte_ops.is_empty() {
+        append_target_features_section(&mut module);
+    }
     let imported_symbols = imports.into_iter().map(|(_, symbol, _)| symbol).collect();
     Ok((
         module,
@@ -2507,6 +2567,7 @@ fn encode_function(
     resolved_function_indices: &BTreeMap<FunctionId, u32>,
     signatures: &[Signature],
     inline_bodies: &InlineBodies,
+    byte_ops: &BTreeMap<ByteOp, u32>,
 ) -> Result<Vec<u8>, String> {
     crate::backend::compile_analysis::validate_owned_local_fixed_array_contract(hir, types)?;
     let mut local_declarations = Vec::new();
@@ -2584,6 +2645,7 @@ fn encode_function(
         inline: &inline_state,
         inline_stack: vec![function.id],
         range_facts: &range_facts,
+        byte_ops,
     };
     encode_statements(&hir.statements, &mut context, &mut code)?;
     // Structured statements use void block types, so only a direct return proves that
@@ -2875,6 +2937,8 @@ fn collect_local(
 
 #[derive(Clone)]
 struct EncodeContext<'a> {
+    /// Function index of each generated bulk byte operation.
+    byte_ops: &'a BTreeMap<ByteOp, u32>,
     locals: BTreeMap<String, LocalBinding>,
     declaration_bindings: &'a BTreeMap<usize, LocalBinding>,
     globals: &'a BTreeMap<String, u32>,
@@ -7226,6 +7290,9 @@ fn encode_expr_as(
             resolved_target,
             ..
         } => {
+            if let Some(op) = byte_op_call(target, resolved_target.as_ref()) {
+                return encode_byte_op_call(op, args, context, out);
+            }
             if resolved_target.is_none() {
                 if let Some((paths, index)) = asset_path_call(target, args) {
                     return encode_asset_path_select(paths, index, context, out);
@@ -7588,6 +7655,51 @@ fn is_inline_intrinsic(target: &str) -> bool {
     )
 }
 
+/// The generated operation a call names, unless it resolved to a program
+/// function that happens to share the name.
+fn byte_op_call(target: &str, resolved: Option<&ResolvedCallTarget>) -> Option<ByteOp> {
+    if matches!(resolved, Some(ResolvedCallTarget::Function(_))) {
+        return None;
+    }
+    ByteOp::from_extern_name(target)
+}
+
+/// A call to a generated bulk byte operation: the array handle, then the range.
+fn encode_byte_op_call(
+    op: ByteOp,
+    args: &[SimpleExpr],
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<TypeId, String> {
+    let index = *context
+        .byte_ops
+        .get(&op)
+        .ok_or_else(|| format!("missing web bulk byte operation {op:?}"))?;
+    if args.len() != op.parameter_count() {
+        return Err(format!(
+            "web bulk byte operation {op:?} expects {} argument(s), found {}",
+            op.parameter_count(),
+            args.len()
+        ));
+    }
+    encode_expr_as(&args[0], None, context, out)?;
+    for (position, argument) in args.iter().enumerate().skip(1) {
+        let expected = if position == 3 {
+            TYPE_ID_U8
+        } else {
+            TYPE_ID_I32
+        };
+        encode_expr_as(argument, Some(expected), context, out)?;
+    }
+    out.push(0x10);
+    uleb(index, out);
+    Ok(if op.returns_index() {
+        TYPE_ID_I32
+    } else {
+        TYPE_ID_VOID
+    })
+}
+
 /// `PATHS.path(index)`: a `br_table` evaluates the index once and yields the
 /// indexed literal handle. Every other index, including negative ones, takes
 /// the default label and traps like an array access.
@@ -7861,6 +7973,9 @@ fn expression_returns_value(
         ..
     } = value
     {
+        if let Some(op) = byte_op_call(target, resolved_target.as_ref()) {
+            return Ok(op.returns_index());
+        }
         let (index, _) = resolve_call(target, args, None, resolved_target.as_ref(), context)?;
         return Ok(context.signatures[index as usize].result != TYPE_ID_VOID);
     }

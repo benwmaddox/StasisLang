@@ -279,6 +279,35 @@ fn compact_effect_has_safe_import(
 
 fn compact_import_is_safe(import: &ProgramExternImport, capability: &str) -> bool {
     match capability {
+        // Bulk byte operations read and write only guest state.
+        "memory"
+            if matches!(
+                (
+                    import.name.as_str(),
+                    import.symbol.as_str(),
+                    import.params.len(),
+                    import.returns_void,
+                ),
+                (
+                    "sys_index_of_u8",
+                    "sys_index_of_u8" | "stasis_jit_sys_index_of_u8",
+                    4,
+                    false
+                ) | (
+                    "sys_index_of_non_ascii_u8",
+                    "sys_index_of_non_ascii_u8" | "stasis_jit_sys_index_of_non_ascii_u8",
+                    3,
+                    false
+                ) | (
+                    "sys_fill_u8",
+                    "sys_fill_u8" | "stasis_jit_sys_fill_u8",
+                    4,
+                    true
+                )
+            ) =>
+        {
+            true
+        }
         "memory" => {
             import.returns_void
                 && import.params.len() == 5
@@ -4044,6 +4073,26 @@ function render(): i32 { return 0; }
         let error = validate_compact_replay_contract(&aliased_time)
             .expect_err("a print-named time import must reject compact replay");
         assert!(error.contains("print_i32 (platform)"), "{error}");
+    }
+
+    #[test]
+    fn compact_contract_accepts_the_bulk_byte_operations() {
+        for (name, parameter_count, returns_void) in [
+            ("sys_index_of_u8", 4, false),
+            ("sys_index_of_non_ascii_u8", 3, false),
+            ("sys_fill_u8", 4, true),
+        ] {
+            let mut import = ProgramExternImport {
+                name: name.to_string(),
+                symbol: name.to_string(),
+                params: vec![0; parameter_count],
+                return_type: 0,
+                returns_void,
+            };
+            assert!(compact_import_is_safe(&import, "memory"), "{name}");
+            import.symbol = "stasis_jit_network_host_poll".to_string();
+            assert!(!compact_import_is_safe(&import, "memory"), "{name}");
+        }
     }
 
     #[test]
