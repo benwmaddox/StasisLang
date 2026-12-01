@@ -383,6 +383,7 @@ static void stasis_reset_text_cache(void);
 static void stasis_invalidate_renderer_resources(int discard_gpu_handles);
 static int stasis_restore_renderer_resources(void);
 static void stasis_present_gpu_loading(void);
+static void stasis_asset_tasks_publish_decoded(void);
 static void stasis_report_runtime_errorf(const char* format, ...);
 static int stasis_mobile_prepare_presentation(void);
 static int stasis_mobile_composite_presentation(void);
@@ -4627,6 +4628,7 @@ STASIS_EXPORT void stasis_begin_frame(void) {
     if (g_resource_frame_ready) {
         g_resource_frame_ready = stasis_mobile_prepare_presentation() != 0;
     }
+    stasis_asset_tasks_publish_decoded();
     g_line_count = 0;
     stasis_render_reset_clip();
     if (g_resource_frame_ready) {
@@ -8168,6 +8170,28 @@ STASIS_EXPORT int stasis_asset_task_poll(int task_id) {
     int state = task->state;
     SDL_UnlockMutex(g_asset_task_mutex);
     return state;
+}
+
+/* The worker decodes one asset at a time and waits while a decoded asset is
+ * unpublished. Publish those here once per frame so loading never depends on
+ * the game polling each asset; a game that requests every clip up front and
+ * checks one only when playing it would otherwise stall the whole queue.
+ * Sprites need a usable renderer, so they wait for a frame that has one. */
+static void stasis_asset_tasks_publish_decoded(void) {
+    if (!g_asset_task_mutex) return;
+    int decoded_ids[STASIS_ASSET_TASK_CAPACITY];
+    int decoded_count = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        const StasisAssetTask* task = &g_asset_tasks[i];
+        if (task->state != STASIS_ASSET_TASK_DECODED) continue;
+        if (task->kind == STASIS_ASSET_KIND_SPRITE && !g_resource_frame_ready) continue;
+        decoded_ids[decoded_count++] = task->id;
+    }
+    SDL_UnlockMutex(g_asset_task_mutex);
+    for (int i = 0; i < decoded_count; i++) {
+        (void)stasis_asset_task_poll(decoded_ids[i]);
+    }
 }
 
 STASIS_EXPORT int stasis_asset_task_take_handle(int task_id) {
