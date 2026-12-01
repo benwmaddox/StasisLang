@@ -2145,3 +2145,245 @@ at frame 420 after a 120-frame warmup, only `SDL  [F3]`), and
 `target/hud-play/fixed-profile.png` (fixed runtime, same run, five lines), all
 from `stasis play samples/render_parity/main.stasis` with F3 posted to the
 window. Local captures, not committed.
+
+## 2026-11-30 - Web loading shell progress bar (user request)
+
+The packaged Web shell now shows a determinate progress bar by default. The
+first 30% follows the streamed Wasm download against the packaged size; the
+rest counts settled assets: sprites and fonts loaded by `main()`, plus sprite
+and audio requests made from `tick()` while the shell is up. The game runs
+behind the shell after startup, and the shell hides once no tracked request
+has been outstanding for 200 ms. `docs/web_packaging.md` describes the
+contract.
+
+Verification: all `runtime/web/tests/*.test.mjs` and
+`crates/stasis_browser_compiler/web/*.test.mjs` files pass under `node --test`,
+including three new behavior tests in `asset_paths.test.mjs`. The
+`toolchain_cli` Web index unit tests pass. `apps/stasis/tests/web_package.rs`
+could not run on this Windows checkout: all 21 tests, including untouched
+ones, stop at "no verified build fingerprint" because the build stages the
+stale repository-root `stasis_graphics.dll` beside the test CLI. Its two new
+assertions are therefore unverified locally. A copy of `samples/asset_breakout`
+packaged with the rebuilt CLI contained `total=17023`, the Wasm size.
+
+Residual risks: a game with no assets shows the shell about 200 ms longer;
+a guest trap during the hold leaves the shell up; the playground and export
+shells have no bar element and only get the status text.
+
+Theory gained: the shell can only know about assets the runtime was asked for,
+so tick-time loaders are covered by observing requests during a quiet window,
+not by a manifest. Observation: the sequential sample loader advanced
+30, 65, 77, 83 percent, then hid. Prediction: a game that waits for a tap
+before requesting assets hides the shell after 200 ms and shows its own screen.
+
+Good: packaging a real sample exposed that half the games load from `tick()`.
+Bad: the first version only tracked `main()` loads and was tested before that
+was known. Adjustment: package a representative game before writing the
+behavior tests for shell changes.
+
+Visual evidence: inspected `D:/code/_scratch_twf/loading-progress/phone-code.png`
+(844x390, "Preparing" with the bar partly filled during the Wasm download),
+`desktop-assets.png` (1280x720, "Loading assets" at 65% while tick-time
+requests are outstanding), and `desktop-ready.png` (shell hidden, game drawn
+with all four assets) from the same folder.
+
+## 2026-11-30 - Android release shell loading page (user request)
+
+The generated Android release shell now shows the same loading page as the Web
+shell: app label, status line, and progress bar, drawn by the Activity over the
+SDL surface. `runtime/stasis_graphics.c` counts blocking sprite and font loads
+and background asset tasks and exposes them through
+`stasis_host_read_loading_progress`. `StasisLoadingGate` holds the page until
+`main()` has returned and no load has been outstanding for 200 ms.
+`docs/mobile_packaging.md` describes the contract.
+
+Verification: `StasisLoadingGateTest` passed 3 of 3 under Gradle
+`testDebugUnitTest`. IT-001 runtime ABI contract passed (993 comparisons). A
+copy of `samples/asset_breakout` packaged for `android-x86_64` with
+`--development-build` ran on the `Stasis_API_35` emulator; logcat reported
+`Loading page hidden after asset_loads=4` on a cold and a reused asset cache,
+about one second after the native loading frame. Not run: the device seam
+suite, and no physical phone. `tools/ci/check_android_shell.py` fails at its
+Workshop `installGameStatusOverlay(root, true)` assertion on a file this
+change does not touch.
+
+Residual risks: the bar was seen at 30% on the device but not mid-advance,
+because the sample's assets settle within a second; the advance is covered by
+the unit test only. The page appears only after asset-cache preparation and the
+system splash. The counters also run on desktop and iOS, where nothing reads
+them. A runtime warning such as an underprovisioned sprite hides the page.
+
+Theory gained: on Android the UI thread stays live while `main()` blocks the
+SDL thread, so an Activity-drawn page can report blocking loads that a
+runtime-drawn page could not. Observation: the page drew over the SDL surface
+and hid on the gate's signal. Prediction: a game with many blocking loads in
+`main()` shows the bar advancing one load at a time.
+
+Good: a log line at hide time turned an unobservable sub-second event into a
+checkable fact. Bad: one CLI rebuild silently did not run and cost a build
+cycle. Adjustment: confirm the generated shell contains the edit before
+building the APK.
+
+Visual evidence: inspected
+`D:/code/_scratch_twf/loading-progress/android-loading-frames.png` (emulator
+frames: "NEON BREAKOUT", "Loading assets", bar at 30%, then the game),
+`android-sheet2.png` (launch sequence from system splash to page to game), and
+`android-final.png` (game drawn with all four assets after the page hid).
+
+## 2026-11-30 - Loading bar total from packaged asset count (user request)
+
+Three Worlds loads about ninety sprites inside `main()` and 35 background
+tasks. With an unknown total the bar reached about 97% within two seconds and
+then crawled. Both shells now measure settled loads against the packaged asset
+count: `game.asset_urls` on Web, and the sprite, font, and audio files under
+the asset root on Android.
+
+Verification: `asset_paths.test.mjs` passed 18 of 18 with a new test for
+one-at-a-time requests. `StasisLoadingGateTest` passed 4 of 4. A scratch copy
+of Three Worlds packaged for `android-x86_64` ran on the `Stasis_API_35`
+emulator: the page stayed up for the whole load, the bar advanced from about
+33% to about 85% across eleven screenshots, and logcat reported
+`Loading page hidden after asset_loads=124` 7.5 seconds after the native
+loading frame. The Three Worlds project itself is unchanged.
+
+Residual risks: a game that loads only part of its packaged assets at startup
+hides the page with the bar short of full.
+
+Theory gained: a count of requests seen so far cannot give an even bar for
+sequential loads; only a total known before the first request can.
+Observation: started climbed 29, 50, 60, 124 across the load while the old
+formula stayed above 96%. Prediction: a game with far more packaged assets
+than startup loads shows a bar that stops early, which the manifest could fix
+by marking startup assets.
+
+Good: testing a real game with a hundred blocking loads exposed the flaw the
+four-asset sample hid. Bad: the first Android report claimed the bar worked
+without having seen it advance. Adjustment: verify progress display against a
+game whose load takes seconds.
+
+Visual evidence: inspected `D:/code/_scratch_twf/loading-progress/tw-bars.png`
+(bar region from sixteen consecutive emulator screenshots: system splash, then
+the bar filling step by step), `twshot05.png` (full page: "THREE WORLDS",
+"Loading assets", bar about one third full), and `tw-game.png` (home screen
+drawn after the page hid).
+
+## 2026-11-30 - Faster loading page and stdlib loading batch (user request)
+
+Decision from the user: the shell page is the loading screen on Web and
+Android; the stdlib bar is what desktop players see. Two changes follow.
+
+The Android shell gained `StasisGameTheme`, which gives the launch window and
+the Android 12 splash the loading page's background color. On the emulator the
+page itself still appears about 2 seconds after process start (asset cache
+0.5 to 1.3 s, SDL setup about 1 s), but the wait before it now matches it.
+
+`src/stdlib/asset_tasks.stasis` gained `LoadingBatch` (`start_count`, `count`
+for `ImageAsset` and `AudioAsset`, `finish_count(progress)`), and
+`graphics.stasis` gained `draw_loading_bar`. The vendored stdlib copies in the
+Workshop sample and four samples were updated with `stasis vendor update`.
+`runtime/README.md` documents the helper.
+
+Verification: a scratch workspace vendored from the rebuilt CLI ran
+`tests/stasis/asset_tasks.test.stasis` plus a `draw_loading_bar` call test:
+5 passed. `stasis_android_bridge --lib` passed 89 of 89.
+`mobile_shells_are_platform_projects_over_one_shared_runtime` passed. A
+scratch Three Worlds build with the themed shell ran on `Stasis_API_35`. Not
+run: the full `stasis` crate tests, desktop visual capture of
+`draw_loading_bar`, and the device seam suite.
+
+Residual risks: `LoadingBatch` takes the `LoadingProgress` as an argument
+because a nested struct receiver (`self.progress.advance`) fails in the JIT
+path with "unknown local struct field path". No game uses the helper yet, and
+desktop still shows the runtime's own loading frame while `main()` blocks.
+
+Theory gained: the compiler trusts a stdlib file only when it matches the copy
+built into the CLI, so a stdlib edit needs a CLI rebuild before any test of
+it. Observation: the edited file failed as "SpriteRef is a sealed
+compiler-owned graphics type" until the rebuild. Prediction: a vendored copy
+that differs by one byte fails the same way.
+
+Good: measuring the launch timeline first showed the page could not come
+sooner without moving asset preparation off the UI thread, so the theme was
+the small change. Bad: two test runs were spent before finding the built-in
+stdlib match rule. Adjustment: rebuild the CLI immediately after any stdlib
+edit.
+
+Visual evidence: inspected `D:/code/_scratch_twf/loading-progress/tq-sheet.png`
+(eight emulator screenshots from launch: dark green splash with the app icon,
+then "THREE WORLDS" with the bar advancing). `draw_loading_bar` has no visual
+capture.
+
+## 2026-11-30 - LoadingBatch request window and Three Worlds background loading (user request)
+
+Moving Three Worlds (88 sprites, 36 clips) to background loading exposed two
+stdlib gaps, fixed here. The native host has 64 asset task slots, so
+requesting everything at once fails about 60 requests; `request_slot()` now
+keeps at most `LOADING_BATCH_WINDOW` (16) in flight. `publish()` resets an
+`ImageAsset` to `None`, so counting the image alone reported published sprites
+as unrequested; `count(image, sprite)` publishes and counts a filled `Sprite`
+as loaded. Every `count` returns whether the asset still needs a request.
+`docs/knowledge/loading-screens.md` and `runtime/README.md` describe the API,
+and the five vendored stdlib copies were re-synced.
+
+Three Worlds itself is unchanged; it pins nightly-20261031-426, which lacks
+these APIs. A scratch copy was converted by
+`D:/code/_scratch_twf/loading-progress/patch_tw.py` (generators emit
+`count_sprites`/`count_sounds`; `main()` no longer blocks; `render()` draws
+`draw_loading_bar` while loading).
+
+Verification: stdlib tests 6 of 6; all `runtime/web/tests` files;
+`stasis_android_bridge --lib` 89 of 89;
+`mobile_shells_are_platform_projects_over_one_shared_runtime`; and
+`apps/stasis/tests/web_package.rs` 21 of 21, run from a clean target with the
+stale staged runtime DLL removed. `tools/ci/check_android_shell.py` fails on
+clean HEAD at the Workshop `installGameStatusOverlay(root, true)` assertion;
+with only that line disabled it reports "android shell structure ok" on this
+branch. The scratch Three Worlds loaded 124 of 124 assets with none failed on
+the `Stasis_API_35` emulator, on Web in Chromium, and in a desktop `record`
+with a runtime built from this source.
+
+Residual risks: Android background loading took about 8.5 s from the first
+native frame against about 6.5 s for blocking loads, because the asset worker
+does not start a new decode while a decoded one waits for the next poll. Web
+uses the manifest `name` ("THREEWORLDS") as the page title while Android uses
+`android.label`.
+
+Theory gained: a dev CLI built in the shared Cargo target, or run without a
+matching runtime beside it, can render frames that a clean build of the same
+source renders correctly. Observation: `asset_breakout` was rejected with
+`invalid_sprite_instance` on shared-target builds, yet recorded 3 of 3 times
+from both a clean HEAD build and a clean branch build in separate targets.
+Prediction: any `ImageAsset.publish` game shows the same split.
+
+Good: a clean A/B in separate targets settled a question that piecemeal DLL
+swaps could not. Bad: about an hour went to swapping runtime DLLs while the
+CLI picked its runtime from an environment variable at run time.
+Adjustment: compare dev builds only from separate clean targets, with the
+runtime DLL named on the command line.
+
+Visual evidence: inspected `D:/code/_scratch_twf/loading-progress/t6-sheet.png`
+(emulator: themed splash, then the bar advancing), `t6_game.png` (home
+screen, every sprite drawn), `web-mid.png` (Web page at about half),
+`web-game.png` (Web home screen), and `tw6-desktop-sheet.png` (desktop:
+in-game bar, then the home screen).
+
+### Validation follow-up
+
+`tools/validate_repo.sh` was run with a locally fingerprinted runtime and CLI
+(release id `ci-local-loading`, built as the nightly workflow builds them).
+The workspace-core shard passed. The integration shards were then run directly
+with `--no-fail-fast`. The Stasis blocks added to `loading-screens.md` were not
+exact excerpts of a compiled example, which
+`generated_knowledge_examples_compile_and_test` requires. The new
+`docs/knowledge/examples/src/loading_batch.stasis` and its test fix this. The
+examples workspace passes 46 of 46, and both affected tests pass.
+
+The remaining failures need setup this Windows checkout lacks:
+- MSVC `cl.exe` for IT-012 and IT-015.
+- `lld-link`, and Git Bash's `/usr/bin/link` shadowing the MSVC linker, for
+  five AOT seams.
+- `STASIS_PRESENTATION_POISON_RUNTIME_DLL_PATH`; CI builds that runtime only on
+  Linux.
+- `new_project_enforces_formatting_before_commits` fails inside the generated
+  PowerShell pre-commit hook, where `NativeCommandError` wraps the formatter's
+  output. That code is unchanged here; clean HEAD was not checked.

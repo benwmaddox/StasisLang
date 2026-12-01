@@ -31,6 +31,62 @@
     loadingBox.dataset.failed = state === "failed" ? "true" : "false";
     loadingBox.dataset.hidden = state === "ready" ? "true" : "false";
   };
+  // Startup progress: the Wasm download owns the first share of the bar and
+  // settled startup assets own the rest. The bar never moves backward.
+  const loadingProgress = document.getElementById("stasis-loading-progress");
+  const LOADING_CODE_SHARE = 0.3;
+  let loadingFraction = 0;
+  const setLoadingProgress = fraction => {
+    if (!(fraction > loadingFraction)) return;
+    loadingFraction = Math.min(1, fraction);
+    if (!loadingProgress) return;
+    loadingProgress.setAttribute?.("aria-valuenow", String(Math.round(loadingFraction * 100)));
+    loadingProgress.style?.setProperty?.("--stasis-loading-progress", String(loadingFraction));
+  };
+  // Every asset requested before the shell hides counts toward the bar,
+  // whether main() loaded it or an early tick requested it. The packaged
+  // asset count is the expected total, so the bar moves evenly even when
+  // requests arrive one at a time. Without it, a spare slot keeps the bar
+  // short of full until the shell actually hides.
+  const startupLoadsExpected = () => Object.keys(game.asset_urls || {}).length;
+  let startupLoadTotal = 0;
+  let startupLoadSettled = 0;
+  let loadingReleased = false;
+  const trackStartupLoad = () => {
+    if (loadingReleased) return () => {};
+    startupLoadTotal += 1;
+    let settled = false;
+    return () => {
+      if (settled) return;
+      settled = true;
+      startupLoadSettled += 1;
+      setLoadingProgress(LOADING_CODE_SHARE + (1 - LOADING_CODE_SHARE) * startupLoadSettled
+        / Math.max(startupLoadsExpected(), startupLoadTotal + 1));
+    };
+  };
+  // After startup the game runs behind the shell, which stays up until no
+  // tracked asset request has been outstanding for this long. Games that
+  // request assets from tick() therefore keep the bar until those settle.
+  const LOADING_QUIET_MS = 200;
+  let loadingQuietSince = null;
+  let loadingHolding = false;
+  const beginLoadingHold = () => {
+    loadingHolding = true;
+    if (loadingBox?.dataset) loadingBox.dataset.holding = "true";
+  };
+  const advanceLoadingHold = timestamp => {
+    if (!loadingHolding) return;
+    if (startupLoadSettled < startupLoadTotal) {
+      loadingQuietSince = null;
+      return;
+    }
+    if (loadingQuietSince === null) loadingQuietSince = timestamp;
+    if (timestamp - loadingQuietSince < LOADING_QUIET_MS) return;
+    loadingHolding = false;
+    loadingReleased = true;
+    setLoadingProgress(1);
+    setLoading("", "ready");
+  };
   const keys = new Set();
   const pointer = { id: 0, x: 0, y: 0, dx: 0, dy: 0, hover: false, down: false, wentDown: false, wentUp: false };
   let externalActionGeneration = 0;
@@ -2278,11 +2334,14 @@
   const requestSprite = (pathId, width, height) => {
     const task = nextAssetTask++;
     const handle = nextHandle++;
-    const entry = { state: 1, handle, kind: "sprite" };
+    const entry = { state: 1, handle, kind: "sprite", settle: trackStartupLoad() };
     assetTasks.set(task, entry);
     entry.state = 2;
     sprites.set(handle, createSpriteResource(pathId, width, height,
-      (_resource, ready) => { if (entry.state < 3) entry.state = ready ? 3 : 4; }));
+      (_resource, ready) => {
+        if (entry.state < 3) entry.state = ready ? 3 : 4;
+        entry.settle();
+      }));
     return task;
   };
   // @stasis-feature audio begin
@@ -2326,7 +2385,7 @@
   const requestAudio = pathId => {
     const task = nextAssetTask++;
     const handle = nextHandle++;
-    const entry = { state: 2, handle, kind: "audio" };
+    const entry = { state: 2, handle, kind: "audio", settle: trackStartupLoad() };
     assetTasks.set(task, entry);
     fetch(assetValue(pathId))
       .then(response => response.arrayBuffer())
@@ -2336,7 +2395,8 @@
         audioAssets.set(handle, Promise.resolve(decoded));
         entry.state = 3;
       })
-      .catch(() => { if (entry.state < 3) entry.state = 4; });
+      .catch(() => { if (entry.state < 3) entry.state = 4; })
+      .then(() => entry.settle());
     return task;
   };
   const clampAudioVolume = volume => Math.max(0, Math.min(1, volume));
@@ -2671,6 +2731,7 @@
     const entry = assetTasks.get(task);
     if (!entry) return;
     entry.state = 5;
+    entry.settle();
     if (entry.kind === "sprite") releaseSprite(entry.handle);
     else audioAssets.delete(entry.handle);
     assetTasks.delete(task);
@@ -5011,6 +5072,7 @@
       }
       tickMs += performance.now() - tickStart;
     }
+    advanceLoadingHold(timestamp);
     if (!shouldRender) {
       if (tickTimestamps.length > 0) {
         finishHostFrame();
@@ -5254,7 +5316,27 @@
   async function wasmBytes() {
     const response = await fetch("__STASIS_WASM_URL__");
     if (!response.ok) throw new Error(`failed to load game.wasm: ${response.status}`);
-    return response.arrayBuffer();
+    // The packager records the decoded size, so progress stays exact when the
+    // server compresses the transfer. Other hosts fall back to Content-Length.
+    const total = Number("__STASIS_WASM_BYTES__") || Number(response.headers?.get?.("content-length")) || 0;
+    const reader = total > 0 ? response.body?.getReader?.() : null;
+    if (!reader) return response.arrayBuffer();
+    const chunks = [];
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.byteLength;
+      setLoadingProgress(LOADING_CODE_SHARE * Math.min(1, received / total));
+    }
+    const bytes = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return bytes.buffer;
   }
 
   window.STASIS_RUNTIME_PROMISE = (async () => {
@@ -5273,6 +5355,7 @@
         const result = await WebAssembly.instantiate(await wasmBytes(), imports);
         instance = result.instance;
       }
+      setLoadingProgress(LOADING_CODE_SHARE);
       wasmModuleGeneration += 1;
       clearLiteralTextCache();
       if (stringLiteralTableVersion !== STRING_LITERAL_TABLE_VERSION) {
@@ -5342,12 +5425,18 @@
         document.body.dataset.replayFrames = String(replayController.frameCount);
       }
       applyWindowRequest();
-      await Promise.all([
+      const startupAssets = [
         ...Array.from(sprites.values(), resource => resource.readyPromise),
         ...fontLoads.values()
-      ]);
+      ];
+      setLoading("Loading assets…", "loading");
+      for (const load of startupAssets) {
+        const settle = trackStartupLoad();
+        Promise.resolve(load).then(settle, settle);
+      }
+      await Promise.all(startupAssets);
       await document.fonts.ready;
-      setLoading("", "ready");
+      beginLoadingHold();
       fonts.forEach(calibrateFont);
       document.body.dataset.ready = "true";
       document.body.dataset.runtime = "wasm";

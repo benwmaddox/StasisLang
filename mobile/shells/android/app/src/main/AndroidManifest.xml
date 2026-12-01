@@ -20,7 +20,7 @@
         android:appCategory="game"
 @STASIS_ANDROID_ICON_ATTRIBUTES@
         android:label="@STASIS_APP_NAME@"
-        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        android:theme="@style/StasisGameTheme">
         <property
             android:name="android.window.PROPERTY_COMPAT_ALLOW_ORIENTATION_OVERRIDE"
             android:value="false" />

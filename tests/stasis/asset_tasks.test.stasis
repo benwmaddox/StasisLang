@@ -27,3 +27,79 @@ test `loading progress completes failed batches without calling them successful`
     let displayed_percent: i32 = progress.advance(3, 2, 1);
     return progress.percent == 100 && progress.displayed_percent == 1 && progress.complete() && !progress.successful();
 }
+
+global batch: LoadingBatch;
+global batch_images: ImageAsset[3];
+global batch_sound: AudioAsset;
+global window_images: ImageAsset[40];
+
+test `loading batch counts image and audio assets by settled state`(): bool {
+    progress.reset();
+    batch_images[0].state = AssetState.Loaded;
+    batch_images[1].state = AssetState.Pending;
+    batch_images[2].state = AssetState.Failed;
+    batch_sound.state = AssetState.Cancelled;
+
+    batch.start_count();
+    let needs_request: bool = false;
+    for (let i: i32 = 0; i < 3; i += 1) {
+        if (batch.count(batch_images[i])) {
+            needs_request = true;
+        }
+    }
+    if (batch.count(batch_sound)) {
+        needs_request = true;
+    }
+    let displayed_percent: i32 = batch.finish_count(progress);
+    if (needs_request || batch.total_count != 4 || batch.loaded_count != 1 || batch.failed_count != 2 || batch.in_flight_count != 1) {
+        return false;
+    }
+    if (progress.percent != 75 || displayed_percent != 1 || progress.complete()) {
+        return false;
+    }
+
+    batch_images[1].state = AssetState.Loaded;
+    batch.start_count();
+    for (let i: i32 = 0; i < 3; i += 1) {
+        needs_request = batch.count(batch_images[i]);
+    }
+    needs_request = batch.count(batch_sound);
+    displayed_percent = batch.finish_count(progress);
+    return batch.total_count == 4 && progress.percent == 100 && progress.complete() && !progress.successful();
+}
+
+test `loading batch keeps requests within the window`(): bool {
+    progress.reset();
+    for (let i: i32 = 0; i < 40; i += 1) {
+        window_images[i].state = AssetState.None;
+    }
+    for (let i: i32 = 0; i < 4; i += 1) {
+        window_images[i].state = AssetState.Loading;
+    }
+
+    batch.start_count();
+    let granted: i32 = 0;
+    let waiting: i32 = 0;
+    for (let i: i32 = 0; i < 40; i += 1) {
+        if (batch.count(window_images[i])) {
+            waiting += 1;
+            if (batch.request_slot()) {
+                granted += 1;
+            }
+        }
+    }
+    let displayed_percent: i32 = batch.finish_count(progress);
+    if (waiting != 36 || granted != LOADING_BATCH_WINDOW - 4 || batch.in_flight_count != LOADING_BATCH_WINDOW) {
+        return false;
+    }
+    return batch.total_count == 40 && progress.percent == 0 && !progress.complete();
+}
+
+test `a failed image is settled and never requested again`(): bool {
+    progress.reset();
+    batch_images[0].state = AssetState.Failed;
+    batch.start_count();
+    let needs_request: bool = batch.count(batch_images[0]);
+    let displayed_percent: i32 = batch.finish_count(progress);
+    return !needs_request && batch.failed_count == 1 && progress.complete() && !progress.successful();
+}

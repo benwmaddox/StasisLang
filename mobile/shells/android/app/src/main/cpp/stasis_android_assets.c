@@ -12,6 +12,7 @@ int stasis_host_get_latest_performance_metrics_v1(
     StasisPerformanceMetrics *output, size_t capacity);
 void stasis_host_set_performance_metrics_enabled(int enabled);
 int stasis_host_copy_runtime_error(char *output, size_t output_size);
+int stasis_host_read_loading_progress(int *started, int *outstanding);
 
 #if defined(STASIS_ENABLE_SEAM_TESTS)
 JNIEXPORT void JNICALL
@@ -281,6 +282,32 @@ Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeSetPerformanceMetricsEnabled(
     (void)env;
     (void)activity;
     stasis_host_set_performance_metrics_enabled(enabled == JNI_TRUE ? 1 : 0);
+}
+
+// output = { loads started, loads outstanding, 1 once main() has returned }.
+JNIEXPORT jboolean JNICALL
+Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeReadLoadingProgress(
+    JNIEnv *env,
+    jclass activity,
+    jintArray output
+) {
+    (void)activity;
+    if (output == NULL || (*env)->GetArrayLength(env, output) < 3) {
+        return JNI_FALSE;
+    }
+    int started = 0;
+    int outstanding = 0;
+    if (!stasis_host_read_loading_progress(&started, &outstanding)) {
+        return JNI_FALSE;
+    }
+    const int32_t entry = stasis_mobile_runtime_last_entry();
+    const jint values[3] = {
+        started,
+        outstanding,
+        entry == STASIS_MOBILE_RUNTIME_ENTRY_TICK || entry == STASIS_MOBILE_RUNTIME_ENTRY_RENDER,
+    };
+    (*env)->SetIntArrayRegion(env, output, 0, 3, values);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jstring JNICALL
