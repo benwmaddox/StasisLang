@@ -8291,7 +8291,13 @@ fn web_runtime_config(
         }
     }
     if !development_build {
-        prune_release_web_runtime_config(&mut config, process.imported_symbols());
+        let mut host_symbols = process.imported_symbols().clone();
+        // The module copies bytes itself; keep the same layouts as when the
+        // host did the copy.
+        if process.copies_bytes() {
+            host_symbols.insert("sys_memcpy_u8".to_string());
+        }
+        prune_release_web_runtime_config(&mut config, &host_symbols);
     }
     config
 }
@@ -14651,7 +14657,8 @@ mod tests {
             "extern function sys_memcpy_u8(dst: u8[], dst_index: i32, src: u8[], src_index: i32, count: i32): void; global source: u8[4]; global destination: u8[4]; global source_utf8: utf8[4]; global destination_ascii: ascii[4]; global scratch: u8[2]; global unrelated: i32[4]; function main(): i32 { source[0] = 65; source_utf8[0] = 66; sys_memcpy_u8(destination, 0, source, 0, 4); sys_memcpy_u8(destination_ascii, 0, source_utf8, 0, 1); return destination[0]; } function tick(): i32 { return 0; } function render(): i32 { return 0; }",
         );
         process.compile().expect("compile web memcpy fixture");
-        assert!(process.imported_symbols().contains("sys_memcpy_u8"));
+        assert!(!process.imported_symbols().contains("sys_memcpy_u8"));
+        assert!(process.copies_bytes());
 
         let release = web_runtime_config(&workspace, &process, false);
         let memory = release["memory"].as_object().expect("release memory");
@@ -14678,8 +14685,7 @@ mod tests {
         assert!(!memory.contains_key("unrelated"));
 
         let runtime = link_web_runtime(&process, false, false).expect("link Web runtime");
-        assert!(runtime.contains("const sysMemcpyU8 ="));
-        assert!(runtime.contains("sys_memcpy_u8: sysMemcpyU8"));
+        assert!(!runtime.contains("sysMemcpyU8"));
     }
 
     #[test]

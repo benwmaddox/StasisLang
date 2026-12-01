@@ -239,6 +239,13 @@ maintain their header or encoding invariants.
 Native builds call the runtime. Web modules generate each operation inside the
 module with Wasm SIMD and bulk memory instructions and import nothing for them.
 
+The lower-level `sys_memcpy_u8` and `sys_memmove_u8`, used by `mem_copy_u8` and
+text drawing, are lenient rather than fatal: a source index outside the source
+reads as 0, a write outside the destination is dropped, a count of zero or less
+copies nothing, and overlapping ranges behave as a move. A string literal may be
+the source. Web modules perform this copy themselves with Wasm bulk memory, so
+any Web program that draws text requires bulk memory support.
+
 ### 4.2.2 Generic Types and Compile-Time Value Parameters
 
 Generic structs declare ordered type and compile-time value parameters. A

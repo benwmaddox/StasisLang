@@ -95,7 +95,6 @@ fi
 "$PYTHON" tools/ci/verify_render_parity.py
 node --test runtime/web/tests/orientation_host_frame.test.mjs
 node --test runtime/web/tests/viewport_fit.test.mjs
-node --test runtime/web/tests/sys_memcpy_u8.test.mjs
 node --test runtime/web/tests/sys_memcpy_typed.test.mjs
 node --test runtime/web/tests/asset_paths.test.mjs
 node --test runtime/web/tests/audio_suspended_queue.test.mjs

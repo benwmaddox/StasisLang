@@ -38,17 +38,12 @@ test("web UTF-8 literal metadata feeds host adapters without copied payloads", a
       assert.equal(env.measure_text(font, 33), copiedText.length * 7);
       assert.equal(env.measure_text(font, 44), 0);
       assert.ok(env.stasis_jit_gfx_cache_text(font, 33) > 0);
-      env.sys_memcpy_u8(9001, 0, 33, 0, copiedBytes.length);
     },
   });
   await result.runtimePromise;
 
   assert.ok(font > 0);
   assert.ok(sprite > 0);
-  assert.deepEqual(
-    Array.from(new Uint8Array(result.memory.buffer, 256, copiedBytes.length)),
-    Array.from(copiedBytes),
-  );
   assert.deepEqual(result.imageSources, [spritePath]);
   assert.ok(result.fontSources.includes(`url(${fontPath})`));
 });
@@ -79,8 +74,6 @@ test("web literal metadata rejects invalid or malformed UTF-8 without compatibil
       for (const handle of [2, 3, 5]) {
         assert.equal(env.measure_text(font, handle), 0);
         assert.equal(env.stasis_jit_gfx_cache_text(font, handle), 0);
-        env.sys_memcpy_u8(9002, 0, handle, 0, 2);
-        assert.deepEqual(Array.from(bytes.slice(256, 258)), [0, 0]);
       }
       assert.equal(env.measure_text(font, 4), 0, "empty literal at memory end is valid");
     },
