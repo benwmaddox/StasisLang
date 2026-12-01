@@ -361,6 +361,7 @@ STASIS_EXPORT void stasis_audio_release(int asset_handle);
 STASIS_EXPORT void stasis_gfx_submit_u8(int32_t* cmd_i32, const float* cmd_f32, const uint8_t* cmd_u8);
 STASIS_EXPORT int stasis_test_get_render_submission_state(int32_t* out_i32, int32_t capacity);
 STASIS_EXPORT int stasis_test_get_sprite_state(int32_t handle, int32_t* out_i32, int32_t capacity);
+STASIS_EXPORT int stasis_test_count_decoded_asset_tasks(void);
 STASIS_EXPORT void stasis_draw_text(int font_handle, const char* text, float x, float y, float r, float g, float b, float a);
 
 /* Forward decls for internal helpers used before their definitions. */
@@ -3118,20 +3119,31 @@ static void stasis_asset_task_clear(StasisAssetTask* task) {
     memset(task, 0, sizeof(*task));
 }
 
+/* Decoded results waiting to be published may hold up to this many bytes
+ * before the worker pauses. Small assets then decode back to back instead of
+ * one per frame; a single large asset still pauses the worker, as before. */
+#define STASIS_ASSET_DECODED_BACKLOG_BYTES ((size_t)8 * 1024 * 1024)
+
+static size_t stasis_asset_task_decoded_bytes(const StasisAssetTask* task) {
+    if (task->kind == STASIS_ASSET_KIND_SPRITE) {
+        return (size_t)task->pixel_w * (size_t)task->pixel_h * 4u;
+    }
+    return (size_t)task->audio.frame_count * (size_t)task->audio.channels * sizeof(int16_t);
+}
+
 static int stasis_asset_task_worker(void* unused) {
     (void)unused;
     for (;;) {
         SDL_LockMutex(g_asset_task_mutex);
         int slot = -1;
         while (!g_asset_task_stop && slot < 0) {
-            int decoded_backlog = 0;
+            size_t decoded_backlog = 0;
             for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
                 if (g_asset_tasks[i].state == STASIS_ASSET_TASK_DECODED) {
-                    decoded_backlog = 1;
-                    break;
+                    decoded_backlog += stasis_asset_task_decoded_bytes(&g_asset_tasks[i]);
                 }
             }
-            if (!decoded_backlog) {
+            if (decoded_backlog < STASIS_ASSET_DECODED_BACKLOG_BYTES) {
                 for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
                     if (g_asset_tasks[i].state == STASIS_ASSET_TASK_PENDING) {
                         slot = i;
@@ -8245,6 +8257,18 @@ static void stasis_asset_tasks_publish_decoded(void) {
     for (int i = 0; i < decoded_count; i++) {
         (void)stasis_asset_task_poll(decoded_ids[i]);
     }
+}
+
+/* Test seam: decoded tasks still waiting to be published. */
+STASIS_EXPORT int stasis_test_count_decoded_asset_tasks(void) {
+    if (!g_asset_task_mutex) return 0;
+    int count = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        if (g_asset_tasks[i].state == STASIS_ASSET_TASK_DECODED) count += 1;
+    }
+    SDL_UnlockMutex(g_asset_task_mutex);
+    return count;
 }
 
 STASIS_EXPORT int stasis_asset_task_take_handle(int task_id) {

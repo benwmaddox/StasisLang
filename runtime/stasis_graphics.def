@@ -89,6 +89,7 @@ EXPORTS
     stasis_test_select_presentation_display
     stasis_test_get_render_submission_state
     stasis_test_get_sprite_state
+    stasis_test_count_decoded_asset_tasks
     stasis_gfx_notify_file_changed
     stasis_gfx_load_sprite
     stasis_gfx_set_next_sprite_atlas_eligible

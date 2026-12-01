@@ -39,6 +39,7 @@ void stasis_gfx_set_next_sprite_atlas_policy_v3(
     uint32_t max_logical_width,
     uint32_t max_logical_height);
 int stasis_test_get_sprite_state(int handle, int* out_i32, int capacity);
+int stasis_test_count_decoded_asset_tasks(void);
 int stasis_test_get_render_submission_state(int32_t* out_i32, int32_t capacity);
 void stasis_gfx_submit(int32_t* cmd_i32, const float* cmd_f32);
 int stasis_gfx_dump_png(const char* path);
@@ -133,6 +134,27 @@ int main(void) {
     CHECK(audio > 0);
     CHECK(stasis_asset_task_poll(sprite_task) == 0);
     CHECK(stasis_asset_task_poll(audio_task) == 0);
+
+    /* Small decoded assets do not hold up the worker: it keeps decoding while
+     * earlier results wait to be published, up to a byte budget. Nothing is
+     * polled or submitted here, so only the worker can advance these. */
+    int backlog_tasks[3];
+    for (int i = 0; i < 3; i++) {
+        backlog_tasks[i] = stasis_asset_request_audio(STASIS_TEST_AUDIO_PATH);
+        CHECK(backlog_tasks[i] > 0);
+    }
+    int decoded_ahead = 0;
+    for (int tick = 0; tick < 2000 && decoded_ahead < 3; tick++) {
+        decoded_ahead = stasis_test_count_decoded_asset_tasks();
+        if (decoded_ahead < 3) stasis_sleep_ms(1);
+    }
+    CHECK(decoded_ahead == 3);
+    for (int i = 0; i < 3; i++) {
+        CHECK(wait_for_task(backlog_tasks[i]) == 3);
+        int handle = stasis_asset_task_take_handle(backlog_tasks[i]);
+        CHECK(handle > 0);
+        stasis_audio_release(handle);
+    }
 
     /* Frames publish decoded tasks, so an asset the game never polls does not
      * stall the assets requested after it. */

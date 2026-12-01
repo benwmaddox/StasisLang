@@ -2387,3 +2387,21 @@ The remaining failures need setup this Windows checkout lacks:
 - `new_project_enforces_formatting_before_commits` fails inside the generated
   PowerShell pre-commit hook, where `NativeCommandError` wraps the formatter's
   output. That code is unchanged here; clean HEAD was not checked.
+
+## 2026-12-01 - Asset worker decodes ahead within a byte budget (user request)
+
+The asset worker paused after each decode until the result was published,
+so background loading of many small assets ran at about one asset per frame.
+It now keeps decoding while decoded results awaiting publication total under
+8 MiB; one large asset still pauses it, so peak memory stays bounded.
+
+Verification: the new `stasis_asset_tasks_test` case (three clips, nothing
+polled, no frames) fails on the old rule and passes now, 3 of 3 runs. All 29
+native runtime tests pass on Windows, and the IT-001 ABI contract passes. A
+124-asset game (Three Worlds, background loading) on the `Stasis_API_35`
+emulator went from 8.4 s and 7.3 s from the first native frame to the hidden
+loading page down to 4.7, 4.6, and 3.1 s, with all 124 assets loaded.
+
+Visual evidence: inspected `D:/code/_scratch_twf/loading-progress/pr2-game.png`
+(emulator home screen after a background load with this change, every sprite
+drawn).
