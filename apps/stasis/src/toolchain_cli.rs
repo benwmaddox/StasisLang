@@ -12031,11 +12031,12 @@ fn inspect_workspace(
     let tests = workspace.root.join(&workspace.manifest.tests);
     let output = workspace.root.join(&workspace.manifest.output);
     let capacity_overrides = parse_capacity_overrides(capacities)?;
-    let jit = compile_workspace_jit(workspace)?;
+    let mut jit = compile_workspace_jit(workspace)?;
     let memory = jit.state_memory_report(&capacity_overrides, mobile_budget_bytes)?;
     let (aot_object_code_bytes, literal_data_bytes) = compile_workspace_mobile_costs(workspace)?;
     let performance =
         jit.performance_cost_report(&memory, aot_object_code_bytes, literal_data_bytes)?;
+    let inlining = jit.inline_report()?;
     let mut data_flow = jit.function_data_flow_summaries().to_vec();
     let canonical_root = workspace
         .root
@@ -12134,6 +12135,7 @@ fn inspect_workspace(
             )
         }));
     }
+    human.extend(inline_report_lines(&inlining));
     human.push(format!(
         "mobile estimate: code={} data={} state={} buffers={} package={} peak_state_recommendation={}",
         performance.mobile.aot_object_code_bytes,
@@ -12158,8 +12160,64 @@ fn inspect_workspace(
                 "functions": data_flow,
             },
             "performance": performance,
+            "inlining": inlining,
         }),
     ))
+}
+
+/// The inline report's summary, then only the functions worth a decision.
+fn inline_report_lines(report: &stasis_compiler::performance::InlineReport) -> Vec<String> {
+    use stasis_compiler::performance::{InlineExpansion, InlineNote};
+    let count = |expansion| {
+        report
+            .functions
+            .iter()
+            .filter(|function| function.expansion == expansion)
+            .count()
+    };
+    let copied: usize = report
+        .functions
+        .iter()
+        .map(|function| function.copied_nodes)
+        .sum();
+    let mut lines = vec![format!(
+        "inlining: {} @inline, {} automatic (bodies up to {} nodes), {} stay calls; {} nodes copied to call sites",
+        count(InlineExpansion::Always),
+        count(InlineExpansion::Automatic),
+        report.automatic_body_nodes,
+        count(InlineExpansion::Call),
+        copied
+    )];
+    for (note, heading) in [
+        (
+            InlineNote::Candidate,
+            "  small functions that stay calls (consider @inline where they run often; this counts call sites, not calls):",
+        ),
+        (
+            InlineNote::Costly,
+            "  @inline functions that copy much code (consider removing @inline):",
+        ),
+    ] {
+        let noted = report
+            .functions
+            .iter()
+            .filter(|function| function.note == Some(note))
+            .collect::<Vec<_>>();
+        if noted.is_empty() {
+            continue;
+        }
+        lines.push(heading.to_string());
+        lines.extend(noted.iter().map(|function| {
+            format!(
+                "    {}: {} nodes x {} call sites = {}",
+                function.function,
+                function.body_nodes,
+                function.call_sites,
+                function.body_nodes * function.call_sites
+            )
+        }));
+    }
+    lines
 }
 
 fn parse_capacity_overrides(values: &[String]) -> Result<BTreeMap<String, u64>, String> {

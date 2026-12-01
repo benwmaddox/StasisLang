@@ -47,3 +47,10 @@ can still publish a row, so consumers should read `frame_semantics` in the JSON
 report. `present_wait` remains separate from `frame_work`. The profiler resets
 and requests each sample independently of the visible HUD; toggling the HUD
 does not preserve hidden CLI profiling collection after its window ends.
+
+The native runtime keeps two copies of the last published sample. The profiler
+re-arm clears only the copy the snapshot getters return, so a sample read after
+a re-arm was always published after it. The visible HUD draws from its own
+copy, which only a HUD toggle clears: the HUD keeps showing the previous
+frame's numbers through a profiling window, and a reopened HUD shows only the
+backend line until the next sample is published.

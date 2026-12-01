@@ -96,12 +96,19 @@ static void trace_wait_sample(
     write_console_diag_line(line, length);
 }
 
+/* Windows Terminal can attach the pseudo-console window to its root owner after
+ * launch, so resolve the terminal window on every sample instead of caching it. */
+static HWND terminal_window(HWND console, HWND fallback) {
+    HWND root = console ? GetAncestor(console, GA_ROOTOWNER) : NULL;
+    return root ? root : fallback;
+}
+
 static int wait_iconic(
     const char* label, HWND cached_console, HWND window, int expected, DWORD timeout_ms) {
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
     int previous_iconic = -1;
     do {
-        const int actual_iconic = !!IsIconic(window);
+        const int actual_iconic = !!IsIconic(terminal_window(cached_console, window));
         if (actual_iconic != previous_iconic) {
             trace_wait_sample(label, cached_console, window, expected, actual_iconic, "transition");
             previous_iconic = actual_iconic;
@@ -109,14 +116,15 @@ static int wait_iconic(
         if (actual_iconic == expected) return 1;
         Sleep(10);
     } while (GetTickCount64() < deadline);
-    trace_wait_sample(label, cached_console, window, expected, !!IsIconic(window), "timeout");
+    trace_wait_sample(label, cached_console, window, expected,
+        !!IsIconic(terminal_window(cached_console, window)), "timeout");
     return 0;
 }
 
-static int remains_restored(HWND window) {
+static int remains_restored(HWND console, HWND window) {
     ULONGLONG deadline = GetTickCount64() + 300;
     do {
-        if (IsIconic(window)) return 0;
+        if (IsIconic(terminal_window(console, window))) return 0;
         Sleep(10);
     } while (GetTickCount64() < deadline);
     return 1;
@@ -174,6 +182,7 @@ static int restore_test_terminal(HWND console, HWND terminal) {
         /* Windows Terminal restores its pseudo-console host through VT. */
         return request_terminal_window_state("\x1b[1t");
     }
+    terminal = terminal_window(console, terminal);
     if (!terminal) return 0;
     ShowWindow(terminal, SW_RESTORE);
     return 1;
@@ -199,7 +208,7 @@ static int run_child(const char* mode) {
     if (hidden && !stasis_set_recording_config(320, 240, 60)) return 15;
     if (!stasis_init_window(320, 240, title)) return 2;
     if (hidden || opt_out) {
-        if (!remains_restored(terminal)) return 3;
+        if (!remains_restored(console, terminal)) return 3;
     } else if (!wait_iconic("launch-minimize", console, terminal, 1, ICONIFY_TIMEOUT_MS)) {
         return 4;
     }
@@ -215,10 +224,10 @@ static int run_child(const char* mode) {
     if (!restore_test_terminal(console, terminal)) return 7;
     if (!wait_iconic("post-restore", console, terminal, 0, 1000)) return 7;
     stasis_set_window_size(400, 300);
-    if (!remains_restored(terminal)) return 8;
+    if (!remains_restored(console, terminal)) return 8;
     stasis_shutdown();
     if (!stasis_init_window(320, 240, title)) return 9;
-    if (!remains_restored(terminal)) return 10;
+    if (!remains_restored(console, terminal)) return 10;
     if (!game_visible(title)) return 13;
     stasis_shutdown();
     return 0;

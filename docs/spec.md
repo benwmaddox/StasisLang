@@ -1514,6 +1514,13 @@ measurements on shipped games, where they gave most of the speedup for about a f
 code; wider limits more than doubled it. They are tuning, not language semantics, and a program
 must not depend on them. Use `@inline` where expansion is required.
 
+`stasis inspect` reports what expansion does: for every called function its body size in HIR nodes,
+its call sites, whether it expands (`always` for `@inline`, `automatic`, or `call`), and the nodes
+its copies add. It notes small functions with four or more call sites that stay calls as
+candidates for `@inline`, and `@inline` functions whose copies exceed 512 nodes as costly. The report
+counts call sites in the source, not calls at run time, so a candidate is worth marking only where it
+runs often.
+
 Two build modes keep calls so their reports stay per function: a debug-instrumented build expands
 nothing, and a function named for profiling is never expanded into its callers.
 

@@ -1054,7 +1054,7 @@ impl JitProcess {
             }
         }
         // Reserving blocks at compile time fixes their addresses before activation.
-        provision_jit_state_blocks(&analysis, self.compiler.types(), None)
+        let state_blocks = provision_jit_state_blocks(&analysis, self.compiler.types(), None)
             .map_err(crate::compiler::CompileError::Backend)?;
         let mut direct_storage = build_direct_storage_bindings(
             &analysis.global_path_types,
@@ -1071,6 +1071,8 @@ impl JitProcess {
             &analysis.named_struct_field_types,
             self.compiler.types(),
         );
+        bake_state_block_addresses(&mut direct_storage, &state_blocks)
+            .map_err(crate::compiler::CompileError::Backend)?;
         crate::backend::emit::materialize_jit_view_descriptors(&mut direct_storage)
             .map_err(crate::compiler::CompileError::Backend)?;
         let plan_started = Instant::now();
@@ -1801,6 +1803,13 @@ impl JitProcess {
             capacity_overrides,
             mobile_budget_bytes,
         )
+    }
+
+    /// What inline expansion does with each called function (`stasis inspect`).
+    pub fn inline_report(&mut self) -> Result<crate::performance::InlineReport, String> {
+        self.compiler
+            .inline_report(&self.required_emit_roots)
+            .map_err(|error| format!("inline report failed: {error:?}"))
     }
 
     pub fn performance_cost_report(
@@ -3423,6 +3432,38 @@ fn build_direct_storage_bindings_with_initialization(
         }
     }
     Ok(bindings)
+}
+
+/// Records the data address of every field held in a state block, so compiled
+/// code uses it as a constant instead of loading it from the field's slot. A
+/// block's address is fixed for its layout, and a layout change re-lowers every
+/// function against the new blocks.
+fn bake_state_block_addresses(
+    bindings: &mut DirectStorageBindings,
+    blocks: &[(crate::backend::state_blocks::InstanceBlockPlan, usize)],
+) -> Result<(), String> {
+    use crate::backend::state_blocks::LeafDefault;
+    for (plan, base) in blocks {
+        for leaf in &plan.leaves {
+            let slot = match &leaf.default {
+                LeafDefault::Scalar(path) => bindings.scalars.get(path),
+                LeafDefault::Lane { collection, field } => bindings
+                    .arrays
+                    .get(&(collection.clone(), field.clone()))
+                    .map(|lane| &lane.slot),
+            };
+            let Some(DirectStorageBinding::Absolute(slot)) = slot else {
+                return Err(format!(
+                    "state block for '{}' has a field without a storage slot",
+                    plan.path
+                ));
+            };
+            bindings
+                .block_data_addresses
+                .insert(*slot, base + leaf.field.offset);
+        }
+    }
+    Ok(())
 }
 
 /// Reserves every root instance's state block and, when `initialization` is
@@ -11805,13 +11846,19 @@ function main(): i32 { return read(0); }
         let clif = process
             .clif_for_function_name("capacity")
             .expect("capacity CLIF");
+        // The length arrives with the array, so one function serves every caller.
         assert!(
-            clif.lines().any(|line| {
+            !clif.contains("iconst"),
+            "view max_length incorrectly became a static constant:\n{clif}"
+        );
+        assert!(
+            !clif.lines().any(|line| {
                 let line = line.trim_start();
                 line.starts_with("call ") || line.contains(" = call ")
             }),
-            "view max_length incorrectly became a static constant:\n{clif}"
+            "view max_length looked the array up by name:\n{clif}"
         );
+        assert_eq!(process.execute_i32_noarg_by_name("main"), Ok(4));
     }
 
     #[cfg(windows)]
