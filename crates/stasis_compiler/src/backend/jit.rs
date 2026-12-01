@@ -11805,13 +11805,19 @@ function main(): i32 { return read(0); }
         let clif = process
             .clif_for_function_name("capacity")
             .expect("capacity CLIF");
+        // The length arrives with the array, so one function serves every caller.
         assert!(
-            clif.lines().any(|line| {
+            !clif.contains("iconst"),
+            "view max_length incorrectly became a static constant:\n{clif}"
+        );
+        assert!(
+            !clif.lines().any(|line| {
                 let line = line.trim_start();
                 line.starts_with("call ") || line.contains(" = call ")
             }),
-            "view max_length incorrectly became a static constant:\n{clif}"
+            "view max_length looked the array up by name:\n{clif}"
         );
+        assert_eq!(process.execute_i32_noarg_by_name("main"), Ok(4));
     }
 
     #[cfg(windows)]
