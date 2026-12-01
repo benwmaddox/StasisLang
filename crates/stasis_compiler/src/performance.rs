@@ -388,6 +388,134 @@ fn align_up(value: u64, alignment: u64) -> Result<u64, String> {
         .ok_or_else(|| "layout alignment overflow".to_string())
 }
 
+pub const INLINE_REPORT_SCHEMA_VERSION: u32 = 1;
+/// Largest body the report suggests marking `@inline`.
+const INLINE_CANDIDATE_BODY_NODES: usize = 48;
+/// Fewest call sites that make an unexpanded small function worth marking.
+const INLINE_CANDIDATE_CALL_SITES: usize = 4;
+/// Copied nodes above which an `@inline` function is reported as costly.
+const INLINE_COSTLY_COPIED_NODES: usize = 512;
+
+/// What inline expansion does with each called function, and what it copies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineReport {
+    pub schema_version: u32,
+    /// Largest unannotated body, in HIR nodes, the compiler expands on its own.
+    pub automatic_body_nodes: usize,
+    /// Every reachable function with at least one call site, largest copy first.
+    pub functions: Vec<InlineFunctionReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineFunctionReport {
+    pub function: String,
+    pub module: String,
+    /// Statements and expressions in the lowered body.
+    pub body_nodes: usize,
+    /// Calls to this function from reachable functions.
+    pub call_sites: usize,
+    pub marked_inline: bool,
+    pub expansion: InlineExpansion,
+    /// `body_nodes x call_sites` when the body is copied to its call sites.
+    pub copied_nodes: usize,
+    pub note: Option<InlineNote>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineExpansion {
+    /// `@inline`: every call receives the body.
+    Always,
+    /// Small enough to expand without the annotation, within the per-caller limits.
+    Automatic,
+    /// Stays a call.
+    Call,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineNote {
+    /// A small function called from many places that stays a call: consider `@inline`.
+    Candidate,
+    /// An `@inline` function whose copies add much code: consider removing the annotation.
+    Costly,
+}
+
+/// One called function, as the compiler measured it.
+pub struct InlineFunctionFacts {
+    pub function: String,
+    pub module: String,
+    pub body_nodes: usize,
+    pub call_sites: usize,
+    pub marked_inline: bool,
+    /// A caller-owned preflight contract keeps a function a call.
+    pub has_preflight_contract: bool,
+    /// Can reach itself through calls, so `@inline` on it is an error.
+    pub recursive: bool,
+}
+
+pub fn build_inline_report(
+    automatic_body_nodes: usize,
+    facts: Vec<InlineFunctionFacts>,
+) -> InlineReport {
+    let mut functions = facts
+        .into_iter()
+        .filter(|fact| fact.call_sites > 0)
+        .map(|fact| {
+            let expansion = if fact.marked_inline {
+                InlineExpansion::Always
+            } else if !fact.has_preflight_contract && fact.body_nodes <= automatic_body_nodes {
+                InlineExpansion::Automatic
+            } else {
+                InlineExpansion::Call
+            };
+            let product = fact.body_nodes * fact.call_sites;
+            let note = match expansion {
+                InlineExpansion::Always
+                    if fact.body_nodes > automatic_body_nodes
+                        && product >= INLINE_COSTLY_COPIED_NODES =>
+                {
+                    Some(InlineNote::Costly)
+                }
+                InlineExpansion::Call
+                    if !fact.has_preflight_contract
+                        && !fact.recursive
+                        && fact.body_nodes <= INLINE_CANDIDATE_BODY_NODES
+                        && fact.call_sites >= INLINE_CANDIDATE_CALL_SITES =>
+                {
+                    Some(InlineNote::Candidate)
+                }
+                _ => None,
+            };
+            InlineFunctionReport {
+                function: fact.function,
+                module: fact.module,
+                body_nodes: fact.body_nodes,
+                call_sites: fact.call_sites,
+                marked_inline: fact.marked_inline,
+                expansion,
+                copied_nodes: if expansion == InlineExpansion::Call {
+                    0
+                } else {
+                    product
+                },
+                note,
+            }
+        })
+        .collect::<Vec<_>>();
+    functions.sort_by(|a, b| {
+        (b.body_nodes * b.call_sites)
+            .cmp(&(a.body_nodes * a.call_sites))
+            .then_with(|| a.function.cmp(&b.function))
+            .then_with(|| a.module.cmp(&b.module))
+    });
+    InlineReport {
+        schema_version: INLINE_REPORT_SCHEMA_VERSION,
+        automatic_body_nodes,
+        functions,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
