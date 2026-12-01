@@ -501,16 +501,6 @@ impl AotProbeSession {
         )
     }
 
-    pub fn read_f64(&mut self, symbol: &str) -> Result<Vec<f64>, String> {
-        let storage = self.typed_storage(symbol, AotProbeStorageKind::F64)?;
-        // SAFETY: bootstrap checked the image extent, lane alignment, and length.
-        // The session retains both DLLs and serializes this copy with guest execution.
-        Ok(
-            unsafe { std::slice::from_raw_parts(storage.address as *const f64, storage.len) }
-                .to_vec(),
-        )
-    }
-
     pub fn read_u8(&mut self, symbol: &str) -> Result<Vec<u8>, String> {
         let storage = self.typed_storage(symbol, AotProbeStorageKind::U8)?;
         // SAFETY: bootstrap checked the image extent, lane alignment, and length.

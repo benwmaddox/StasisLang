@@ -999,15 +999,6 @@ impl CompletionIndex {
     }
 }
 
-pub fn rank_completion_items(
-    items: &[CompletionItem],
-    buffer: &str,
-    cursor: usize,
-    limit: usize,
-) -> CompletionQuery {
-    rank_completion_items_with_context(items, buffer, cursor, limit, &CompletionContext::default())
-}
-
 pub fn rank_completion_items_with_context(
     items: &[CompletionItem],
     buffer: &str,
@@ -1485,10 +1476,6 @@ impl TerminalBuffer {
 
     pub fn cancel_pending(&mut self) -> bool {
         self.pending.take().is_some()
-    }
-
-    pub fn has_pending_input(&self) -> bool {
-        self.pending.is_some()
     }
 
     pub fn completion_context(&self) -> CompletionContext {

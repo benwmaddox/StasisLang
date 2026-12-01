@@ -18,7 +18,7 @@ audit of the current source tree measured these uncompressed groups:
 | `docs` | 15,392,506 |
 
 Only the selected release documentation and `docs/knowledge` are copied into a
-nightly archive; the large `docs/demos` and `docs/evidence` trees are not
+nightly archive; the large `docs/evidence` tree is not
 shipped. The dominant Windows inputs are the required `clang-cl.exe` and
 `lld-link.exe` compiler/linker tools, plus their license notices. They are
 needed to compile and link per-project native AOT bridges without requiring a

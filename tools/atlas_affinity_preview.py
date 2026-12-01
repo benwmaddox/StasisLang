@@ -298,32 +298,6 @@ def load_aot_pair_weights(
     return mapped, report
 
 
-def load_illustrative_pair_weights(snapshot: dict[str, Any]) -> tuple[list[dict[str, int]], dict[str, Any]]:
-    evidence = snapshot.get("evidence")
-    if not isinstance(evidence, dict) or evidence.get("kind") != "curated-illustrative":
-        raise ValueError("without an AOT manifest, evidence.kind must be curated-illustrative")
-    rows = evidence.get("pair_weights")
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("curated-illustrative evidence requires pair_weights")
-    result: list[dict[str, int]] = []
-    for index, row in enumerate(rows):
-        if not isinstance(row, dict):
-            raise ValueError(f"illustrative pair_weights[{index}] must be an object")
-        result.append(
-            {
-                "from_sprite_id": require_int(row.get("from_sprite_id"), "pair.from_sprite_id", minimum=1),
-                "to_sprite_id": require_int(row.get("to_sprite_id"), "pair.to_sprite_id", minimum=1),
-                "weight": require_int(row.get("weight"), "pair.weight", minimum=1),
-            }
-        )
-    return result, {
-        "mode": "curated-illustrative",
-        "description": str(evidence.get("description", "Curated example; not compiler or runtime telemetry.")),
-        "pair_count": len(result),
-        "weight_direction": "directed illustrative rows",
-    }
-
-
 def planner_input_tsv(snapshot: dict[str, Any], pair_weights: list[dict[str, int]]) -> str:
     current_generation = require_int(snapshot.get("current_generation"), "current_generation")
     baseline_generation = require_int(snapshot.get("baseline_generation"), "baseline_generation")

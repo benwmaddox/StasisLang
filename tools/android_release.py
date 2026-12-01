@@ -278,13 +278,6 @@ def _inspect_apk_details(artifact: Path, aapt: str) -> tuple[bool, str, str, str
     )
 
 
-def inspect_aab(artifact: Path, bundletool: str, java: str) -> tuple[bool, str, str]:
-    debuggable, version_code, version_name, _ = _inspect_aab_details(
-        artifact, bundletool, java
-    )
-    return debuggable, version_code, version_name
-
-
 def _inspect_aab_details(
     artifact: Path, bundletool: str, java: str
 ) -> tuple[bool, str, str, str]:
