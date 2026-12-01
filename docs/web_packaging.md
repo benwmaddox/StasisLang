@@ -269,6 +269,8 @@ behind the shell, which hides once no tracked request has been outstanding for 2
 that requests assets from early ticks keeps the shell until they succeed, fail, or are cancelled.
 Pointer input passes through to the canvas during that hold. Requests made after the shell hides
 never bring it back, and audio loaded with the synchronous `main()` API does not delay startup.
+`document.body.dataset.ready` turns true when startup succeeds, before the page hides; tools that
+screenshot the game must also wait for `#stasis-loading` to have `data-hidden="true"`.
 
 Development packages include a performance HUD that is hidden by default. Press F3 to toggle it,
 or use `?stasis-hud=1` to start it visible for automation and mobile-browser testing. The HUD shows

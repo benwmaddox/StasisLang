@@ -2405,3 +2405,15 @@ loading page down to 4.7, 4.6, and 3.1 s, with all 124 assets loaded.
 Visual evidence: inspected `D:/code/_scratch_twf/loading-progress/pr2-game.png`
 (emulator home screen after a background load with this change, every sprite
 drawn).
+
+## 2026-12-01 - Acceptance screenshots wait for the loading page to hide
+
+Nightly run 46633568281 failed `staged_archive_desktop_acceptance` on Linux and
+Windows: the generics browser acceptance took its screenshot after
+`dataset.ready` and two frames, while the loading page (#974) was still up for
+its 200 ms quiet hold (0 game pixels in the frame). The four screenshot-based
+browser acceptance scripts now also wait for `#stasis-loading` to be hidden.
+
+Verification: with the bundle's hold lengthened to 3 s, the old generics script
+fails with the CI message and the fixed one passes; with the normal bundle both
+pass locally. `node --check` passes for all four scripts.

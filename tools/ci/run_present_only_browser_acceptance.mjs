@@ -292,7 +292,9 @@ try {
 
   await call("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/` });
   await until(() => evaluate(
-    "document.body.dataset.ready === 'true' && Number(document.body.dataset.frames) >= 2",
+    "document.body.dataset.ready === 'true' && Number(document.body.dataset.frames) >= 2"
+      // The loading page stays up briefly after startup to cover early asset requests.
+      + " && document.getElementById('stasis-loading')?.dataset.hidden !== 'false'",
   ), "packaged guest startup");
   assert.equal(await evaluate("document.body.dataset.backend"), "WebGL2");
   assert.deepEqual(await evaluate("__presentationProbe.failures"), []);
