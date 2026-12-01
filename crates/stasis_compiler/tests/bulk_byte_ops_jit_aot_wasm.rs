@@ -2,10 +2,11 @@
 //! agree with scalar reference loops in JIT, linked native AOT and Wasm, and an
 //! invalid range is fatal before any byte is written.
 
+#[cfg(windows)]
 #[path = "support/cargo_layout.rs"]
 mod cargo_layout;
 
-use stasis_compiler::backend::{aot::AotProcess, jit::JitProcess, wasm::WasmProcess};
+use stasis_compiler::backend::{jit::JitProcess, wasm::WasmProcess};
 use std::fs;
 use std::process::Command;
 
@@ -344,6 +345,7 @@ fn bulk_byte_invalid_ranges_are_fatal_in_jit() {
 #[cfg(windows)]
 #[test]
 fn bulk_byte_ops_match_scalar_loops_in_linked_native_aot() {
+    use stasis_compiler::backend::aot::AotProcess;
     use stasis_jit::{AotLinkConfig, AotTarget};
     use std::path::PathBuf;
 
