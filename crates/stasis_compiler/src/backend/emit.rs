@@ -308,6 +308,12 @@ pub(crate) struct DirectStorageBindings {
     pub(crate) view_descriptors: BTreeMap<String, ViewDescriptorPlan>,
     /// JIT only: each plan interned in the runtime, as the address of its first entry.
     pub(crate) view_descriptor_addresses: BTreeMap<String, usize>,
+    /// JIT only: slot address to data address, for every field held in a state
+    /// block. A block never moves, so code may use the data address as a constant
+    /// (docs/state_blocks.md).
+    pub(crate) block_data_addresses: BTreeMap<usize, usize>,
+    /// JIT only: descriptor entries hold data addresses instead of slot addresses.
+    pub(crate) view_entries_are_data: bool,
 }
 
 /// One global struct instance (`collection == false`, `len == 1`) or struct
@@ -550,13 +556,15 @@ pub(crate) fn emit_view_descriptor_hash(builder: &mut FunctionBuilder<'_>, desc:
         .load(types::I32, MemFlags::trusted().with_readonly(), desc, -8)
 }
 
-/// Interns every plan in the JIT runtime. Entries hold slot addresses.
+/// Interns every plan in the JIT runtime. Entries hold data addresses when every
+/// described field lives in a state block, and slot addresses otherwise.
 pub(crate) fn materialize_jit_view_descriptors(
     bindings: &mut DirectStorageBindings,
 ) -> Result<(), String> {
     fn intern(
         path: &str,
         plans: &BTreeMap<String, ViewDescriptorPlan>,
+        data_addresses: Option<&BTreeMap<usize, usize>>,
         addresses: &mut BTreeMap<String, usize>,
         depth: usize,
     ) -> Result<usize, String> {
@@ -577,10 +585,10 @@ pub(crate) fn materialize_jit_view_descriptors(
         for entry in &plan.entries {
             words.push(match entry {
                 ViewDescriptorEntry::Storage(DirectStorageBinding::Absolute(address)) => {
-                    *address as u64
+                    data_addresses.map_or(*address, |data| data[address]) as u64
                 }
                 ViewDescriptorEntry::Child(child) => {
-                    intern(child, plans, addresses, depth + 1)? as u64
+                    intern(child, plans, data_addresses, addresses, depth + 1)? as u64
                 }
                 ViewDescriptorEntry::Missing => 0,
                 ViewDescriptorEntry::Storage(
@@ -598,11 +606,27 @@ pub(crate) fn materialize_jit_view_descriptors(
         Ok(address)
     }
 
+    let all_in_blocks = bindings.view_descriptors.values().all(|plan| {
+        plan.entries.iter().all(|entry| match entry {
+            ViewDescriptorEntry::Storage(DirectStorageBinding::Absolute(slot)) => {
+                bindings.block_data_addresses.contains_key(slot)
+            }
+            _ => true,
+        })
+    });
+    let data_addresses = all_in_blocks.then_some(&bindings.block_data_addresses);
     let mut addresses = BTreeMap::new();
     for path in bindings.view_descriptors.keys() {
-        intern(path, &bindings.view_descriptors, &mut addresses, 0)?;
+        intern(
+            path,
+            &bindings.view_descriptors,
+            data_addresses,
+            &mut addresses,
+            0,
+        )?;
     }
     bindings.view_descriptor_addresses = addresses;
+    bindings.view_entries_are_data = all_in_blocks;
     Ok(())
 }
 
@@ -616,6 +640,11 @@ pub(crate) struct DirectArrayStorageBinding {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum DirectStorageRef {
     Absolute(usize),
+    /// JIT: a slot whose data lives in a state block, at a fixed address.
+    Block {
+        slot: usize,
+        data: usize,
+    },
     Symbol(cranelift_codegen::ir::GlobalValue),
 }
 
@@ -625,7 +654,8 @@ pub(crate) struct DirectStorageRefs {
     pub(crate) arrays: BTreeMap<(String, String), DirectArrayStorageRef>,
     pub(crate) view_descriptors: BTreeMap<String, ViewDescriptorPlan>,
     pub(crate) view_descriptor_addresses: BTreeMap<String, usize>,
-    /// JIT descriptor entries point at `{data, len}` slots; AOT entries point at data.
+    /// JIT descriptor entries point at `{data, len}` slots unless every described
+    /// field lives in a state block; those and AOT entries point at data.
     pub(crate) view_entries_are_slots: bool,
 }
 
@@ -16702,7 +16732,9 @@ fn emit_direct_slot_address(
     slot_ref: DirectStorageRef,
 ) -> Value {
     match slot_ref {
-        DirectStorageRef::Absolute(address) => builder.ins().iconst(types::I64, address as i64),
+        DirectStorageRef::Absolute(address) | DirectStorageRef::Block { slot: address, .. } => {
+            builder.ins().iconst(types::I64, address as i64)
+        }
         DirectStorageRef::Symbol(symbol) => builder.ins().global_value(types::I64, symbol),
     }
 }
@@ -16721,6 +16753,7 @@ fn emit_direct_slot_data_ptr(
                 stasis_dynload::JitStorageSlot::DATA_OFFSET,
             )
         }
+        DirectStorageRef::Block { data, .. } => builder.ins().iconst(types::I64, data as i64),
         DirectStorageRef::Symbol(symbol) => builder.ins().global_value(types::I64, symbol),
     }
 }
@@ -17353,9 +17386,16 @@ fn resolve_direct_storage_refs(
         module: &mut impl Module,
         func: &mut cranelift_codegen::ir::Function,
         binding: &DirectStorageBinding,
+        block_data: &BTreeMap<usize, usize>,
     ) -> Result<DirectStorageRef, String> {
         match binding {
-            DirectStorageBinding::Absolute(address) => Ok(DirectStorageRef::Absolute(*address)),
+            DirectStorageBinding::Absolute(slot) => Ok(match block_data.get(slot) {
+                Some(data) => DirectStorageRef::Block {
+                    slot: *slot,
+                    data: *data,
+                },
+                None => DirectStorageRef::Absolute(*slot),
+            }),
             DirectStorageBinding::Symbol(symbol) => {
                 let data_id = module
                     .declare_data(symbol, Linkage::Import, true, false)
@@ -17390,7 +17430,12 @@ fn resolve_direct_storage_refs(
         scalars: bindings
             .scalars
             .iter()
-            .map(|(path, binding)| Ok((path.clone(), resolve(module, func, binding)?)))
+            .map(|(path, binding)| {
+                Ok((
+                    path.clone(),
+                    resolve(module, func, binding, &bindings.block_data_addresses)?,
+                ))
+            })
             .collect::<Result<_, String>>()?,
         arrays: bindings
             .arrays
@@ -17399,7 +17444,7 @@ fn resolve_direct_storage_refs(
                 Ok((
                     key.clone(),
                     DirectArrayStorageRef {
-                        slot: resolve(module, func, &binding.slot)?,
+                        slot: resolve(module, func, &binding.slot, &bindings.block_data_addresses)?,
                         storage_bytes: binding.storage_bytes,
                         static_len: binding.static_len,
                     },
@@ -17408,10 +17453,11 @@ fn resolve_direct_storage_refs(
             .collect::<Result<_, String>>()?,
         view_descriptors: bindings.view_descriptors.clone(),
         view_descriptor_addresses: bindings.view_descriptor_addresses.clone(),
-        view_entries_are_slots: bindings
-            .scalars
-            .values()
-            .chain(bindings.arrays.values().map(|array| &array.slot))
-            .any(|binding| matches!(binding, DirectStorageBinding::Absolute(_))),
+        view_entries_are_slots: !bindings.view_entries_are_data
+            && bindings
+                .scalars
+                .values()
+                .chain(bindings.arrays.values().map(|array| &array.slot))
+                .any(|binding| matches!(binding, DirectStorageBinding::Absolute(_))),
     })
 }

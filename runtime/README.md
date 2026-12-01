@@ -171,7 +171,7 @@ host ABI details, not public guest calls.
 | `stasis_audio_play_effect(handle, volume)` | Start an overlapping centered one-shot |
 | `stasis_asset_request_sprite(path, width, height)` | Queue sprite I/O and rasterization; returns a task handle immediately |
 | `stasis_asset_request_audio(path)` | Queue bounded WAV/MP3 I/O and decoding; returns a task handle immediately |
-| `stasis_asset_task_poll(task)` | Poll `pending`, `loading`, `loaded`, `failed`, or `cancelled`; publishes completed host resources on the caller thread |
+| `stasis_asset_task_poll(task)` | Poll `pending`, `loading`, `loaded`, `failed`, or `cancelled`; publishes completed host resources on the caller thread. Each submitted frame also publishes decoded tasks, so unpolled tasks never stall the queue |
 | `stasis_asset_task_take_handle(task)` | Transfer a loaded sprite/audio handle to the caller and retire the task |
 | `stasis_asset_task_cancel(task)` | Cancel or retire a task and release an untaken resource |
 

@@ -62,7 +62,10 @@ point into the blocks, so host seeding, inspection, replay, Android and migratio
 field by name. Only compiled guest code changes.
 
 - **JIT:** the runtime owns one allocation per instance. Each field's slot is set to the address
-  inside that allocation.
+  inside that allocation. Compiled code does not read the slot: it uses the field's address in the
+  block as a constant, so a field access is one load. This holds because a block never moves, a
+  block lane never grows in place, and a layout change gives a new block and re-lowers every
+  function. A global outside any struct is not in a block and still goes through its slot.
 - **AOT:** one data object per instance, initialized with the defaults at their offsets. Startup
   registration records each field's address inside it.
 - **Hot swap:** a layout change allocates new blocks and copies values field by field, as
@@ -86,6 +89,8 @@ is no hashed fallback.
    activates it with defaults when the generation goes live. A fresh block takes over each field's
    current values, so growth keeps the old rows. Snapshot and rollback copy whole blocks.
    Activation checks that every block field's registry entry and slot point into the block.
+   Compiled code uses block addresses as constants, and JIT view descriptor entries hold the
+   field's address in the block instead of its slot.
 2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<hash>_<digest>`) holding
    the defaults at their offsets. A covered field binds to `block symbol + offset`, and startup
    registration records it there. Standalone executables define the blocks in their storage
