@@ -496,15 +496,15 @@ struct StructScalarBinding {
 #[derive(Debug, Clone)]
 enum ReplayStateSource {
     Global(u32),
-    Memory {
-        binding: MemoryBinding,
-        element_index: u64,
-    },
+    Memory(MemoryBinding),
 }
 
 #[derive(Debug, Clone)]
 struct ReplayStateWrite {
     offset: u32,
+    /// Consecutive elements covered by this write: one for a scalar, the whole
+    /// lane for a collection, so generated code does not grow with capacity.
+    element_count: u32,
     storage_type: String,
     type_id: TypeId,
     source: ReplayStateSource,
@@ -532,6 +532,7 @@ fn append_replay_state_write(
     storage_type: &str,
     type_id: TypeId,
     source: ReplayStateSource,
+    element_count: u32,
 ) -> Result<(), String> {
     let width = replay_storage_width(storage_type).ok_or_else(|| {
         format!("web replay state snapshot does not support storage type '{storage_type}'")
@@ -541,12 +542,13 @@ fn append_replay_state_write(
     })?;
     plan.writes.push(ReplayStateWrite {
         offset: write_offset,
+        element_count,
         storage_type: storage_type.to_string(),
         type_id,
         source,
     });
     *offset = offset
-        .checked_add(u64::from(width))
+        .checked_add(u64::from(width) * u64::from(element_count))
         .ok_or_else(|| "web replay state snapshot byte size overflow".to_string())?;
     Ok(())
 }
@@ -577,17 +579,14 @@ fn append_replay_scalar_write(
                 scalar.path
             ));
         }
-        ReplayStateSource::Memory {
-            binding: binding.clone(),
-            element_index: 0,
-        }
+        ReplayStateSource::Memory(binding.clone())
     } else {
         return Err(format!(
             "web replay state snapshot scalar '{}' has no Wasm storage binding",
             scalar.path
         ));
     };
-    append_replay_state_write(plan, offset, scalar.storage_type_name(), type_id, source)
+    append_replay_state_write(plan, offset, scalar.storage_type_name(), type_id, source, 1)
 }
 
 fn append_replay_collection_writes(
@@ -635,35 +634,32 @@ fn append_replay_collection_writes(
                 binding_path, element_count, binding_length
             ));
         }
-        let stride = u64::from(binding.stride);
-        for element_index in 0..element_count {
-            let source_offset = element_index.checked_mul(stride).ok_or_else(|| {
+        if element_count == 0 {
+            continue;
+        }
+        let element_count = u32::try_from(element_count).map_err(|_| {
+            format!(
+                "web replay state snapshot collection lane '{}' address overflow",
+                binding_path
+            )
+        })?;
+        (element_count - 1)
+            .checked_mul(binding.stride)
+            .and_then(|last| binding.offset.checked_add(last))
+            .ok_or_else(|| {
                 format!(
                     "web replay state snapshot collection lane '{}' address overflow",
                     binding_path
                 )
             })?;
-            let source_offset = u32::try_from(source_offset)
-                .ok()
-                .and_then(|value| binding.offset.checked_add(value))
-                .ok_or_else(|| {
-                    format!(
-                        "web replay state snapshot collection lane '{}' address overflow",
-                        binding_path
-                    )
-                })?;
-            let _ = source_offset;
-            append_replay_state_write(
-                plan,
-                offset,
-                field.storage_type_name(),
-                binding.type_id,
-                ReplayStateSource::Memory {
-                    binding: binding.clone(),
-                    element_index,
-                },
-            )?;
-        }
+        append_replay_state_write(
+            plan,
+            offset,
+            field.storage_type_name(),
+            binding.type_id,
+            ReplayStateSource::Memory(binding.clone()),
+            element_count,
+        )?;
     }
     Ok(())
 }
@@ -2011,6 +2007,87 @@ fn encode_global_accessor(
     Ok(body)
 }
 
+// Writer and restore keep their two parameters in locals 0 and 1; local 2 is the
+// element index shared by every lane loop.
+const REPLAY_INDEX_LOCAL: u8 = 2;
+
+/// Emit `element` once for a single value, or inside a counted loop for a lane.
+fn encode_replay_elements(
+    write: &ReplayStateWrite,
+    out: &mut Vec<u8>,
+    element: impl FnOnce(&mut Vec<u8>) -> Result<(), String>,
+) -> Result<(), String> {
+    if write.element_count == 1 {
+        return element(out);
+    }
+    let count = i32::try_from(write.element_count)
+        .map_err(|_| "web replay state snapshot lane exceeds the Wasm index range".to_string())?;
+    out.extend([0x41, 0, 0x21, REPLAY_INDEX_LOCAL, 0x03, 0x40]); // index = 0; loop
+    element(out)?;
+    out.extend([
+        0x20,
+        REPLAY_INDEX_LOCAL,
+        0x41,
+        1,
+        0x6a,
+        0x22,
+        REPLAY_INDEX_LOCAL,
+        0x41,
+    ]);
+    sleb(count, out);
+    out.extend([0x49, 0x0d, 0, 0x0b]); // br_if (++index <u count); end
+    Ok(())
+}
+
+/// Advance the address on the stack to the current lane element.
+fn encode_replay_element_offset(
+    write: &ReplayStateWrite,
+    stride: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if write.element_count == 1 {
+        return Ok(());
+    }
+    let stride = i32::try_from(stride)
+        .map_err(|_| "web replay state snapshot stride exceeds the Wasm range".to_string())?;
+    out.extend([0x20, REPLAY_INDEX_LOCAL, 0x41]);
+    sleb(stride, out);
+    out.extend([0x6c, 0x6a]);
+    Ok(())
+}
+
+/// Push the state-memory address of the current element of a lane.
+fn encode_replay_state_address(
+    write: &ReplayStateWrite,
+    binding: &MemoryBinding,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let last =
+        u64::from(binding.offset) + u64::from(write.element_count - 1) * u64::from(binding.stride);
+    if i32::try_from(last).is_err() {
+        return Err(
+            "web replay state snapshot source address exceeds the Wasm address space".to_string(),
+        );
+    }
+    out.push(0x41);
+    sleb(binding.offset as i32, out);
+    encode_replay_element_offset(write, binding.stride, out)
+}
+
+/// Push the host-buffer address of the current element in the canonical stream.
+fn encode_replay_buffer_address(write: &ReplayStateWrite, out: &mut Vec<u8>) -> Result<(), String> {
+    let width = replay_storage_width(&write.storage_type).ok_or_else(|| {
+        format!(
+            "web replay state snapshot does not support storage type '{}'",
+            write.storage_type
+        )
+    })?;
+    out.extend([0x20, 0, 0x41]);
+    sleb(write.offset as i32, out);
+    out.push(0x6a);
+    encode_replay_element_offset(write, width, out)
+}
+
 fn encode_replay_state_source_value(
     write: &ReplayStateWrite,
     out: &mut Vec<u8>,
@@ -2020,25 +2097,8 @@ fn encode_replay_state_source_value(
             out.push(0x23);
             uleb(*index, out);
         }
-        ReplayStateSource::Memory {
-            binding,
-            element_index,
-        } => {
-            let source_offset = u64::from(binding.offset)
-                .checked_add(
-                    element_index
-                        .checked_mul(u64::from(binding.stride))
-                        .ok_or_else(|| {
-                            "web replay state snapshot source address overflow".to_string()
-                        })?,
-                )
-                .ok_or_else(|| "web replay state snapshot source address overflow".to_string())?;
-            let source_offset = i32::try_from(source_offset).map_err(|_| {
-                "web replay state snapshot source address exceeds the Wasm address space"
-                    .to_string()
-            })?;
-            out.push(0x41);
-            sleb(source_offset, out);
+        ReplayStateSource::Memory(binding) => {
+            encode_replay_state_address(write, binding, out)?;
             encode_memory_load(write.type_id, out)?;
         }
     }
@@ -2071,7 +2131,7 @@ fn encode_replay_state_writer(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, St
         "web replay state snapshot exceeds the 32-bit Wasm return-value range".to_string()
     })?;
     let failure = -required;
-    let mut body = vec![0];
+    let mut body = vec![1, 1, I32];
 
     // Check all preconditions before reading or writing any state.  This keeps a
     // short output buffer and an out-of-bounds destination atomic from the host's
@@ -2105,14 +2165,14 @@ fn encode_replay_state_writer(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, St
     body.extend([0x0f, 0x0b]);
 
     for write in &plan.writes {
-        body.extend([0x20, 0, 0x41]);
-        sleb(write.offset as i32, &mut body);
-        body.push(0x6a);
-        encode_replay_state_source_value(write, &mut body)?;
-        if write.storage_type == "bool" {
-            body.extend([0x41, 0x00, 0x47]); // normalize every non-zero bool to 1
-        }
-        encode_replay_state_store(&write.storage_type, &mut body)?;
+        encode_replay_elements(write, &mut body, |body| {
+            encode_replay_buffer_address(write, body)?;
+            encode_replay_state_source_value(write, body)?;
+            if write.storage_type == "bool" {
+                body.extend([0x41, 0x00, 0x47]); // normalize every non-zero bool to 1
+            }
+            encode_replay_state_store(&write.storage_type, body)
+        })?;
     }
     body.push(0x41);
     sleb(required, &mut body);
@@ -2151,30 +2211,6 @@ fn encode_replay_state_restore_preflight(required: i32, failure: i32, body: &mut
     body.extend([0x0f, 0x0b]);
 }
 
-fn replay_state_binding_offset(write: &ReplayStateWrite) -> Result<i32, String> {
-    match &write.source {
-        ReplayStateSource::Global(_) => Err("global replay state has no memory offset".to_string()),
-        ReplayStateSource::Memory {
-            binding,
-            element_index,
-        } => {
-            let source_offset = u64::from(binding.offset)
-                .checked_add(
-                    element_index
-                        .checked_mul(u64::from(binding.stride))
-                        .ok_or_else(|| {
-                            "web replay state snapshot target address overflow".to_string()
-                        })?,
-                )
-                .ok_or_else(|| "web replay state snapshot target address overflow".to_string())?;
-            i32::try_from(source_offset).map_err(|_| {
-                "web replay state snapshot target address exceeds the Wasm address space"
-                    .to_string()
-            })
-        }
-    }
-}
-
 fn encode_replay_state_zero_target(
     write: &ReplayStateWrite,
     out: &mut Vec<u8>,
@@ -2185,9 +2221,8 @@ fn encode_replay_state_zero_target(
             out.push(0x24);
             uleb(*index, out);
         }
-        ReplayStateSource::Memory { .. } => {
-            out.push(0x41);
-            sleb(replay_state_binding_offset(write)?, out);
+        ReplayStateSource::Memory(binding) => {
+            encode_replay_state_address(write, binding, out)?;
             encode_zero(write.type_id, out)?;
             encode_memory_store(write.type_id, out)?;
         }
@@ -2197,12 +2232,9 @@ fn encode_replay_state_zero_target(
 
 fn encode_replay_state_input_value(
     write: &ReplayStateWrite,
-    input_offset: i32,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    out.extend([0x20, 0, 0x41]);
-    sleb(input_offset, out);
-    out.push(0x6a);
+    encode_replay_buffer_address(write, out)?;
     encode_memory_load(write.type_id, out)?;
     if write.storage_type == "bool" {
         out.extend([0x41, 0x00, 0x47]); // normalize every non-zero bool to 1
@@ -2222,32 +2254,35 @@ fn encode_replay_state_restore(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, S
         "web replay state snapshot exceeds the 32-bit Wasm return-value range".to_string()
     })?;
     let failure = -required;
-    let mut body = vec![0];
+    let mut body = vec![1, 1, I32];
     encode_replay_state_restore_preflight(required, failure, &mut body);
 
-    // Clear every represented simulation lane before decoding.  These are
-    // generated stores: there is no runtime loop or helper call.
+    // Clear every represented simulation lane before decoding.
     for write in &plan.writes {
-        encode_replay_state_zero_target(write, &mut body)?;
+        encode_replay_elements(write, &mut body, |body| {
+            encode_replay_state_zero_target(write, body)
+        })?;
     }
 
     // Decode the canonical fixed little-endian stream into the original
     // global or memory lane.  The load/store pair preserves f32/f64 bit
     // patterns; only bool is normalized to its canonical 0/1 representation.
     for write in &plan.writes {
-        match &write.source {
-            ReplayStateSource::Global(index) => {
-                encode_replay_state_input_value(write, write.offset as i32, &mut body)?;
-                body.push(0x24);
-                uleb(*index, &mut body);
+        encode_replay_elements(write, &mut body, |body| {
+            match &write.source {
+                ReplayStateSource::Global(index) => {
+                    encode_replay_state_input_value(write, body)?;
+                    body.push(0x24);
+                    uleb(*index, body);
+                }
+                ReplayStateSource::Memory(binding) => {
+                    encode_replay_state_address(write, binding, body)?;
+                    encode_replay_state_input_value(write, body)?;
+                    encode_memory_store(write.type_id, body)?;
+                }
             }
-            ReplayStateSource::Memory { .. } => {
-                body.push(0x41);
-                sleb(replay_state_binding_offset(write)?, &mut body);
-                encode_replay_state_input_value(write, write.offset as i32, &mut body)?;
-                encode_memory_store(write.type_id, &mut body)?;
-            }
-        }
+            Ok(())
+        })?;
     }
     body.push(0x41);
     sleb(required, &mut body);
@@ -8564,6 +8599,180 @@ WebAssembly.instantiate(fs.readFileSync(path), {}).then(({instance}) => {
         assert_eq!(result["mutated"]["bytes"], expected_mutated);
         assert_eq!(result["afterRestore"]["result"], descriptor.required_bytes);
         assert_eq!(result["afterRestore"]["bytes"], expected_original);
+    }
+
+    fn compile_large_lane_fixture(capacity: u32) -> WasmProcess {
+        let last = capacity - 1;
+        let source = format!(
+            r#"
+struct Cell {{ weight: f64; live: bool; }}
+struct Row {{ values: u16[3]; }}
+global input: u8[{capacity}];
+global flags: bool[{capacity}];
+global samples: f32[{capacity}];
+global cells: Cell[{capacity}];
+global rows: Row[{capacity}];
+function main(): i32 {{
+    input[0] = 11;
+    input[{last}] = 251;
+    flags[{last}] = true;
+    samples[{last}] = 1.5;
+    cells[{last}].weight = -2.5;
+    cells[{last}].live = true;
+    rows[{last}].values[2] = 60000;
+    return 0;
+}}
+function tick(): i32 {{
+    input[{last}] = 7;
+    flags[{last}] = false;
+    samples[0] = 2.5;
+    rows[0].values[0] = 9;
+    return 0;
+}}
+function render(): i32 {{ return 0; }}
+"#
+        );
+        let mut process = WasmProcess::new();
+        process.set_required_emit_roots(&["main".into(), "tick".into(), "render".into()]);
+        process.upsert_file("replay_large_lanes.stasis", source);
+        process.compile().expect("compile large replay lanes");
+        process
+    }
+
+    // Round-trips every element of every lane through the generated writer and
+    // restore functions. The descriptor is built independently of the Web write
+    // plan, so it is the oracle for where each lane lives in the snapshot.
+    fn assert_large_lane_snapshot_round_trip(capacity: u32) {
+        let process = compile_large_lane_fixture(capacity);
+        let descriptor = process
+            .program_snapshot()
+            .expect("large lane program metadata")
+            .replay_compatibility()
+            .state_snapshot;
+        let last = u64::from(capacity - 1);
+        let element = |path: &str, field: &str, index: u64, bytes: &[u8]| {
+            let entry = descriptor
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.kind == "collection" && entry.path == path && entry.field == field
+                })
+                .unwrap_or_else(|| panic!("missing replay lane {path}.{field}"));
+            assert_eq!(usize::from(entry.element_bytes), bytes.len());
+            (entry.offset + index * bytes.len() as u64, bytes.to_vec())
+        };
+        let after_main = vec![
+            element("input", "", 0, &[11]),
+            element("input", "", last, &[251]),
+            element("flags", "", last, &[1]),
+            element("samples", "", last, &1.5f32.to_le_bytes()),
+            element("cells", "weight", last, &(-2.5f64).to_le_bytes()),
+            element("cells", "live", last, &[1]),
+            element("rows", "values", last * 3 + 2, &60000u16.to_le_bytes()),
+        ];
+        let lanes = descriptor
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "collection")
+            .map(|entry| {
+                serde_json::json!({
+                    "offset": entry.offset,
+                    "bytes": entry.element_count * u64::from(entry.element_bytes),
+                    "bool": entry.storage_type == "bool",
+                })
+            })
+            .collect::<Vec<_>>();
+        let oracle = serde_json::json!({ "afterMain": after_main, "lanes": lanes }).to_string();
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let wasm_path = std::env::temp_dir().join(format!(
+            "stasis_wasm_replay_large_lanes_{capacity}_{}_{stamp}.wasm",
+            std::process::id(),
+        ));
+        fs::write(&wasm_path, process.module_bytes()).expect("write large lane wasm");
+        let script = r#"
+const fs = require('node:fs');
+const assert = require('node:assert');
+const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])), {}).exports;
+const oracle = JSON.parse(process.argv[2]);
+const required = e.stasis_replay_state_snapshot_size();
+const base = e.memory.buffer.byteLength;
+e.memory.grow(Math.ceil((required * 3) / 65536));
+const view = new Uint8Array(e.memory.buffer);
+const write = ptr => {
+  assert.strictEqual(e.stasis_replay_state_snapshot_write(ptr, required), required);
+  return Buffer.from(view.slice(ptr, ptr + required));
+};
+const saved = base;
+const input = base + required;
+const scratch = base + required * 2;
+const same = (left, right, message) => assert.ok(left.equals(right), message);
+
+e.main();
+const original = write(saved);
+const expected = Buffer.from(original);
+for (const lane of oracle.lanes) expected.fill(0, lane.offset, lane.offset + lane.bytes);
+for (const [offset, bytes] of oracle.afterMain) expected.set(bytes, offset);
+same(original, expected, 'snapshot after main');
+
+e.tick();
+const mutated = write(scratch);
+assert.ok(!mutated.equals(original), 'tick must change state');
+for (const [ptr, bytes] of [[saved, required - 1], [saved, required + 1], [-1, required], [view.length - required + 1, required]]) {
+  assert.strictEqual(e.stasis_replay_state_snapshot_restore(ptr, bytes), -required);
+  same(write(scratch), mutated, 'rejected restore changed state');
+}
+assert.strictEqual(e.stasis_replay_state_snapshot_write(scratch, required - 1), -required);
+assert.strictEqual(e.stasis_replay_state_snapshot_restore(saved, required), required);
+same(write(scratch), original, 'restored snapshot');
+
+const patterned = Buffer.from(original);
+for (const lane of oracle.lanes) {
+  for (let i = lane.offset; i < lane.offset + lane.bytes; i++) patterned[i] = (i * 7 + (i >>> 8)) & 255;
+}
+view.set(patterned, input);
+assert.strictEqual(e.stasis_replay_state_snapshot_restore(input, required), required);
+for (const lane of oracle.lanes.filter(lane => lane.bool)) {
+  for (let i = lane.offset; i < lane.offset + lane.bytes; i++) patterned[i] = patterned[i] === 0 ? 0 : 1;
+}
+same(write(scratch), patterned, 'patterned round trip');
+"#;
+        let output = Command::new("node")
+            .args(["-e", script])
+            .arg(&wasm_path)
+            .arg(&oracle)
+            .output()
+            .expect("run Node large lane replay snapshot");
+        let _ = fs::remove_file(&wasm_path);
+        assert!(
+            output.status.success(),
+            "Node failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn replay_snapshot_round_trips_every_element_of_moderate_lanes() {
+        assert_large_lane_snapshot_round_trip(2048);
+    }
+
+    #[test]
+    fn replay_snapshot_round_trips_large_lanes_in_a_loadable_module() {
+        assert_large_lane_snapshot_round_trip(524_288);
+    }
+
+    #[test]
+    fn replay_snapshot_module_size_does_not_grow_with_array_length() {
+        let small = compile_large_lane_fixture(16).module_bytes().len();
+        let large = compile_large_lane_fixture(524_288).module_bytes().len();
+        // Only LEB128 widths of addresses and counts may differ.
+        assert!(
+            large.abs_diff(small) < 256,
+            "module grew from {small} to {large} bytes"
+        );
     }
 
     #[test]
