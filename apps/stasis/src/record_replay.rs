@@ -303,6 +303,11 @@ fn compact_import_is_safe(import: &ProgramExternImport, capability: &str) -> boo
                     "sys_fill_u8" | "stasis_jit_sys_fill_u8",
                     4,
                     true
+                ) | (
+                    "sys_copy_u8",
+                    "sys_copy_u8" | "stasis_jit_sys_copy_u8",
+                    5,
+                    true
                 )
             ) =>
         {
@@ -4081,6 +4086,7 @@ function render(): i32 { return 0; }
             ("sys_index_of_u8", 4, false),
             ("sys_index_of_non_ascii_u8", 3, false),
             ("sys_fill_u8", 4, true),
+            ("sys_copy_u8", 5, true),
         ] {
             let mut import = ProgramExternImport {
                 name: name.to_string(),

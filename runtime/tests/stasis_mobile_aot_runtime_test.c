@@ -393,6 +393,11 @@ int main(void) {
     CHECK(external_u8[2] == 1 && external_u8[3] == 200);
     CHECK(stasis_jit_sys_index_of_non_ascii_u8(22, 0, 4) == 3);
     stasis_jit_sys_fill_u8(22, 3, 1, 2);
+    stasis_jit_sys_copy_u8(22, 1, 22, 0, 3);
+    CHECK(external_u8[0] == 1 && external_u8[1] == 1 && external_u8[2] == 2 && external_u8[3] == 1);
+    stasis_jit_sys_copy_u8(22, 0, 22, 1, 3);
+    CHECK(external_u8[0] == 1 && external_u8[1] == 2 && external_u8[2] == 1 && external_u8[3] == 1);
+    stasis_jit_sys_fill_u8(22, 3, 1, 2);
     stasis_jit_upsert_string_literal(22, "literal-must-not-win");
     CHECK(stasis_jit_global_i32_array_load(22, 0, 4) == 0);
     stasis_jit_register_global_u8_array(54, 0, raw_out, sizeof(raw_out));

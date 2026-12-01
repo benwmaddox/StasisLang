@@ -217,42 +217,6 @@ fn execute_web_main_with_measure_text(wasm: &Path) -> Output {
         .expect("execute packaged Wasm with measure_text import")
 }
 
-fn execute_web_main_with_byte_memcpy(package: &Path) -> Output {
-    Command::new("node")
-        .arg("-e")
-        .arg(
-            r#"const fs = require('node:fs');
-const root = process.argv[1];
-const source = fs.readFileSync(`${root}/game.js`, 'utf8');
-const game = JSON.parse(source.slice('window.STASIS_GAME = '.length, source.indexOf(';', 'window.STASIS_GAME = '.length)));
-const layoutsByHandle = new Map(Object.values(game.memory || {})
-  .filter(layout => layout?.byte_backed === true && Number.isSafeInteger(layout.handle))
-  .map(layout => [layout.handle | 0, layout]));
-const layoutFor = reference => layoutsByHandle.get(reference | 0);
-let instance;
-function copy_u8(destinationHash, destinationIndex, sourceHash, sourceIndex, count) {
-  const destination = layoutFor(destinationHash);
-  const sourceLayout = layoutFor(sourceHash);
-  if (!destination || !sourceLayout || !instance?.exports?.memory || count <= 0) return;
-  const bytes = new Uint8Array(instance.exports.memory.buffer);
-  const values = [];
-  for (let offset = 0; offset < count; offset += 1) {
-    values.push(bytes[sourceLayout.offset + (sourceIndex + offset) * sourceLayout.stride]);
-  }
-  values.forEach((value, offset) => {
-    bytes[destination.offset + (destinationIndex + offset) * destination.stride] = value;
-  });
-}
-const bytes = fs.readFileSync(`${root}/game.wasm`);
-WebAssembly.instantiate(bytes, { env: { sys_memcpy_u8: copy_u8 } })
-  .then(({ instance: value }) => { instance = value; process.stdout.write(String(instance.exports.main())); })
-  .catch(error => { console.error(error); process.exit(1); });"#,
-        )
-        .arg(package)
-        .output()
-        .expect("execute packaged Wasm with byte memcpy import")
-}
-
 #[test]
 fn web_continue_matches_native_for_and_foreach_loop_steps() {
     let root = repo_root();
@@ -533,7 +497,7 @@ function render(): i32 {
 }
 
 #[test]
-fn web_package_retains_byte_backed_text_layouts_for_memcpy_import() {
+fn web_release_package_copies_bytes_without_a_host_import() {
     let root = repo_root();
     let workspace = root
         .join("build")
@@ -547,7 +511,7 @@ fn web_package_retains_byte_backed_text_layouts_for_memcpy_import() {
     fs::write(
         workspace.join("src/main.stasis"),
         r#"
-extern function sys_memcpy_u8(dst: u8[], dst_index: i32, src: u8[], src_index: i32, count: i32): void;
+extern function sys_memmove_u8(dst: u8[], dst_index: i32, src: u8[], src_index: i32, count: i32): void;
 
 global source: utf8[4];
 global destination: ascii[4];
@@ -563,7 +527,7 @@ function read_destination(value: ascii[]): i32 {
 
 function main(): i32 {
     seed_source(source);
-    sys_memcpy_u8(destination, 0, source, 0, 2);
+    sys_memmove_u8(destination, 0, source, 0, 2);
     return read_destination(destination);
 }
 
@@ -578,15 +542,9 @@ function render(): i32 {
     )
     .expect("write byte memcpy source");
 
-    let output = package_development(&workspace, Path::new("build/web-package"));
+    let output = package(&workspace, Path::new("build/web-package"));
     let runtime = fs::read_to_string(output.join("game.js")).expect("byte memcpy runtime");
-    let game = runtime
-        .strip_prefix("window.STASIS_GAME = ")
-        .and_then(|source| source.split_once(';').map(|(json, _)| json))
-        .map(|json| {
-            serde_json::from_str::<serde_json::Value>(json).expect("parse runtime metadata")
-        })
-        .expect("runtime metadata prefix");
+    let game = runtime_config(&runtime);
     assert_eq!(game["collectionViewAbiVersion"], serde_json::json!(2));
     for path in ["source", "destination"] {
         assert_eq!(
@@ -607,22 +565,7 @@ function render(): i32 {
         game["memory"]["source"]["handle"],
         game["memory"]["destination"]["handle"]
     );
-    for expected in [
-        "const COLLECTION_VIEW_ABI_VERSION = 2;",
-        "const collectionViewAbiVersion = game.collectionViewAbiVersion ?? 1;",
-        "const memoryLayoutsByHandle = typeId => new Map(",
-        "const u8MemoryLayoutsByHandle = new Map(",
-        "collectionViewAbiVersion === COLLECTION_VIEW_ABI_VERSION",
-        "u8MemoryLayoutsByHandle.get(reference | 0)",
-        "sysMemcpyU8",
-    ] {
-        assert!(
-            runtime.contains(expected),
-            "development Web runtime omitted handle-based collection logic {expected}"
-        );
-    }
-
-    let execution = execute_web_main_with_byte_memcpy(&output);
+    let execution = execute_web_main(&output.join("game.wasm"));
     assert!(
         execution.status.success(),
         "byte memcpy Wasm execution failed: stdout={} stderr={}",

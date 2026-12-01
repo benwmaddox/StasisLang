@@ -82,6 +82,7 @@ float stasis_jit_call_f32_8(int32_t fn, float a0, float a1, float a2, float a3, 
 float stasis_jit_call_f32_i32_1(int32_t fn, int32_t a0);
 int32_t stasis_jit_sys_index_of_u8(int32_t data, int32_t at, int32_t count, int32_t value);
 int32_t stasis_jit_sys_index_of_non_ascii_u8(int32_t data, int32_t at, int32_t count);
+void stasis_jit_sys_copy_u8(int32_t dst, int32_t at, int32_t src, int32_t src_at, int32_t count);
 void stasis_jit_sys_fill_u8(int32_t data, int32_t at, int32_t count, int32_t value);
 void stasis_jit_sys_memcpy_u8(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n);
 void stasis_jit_sys_memcpy_i32(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n);

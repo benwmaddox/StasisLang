@@ -77,6 +77,7 @@ pub struct WasmProcess {
     debug_symbols: bool,
     global_types: BTreeMap<String, TypeId>,
     imported_symbols: BTreeSet<String>,
+    copies_bytes: bool,
     program_snapshot: Option<ProgramSnapshot>,
     project_configuration: Option<ProjectConfiguration>,
     replay_state_snapshot_supported: bool,
@@ -145,6 +146,13 @@ impl WasmProcess {
 
     pub fn imported_symbols(&self) -> &BTreeSet<String> {
         &self.imported_symbols
+    }
+
+    /// Whether the module copies bytes between views. The copy is generated in
+    /// the module, so it does not appear among the imported symbols, but hosts
+    /// that keep layout metadata for byte copies still need to know.
+    pub fn copies_bytes(&self) -> bool {
+        self.copies_bytes
     }
 
     pub fn program_snapshot(&self) -> Option<&ProgramSnapshot> {
@@ -263,6 +271,7 @@ impl WasmProcess {
             self.imported_symbols,
             self.replay_state_snapshot_supported,
             self.string_literal_metadata,
+            self.copies_bytes,
         ) = encode_module(
             &lowered,
             &analysis,
@@ -1309,6 +1318,7 @@ fn encode_module(
         BTreeSet<String>,
         bool,
         BTreeMap<i32, WasmStringLiteralMetadata>,
+        bool,
     ),
     String,
 > {
@@ -1548,6 +1558,15 @@ fn encode_module(
             handle: binding.handle,
             offset: binding.offset,
             len: binding.len,
+        })
+        .collect::<Vec<_>>();
+    // String literals are readable, so a copy may take one as its source.
+    let byte_literals = string_literal_memory
+        .iter()
+        .map(|(handle, binding)| ByteArray {
+            handle: *handle,
+            offset: binding.offset,
+            len: binding.byte_len,
         })
         .collect::<Vec<_>>();
 
@@ -1832,7 +1851,7 @@ fn encode_module(
         code_section.extend(body);
     }
     for op in &byte_ops {
-        let body = encode_byte_op(*op, &byte_arrays);
+        let body = encode_byte_op(*op, &byte_arrays, &byte_literals);
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
     }
@@ -1967,7 +1986,7 @@ fn encode_module(
     };
     append_name_section(&function_names, &mut module);
     if !byte_ops.is_empty() {
-        append_target_features_section(&mut module);
+        append_target_features_section(byte_ops.iter().copied(), &mut module);
     }
     let imported_symbols = imports.into_iter().map(|(_, symbol, _)| symbol).collect();
     Ok((
@@ -1975,6 +1994,7 @@ fn encode_module(
         imported_symbols,
         replay_state_snapshot_supported,
         string_literal_metadata,
+        byte_ops.contains(&ByteOp::Copy),
     ))
 }
 
@@ -7694,14 +7714,8 @@ fn encode_byte_op_call(
             args.len()
         ));
     }
-    encode_expr_as(&args[0], None, context, out)?;
-    for (position, argument) in args.iter().enumerate().skip(1) {
-        let expected = if position == 3 {
-            TYPE_ID_U8
-        } else {
-            TYPE_ID_I32
-        };
-        encode_expr_as(argument, Some(expected), context, out)?;
+    for (position, argument) in args.iter().enumerate() {
+        encode_expr_as(argument, op.argument_type(position), context, out)?;
     }
     out.push(0x10);
     uleb(index, out);

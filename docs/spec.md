@@ -222,6 +222,10 @@ Stasis has no source-level `i64` type, so the standard library exposes no
 - `data.index_of_non_ascii(at, count): i32` is the index of the first byte of
   128 or more, or `-1`.
 - `data.fill_bytes(at, count, value): void` sets every byte of the range.
+- `data.copy_bytes(at, source, source_at, count): void` copies `count` bytes
+  from `source[source_at]` to `data[at]`, as a move when they overlap. Both
+  ranges follow the rules below, and both are checked before anything is
+  written.
 
 The returned index counts from the start of `data`, not from `at`.
 
@@ -237,7 +241,17 @@ The range is bounded by capacity, not by a text buffer's logical length.
 maintain their header or encoding invariants.
 
 Native builds call the runtime. Web modules generate each operation inside the
-module with Wasm SIMD and bulk memory instructions and import nothing for them.
+module and import nothing for them. Calling one is how a program opts into a
+newer Wasm feature: the two scans require SIMD, and `fill_bytes` and
+`copy_bytes` require bulk memory. A program that calls none requires neither.
+
+The lower-level `sys_memcpy_u8` and `sys_memmove_u8`, used by `mem_copy_u8` and
+text drawing, are lenient rather than fatal: a source index outside the source
+reads as 0, a write outside the destination is dropped, a count of zero or less
+copies nothing, and overlapping ranges behave as a move. A string literal may be
+the source. Web modules perform this copy themselves with a loop that uses no
+newer Wasm feature, so using it, or drawing text, adds no browser requirement.
+Use `copy_bytes` to opt into the faster bulk memory copy.
 
 ### 4.2.2 Generic Types and Compile-Time Value Parameters
 

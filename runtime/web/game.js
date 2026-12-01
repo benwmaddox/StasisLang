@@ -104,10 +104,10 @@
     "sin_fast", "cos_fast", "stasis_jit_sin_fast", "stasis_jit_cos_fast",
     "print_i32", "print_int", "print_char", "print_string",
     "stasis_jit_print_i32", "stasis_jit_print_string",
-    "sys_memcpy_u8", "sys_memcpy_i32", "sys_memcpy_f32",
-    "sys_memmove_u8", "sys_memmove_i32", "sys_memmove_f32",
-    "stasis_jit_sys_memcpy_u8", "stasis_jit_sys_memcpy_i32", "stasis_jit_sys_memcpy_f32",
-    "stasis_jit_sys_memmove_u8", "stasis_jit_sys_memmove_i32", "stasis_jit_sys_memmove_f32",
+    "sys_memcpy_i32", "sys_memcpy_f32",
+    "sys_memmove_i32", "sys_memmove_f32",
+    "stasis_jit_sys_memcpy_i32", "stasis_jit_sys_memcpy_f32",
+    "stasis_jit_sys_memmove_i32", "stasis_jit_sys_memmove_f32",
     // @stasis-import web_input_axis begin
     "web_input_axis",
     // @stasis-import web_input_axis end
@@ -1180,9 +1180,6 @@
   rebuildU8MemoryLayouts();
   const legacyMemoryLayout = (byHash, byOffset, reference) =>
     byHash.get(reference | 0) || byOffset.get(reference | 0);
-  const hasU8MemoryReference = reference => collectionViewAbiVersion === COLLECTION_VIEW_ABI_VERSION
-    ? u8MemoryLayoutsByHandle.has(reference | 0)
-    : Boolean(legacyMemoryLayout(u8MemoryLayouts, u8MemoryLayoutsByOffset, reference));
   const resolveU8Memory = reference => {
     const layout = collectionViewAbiVersion === COLLECTION_VIEW_ABI_VERSION
       ? u8MemoryLayoutsByHandle.get(reference | 0)
@@ -1207,25 +1204,6 @@
   const writeU8 = (memory, index, value) => {
     if (!memory || !Number.isInteger(index) || index < 0 || index >= memory.length) return;
     memory.bytes[memory.offset + index * memory.stride] = value;
-  };
-  const sysMemcpyU8 = (dst, dstIndex, src, srcIndex, count) => {
-    if (!Number.isInteger(count) || count <= 0) return;
-    const source = resolveU8Memory(src);
-    const sourceRegistered = hasU8MemoryReference(src);
-    const literal = sourceRegistered
-      ? null
-      : new TextEncoder().encode(stringValue(src));
-    const values = new Uint8Array(count);
-    for (let offset = 0; offset < count; offset += 1) {
-      const index = srcIndex + offset;
-      values[offset] = sourceRegistered
-        ? readU8(source, index)
-        : literal?.[index] ?? 0;
-    }
-    const destination = resolveU8Memory(dst);
-    for (let offset = 0; offset < count; offset += 1) {
-      writeU8(destination, dstIndex + offset, values[offset]);
-    }
   };
   const typedMemoryLayouts = new Map();
   const rebuildTypedMemoryLayouts = () => {
@@ -2814,16 +2792,12 @@
     print_string: value => console.log(stringValue(value)),
     stasis_jit_print_i32: value => console.log(value),
     stasis_jit_print_string: value => console.log(stringValue(value)),
-    sys_memcpy_u8: sysMemcpyU8,
     sys_memcpy_i32: sysMemcpyI32,
     sys_memcpy_f32: sysMemcpyF32,
-    sys_memmove_u8: sysMemcpyU8,
     sys_memmove_i32: sysMemcpyI32,
     sys_memmove_f32: sysMemcpyF32,
-    stasis_jit_sys_memcpy_u8: sysMemcpyU8,
     stasis_jit_sys_memcpy_i32: sysMemcpyI32,
     stasis_jit_sys_memcpy_f32: sysMemcpyF32,
-    stasis_jit_sys_memmove_u8: sysMemcpyU8,
     stasis_jit_sys_memmove_i32: sysMemcpyI32,
     stasis_jit_sys_memmove_f32: sysMemcpyF32,
     reject_code_swap: () => { throw new Error("candidate rejected code swap"); },
