@@ -4052,6 +4052,15 @@ fn builtin_host_symbol_address(symbol: &str) -> Option<usize> {
         "stasis_jit_collection_i32_store" => {
             function_address(stasis_dynload::stasis_jit_collection_i32_store as *const ())
         }
+        "sys_index_of_u8" | "stasis_jit_sys_index_of_u8" => {
+            function_address(stasis_dynload::stasis_jit_sys_index_of_u8 as *const ())
+        }
+        "sys_index_of_non_ascii_u8" | "stasis_jit_sys_index_of_non_ascii_u8" => {
+            function_address(stasis_dynload::stasis_jit_sys_index_of_non_ascii_u8 as *const ())
+        }
+        "sys_fill_u8" | "stasis_jit_sys_fill_u8" => {
+            function_address(stasis_dynload::stasis_jit_sys_fill_u8 as *const ())
+        }
         "sys_memcpy_u8" | "stasis_jit_sys_memcpy_u8" => {
             function_address(stasis_dynload::stasis_jit_sys_memcpy_u8 as *const ())
         }
