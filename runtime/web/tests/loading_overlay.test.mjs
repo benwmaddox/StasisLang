@@ -15,6 +15,8 @@ test("web package template exposes an immediate accessible loading status", () =
   assert.match(html, /position: fixed; inset: 0;/);
   assert.match(html, /body \{[^}]*overflow: hidden;/);
   assert.match(html, /data-hidden="true"/);
+  assert.match(html, /id="stasis-loading-progress" role="progressbar" aria-label="Loading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"/);
+  assert.match(html, /#stasis-loading-progress-fill \{[^}]*scaleX\(var\(--stasis-loading-progress, 0\)\)/);
 });
 
 test("the sole WebGL2 runtime keeps loading visible, hides only when ready, and retains failure", () => {

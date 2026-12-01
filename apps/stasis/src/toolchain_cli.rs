@@ -7715,7 +7715,8 @@ fn package_web_workspace_with_portal(
             .any(|symbol| symbol.starts_with("stasis_web_network_"));
         let wasm_url = web_content_hash_url("game.wasm", &wasm.bytes);
         let linked_runtime = link_web_runtime(&process, audio_enabled, network_runtime_imported)?
-            .replace("__STASIS_WASM_URL__", &wasm_url);
+            .replace("__STASIS_WASM_URL__", &wasm_url)
+            .replace("__STASIS_WASM_BYTES__", &wasm.bytes.len().to_string());
         let packaged_runtime = if development_build {
             linked_runtime.clone()
         } else {
