@@ -3261,7 +3261,7 @@ fn encode_statements(
                 let value_type = encode_expr_as(expression, Some(target_type), context, out)?;
                 require_same_type(target_type, value_type, "assignment")?;
                 if *op != AssignOp::Set {
-                    out.push(arithmetic_opcode(*op, target_type)?);
+                    encode_arithmetic(*op, target_type, context.types, out)?;
                 }
                 encode_target_set(target, context, out)?;
             }
@@ -3428,7 +3428,7 @@ fn encode_owned_fixed_array_compound_assignment(
         rhs_type,
         "owned fixed-array compound assignment",
     )?;
-    out.push(arithmetic_opcode(op, element_type)?);
+    encode_arithmetic(op, element_type, context.types, out)?;
     let value_local = scratch_local(context, element_type)?;
     out.push(0x21);
     uleb(value_local, out);
@@ -3468,7 +3468,7 @@ fn encode_receiver_array_compound_assignment(
         encode_memory_load(field_type, out)?;
         let value_type = encode_expr_as(expression, Some(field_type), context, out)?;
         require_same_type(field_type, value_type, "assignment")?;
-        out.push(arithmetic_opcode(op, field_type)?);
+        encode_arithmetic(op, field_type, context.types, out)?;
         let value_local = scratch_local(context, field_type)?;
         out.push(0x21);
         uleb(value_local, out);
@@ -3497,7 +3497,7 @@ fn encode_receiver_array_compound_assignment(
         encode_memory_load(field_type, out)?;
         let value_type = encode_expr_as(expression, Some(field_type), context, out)?;
         require_same_type(field_type, value_type, "assignment")?;
-        out.push(arithmetic_opcode(op, field_type)?);
+        encode_arithmetic(op, field_type, context.types, out)?;
         let value_local = scratch_local(context, field_type)?;
         out.push(0x21);
         uleb(value_local, out);
@@ -3520,7 +3520,7 @@ fn encode_receiver_array_compound_assignment(
     encode_memory_load(binding.element_type, out)?;
     let value_type = encode_expr_as(expression, Some(binding.element_type), context, out)?;
     require_same_type(binding.element_type, value_type, "assignment")?;
-    out.push(arithmetic_opcode(op, binding.element_type)?);
+    encode_arithmetic(op, binding.element_type, context.types, out)?;
 
     let value_local = scratch_local(context, binding.element_type)?;
     out.push(0x21);
@@ -3548,6 +3548,18 @@ fn encode_conversion(from: TypeId, to: TypeId, out: &mut Vec<u8>) -> Result<(), 
         (F64, F32) => 0xb6,
         _ => return Err("unsupported web conversion".to_string()),
     });
+    Ok(())
+}
+
+/// Emits the arithmetic opcode, wrapping u8/u16 results modulo 2^N (spec 4.3).
+fn encode_arithmetic(
+    op: AssignOp,
+    type_id: TypeId,
+    types: &TypeTable,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    out.push(arithmetic_opcode(op, type_id)?);
+    encode_narrow_integer_normalization(type_id, types, out);
     Ok(())
 }
 
@@ -7452,7 +7464,7 @@ fn encode_expr_as(
                     unreachable!("integer-only operators returned above")
                 }
             };
-            out.push(arithmetic_opcode(assign_op, result_type)?);
+            encode_arithmetic(assign_op, result_type, context.types, out)?;
             Ok(result_type)
         }
         SimpleExpr::Condition(condition) => {
