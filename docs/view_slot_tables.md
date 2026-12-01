@@ -42,6 +42,10 @@ The view parameter ABI becomes `{desc: ptr, index: i32, len: i32}`:
 - A whole struct passes `{desc, 0, 1}`.
 - An element passes `{desc, i, capacity}`.
 
+With state blocks (`docs/state_blocks.md`) every described field lives in a block, and a JIT
+descriptor entry then holds the field's data address instead of its slot, which removes the
+`.data` load below. AOT entries have always held data addresses.
+
 The two shapes lower the same way. A scalar field `k` of width `w` is at
 `load(load(desc + 8k).data) + index * w`, checked by `index <u len`. The runtime AoS/SoA branch
 (`index < 0`) disappears, because a whole struct is a collection of one.
