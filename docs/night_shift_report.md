@@ -2417,3 +2417,21 @@ browser acceptance scripts now also wait for `#stasis-loading` to be hidden.
 Verification: with the bundle's hold lengthened to 3 s, the old generics script
 fails with the CI message and the fixed one passes; with the normal bundle both
 pass locally. `node --check` passes for all four scripts.
+
+## 2026-12-01 - Web replay snapshot code no longer grows with array length
+
+The Web backend emitted one load/store sequence per array element in
+`stasis_replay_state_snapshot_write` and twice that in `..._restore`, so
+`global input: u8[524288];` produced a ~22.5 MB `game.wasm` that exceeded the
+engine's maximum function size. Each collection lane is now one write with an
+element count, emitted as a runtime loop. Snapshot byte format, bool
+normalization, clear-then-decode order, and rejection checks are unchanged. No
+bulk-memory instructions were added. A lane with an authored default still adds
+data-section bytes in proportion to its length.
+
+Verification: new tests round-trip every element of six lane shapes (the
+2,048-element case also passes on the old emitter), and the 524,288-element load
+and module-size tests failed before the fix and pass after. A `stasis new`
+project with the array packages to a 9,349-byte `game.wasm` that Node loads.
+
+Visual evidence: not applicable.
