@@ -421,6 +421,12 @@ fn expand_struct_literal_into(
             (StructLiteralFieldKind::Scalar(default), None) => {
                 stores.push(format!("{field_target} = {default}"))
             }
+            (StructLiteralFieldKind::EnumWithoutDefaultMember(enum_name, value), None) => {
+                return Err(format!(
+                    "struct literal '{name}' must name field '{}': enum {enum_name} has no member with its default value {value}",
+                    field.name
+                ))
+            }
             (StructLiteralFieldKind::Unsupported(type_name), None) => {
                 return Err(format!(
                     "struct literal '{name}' must name field '{}' ({type_name}); a literal does not reset arrays or text",

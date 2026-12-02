@@ -687,6 +687,9 @@ pub(crate) enum StructLiteralFieldKind {
     /// Storage a literal cannot reset field by field (arrays, text buffers);
     /// the literal must name it.
     Unsupported(String),
+    /// An enum field whose default value (or zero) is not one of its members;
+    /// the literal must name it. Holds the enum name and the value.
+    EnumWithoutDefaultMember(String, i32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -768,6 +771,11 @@ pub(crate) fn struct_literal_catalog(
     let struct_names: BTreeSet<&str> = concrete_structs()
         .map(|(_, structure)| structure.name.as_str())
         .collect();
+    let enum_names: BTreeSet<&str> = files
+        .iter()
+        .filter_map(|file| layouts.get(&file.path))
+        .flat_map(|layout| layout.enums.iter().map(|item| item.name.as_str()))
+        .collect();
     let mut catalog = StructLiteralCatalog::new();
     for (path, structure) in concrete_structs() {
         let name = &structure.name;
@@ -779,6 +787,26 @@ pub(crate) fn struct_literal_catalog(
                 StructLiteralFieldKind::Unsupported(type_name.to_string())
             } else if struct_names.contains(bare) {
                 StructLiteralFieldKind::Struct(bare.to_string())
+            } else if enum_names.contains(bare) {
+                // There is no implicit i32 -> enum conversion (docs/spec.md
+                // section 8), so an omitted enum field stores the member that
+                // has its default value.
+                let wanted = initializers
+                    .struct_defaults
+                    .get(&(path.clone(), name.clone(), field.name.clone()))
+                    .map_or(0, |default| default.bits as u32 as i32);
+                let prefix = format!("{bare}.");
+                let member = constants.iter().find_map(|(constant, value)| {
+                    let member = constant.strip_prefix(&prefix)?;
+                    matches!(value, ConstantValue::I32 { value, .. } if *value == wanted)
+                        .then_some(member)
+                });
+                match member {
+                    Some(member) => StructLiteralFieldKind::Scalar(format!("{type_name}.{member}")),
+                    None => {
+                        StructLiteralFieldKind::EnumWithoutDefaultMember(bare.to_string(), wanted)
+                    }
+                }
             } else {
                 let default = initializers.struct_defaults.get(&(
                     path.clone(),
@@ -1668,9 +1696,10 @@ pub(crate) fn is_enum_type(
     type_table: &TypeTable,
     constant_values: &ConstantValueMap,
 ) -> bool {
-    type_table
-        .type_info(type_id)
-        .is_some_and(|info| info.category == TypeCategory::Named)
+    !type_table.is_sealed_sprite_ref(type_id)
+        && type_table
+            .type_info(type_id)
+            .is_some_and(|info| info.category == TypeCategory::Named)
         && constant_values.values().any(|constant| {
             matches!(constant, ConstantValue::I32 { type_id: owner, .. } if *owner == type_id)
         })

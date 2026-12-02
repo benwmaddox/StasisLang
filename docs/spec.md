@@ -395,6 +395,8 @@ state.agents[i] = AgentSettings { health: 50 };
   `return`, condition, or compound assignment is a compile-time error.
 - Each named field is stored from its expression. Each omitted scalar or enum
   field stores its declared default (section 4.2.3), or zero when it has none.
+  An omitted enum field stores the member that has that value; if the enum has
+  no such member, the literal must name the field.
   An omitted nested struct field is filled the same way; a nested struct field
   may also be given its own literal (`Segment { from: Point { x: 1 } }`).
 - Fields may be named in any order. Naming a field twice, naming a field the
@@ -1189,14 +1191,21 @@ Rules:
 - Enum comparisons and assignments must be type-correct.
 - Enum underlying type is `i32`.
 - Explicit enum member values must be within `i32` range; out-of-range values are compile-time errors.
-- No implicit enum <-> `i32` conversion is allowed.
+- No implicit enum <-> `i32` conversion is allowed. An enum value is only assigned to, returned
+  as, passed as, or compared with its own enum type. Using an enum where an integer is needed
+  (an `i32` target, arithmetic or bitwise operator, array index, or comparison with an integer)
+  is a compile-time error, and so is storing an integer or another enum into an enum.
+- Two values of the same enum compare with `==`, `!=`, `<`, `<=`, `>` and `>=`.
 - Enum typed locals are valid and preferred for enum state:
 ```stasis
 let phase: Phase = Phase.Play;
 ```
 - Enum/integer conversion uses explicit conversion calls.
 - Current conversion surface: `enum_to_i32(value: EnumType): i32`.
-- `enum_to_i32` is a compiler intrinsic with a stable call shape.
+- `enum_to_i32` is a compiler intrinsic with a stable call shape. Its one argument must be an
+  enum value; the result is the member's integer value.
+- There is no `i32` to enum conversion. Choose the member in code (`if`/`else`) when an integer,
+  such as a saved value, selects an enum.
 
 ## 9. Modules and Imports
 

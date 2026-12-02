@@ -138,6 +138,43 @@ function main(): i32 {
     assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(10));
 }
 
+#[test]
+fn omitted_enum_fields_store_the_member_with_the_default_value() {
+    // There is no implicit i32 -> enum conversion, so the literal stores a member.
+    let source = |members: &str, default: &str| {
+        format!(
+            "enum Mode {{ {members} }}
+struct Unit {{ mode: Mode{default}; hp: i32; }}
+global unit: Unit;
+function main(): i32 {{
+    unit.mode = Mode.Fast;
+    unit = Unit {{ hp: 3 }};
+    return enum_to_i32(unit.mode);
+}}
+"
+        )
+    };
+    let run = |members: &str, default: &str| {
+        let mut jit = JitProcess::new();
+        jit.set_required_emit_roots(&["main".to_string()]);
+        jit.upsert_file("enum_default.stasis", source(members, default));
+        jit.compile()
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|_| jit.execute_i32_noarg_by_name("main"))
+    };
+    assert_eq!(run("Slow, Fast,", ""), Ok(0), "zero member");
+    assert_eq!(
+        run("Slow, Fast = 5,", " = Mode.Fast"),
+        Ok(5),
+        "declared default"
+    );
+    let error = run("Slow = 1, Fast = 2,", "").expect_err("no zero member");
+    assert!(
+        error.contains("must name field 'mode': enum Mode has no member with its default value 0"),
+        "{error}"
+    );
+}
+
 /// Compiles `body` as `main` next to the fixture's structs and returns the error.
 fn literal_error(body: &str) -> String {
     let structs = &FIXTURE[..FIXTURE

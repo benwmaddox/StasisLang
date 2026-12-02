@@ -2459,8 +2459,14 @@ Five issues found while building a game against a toolchain from main (56a9edf7)
   tagged scalar (a `u8[32768]` field cost 524 KB). Lanes are captured and
   counted at their element width. The 8 MiB live limit is unchanged.
 
-Not changed, found on the way: `let value: i32 = enum_local;` compiles, although
-spec section 8 says there is no implicit enum to `i32` conversion.
+- Implicit enum conversion is now rejected (spec section 8), as the owner asked:
+  an enum only exchanges values with its own type, and using one as an integer
+  (i32 target, operator, index, integer comparison) needs `enum_to_i32`.
+  Assignments, `let`, returns, operators, indexes and comparisons were all
+  loose before; only call arguments were checked. A struct literal now fills an
+  omitted enum field with the member that has the default value. There is no
+  `i32` to enum conversion, so games that load an integer into an enum must
+  branch to pick the member.
 
 Verification: `struct_literals_jit_aot_wasm`, `web_print_overloads_wasm`,
 `enum_to_i32_jit_aot_wasm` and the `state_migration` unit tests; each new test

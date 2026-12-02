@@ -73,6 +73,97 @@ global box: Box;
     }
 }
 
+const ENUM_PRELUDE: &str = "enum Phase { Idle, Run, }
+enum Other { A, B, }
+struct Box { phase: Phase; n: i32; }
+global box: Box;
+global phases: Phase[2];
+global nums: i32[2];
+function takes_i32(v: i32): i32 { return v; }
+function takes_phase(p: Phase): i32 { return 0; }
+function same_phase(p: Phase): Phase { return p; }
+";
+
+/// Compiles `body` as `main`, next to `helper` (another function, or empty).
+fn enum_compile(body: &str, helper: &str) -> Result<(), String> {
+    let source = format!(
+        "{ENUM_PRELUDE}{helper}
+function main(): i32 {{ {body} }}
+"
+    );
+    let mut jit = JitProcess::new();
+    jit.set_required_emit_roots(&["main".to_string()]);
+    jit.upsert_file("enums.stasis", source);
+    jit.compile()
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
+// docs/spec.md section 8: no implicit enum <-> i32 conversion.
+#[test]
+fn implicit_enum_and_integer_conversions_are_compile_errors() {
+    for (body, helper) in [
+        ("let p: Phase = Phase.Run; let v: i32 = p; return v;", ""),
+        ("let v: i32 = Phase.Run; return v;", ""),
+        ("let p: Phase = 1; return 0;", ""),
+        ("let v: i32 = 1; let p: Phase = v; return 0;", ""),
+        ("let p: Phase = Other.A; return 0;", ""),
+        ("box.n = Phase.Run; return 0;", ""),
+        ("box.phase = 1; return 0;", ""),
+        ("box.phase = Other.B; return 0;", ""),
+        ("nums[0] = Phase.Run; return 0;", ""),
+        ("phases[0] = 1; return 0;", ""),
+        ("return takes_i32(Phase.Run);", ""),
+        ("return takes_phase(1);", ""),
+        ("return takes_phase(Other.A);", ""),
+        ("return 0;", "function ret_i32(p: Phase): i32 { return p; }"),
+        (
+            "return 0;",
+            "function ret_phase(v: i32): Phase { return v; }",
+        ),
+        ("return Phase.Run;", ""),
+        (
+            "let p: Phase = Phase.Run; if (p == 1) { return 1; } return 0;",
+            "",
+        ),
+        (
+            "let p: Phase = Phase.Run; if (p == Other.B) { return 1; } return 0;",
+            "",
+        ),
+        (
+            "let p: Phase = Phase.Run; let v: i32 = p + 1; return v;",
+            "",
+        ),
+        (
+            "let v: i32 = 1 - enum_to_i32(Phase.Run) * Phase.Run; return v;",
+            "",
+        ),
+        ("let v: i32 = -Phase.Run; return v;", ""),
+        ("return nums[Phase.Run];", ""),
+        ("let v: i32 = 1; v += Phase.Run; return v;", ""),
+    ] {
+        assert!(
+            enum_compile(body, helper).is_err(),
+            "must be rejected: {body} {helper}"
+        );
+    }
+    let message = enum_compile("let v: i32 = Phase.Run; return v;", "").expect_err("message");
+    assert!(message.contains("enum_to_i32"), "{message}");
+}
+
+#[test]
+fn same_enum_use_and_explicit_conversion_still_compile() {
+    for body in [
+        "let p: Phase = Phase.Run; let q: Phase = p; box.phase = q; phases[1] = box.phase; return takes_phase(phases[1]);",
+        "let p: Phase = same_phase(Phase.Run); if (p == Phase.Run && box.phase != p) { return 1; } return 0;",
+        "let p: Phase = Phase.Idle; if (p < Phase.Run) { return 1; } return 0;",
+        "let v: i32 = enum_to_i32(Phase.Run) + 1; return nums[enum_to_i32(Phase.Idle)] + takes_i32(enum_to_i32(box.phase)) + v;",
+        "if (enum_to_i32(box.phase) == 1) { return 1; } return 0;",
+    ] {
+        enum_compile(body, "").unwrap_or_else(|error| panic!("{body}: {error}"));
+    }
+}
+
 fn run_node_wasm(wasm: &WasmProcess) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
