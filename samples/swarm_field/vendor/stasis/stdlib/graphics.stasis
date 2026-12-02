@@ -372,13 +372,50 @@ function cancel(self: SpriteRunWriter): bool {
     return success;
 }
 
-function @effects(graphics)@asset_path(path)@extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
-function @internal @effects(graphics)@extern("stasis_jit_sprite_load_from") load_sprite_sheet_asset_from(
-    self: SpriteSheet,
-    path: string,
+// The host returns a new sprite (SpriteRef.Invalid on failure); the guest
+// stores it and releases the sprite it replaces.
+function @internal @effects(graphics)@extern("stasis_jit_sprite_load_path") sprite_load_path(path: string, width: i32, height: i32): SpriteRef;
+function @internal @effects(graphics)@extern("stasis_jit_sprite_from_indexed") sprite_from_indexed(
+    indices: u8[],
+    at: i32,
     width: i32,
-    height: i32
-): bool;
+    height: i32,
+    palette: i32[]
+): SpriteRef;
+function @internal @effects(graphics)@extern("stasis_jit_sprite_from_rgba") sprite_from_rgba(pixels: i32[], at: i32, width: i32, height: i32): SpriteRef;
+
+function @internal replace_sprite(self: Sprite, sprite_ref: SpriteRef, width: i32, height: i32): bool {
+    if (sprite_ref == SpriteRef.Invalid) {
+        return false;
+    }
+    let old: SpriteRef = self.sprite_ref;
+    self.sprite_ref = sprite_ref;
+    self.width = width;
+    self.height = height;
+    if (old != SpriteRef.Invalid) {
+        gfx_release_sprite(old);
+    }
+    return true;
+}
+
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool {
+    return self.replace_sprite(sprite_load_path(path, width, height), width, height);
+}
+
+function @internal load_sprite_sheet_asset_from(self: SpriteSheet, path: string, width: i32, height: i32): bool {
+    let sprite_ref: SpriteRef = sprite_load_path(path, width, height);
+    if (sprite_ref == SpriteRef.Invalid) {
+        return false;
+    }
+    let old: SpriteRef = self.sprite_ref;
+    self.sprite_ref = sprite_ref;
+    self.width = width;
+    self.height = height;
+    if (old != SpriteRef.Invalid) {
+        gfx_release_sprite(old);
+    }
+    return true;
+}
 
 // Sprites from guest-painted pixels. The host keeps the pixels exactly as
 // given: it never rescales them for display density. One source pixel lands on
@@ -396,17 +433,14 @@ function @internal @effects(graphics)@extern("stasis_jit_sprite_load_from") load
 function @effects(graphics)@extern("stasis_jit_gfx_published_generation") published_sprite_generation(): i32;
 
 // width * height palette indices starting at indices[at].
-function @effects(graphics)@extern("stasis_jit_sprite_publish_indexed") publish_indexed(
-    self: Sprite,
-    indices: u8[],
-    at: i32,
-    width: i32,
-    height: i32,
-    palette: i32[]
-): bool;
+function publish_indexed(self: Sprite, indices: u8[], at: i32, width: i32, height: i32, palette: i32[]): bool {
+    return self.replace_sprite(sprite_from_indexed(indices, at, width, height, palette), width, height);
+}
 
 // width * height packed colors starting at pixels[at].
-function @effects(graphics)@extern("stasis_jit_sprite_publish_rgba") publish_rgba(self: Sprite, pixels: i32[], at: i32, width: i32, height: i32): bool;
+function publish_rgba(self: Sprite, pixels: i32[], at: i32, width: i32, height: i32): bool {
+    return self.replace_sprite(sprite_from_rgba(pixels, at, width, height), width, height);
+}
 
 function publish(self: ImageAsset, target: Sprite): bool {
     if (!self.ready()) {

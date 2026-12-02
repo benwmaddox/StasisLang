@@ -386,7 +386,7 @@ pub(crate) fn sprite_render_loader_targets(
                 params[0],
                 "Sprite",
                 "/asset_tasks.stasis",
-            ) || is_sprite_load_abi(types, &callee, extern_signatures, 4, "Sprite") =>
+            ) =>
             {
                 targets.sprites.insert(target);
             }
@@ -396,7 +396,7 @@ pub(crate) fn sprite_render_loader_targets(
                 params[0],
                 "SpriteSheet",
                 "/graphics.stasis",
-            ) || is_sprite_load_abi(types, &callee, extern_signatures, 6, "SpriteSheet") =>
+            ) =>
             {
                 targets.sheets.insert(target);
             }
@@ -404,17 +404,7 @@ pub(crate) fn sprite_render_loader_targets(
         }
     }
 
-    // Compiler tests and embedding callers may declare the stable host ABI
-    // directly, without importing the stdlib declaration carrying
-    // @asset_path. The exact symbol and full lane signature identify that seam.
     for signature in extern_signatures {
-        let callee = AssetCallee::Extern(signature.identity.clone());
-        if is_sprite_load_abi(types, &callee, extern_signatures, 4, "Sprite") {
-            targets.sprites.insert(resolved_call_target(&callee));
-        }
-        if is_sprite_load_abi(types, &callee, extern_signatures, 6, "SpriteSheet") {
-            targets.sheets.insert(resolved_call_target(&callee));
-        }
         if is_sprite_draw_abi(types, files, signature, "Sprite") {
             targets
                 .sprite_draws
@@ -435,43 +425,6 @@ fn resolved_call_target(callee: &AssetCallee) -> ResolvedCallTarget {
         AssetCallee::Function(function_id) => ResolvedCallTarget::Function(*function_id),
         AssetCallee::Extern(identity) => ResolvedCallTarget::Extern(identity.clone()),
     }
-}
-
-fn is_sprite_load_abi(
-    types: &TypeTable,
-    callee: &AssetCallee,
-    extern_signatures: &[ResolvedExternCallSignature],
-    parameter_count: usize,
-    receiver_name: &str,
-) -> bool {
-    let AssetCallee::Extern(identity) = callee else {
-        return false;
-    };
-    let Some(string_type) = types.resolve("string") else {
-        return false;
-    };
-    let Some(i32_type) = types.resolve("i32") else {
-        return false;
-    };
-    let Some(bool_type) = types.resolve("bool") else {
-        return false;
-    };
-    let Some(signature) = extern_signatures.iter().find(|signature| {
-        signature.identity == *identity
-            && signature.symbol == "stasis_jit_sprite_load_from"
-            && signature.source_path == identity.source_path
-    }) else {
-        return false;
-    };
-    signature.params.len() == parameter_count
-        && signature.params.first().is_some_and(|receiver| {
-            types.type_info(*receiver).is_some_and(|info| {
-                info.category == TypeCategory::Named && info.name == receiver_name
-            })
-        })
-        && signature.params.get(1) == Some(&string_type)
-        && signature.params[2..].iter().all(|param| *param == i32_type)
-        && signature.return_type == bool_type
 }
 
 fn is_sprite_draw_abi(
@@ -575,11 +528,18 @@ fn is_canonical_render_type(
     let Some(origin) = types.source_type_origin(type_id) else {
         return false;
     };
-    if origin.name != expected_name
-        || !origin
-            .path
-            .replace('\\', "/")
-            .ends_with(expected_path_suffix)
+    if origin.name != expected_name {
+        return false;
+    }
+    // Graphics test seams declare their own render types, as they declare
+    // their own draw externs.
+    if crate::frontend::module_graph::is_explicit_graphics_test_seam_path(&origin.path) {
+        return true;
+    }
+    if !origin
+        .path
+        .replace('\\', "/")
+        .ends_with(expected_path_suffix)
     {
         return false;
     }
@@ -1453,59 +1413,6 @@ mod tests {
     }
 
     #[test]
-    fn sprite_abi_requires_the_selected_physical_symbol() {
-        let mut types = TypeTable::new();
-        let sprite_type = types.resolve_or_intern("Sprite").expect("Sprite type");
-        let string_type = types.resolve_or_intern("string").expect("string type");
-        let i32_type = types.resolve("i32").expect("i32 type");
-        let bool_type = types.resolve("bool").expect("bool type");
-        let identity = ExternCallIdentity {
-            source_path: "game/graphics.stasis".to_string(),
-            name: "load_from".to_string(),
-            symbol_candidates: vec![
-                "custom_sprite_load_from".to_string(),
-                "stasis_jit_sprite_load_from".to_string(),
-            ],
-            declared_params: vec![
-                "Sprite".to_string(),
-                "string".to_string(),
-                "i32".to_string(),
-                "i32".to_string(),
-            ],
-            declared_return_type: "bool".to_string(),
-        };
-        let callee = AssetCallee::Extern(identity.clone());
-        let mut selected = ResolvedExternCallSignature {
-            identity: identity.clone(),
-            name: identity.name.clone(),
-            symbol: "custom_sprite_load_from".to_string(),
-            source_path: identity.source_path.clone(),
-            trusted_graphics_source: false,
-            source_start: 0,
-            source_end: 0,
-            params: vec![sprite_type, string_type, i32_type, i32_type],
-            return_type: bool_type,
-        };
-
-        assert!(!is_sprite_load_abi(
-            &types,
-            &callee,
-            std::slice::from_ref(&selected),
-            4,
-            "Sprite",
-        ));
-
-        selected.symbol = "stasis_jit_sprite_load_from".to_string();
-        assert!(is_sprite_load_abi(
-            &types,
-            &callee,
-            &[selected],
-            4,
-            "Sprite",
-        ));
-    }
-
-    #[test]
     fn direct_draw_targets_require_trusted_source_exact_lanes_and_bound_symbols() {
         use crate::frontend::types::SourceTypeOrigin;
 
@@ -1652,7 +1559,7 @@ mod tests {
 struct Sprite { loaded: bool; }
 struct SpriteSheet { loaded: bool; }
 struct Custom { loaded: bool; }
-function @asset_path(path) @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool { return width > 0 && height > 0; }
 function @asset_path(path) load_from(self: SpriteSheet, path: string, columns: i32, rows: i32, cell_width: i32, cell_height: i32): bool {
     return columns > 0 && rows > 0 && cell_width > 0 && cell_height > 0;
 }
@@ -1870,7 +1777,7 @@ function main(): i32 {
 "#;
         let loader = r#"
 struct ModuleSprite { loaded: bool; }
-function @asset_path(path) @extern("stasis_jit_sprite_load_from") load_from(self: ModuleSprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: ModuleSprite, path: string, width: i32, height: i32): bool { return width > 0 && height > 0; }
 "#;
         let mut jit = JitProcess::new();
         jit.upsert_file("tests/stasis/assets/module_main.stasis", main);
@@ -1896,7 +1803,7 @@ function @asset_path(path) @extern("stasis_jit_sprite_load_from") load_from(self
         let source_prefix = r#"
 struct Sprite { loaded: bool; }
 struct Custom { loaded: bool; }
-function @asset_path(path) @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool { return width > 0 && height > 0; }
 function load_from(self: Custom, path: string, width: i32, height: i32): bool { return width > 0 && height > 0; }
 global sprite: Sprite;
 global custom: Custom;

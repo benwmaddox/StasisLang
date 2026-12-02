@@ -404,9 +404,9 @@ pub(crate) fn is_privileged_graphics_extern(name: &str, symbol: &str) -> bool {
         || matches!(name, "load_font" | "measure_text" | "font_status")
         || matches!(
             symbol,
-            "stasis_jit_sprite_load_from"
-                | "stasis_jit_sprite_publish_indexed"
-                | "stasis_jit_sprite_publish_rgba"
+            "stasis_jit_sprite_load_path"
+                | "stasis_jit_sprite_from_indexed"
+                | "stasis_jit_sprite_from_rgba"
                 | "stasis_jit_text_run_load_from"
                 | "stasis_jit_text_run_replace_from"
                 | "stasis_jit_asset_request_sprite"
@@ -1106,7 +1106,7 @@ mod tests {
 
         for source in [
             "function @extern(\"stasis_jit_gfx_release_sprite\") release_alias(value: i32): void;",
-            "function @extern(\"stasis_jit_sprite_load_from\") load_alias(value: i32): void;",
+            "function @extern(\"stasis_jit_sprite_load_path\") load_alias(value: i32): void;",
             "function @extern(\"stasis_gfx_submit\") submit_alias(): void;",
             "extern function gfx_release_sprite(value: i32): void;",
             "extern function gfx_load_sprite(path: string, width: i32, height: i32): i32;",

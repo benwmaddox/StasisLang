@@ -348,10 +348,10 @@ fn compact_import_is_safe(import: &ProgramExternImport, capability: &str) -> boo
             | "measure_text"
             | "stasis_measure_text"
             | "stasis_jit_measure_text"
-            | "stasis_jit_sprite_load_from"
+            | "stasis_jit_sprite_load_path"
             | "stasis_jit_gfx_published_generation"
-            | "stasis_jit_sprite_publish_indexed"
-            | "stasis_jit_sprite_publish_rgba"
+            | "stasis_jit_sprite_from_indexed"
+            | "stasis_jit_sprite_from_rgba"
             | "stasis_jit_text_run_load_from"
             | "stasis_jit_text_run_replace_from" => true,
             "gfx_release_font"

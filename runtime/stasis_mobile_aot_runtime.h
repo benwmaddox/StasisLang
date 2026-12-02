@@ -135,10 +135,10 @@ int stasis_jit_platform_service_poll(uint8_t *out_fields, int32_t out_fields_len
 int stasis_jit_gfx_poll_reload(int32_t handle);
 float stasis_jit_gfx_measure_text_cached(int32_t handle);
 float stasis_jit_gfx_measure_text_cached_height(int32_t handle);
-int stasis_jit_sprite_load_from(int32_t base, int32_t index, int32_t len, uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t width, int32_t height);
+int32_t stasis_jit_sprite_load_path(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t width, int32_t height);
 int32_t stasis_jit_gfx_published_generation(void);
-int stasis_jit_sprite_publish_indexed(int32_t base, int32_t index, int32_t len, uint8_t *indices, int32_t indices_len, int32_t *indices_length, int32_t *indices_chars, int32_t at, int32_t width, int32_t height, uint8_t *palette, int32_t palette_len, int32_t *palette_length, int32_t *palette_chars);
-int stasis_jit_sprite_publish_rgba(int32_t base, int32_t index, int32_t len, uint8_t *pixels, int32_t pixels_len, int32_t *pixels_length, int32_t *pixels_chars, int32_t at, int32_t width, int32_t height);
+int32_t stasis_jit_sprite_from_indexed(uint8_t *indices, int32_t indices_len, int32_t *indices_length, int32_t *indices_chars, int32_t at, int32_t width, int32_t height, uint8_t *palette, int32_t palette_len, int32_t *palette_length, int32_t *palette_chars);
+int32_t stasis_jit_sprite_from_rgba(uint8_t *pixels, int32_t pixels_len, int32_t *pixels_length, int32_t *pixels_chars, int32_t at, int32_t width, int32_t height);
 int stasis_jit_text_run_load_from(int32_t base, int32_t index, int32_t len, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars);
 int stasis_jit_text_run_replace_from(int32_t base, int32_t index, int32_t len, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars);
 int stasis_jit_load_font(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t size);

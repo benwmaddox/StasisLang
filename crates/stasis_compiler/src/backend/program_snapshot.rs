@@ -1046,7 +1046,7 @@ mod tests {
     const HOT_RENDER_PRELUDE: &str = r#"
 struct Sprite { handle: i32; width: i32; height: i32; }
 global hero: Sprite;
-function @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool { return width > 0 && height > 0; }
 function @extern("stasis_jit_sprite_draw") draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void;
 "#;
 
@@ -1651,7 +1651,7 @@ function render(): void {
         let source = r#"
 struct Sprite { handle: i32; width: i32; height: i32; }
 global hero: Sprite;
-function @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool { return width > 0 && height > 0; }
 function draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void { return; }
 function main(): void { hero.load_from("assets/hero.png", 32, 24); }
 function render(): void { hero.draw(1.0, 2.0, 255, 0); hero.draw(3.0, 4.0, 255, 0); }
@@ -1749,7 +1749,7 @@ global b: Sprite;
 global c: Sprite;
 global d: Sprite;
 global enabled: bool;
-function @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool { return width > 0 && height > 0; }
 function draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void { return; }
 function draw_text(font: i32, text: string, x: f32, y: f32, r: f32, g: f32, b: f32, a: f32): void { return; }
 function fill_rect(x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32, a: f32): void { return; }
@@ -1857,7 +1857,7 @@ function render(): void {
 struct Sprite {{ handle: i32; width: i32; height: i32; }}
 global pieces: Sprite[6];
 global enemies: Sprite[6];
-function @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool {{ return width > 0 && height > 0; }}
 function @extern("stasis_jit_sprite_draw") draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void;
 function main(): void {{ {loads} }}
 function render(): void {{
@@ -1897,7 +1897,7 @@ function render(): void {{
 struct Sprite {{ handle: i32; width: i32; height: i32; }}
 global a: Sprite;
 global b: Sprite;
-function @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool {{ return width > 0 && height > 0; }}
 function @extern("stasis_jit_sprite_draw") draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void;
 function main(): void {{ a.load_from("a.png", 256, 256); b.load_from("b.png", 128, 256); }}
 function render(): void {{ {draws} }}
@@ -2054,7 +2054,7 @@ const PATH: string = "assets/sheet.png";
 const COLUMNS: i32 = 4;
 const ROWS: i32 = 2;
 const CELL: i32 = 32;
-function @extern("stasis_jit_sprite_load_from") load_from(self: SpriteSheet, path: string, columns: i32, rows: i32, cell_width: i32, cell_height: i32): bool;
+function @asset_path(path) load_from(self: SpriteSheet, path: string, columns: i32, rows: i32, cell_width: i32, cell_height: i32): bool { return columns > 0 && rows > 0 && cell_width > 0 && cell_height > 0; }
 function @extern("stasis_jit_sprite_draw_frame") draw_frame(self: SpriteSheet, frame: i32, x: f32, y: f32, alpha: i32, rotation: i32): void;
 function main(): void { sheet.load_from(PATH, COLUMNS, ROWS, CELL, CELL); }
 function render(): void { sheet.draw_frame(0, 1.0, 2.0, 255, 0); }
@@ -2080,7 +2080,7 @@ function render(): void { sheet.draw_frame(0, 1.0, 2.0, 255, 0); }
         let source = r#"
 struct SpriteSheet { handle: i32; columns: i32; rows: i32; cell_width: i32; cell_height: i32; }
 global sheet: SpriteSheet;
-function @extern("stasis_jit_sprite_load_from") load_from(self: SpriteSheet, path: string, columns: i32, rows: i32, cell_width: i32, cell_height: i32): bool;
+function @asset_path(path) load_from(self: SpriteSheet, path: string, columns: i32, rows: i32, cell_width: i32, cell_height: i32): bool { return columns > 0 && rows > 0 && cell_width > 0 && cell_height > 0; }
 function @extern("stasis_jit_sprite_draw_frame") draw_frame(self: SpriteSheet, frame: i32, x: f32, y: f32, alpha: i32, rotation: i32): void;
 function main(): void { sheet.load_from("assets/sheet.png", 2147483647, 2, 3, 32); }
 function render(): void { sheet.draw_frame(0, 1.0, 2.0, 255, 0); }
@@ -2110,7 +2110,7 @@ function render(): void { sheet.draw_frame(0, 1.0, 2.0, 255, 0); }
 struct Sprite {{ handle: i32; width: i32; height: i32; }}
 global a: Sprite;
 global b: Sprite;
-function @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool {{ return width > 0 && height > 0; }}
 function @extern("stasis_jit_sprite_draw") draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void;
 function main(): void {{ a.load_from("a.png", 256, 256); b.load_from("b.png", 256, 256); }}
 function render(): void {{ {draws} }}
@@ -2163,7 +2163,7 @@ function render(): void {{ {draws} }}
                 r#"
 struct Sprite {{ handle: i32; width: i32; height: i32; }}
 {globals}
-function @extern("stasis_jit_sprite_load_from") load_from(self: Sprite, path: string, width: i32, height: i32): bool;
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool {{ return width > 0 && height > 0; }}
 function @extern("stasis_jit_sprite_draw") draw(self: Sprite, x: f32, y: f32, alpha: i32, rotation: i32): void;
 function main(): void {{ {loads} }}
 function render(): void {{ {draws} }}
