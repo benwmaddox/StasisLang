@@ -34,6 +34,12 @@ pub(crate) enum MemberKind {
         element: TypeId,
         len: u64,
     },
+    /// `ascii[len]` / `utf8[len]` text bytes. Its length cells live outside the
+    /// block, so only Wasm places blocks that hold text (see `plan_instance_blocks`).
+    Text {
+        element: TypeId,
+        len: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +217,14 @@ fn plan_struct(
                     None
                 }
                 Some(len) => {
-                    if struct_fields_by_name.contains_key(element_name) {
+                    let text_element = matches!(element_name, "ascii" | "utf8")
+                        .then(|| type_table.resolve_or_intern(type_name).ok())
+                        .flatten()
+                        .and_then(|text| type_table.indexed_element_type_id(text))
+                        .filter(|element| scalar_width(*element, type_table) == Some(1));
+                    if let Some(element) = text_element {
+                        Some((len, 1, MemberKind::Text { element, len }))
+                    } else if struct_fields_by_name.contains_key(element_name) {
                         let element = plan_struct(
                             element_name,
                             struct_fields_by_name,
@@ -325,6 +338,8 @@ pub(crate) struct PlannedLeaf {
     pub(crate) count: u64,
     /// An array or collection lane rather than one scalar.
     pub(crate) is_lane: bool,
+    /// Text bytes, whose length cells are outside the block.
+    pub(crate) is_text: bool,
 }
 
 /// One root instance's block: a global struct (N = 1) or global array of structs.
@@ -385,6 +400,7 @@ pub(crate) fn plan_block_places(
                     element: *element,
                     count: 1,
                     is_lane: false,
+                    is_text: false,
                 }),
                 MemberKind::Array { element, len } => leaves.push(PlannedLeaf {
                     default: LeafDefault::Lane {
@@ -395,6 +411,18 @@ pub(crate) fn plan_block_places(
                     element: *element,
                     count: *len,
                     is_lane: true,
+                    is_text: false,
+                }),
+                MemberKind::Text { element, len } => leaves.push(PlannedLeaf {
+                    default: LeafDefault::Lane {
+                        collection: path,
+                        field: String::new(),
+                    },
+                    offset,
+                    element: *element,
+                    count: *len,
+                    is_lane: true,
+                    is_text: true,
                 }),
                 MemberKind::Struct(inner) => {
                     let inner = layouts.get(inner)?.as_ref().ok()?;
@@ -437,7 +465,7 @@ pub(crate) fn plan_block_places(
                     continue;
                 }
                 // Arrays of structs inside collection elements have no lane storage.
-                MemberKind::StructArray { .. } => return None,
+                MemberKind::StructArray { .. } | MemberKind::Text { .. } => return None,
             };
             leaves.push(PlannedLeaf {
                 default: LeafDefault::Lane {
@@ -448,6 +476,7 @@ pub(crate) fn plan_block_places(
                 element,
                 count: values,
                 is_lane: true,
+                is_text: false,
             });
         }
         Some(())
@@ -602,6 +631,9 @@ pub(crate) fn plan_instance_blocks(
 ) -> Vec<InstanceBlockPlan> {
     plan_block_places(global_path_types, collection_infos, layouts, type_table)
         .into_iter()
+        // Native text keeps its registered storage until its length cells move
+        // into blocks too.
+        .filter(|block| block.leaves.iter().all(|leaf| !leaf.is_text))
         .map(|block| {
             let leaves = block
                 .leaves
