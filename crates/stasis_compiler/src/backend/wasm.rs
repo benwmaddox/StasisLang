@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod binary;
 mod bytes;
 
-use bytes::{append_target_features_section, encode_byte_op, ByteArray, ByteOp};
+use bytes::{append_target_features_section, encode_byte_op, ByteOp};
 
 use binary::{append_name_section, section, sleb, sleb64, string, uleb, F32, F64, I32, I64};
 
@@ -319,6 +319,8 @@ struct Signature {
     params: Vec<TypeId>,
     result: TypeId,
     extern_identity: Option<ExternCallIdentity>,
+    /// A host import: arrays cross as their handle alone.
+    import: bool,
 }
 
 type WasmImport = (String, String, Signature);
@@ -326,7 +328,7 @@ type WasmImport = (String, String, Signature);
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct WasmSignature {
     params: Vec<u8>,
-    result: Option<u8>,
+    results: Vec<u8>,
 }
 
 fn lower_wasm_signature(
@@ -342,18 +344,22 @@ fn lower_wasm_signature(
     for type_id in &signature.params {
         if is_wasm_struct_view_type(*type_id, types, named_structs) {
             params.extend([I32, I32, I32]);
+        } else if !signature.import && is_wasm_array_type(*type_id, types, named_structs) {
+            params.extend([I32; ARRAY_WORDS as usize]);
         } else {
             params.push(wasm_value_type(*type_id)?);
         }
     }
-    let result = if signature.result == TYPE_ID_VOID {
-        None
+    let results = if signature.result == TYPE_ID_VOID {
+        Vec::new()
     } else if is_wasm_struct_view_type(signature.result, types, named_structs) {
         return Err("web named-struct array and struct-view returns are unsupported".to_string());
+    } else if !signature.import && is_wasm_array_type(signature.result, types, named_structs) {
+        vec![I32; ARRAY_WORDS as usize]
     } else {
-        Some(wasm_value_type(signature.result)?)
+        vec![wasm_value_type(signature.result)?]
     };
-    Ok(WasmSignature { params, result })
+    Ok(WasmSignature { params, results })
 }
 
 fn intern_wasm_signature(
@@ -471,11 +477,53 @@ fn physical_param_count(
 ) -> usize {
     params
         .iter()
-        .map(|type_id| {
-            usize::from(!is_wasm_struct_view_type(*type_id, types, named_structs))
-                + 3 * usize::from(is_wasm_struct_view_type(*type_id, types, named_structs))
-        })
+        .map(|type_id| param_words(*type_id, types, named_structs) as usize)
         .sum()
+}
+
+/// Wasm values an internal function parameter of `type_id` takes.
+fn param_words(
+    type_id: TypeId,
+    types: &TypeTable,
+    named_structs: &crate::backend::compile_analysis::NamedStructFieldTypeMap,
+) -> u32 {
+    if is_wasm_struct_view_type(type_id, types, named_structs) {
+        3
+    } else if is_wasm_array_type(type_id, types, named_structs) {
+        ARRAY_WORDS
+    } else {
+        1
+    }
+}
+
+/// An array value is five i32 words, in this order: its handle (for host
+/// externs), the address of element 0, its capacity, and the addresses of its
+/// `.length` and `.char_length` cells (0 for arrays without them).
+const ARRAY_WORDS: u32 = 5;
+const ARRAY_DATA: u32 = 1;
+const ARRAY_LEN: u32 = 2;
+const ARRAY_LENGTH_ADDR: u32 = 3;
+const ARRAY_CHAR_LENGTH_ADDR: u32 = 4;
+
+/// Arrays of scalars and text, which travel as [`ARRAY_WORDS`] words.
+fn is_wasm_array_type(
+    type_id: TypeId,
+    types: &TypeTable,
+    named_structs: &crate::backend::compile_analysis::NamedStructFieldTypeMap,
+) -> bool {
+    !is_wasm_struct_view_type(type_id, types, named_structs)
+        && types.indexed_element_type_id(type_id).is_some()
+        && types.type_info(type_id).is_some_and(|info| {
+            matches!(
+                info.category,
+                TypeCategory::ArrayFixed
+                    | TypeCategory::ArrayView
+                    | TypeCategory::AsciiFixed
+                    | TypeCategory::AsciiView
+                    | TypeCategory::Utf8Fixed
+                    | TypeCategory::Utf8View
+            )
+        })
 }
 
 fn is_host_export(function: &FunctionMeta, policy: ReachabilityPolicy) -> bool {
@@ -1054,6 +1102,38 @@ fn build_memory_bindings(
             .checked_add(width)
             .ok_or_else(|| "web memory layout overflow".to_string())?;
     }
+    // Every text array's `.length` and `.char_length` live in memory, so an
+    // array value can carry their addresses.
+    for (path, type_id) in &analysis.global_path_types {
+        let is_text = types.type_info(*type_id).is_some_and(|info| {
+            matches!(info.category, TypeCategory::AsciiFixed | TypeCategory::Utf8Fixed)
+        });
+        if !is_text {
+            continue;
+        }
+        for suffix in ["length", "char_length"] {
+            let cell = format!("{path}.{suffix}");
+            if bindings.contains_key(&cell) || !analysis.global_path_types.contains_key(&cell) {
+                continue;
+            }
+            offset = align_up(offset, 4)?;
+            bindings.insert(
+                cell,
+                MemoryBinding {
+                    handle: 0,
+                    offset,
+                    type_id: TYPE_ID_I32,
+                    len: 1,
+                    width: 4,
+                    stride: 4,
+                    scalar: true,
+                },
+            );
+            offset = offset
+                .checked_add(4)
+                .ok_or_else(|| "web memory layout overflow".to_string())?;
+        }
+    }
     let mut reserved_handles = string_literals.keys().copied().collect::<BTreeSet<_>>();
     reserved_handles.extend(
         analysis
@@ -1253,10 +1333,15 @@ fn block_leaf_width(element: TypeId) -> u32 {
     }
 }
 
+/// Bytes before each string literal's text: its `.length` and `.char_length`.
+const STRING_LITERAL_HEADER: u32 = 8;
+
 fn build_string_literal_memory(
     string_literals: &BTreeMap<i32, String>,
     start_offset: u32,
 ) -> Result<(BTreeMap<i32, StringLiteralMemoryBinding>, u32), String> {
+    // Each literal is `{length, char_length}` (two i32) and then its bytes, so
+    // it passes as an array whose length cells are that header.
     let mut offset = start_offset;
     let mut bindings = BTreeMap::new();
     for (handle, literal) in string_literals {
@@ -1264,15 +1349,19 @@ fn build_string_literal_memory(
             .map_err(|_| "web string literal byte length exceeds i32 range".to_string())?;
         let char_len = i32::try_from(literal.chars().count())
             .map_err(|_| "web string literal character length exceeds i32 range".to_string())?;
+        let header = align_up(offset, 4)?;
+        let bytes = header
+            .checked_add(STRING_LITERAL_HEADER)
+            .ok_or_else(|| "web string literal memory layout overflow".to_string())?;
         bindings.insert(
             *handle,
             StringLiteralMemoryBinding {
-                offset,
+                offset: bytes,
                 byte_len,
                 char_len,
             },
         );
-        offset = offset
+        offset = bytes
             .checked_add(byte_len as u32)
             .ok_or_else(|| "web string literal memory layout overflow".to_string())?;
     }
@@ -1501,6 +1590,7 @@ fn collect_imports(
             params: signature.params.clone(),
             result: signature.return_type,
             extern_identity: Some(identity),
+            import: true,
         };
         validate_signature(&signature.name, &value)?;
         imports.push((signature.name.clone(), signature.symbol.clone(), value));
@@ -1514,6 +1604,7 @@ fn collect_imports(
                     params: vec![TYPE_ID_F32],
                     result: TYPE_ID_F32,
                     extern_identity: None,
+                    import: true,
                 },
             ));
         }
@@ -1527,6 +1618,7 @@ fn collect_imports(
                     params: vec![TYPE_ID_I32],
                     result: TYPE_ID_VOID,
                     extern_identity: None,
+                    import: true,
                 },
             ));
         }
@@ -1615,6 +1707,7 @@ fn encode_module(
             params: function.params.clone(),
             result: function.return_type,
             extern_identity: None,
+            import: false,
         };
         validate_signature(&function.name, &signature)?;
         signatures.push(signature);
@@ -1701,19 +1794,19 @@ fn encode_module(
     let accessor_signatures = [
         WasmSignature {
             params: vec![I32],
-            result: Some(I32),
+            results: vec![I32],
         },
         WasmSignature {
             params: vec![I32, I32],
-            result: Some(I32),
+            results: vec![I32],
         },
         WasmSignature {
             params: vec![I32],
-            result: Some(F32),
+            results: vec![F32],
         },
         WasmSignature {
             params: vec![I32, F32],
-            result: Some(I32),
+            results: vec![I32],
         },
     ];
     let mut wasm_signatures = Vec::new();
@@ -1739,7 +1832,7 @@ fn encode_module(
         let size = intern_wasm_signature(
             WasmSignature {
                 params: Vec::new(),
-                result: Some(I32),
+                results: vec![I32],
             },
             &mut wasm_signature_indices,
             &mut wasm_signatures,
@@ -1747,7 +1840,7 @@ fn encode_module(
         let write = intern_wasm_signature(
             WasmSignature {
                 params: vec![I32, I32],
-                result: Some(I32),
+                results: vec![I32],
             },
             &mut wasm_signature_indices,
             &mut wasm_signatures,
@@ -1774,38 +1867,14 @@ fn encode_module(
         .map(|op| {
             intern_wasm_signature(
                 WasmSignature {
-                    params: vec![I32; op.parameter_count()],
-                    result: op.returns_index().then_some(I32),
+                    params: op.wasm_params(),
+                    results: if op.returns_index() { vec![I32] } else { Vec::new() },
                 },
                 &mut wasm_signature_indices,
                 &mut wasm_signatures,
             )
         })
         .collect::<Vec<_>>();
-    let byte_arrays = memory_bindings
-        .values()
-        .filter(|binding| {
-            !binding.scalar
-                && binding.type_id == TYPE_ID_U8
-                && binding.width == 1
-                && binding.stride == 1
-        })
-        .map(|binding| ByteArray {
-            handle: binding.handle,
-            offset: binding.offset,
-            len: binding.len,
-        })
-        .collect::<Vec<_>>();
-    // String literals are readable, so a copy may take one as its source.
-    let byte_literals = string_literal_memory
-        .iter()
-        .map(|(handle, binding)| ByteArray {
-            handle: *handle,
-            offset: binding.offset,
-            len: binding.byte_len,
-        })
-        .collect::<Vec<_>>();
-
     let import_indices = imports
         .iter()
         .enumerate()
@@ -1863,10 +1932,8 @@ fn encode_module(
         type_section.push(0x60);
         uleb(signature.params.len() as u32, &mut type_section);
         type_section.extend(&signature.params);
-        match signature.result {
-            Some(result) => type_section.extend([1, result]),
-            None => type_section.push(0),
-        }
+        uleb(signature.results.len() as u32, &mut type_section);
+        type_section.extend(&signature.results);
     }
     section(1, type_section, &mut module);
 
@@ -2021,6 +2088,14 @@ fn encode_module(
     let inline_bodies: InlineBodies = functions
         .iter()
         .filter(|(function, _)| function.requires_contract.is_none())
+        // A function that returns an array leaves five words; it is always called.
+        .filter(|(function, _)| {
+            !is_wasm_array_type(
+                function.return_type,
+                types,
+                &analysis.named_struct_field_types,
+            )
+        })
         .filter_map(|(function, hir)| {
             let weight = hir_weight(&hir.statements);
             (function.inline || weight <= INLINE_AUTO_BODY_WEIGHT).then(|| {
@@ -2088,7 +2163,7 @@ fn encode_module(
         code_section.extend(body);
     }
     for op in &byte_ops {
-        let body = encode_byte_op(*op, &byte_arrays, &byte_literals);
+        let body = encode_byte_op(*op, has_memory);
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
     }
@@ -2150,14 +2225,18 @@ fn encode_module(
     }
     initial_memory.sort_by_key(|(offset, _)| *offset);
     let literal_table = if let Some((_, first_binding)) = string_literal_memory.iter().next() {
-        let table_offset = first_binding.offset;
+        let table_offset = first_binding.offset - STRING_LITERAL_HEADER;
         let mut bytes = Vec::new();
         for (handle, binding) in &string_literal_memory {
+            while (table_offset as usize + bytes.len()) % 4 != 0 {
+                bytes.push(0);
+            }
             let expected_offset = table_offset
                 .checked_add(
                     u32::try_from(bytes.len())
                         .map_err(|_| "web string literal table exceeds u32 range".to_string())?,
                 )
+                .and_then(|offset| offset.checked_add(STRING_LITERAL_HEADER))
                 .ok_or_else(|| "web string literal table offset overflow".to_string())?;
             if binding.offset != expected_offset {
                 return Err(format!(
@@ -2167,6 +2246,8 @@ fn encode_module(
             let literal = string_literals
                 .get(handle)
                 .ok_or_else(|| format!("missing web string literal bytes for handle {handle}"))?;
+            bytes.extend_from_slice(&binding.byte_len.to_le_bytes());
+            bytes.extend_from_slice(&binding.char_len.to_le_bytes());
             bytes.extend_from_slice(literal.as_bytes());
         }
         Some((table_offset, bytes))
@@ -2849,7 +2930,7 @@ fn encode_function(
                 owned_fixed: None,
             },
         );
-        physical_cursor += if struct_view.is_some() { 3 } else { 1 };
+        physical_cursor += param_words(*type_id, types, named_structs);
     }
     bind_declared_locals(
         &local_declarations,
@@ -2910,7 +2991,11 @@ fn encode_function(
     // Structured statements use void block types, so only a direct return proves that
     // the function end does not need its declared result on the operand stack.
     if function.return_type != TYPE_ID_VOID && !ends_with_explicit_return(&hir.statements) {
-        encode_zero(function.return_type, &mut code)?;
+        if is_wasm_array_type(function.return_type, types, named_structs) {
+            code.extend([0x41, 0].repeat(ARRAY_WORDS as usize));
+        } else {
+            encode_zero(function.return_type, &mut code)?;
+        }
     }
     // Expansions add their locals while the code is encoded, so the local
     // declarations are written once the code is complete.
@@ -2974,8 +3059,13 @@ fn bind_declared_locals(
                 owned_fixed,
             },
         );
+        let array_words = owned_fixed.is_none()
+            && struct_view.is_none()
+            && is_wasm_array_type(*type_id, types, named_structs);
         if struct_view.is_some() {
             local_types.extend([I32, I32, I32]);
+        } else if array_words {
+            local_types.extend([I32; ARRAY_WORDS as usize]);
         } else {
             local_types.push(wasm_value_type(*type_id)?);
             if let Some(owned) = owned_fixed {
@@ -2984,7 +3074,13 @@ fn bind_declared_locals(
                 }
             }
         }
-        *physical_cursor += if struct_view.is_some() { 3 } else { 1 };
+        *physical_cursor += if struct_view.is_some() {
+            3
+        } else if array_words {
+            ARRAY_WORDS
+        } else {
+            1
+        };
         if let Some(owned) = owned_fixed {
             *physical_cursor = physical_cursor
                 .checked_add(owned.len)
@@ -3386,6 +3482,22 @@ fn encode_statements(
                     context.locals.insert(name.clone(), binding);
                     continue;
                 }
+                if array_local(&binding, context) {
+                    let value_type =
+                        encode_array_words(expression, binding.type_id, context, out)?;
+                    if !context
+                        .types
+                        .is_argument_compatible_with_param(value_type, binding.type_id)
+                    {
+                        return Err(format!(
+                            "web local '{name}' array type mismatch: expected {}, found {value_type}",
+                            binding.type_id
+                        ));
+                    }
+                    set_array_words(binding.index, out);
+                    context.locals.insert(name.clone(), binding);
+                    continue;
+                }
                 let value_type = encode_expr_as(expression, Some(binding.type_id), context, out)?;
                 require_same_type(binding.type_id, value_type, "local initializer")?;
                 out.push(0x21);
@@ -3500,6 +3612,21 @@ fn encode_statements(
                     set_struct_view_locals(binding.index, view, out);
                     continue;
                 }
+                if let AssignTarget::Local(name) = target {
+                    if let Some(binding) = context
+                        .locals
+                        .get(name)
+                        .copied()
+                        .filter(|binding| array_local(binding, context))
+                    {
+                        if *op != AssignOp::Set {
+                            return Err(format!("web array '{name}' supports only '='"));
+                        }
+                        encode_array_words(expression, binding.type_id, context, out)?;
+                        set_array_words(binding.index, out);
+                        continue;
+                    }
+                }
                 if *op != AssignOp::Set {
                     encode_target_get(target, context, out)?;
                 }
@@ -3517,7 +3644,11 @@ fn encode_statements(
                 }
             }
             SimpleStmt::Return(expression) => {
-                encode_expr_as(expression, Some(context.return_type), context, out)?;
+                if is_wasm_array_type(context.return_type, context.types, context.named_structs) {
+                    encode_array_words(expression, context.return_type, context, out)?;
+                } else {
+                    encode_expr_as(expression, Some(context.return_type), context, out)?;
+                }
                 encode_return(context, out);
             }
             SimpleStmt::ReturnVoid => encode_return(context, out),
@@ -3870,14 +4001,7 @@ fn encode_target_get(
                     uleb(view.len, out);
                     return Ok(TYPE_ID_I32);
                 }
-                let candidates = collection_meta_candidates(context, suffix);
-                encode_collection_meta_load(
-                    binding.index,
-                    suffix,
-                    &candidates,
-                    context.string_literal_memory,
-                    out,
-                )?;
+                encode_array_meta_load(binding.index, suffix, out)?;
                 Ok(TYPE_ID_I32)
             } else if let Some(len) = receiver_struct_collection_meta_len(name, context)? {
                 out.push(0x41);
@@ -3916,14 +4040,7 @@ fn encode_target_get(
                     sleb(owned.len as i32, out);
                     return Ok(TYPE_ID_I32);
                 }
-                let candidates = collection_meta_candidates(context, suffix);
-                encode_collection_meta_load(
-                    binding.index,
-                    suffix,
-                    &candidates,
-                    context.string_literal_memory,
-                    out,
-                )?;
+                encode_array_meta_load(binding.index, suffix, out)?;
                 Ok(TYPE_ID_I32)
             } else if let Some(len) = receiver_struct_collection_meta_len(name, context)? {
                 out.push(0x41);
@@ -4020,8 +4137,7 @@ fn encode_target_set(
                 }
                 out.push(0x21);
                 uleb(context.scratch_i32, out);
-                let candidates = collection_meta_candidates(context, suffix);
-                encode_collection_meta_store(binding.index, context.scratch_i32, &candidates, out)?;
+                encode_array_meta_store(binding.index, suffix, context.scratch_i32, out)?;
                 Ok(())
             } else if let Some((binding, suffix)) = local_struct_path(context, name) {
                 let field_type = context.named_structs[&binding.type_id][suffix];
@@ -4050,8 +4166,7 @@ fn encode_target_set(
                 }
                 out.push(0x21);
                 uleb(context.scratch_i32, out);
-                let candidates = collection_meta_candidates(context, suffix);
-                encode_collection_meta_store(binding.index, context.scratch_i32, &candidates, out)?;
+                encode_array_meta_store(binding.index, suffix, context.scratch_i32, out)?;
                 Ok(())
             } else if let Some((binding, suffix)) = local_struct_path(context, name) {
                 let field_type = context.named_structs[&binding.type_id][suffix];
@@ -4748,157 +4863,6 @@ fn local_collection_meta<'a>(
         .types
         .indexed_element_type_id(binding.type_id)
         .map(|_| (binding, suffix))
-}
-
-#[derive(Clone, Copy)]
-enum CollectionMetaBacking<'a> {
-    Global(u32),
-    Memory(&'a MemoryBinding),
-}
-
-type CollectionMetaCandidate<'a> = (&'a MemoryBinding, Option<CollectionMetaBacking<'a>>);
-
-fn collection_meta_candidates<'a>(
-    context: &'a EncodeContext<'_>,
-    suffix: &str,
-) -> Vec<CollectionMetaCandidate<'a>> {
-    context
-        .memory
-        .iter()
-        .filter(|(path, _)| {
-            context
-                .global_types
-                .get(*path)
-                .is_some_and(|type_id| context.types.indexed_element_type_id(*type_id).is_some())
-        })
-        .map(|(path, collection)| {
-            let metadata_path = format!("{path}.{suffix}");
-            let backing = if matches!(suffix, "length" | "char_length") {
-                context
-                    .globals
-                    .get(&metadata_path)
-                    .copied()
-                    .map(CollectionMetaBacking::Global)
-                    .or_else(|| {
-                        context
-                            .memory
-                            .get(&metadata_path)
-                            .map(CollectionMetaBacking::Memory)
-                    })
-            } else {
-                None
-            };
-            (collection, backing)
-        })
-        .collect()
-}
-
-fn encode_collection_meta_load(
-    base_local: u32,
-    suffix: &str,
-    candidates: &[CollectionMetaCandidate<'_>],
-    string_literal_memory: &BTreeMap<i32, StringLiteralMemoryBinding>,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some(((memory, backing), rest)) = candidates.split_first() else {
-        let mut literal_candidates = string_literal_memory.iter();
-        return encode_string_literal_meta_load(base_local, suffix, &mut literal_candidates, out);
-    };
-    out.push(0x20);
-    uleb(base_local, out);
-    out.push(0x41);
-    sleb(memory.handle, out);
-    out.extend([0x46, 0x04, I32]);
-    if matches!(suffix, "length" | "char_length") {
-        match *backing {
-            Some(CollectionMetaBacking::Global(global)) => {
-                out.push(0x23);
-                uleb(global, out);
-            }
-            Some(CollectionMetaBacking::Memory(metadata)) => {
-                out.push(0x41);
-                sleb(metadata.offset as i32, out);
-                encode_memory_load(metadata.type_id, out)?;
-            }
-            None if suffix == "length" => {
-                out.push(0x41);
-                sleb(memory.len, out);
-            }
-            None => out.push(0x00),
-        }
-    } else {
-        out.push(0x41);
-        sleb(memory.len, out);
-    }
-    out.push(0x05);
-    encode_collection_meta_load(base_local, suffix, rest, string_literal_memory, out)?;
-    out.push(0x0b);
-    Ok(())
-}
-
-fn encode_string_literal_meta_load<'a>(
-    base_local: u32,
-    suffix: &str,
-    candidates: &mut impl Iterator<Item = (&'a i32, &'a StringLiteralMemoryBinding)>,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some((handle, binding)) = candidates.next() else {
-        out.push(0x00);
-        return Ok(());
-    };
-    let value = match suffix {
-        "length" | "max_length" => binding.byte_len,
-        "char_length" => binding.char_len,
-        _ => return Err(format!("unsupported web collection metadata '{suffix}'")),
-    };
-    out.push(0x20);
-    uleb(base_local, out);
-    out.push(0x41);
-    sleb(*handle, out);
-    out.extend([0x46, 0x04, I32]);
-    out.push(0x41);
-    sleb(value, out);
-    out.push(0x05);
-    encode_string_literal_meta_load(base_local, suffix, candidates, out)?;
-    out.push(0x0b);
-    Ok(())
-}
-
-fn encode_collection_meta_store(
-    base_local: u32,
-    value_local: u32,
-    candidates: &[CollectionMetaCandidate<'_>],
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some(((memory, backing), rest)) = candidates.split_first() else {
-        out.push(0x00);
-        return Ok(());
-    };
-    out.push(0x20);
-    uleb(base_local, out);
-    out.push(0x41);
-    sleb(memory.handle, out);
-    out.extend([0x46, 0x04, 0x40]);
-    match *backing {
-        Some(CollectionMetaBacking::Global(global)) => {
-            out.push(0x20);
-            uleb(value_local, out);
-            out.push(0x24);
-            uleb(global, out);
-        }
-        Some(CollectionMetaBacking::Memory(metadata)) => {
-            out.push(0x41);
-            sleb(metadata.offset as i32, out);
-            out.push(0x20);
-            uleb(value_local, out);
-            encode_memory_store(metadata.type_id, out)?;
-        }
-        None => out.push(0x00),
-    }
-    out.push(0x05);
-    encode_collection_meta_store(base_local, value_local, rest, out)?;
-    out.push(0x0b);
-    Ok(())
 }
 
 /// `receiver.field` naming an array of structs inside a struct view: the
@@ -6015,29 +5979,6 @@ fn nested_assignment_value_local(
     }
 }
 
-fn local_collection_memory_candidates<'a>(
-    context: &'a EncodeContext<'_>,
-    element_type: TypeId,
-) -> Result<Vec<&'a MemoryBinding>, String> {
-    let element_lane = wasm_value_type(element_type)?;
-    let mut candidates = Vec::new();
-    for (path, binding) in context.memory {
-        if binding.scalar
-            || context
-                .global_types
-                .get(path)
-                .and_then(|type_id| context.types.indexed_element_type_id(*type_id))
-                .is_none()
-        {
-            continue;
-        }
-        if wasm_value_type(binding.type_id)? == element_lane {
-            candidates.push(binding);
-        }
-    }
-    Ok(candidates)
-}
-
 fn is_text_collection_type(type_id: TypeId, types: &TypeTable) -> bool {
     types.type_info(type_id).is_some_and(|info| {
         matches!(
@@ -6070,53 +6011,6 @@ fn encode_local_collection_index(
     Ok(element_type)
 }
 
-fn encode_registered_collection_store(
-    handle_local: u32,
-    index_local: u32,
-    value_local: u32,
-    element_type: TypeId,
-    candidates: &[&MemoryBinding],
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some((memory, rest)) = candidates.split_first() else {
-        out.push(0x00);
-        return Ok(());
-    };
-    out.push(0x20);
-    uleb(handle_local, out);
-    out.push(0x41);
-    sleb(memory.handle, out);
-    out.extend([0x46, 0x04, 0x40]);
-    if wasm_value_type(memory.type_id)? != wasm_value_type(element_type)? {
-        return Err(format!(
-            "web collection store lane mismatch: view type {element_type}, storage type {}",
-            memory.type_id
-        ));
-    }
-    emit_index_bounds_check(index_local, memory.len, out);
-    out.push(0x41);
-    sleb(memory.offset as i32, out);
-    out.push(0x20);
-    uleb(index_local, out);
-    out.push(0x41);
-    sleb(memory.stride as i32, out);
-    out.extend([0x6c, 0x6a]);
-    out.push(0x20);
-    uleb(value_local, out);
-    encode_memory_store(memory.type_id, out)?;
-    out.push(0x05);
-    encode_registered_collection_store(
-        handle_local,
-        index_local,
-        value_local,
-        element_type,
-        rest,
-        out,
-    )?;
-    out.push(0x0b);
-    Ok(())
-}
-
 fn encode_local_collection_store(
     binding: LocalBinding,
     index: &SimpleExpr,
@@ -6134,105 +6028,14 @@ fn encode_local_collection_store(
             out,
         );
     }
-    let candidates = local_collection_memory_candidates(context, element_type)?;
-    encode_registered_collection_store(
-        binding.index,
-        context.scratch_index,
-        value_local,
-        element_type,
-        &candidates,
-        out,
-    )
-}
-
-fn encode_string_literal_element_load<'a>(
-    handle_local: u32,
-    index_local: u32,
-    candidates: &mut impl Iterator<Item = (&'a i32, &'a StringLiteralMemoryBinding)>,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some((handle, binding)) = candidates.next() else {
-        out.push(0x00);
-        return Ok(());
-    };
-    out.push(0x20);
-    uleb(handle_local, out);
-    out.push(0x41);
-    sleb(*handle, out);
-    out.extend([0x46, 0x04, I32]);
-    out.push(0x20);
-    uleb(index_local, out);
-    out.push(0x41);
-    sleb(binding.byte_len, out);
-    out.extend([0x49, 0x04, I32]);
-    out.push(0x41);
-    sleb(binding.offset as i32, out);
-    out.push(0x20);
-    uleb(index_local, out);
-    out.push(0x6a);
-    encode_memory_load(TYPE_ID_U8, out)?;
-    out.extend([0x05, 0x41, 0x00, 0x0b, 0x05]);
-    encode_string_literal_element_load(handle_local, index_local, candidates, out)?;
-    out.push(0x0b);
-    Ok(())
-}
-
-fn encode_registered_collection_load(
-    handle_local: u32,
-    index_local: u32,
-    element_type: TypeId,
-    allow_string_literals: bool,
-    candidates: &[&MemoryBinding],
-    string_literal_memory: &BTreeMap<i32, StringLiteralMemoryBinding>,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some((memory, rest)) = candidates.split_first() else {
-        if allow_string_literals {
-            let mut literal_candidates = string_literal_memory.iter();
-            return encode_string_literal_element_load(
-                handle_local,
-                index_local,
-                &mut literal_candidates,
-                out,
-            );
-        }
-        out.push(0x00);
-        return Ok(());
-    };
-    out.push(0x20);
-    uleb(handle_local, out);
-    out.push(0x41);
-    sleb(memory.handle, out);
-    let element_lane = wasm_value_type(element_type)?;
-    let memory_lane = wasm_value_type(memory.type_id)?;
-    if memory_lane != element_lane {
-        return Err(format!(
-            "web collection load lane mismatch: view type {element_type}, storage type {}",
-            memory.type_id
-        ));
+    if !array_local(&binding, context) {
+        return Err(format!("web local of type {} is not an array", binding.type_id));
     }
-    out.extend([0x46, 0x04, element_lane]);
-    emit_index_bounds_check(index_local, memory.len, out);
-    out.push(0x41);
-    sleb(memory.offset as i32, out);
+    let width = storage_width(element_type, context.types, context.named_structs)?;
+    emit_array_element_address(binding.index, context.scratch_index, width, out);
     out.push(0x20);
-    uleb(index_local, out);
-    out.push(0x41);
-    sleb(memory.stride as i32, out);
-    out.extend([0x6c, 0x6a]);
-    encode_memory_load(memory.type_id, out)?;
-    out.push(0x05);
-    encode_registered_collection_load(
-        handle_local,
-        index_local,
-        element_type,
-        allow_string_literals,
-        rest,
-        string_literal_memory,
-        out,
-    )?;
-    out.push(0x0b);
-    Ok(())
+    uleb(value_local, out);
+    encode_memory_store(element_type, out)
 }
 
 fn encode_local_collection_load(
@@ -6247,22 +6050,12 @@ fn encode_local_collection_load(
         encode_owned_fixed_array_load_for_index(owned, context.scratch_index, context, out)?;
         return Ok(element_type);
     }
-    let candidates = local_collection_memory_candidates(context, element_type)?;
-    let allow_string_literals = is_text_collection_type(binding.type_id, context.types);
-    if allow_string_literals && wasm_value_type(element_type)? != I32 {
-        return Err(format!(
-            "web text collection element type {element_type} is not i32-compatible"
-        ));
+    if !array_local(&binding, context) {
+        return Err(format!("web local of type {} is not an array", binding.type_id));
     }
-    encode_registered_collection_load(
-        binding.index,
-        context.scratch_index,
-        element_type,
-        allow_string_literals,
-        &candidates,
-        context.string_literal_memory,
-        out,
-    )?;
+    let width = storage_width(element_type, context.types, context.named_structs)?;
+    emit_array_element_address(binding.index, context.scratch_index, width, out);
+    encode_memory_load(element_type, out)?;
     Ok(element_type)
 }
 
@@ -6517,6 +6310,252 @@ fn encode_expr(
     encode_expr_as(value, None, context, out)
 }
 
+/// A local that holds an array's five words (a parameter or `let` of an array
+/// type), starting at its handle word.
+fn array_local(binding: &LocalBinding, context: &EncodeContext<'_>) -> bool {
+    binding.owned_fixed.is_none()
+        && binding.struct_view.is_none()
+        && is_wasm_array_type(binding.type_id, context.types, context.named_structs)
+}
+
+fn push_i32(value: i32, out: &mut Vec<u8>) {
+    out.push(0x41);
+    sleb(value, out);
+}
+
+/// The address of `{path}.{suffix}` when that cell is in memory, else 0.
+fn length_cell_address(context: &EncodeContext<'_>, path: &str, suffix: &str) -> i32 {
+    context
+        .memory
+        .get(&format!("{path}.{suffix}"))
+        .filter(|binding| binding.scalar)
+        .map_or(0, |binding| binding.offset as i32)
+}
+
+fn is_utf8_type(type_id: TypeId, types: &TypeTable) -> bool {
+    types.type_info(type_id).is_some_and(|info| {
+        matches!(info.category, TypeCategory::Utf8Fixed | TypeCategory::Utf8View)
+    })
+}
+
+/// Pushes the [`ARRAY_WORDS`] words of an array value passed where `expected`
+/// (an array type) is wanted, and returns the value's type.
+fn encode_array_words(
+    value: &SimpleExpr,
+    expected: TypeId,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<TypeId, String> {
+    let element = context
+        .types
+        .indexed_element_type_id(expected)
+        .ok_or_else(|| format!("web array parameter type {expected} has no element type"))?;
+    let width = storage_width(element, context.types, context.named_structs)?;
+    match value {
+        SimpleExpr::StringLiteral(text) => {
+            let handle = hash_string_literal(text);
+            let literal = context
+                .string_literal_memory
+                .get(&handle)
+                .ok_or_else(|| format!("web string literal {handle} has no storage"))?;
+            let header = literal.offset as i32 - STRING_LITERAL_HEADER as i32;
+            for word in [handle, literal.offset as i32, literal.byte_len, header, header + 4] {
+                push_i32(word, out);
+            }
+            Ok(context.types.string_literal_type_id().unwrap_or(expected))
+        }
+        SimpleExpr::Call { .. } => {
+            let actual = encode_array_call(value, expected, context, out)?;
+            Ok(actual)
+        }
+        SimpleExpr::Identifier(name) => {
+            if let Some(binding) = context.locals.get(name) {
+                if array_local(binding, context) {
+                    for word in 0..ARRAY_WORDS {
+                        out.push(0x20);
+                        uleb(binding.index + word, out);
+                    }
+                    return Ok(binding.type_id);
+                }
+                if binding.owned_fixed.is_some() {
+                    return Err(format!(
+                        "web local fixed array '{name}' cannot be passed as an array; copy it into state storage"
+                    ));
+                }
+            }
+            if let Some(binding) = receiver_array_binding(context, name, "")? {
+                return encode_receiver_array_words(&binding, name, width, context, out);
+            }
+            if let Some(binding) = context.memory.get(name).filter(|binding| !binding.scalar) {
+                if binding.width != width {
+                    return Err(format!(
+                        "web array '{name}' stores {}-byte elements where {width}-byte elements are expected",
+                        binding.width
+                    ));
+                }
+                let actual = context.global_types.get(name).copied().unwrap_or(expected);
+                let length = length_cell_address(context, name, "length");
+                let char_length = if is_utf8_type(actual, context.types) {
+                    length_cell_address(context, name, "char_length")
+                } else {
+                    length
+                };
+                for word in [binding.handle, binding.offset as i32, binding.len, length, char_length]
+                {
+                    push_i32(word, out);
+                }
+                return Ok(actual);
+            }
+            Err(format!("unknown web array '{name}'"))
+        }
+        _ => Err(format!(
+            "web array argument must be a variable, a string literal or a call, found {value:?}"
+        )),
+    }
+}
+
+/// Pushes a receiver's array member (`self.keys`) as array words.
+fn encode_receiver_array_words(
+    binding: &ReceiverArrayBinding<'_>,
+    name: &str,
+    width: u32,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<TypeId, String> {
+    if !binding.suffix.is_empty() {
+        return Err(format!("web receiver array '{name}' is not a whole array"));
+    }
+    if is_text_collection_type(
+        context
+            .named_structs
+            .get(&binding.receiver.type_id)
+            .and_then(|fields| fields.get(&binding.field_name))
+            .copied()
+            .unwrap_or(TYPE_ID_I32),
+        context.types,
+    ) {
+        return Err(format!(
+            "web receiver text '{name}' cannot be passed yet: its length cells are not in its block"
+        ));
+    }
+    let view = binding
+        .receiver
+        .struct_view
+        .ok_or_else(|| "web receiver array has no view metadata".to_string())?;
+    let place = context
+        .struct_blocks
+        .place(binding.receiver.type_id, &binding.field_name)?;
+    let len = place
+        .array_len
+        .ok_or_else(|| format!("web receiver field '{name}' is not an array"))?;
+    if block_leaf_width(place.kind_element) != width {
+        return Err(format!("web receiver array '{name}' has a different element width"));
+    }
+    encode_receiver_array_handle(binding, out);
+    emit_view_field_address(binding.receiver.index, view.len, &[view.index], place, out);
+    push_i32(len as i32, out);
+    push_i32(0, out);
+    push_i32(0, out);
+    Ok(binding.element_type)
+}
+
+/// Encodes a call that returns an array, leaving all its words.
+fn encode_array_call(
+    value: &SimpleExpr,
+    expected: TypeId,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<TypeId, String> {
+    let SimpleExpr::Call {
+        target,
+        args,
+        resolved_target,
+        ..
+    } = value
+    else {
+        return Err("web array call expected".to_string());
+    };
+    let (index, encoded_args) =
+        resolve_call(target, args, Some(expected), resolved_target.as_ref(), context)?;
+    let signature = context
+        .signatures
+        .get(index as usize)
+        .ok_or_else(|| format!("missing web signature for '{target}'"))?;
+    if signature.import || !is_wasm_array_type(signature.result, context.types, context.named_structs)
+    {
+        return Err(format!(
+            "web call '{target}' does not return an array value here"
+        ));
+    }
+    out.extend(encoded_args);
+    out.push(0x10);
+    uleb(index, out);
+    Ok(signature.result)
+}
+
+/// Stores the array words on the stack into the five locals from `first`.
+fn set_array_words(first: u32, out: &mut Vec<u8>) {
+    for word in (0..ARRAY_WORDS).rev() {
+        out.push(0x21);
+        uleb(first + word, out);
+    }
+}
+
+/// Pushes element `index_local` of the array whose words start at `first`, or
+/// its address: `data + index * width` after one bounds check against `len`.
+fn emit_array_element_address(first: u32, index_local: u32, width: u32, out: &mut Vec<u8>) {
+    out.push(0x20);
+    uleb(index_local, out);
+    out.push(0x20);
+    uleb(first + ARRAY_LEN, out);
+    out.extend([0x4f, 0x04, 0x40, 0x00, 0x0b]);
+    out.push(0x20);
+    uleb(first + ARRAY_DATA, out);
+    out.push(0x20);
+    uleb(index_local, out);
+    if width != 1 {
+        push_i32(width as i32, out);
+        out.push(0x6c);
+    }
+    out.push(0x6a);
+}
+
+/// Pushes `.length`, `.char_length` or `.max_length` of an array local.
+fn encode_array_meta_load(first: u32, suffix: &str, out: &mut Vec<u8>) -> Result<(), String> {
+    let word = match suffix {
+        "max_length" => {
+            out.push(0x20);
+            uleb(first + ARRAY_LEN, out);
+            return Ok(());
+        }
+        "length" => ARRAY_LENGTH_ADDR,
+        "char_length" => ARRAY_CHAR_LENGTH_ADDR,
+        _ => return Err(format!("unsupported web array metadata '{suffix}'")),
+    };
+    out.push(0x20);
+    uleb(first + word, out);
+    encode_memory_load(TYPE_ID_I32, out)
+}
+
+/// Stores `value_local` into `.length` or `.char_length` of an array local.
+fn encode_array_meta_store(
+    first: u32,
+    suffix: &str,
+    value_local: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let word = match suffix {
+        "length" => ARRAY_LENGTH_ADDR,
+        "char_length" => ARRAY_CHAR_LENGTH_ADDR,
+        _ => return Err(format!("web collection {suffix} is read-only")),
+    };
+    out.push(0x20);
+    uleb(first + word, out);
+    out.push(0x20);
+    uleb(value_local, out);
+    encode_memory_store(TYPE_ID_I32, out)
+}
+
 fn encode_call_arguments(
     target: &str,
     args: &[SimpleExpr],
@@ -6554,6 +6593,20 @@ fn encode_call_arguments(
         } else if is_struct_view_type(*param_type, context.named_structs) {
             let actual = encode_struct_view_expr(arg, context, &mut encoded)?;
             require_same_struct_type(*param_type, actual, "call argument")?;
+        } else if !signature.import
+            && is_wasm_array_type(*param_type, context.types, context.named_structs)
+        {
+            let actual = encode_array_words(arg, *param_type, context, &mut encoded)?;
+            if !are_call_argument_and_param_compatible(
+                actual,
+                *param_type,
+                context.types,
+                context.named_structs,
+            ) {
+                return Err(format!(
+                    "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
+                ));
+            }
         } else {
             let actual = encode_expr_as(arg, Some(*param_type), context, &mut encoded)?;
             if !are_call_argument_and_param_compatible(
@@ -7327,14 +7380,7 @@ fn encode_expr_as(
                     uleb(view.len, out);
                     return Ok(TYPE_ID_I32);
                 }
-                let candidates = collection_meta_candidates(context, suffix);
-                encode_collection_meta_load(
-                    binding.index,
-                    suffix,
-                    &candidates,
-                    context.string_literal_memory,
-                    out,
-                )?;
+                encode_array_meta_load(binding.index, suffix, out)?;
                 Ok(TYPE_ID_I32)
             } else if let Some(len) = receiver_struct_collection_meta_len(name, context)? {
                 out.push(0x41);
@@ -7427,6 +7473,12 @@ fn encode_expr_as(
             }
             out.push(0x10);
             uleb(index, out);
+            if !signature.import
+                && is_wasm_array_type(signature.result, context.types, context.named_structs)
+            {
+                // A single-value use (a host extern argument) keeps the handle.
+                out.extend([0x1a; (ARRAY_WORDS - 1) as usize]);
+            }
             Ok(signature.result)
         }
         SimpleExpr::Unary {
@@ -7673,6 +7725,8 @@ fn encode_inlined_call(
         parameters.push((parameter_types.len() as u32, *type_id, is_view));
         if is_view {
             parameter_types.extend([I32, I32, I32]);
+        } else if is_wasm_array_type(*type_id, context.types, context.named_structs) {
+            parameter_types.extend([I32; ARRAY_WORDS as usize]);
         } else {
             parameter_types.push(wasm_value_type(*type_id)?);
         }
@@ -7818,7 +7872,18 @@ fn encode_byte_op_call(
         ));
     }
     for (position, argument) in args.iter().enumerate() {
-        encode_expr_as(argument, op.argument_type(position), context, out)?;
+        match op.argument_type(position) {
+            Some(type_id) => {
+                encode_expr_as(argument, Some(type_id), context, out)?;
+            }
+            None => {
+                let bytes = context
+                    .types
+                    .resolve("u8[]")
+                    .ok_or_else(|| "web byte operations need the u8[] type".to_string())?;
+                encode_array_words(argument, bytes, context, out)?;
+            }
+        }
     }
     out.push(0x10);
     uleb(index, out);
