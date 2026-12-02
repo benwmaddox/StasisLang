@@ -6,8 +6,8 @@
   "output": "build",
   "vendor": {
     "stasis": {
-      "release_id": "local-1e07ff613d0c",
-      "sha256": "953f8e4209be6c5942ea39df89629ed87f1ed794b6d6128dc5bef876294e8404",
+      "release_id": "development",
+      "sha256": "0d9cd7a1bab476cdf9abc548ccc6ac570fab6d314093e3b89d77dfb2cd4b1c43",
       "hash_version": 2
     }
   },
