@@ -398,11 +398,11 @@ function @internal replace_sprite(self: Sprite, sprite_ref: SpriteRef, width: i3
     return true;
 }
 
-function @effects(graphics)@asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool {
+function @asset_path(path) load_from(self: Sprite, path: string, width: i32, height: i32): bool {
     return self.replace_sprite(sprite_load_path(path, width, height), width, height);
 }
 
-function @internal @effects(graphics) load_sprite_sheet_asset_from(self: SpriteSheet, path: string, width: i32, height: i32): bool {
+function @internal load_sprite_sheet_asset_from(self: SpriteSheet, path: string, width: i32, height: i32): bool {
     let sprite_ref: SpriteRef = sprite_load_path(path, width, height);
     if (sprite_ref == SpriteRef.Invalid) {
         return false;
@@ -433,12 +433,12 @@ function @internal @effects(graphics) load_sprite_sheet_asset_from(self: SpriteS
 function @effects(graphics)@extern("stasis_jit_gfx_published_generation") published_sprite_generation(): i32;
 
 // width * height palette indices starting at indices[at].
-function @effects(graphics) publish_indexed(self: Sprite, indices: u8[], at: i32, width: i32, height: i32, palette: i32[]): bool {
+function publish_indexed(self: Sprite, indices: u8[], at: i32, width: i32, height: i32, palette: i32[]): bool {
     return self.replace_sprite(sprite_from_indexed(indices, at, width, height, palette), width, height);
 }
 
 // width * height packed colors starting at pixels[at].
-function @effects(graphics) publish_rgba(self: Sprite, pixels: i32[], at: i32, width: i32, height: i32): bool {
+function publish_rgba(self: Sprite, pixels: i32[], at: i32, width: i32, height: i32): bool {
     return self.replace_sprite(sprite_from_rgba(pixels, at, width, height), width, height);
 }
 
