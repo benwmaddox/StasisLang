@@ -4202,6 +4202,7 @@ fn runtime_helper_addresses() -> BTreeMap<String, usize> {
         stasis_jit_global_f64_array_load,
         stasis_jit_global_f64_array_store,
         stasis_jit_global_f64_array_ptr,
+        stasis_jit_text_bytes_ptr,
         stasis_jit_reject_code_swap,
         stasis_jit_debug_frame_enter,
         stasis_jit_debug_frame_leave,

@@ -50,9 +50,9 @@ The two shapes lower the same way. A scalar field `k` of width `w` is at
 `load(load(desc + 8k).data) + index * w`, checked by `index <u len`. The runtime AoS/SoA branch
 (`index < 0`) disappears, because a whole struct is a collection of one.
 
-A numeric array parameter passes `{hash, data, len}`: an element access is a load at
-`data + index x width` and `.max_length` is `len` (see `docs/state_blocks.md`, Status 4). Byte
-arrays and text still pass the name hash alone.
+A numeric, byte or text array parameter passes `{hash, data, len}`: an element access is a load at
+`data + index x width` and `.max_length` is `len` (see `docs/state_blocks.md`, Status 4). Text
+`.length` and `.char_length`, and `u16[]` arrays, still go by name hash.
 
 ## Host-bound externs
 

@@ -67,11 +67,10 @@ is explicit SIMD, not automatic, and is not planned here.
 
 In the development JIT, a byte loop over a `u8[]` parameter ran about 160 times
 slower than the same loop over the global array (about 20 MB/s against 3.3 GB/s),
-because byte views are not passed by address the way `i32`, `f32` and `f64`
-arrays are. Vectorizing a loop that looks up each byte through the runtime would
-gain nothing until that changes. `ascii` and `utf8` views are not passed by
-address either, so the standard library text helpers are likely affected too;
-only `u8[]` was timed.
+because byte views were not passed by address the way `i32`, `f32` and `f64`
+arrays were. Vectorizing a loop that looks up each byte through the runtime would
+gain nothing until that changed. `u8`, `ascii` and `utf8` parameters are now
+passed by address (`docs/state_blocks.md`, Status 4), so step 1 below is done.
 
 ## Recommendation
 

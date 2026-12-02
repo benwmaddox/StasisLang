@@ -5445,6 +5445,66 @@ pub extern "C" fn stasis_jit_global_f32_array_ptr(
         .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut f32)
 }
 
+/// Bytes of a `u8[]`, `ascii[]` or `utf8[]` argument that compiled code reaches
+/// by address. A registered byte array wins, as it does for element access by
+/// hash. A string literal has no storage of its own, so it gets a writable
+/// copy of its bytes that lives for the rest of the process; a write through
+/// such a parameter changes only that copy. Anything else gets a byte array.
+#[no_mangle]
+pub extern "C" fn stasis_jit_text_bytes_ptr(
+    collection_hash: i32,
+    field_hash: i32,
+    len: i32,
+) -> *mut u8 {
+    if len <= 0 {
+        return std::ptr::null_mut();
+    }
+    let registered = registered_u8_arrays()
+        .lock()
+        .expect("registered u8 array table mutex poisoned")
+        .contains_key(&(collection_hash, field_hash));
+    if !registered && field_hash == 0 {
+        let literal = jit_string_literal_table()
+            .lock()
+            .expect("jit string literal table mutex poisoned")
+            .get(&collection_hash)
+            .cloned();
+        if let Some(text) = literal {
+            if text.len() < len as usize {
+                return std::ptr::null_mut();
+            }
+            return literal_bytes_copy(collection_hash, text);
+        }
+    }
+    global_u8_array_ptr(collection_hash, field_hash, len)
+}
+
+/// Address of the writable copy of string literal `id`'s bytes, for code the
+/// JIT compiles with that address as a constant.
+pub fn literal_bytes_address(id: i32, value: &str) -> usize {
+    literal_bytes_copy(id, value.to_string()) as usize
+}
+
+/// The process-lifetime writable copy of a string literal's bytes.
+fn literal_bytes_copy(id: i32, text: String) -> *mut u8 {
+    static COPIES: OnceLock<Mutex<HashMap<i32, (String, usize)>>> = OnceLock::new();
+    let mut copies = COPIES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("literal byte copy table mutex poisoned");
+    if let Some((value, address)) = copies.get(&id) {
+        if *value == text {
+            return *address as *mut u8;
+        }
+    }
+    // Never freed: a pointer handed to compiled code must stay valid even if the
+    // literal table is replaced while that code runs.
+    let bytes: &'static mut [u8] = Box::leak(text.clone().into_bytes().into_boxed_slice());
+    let address = bytes.as_mut_ptr();
+    copies.insert(id, (text, address as usize));
+    address
+}
+
 fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut u8 {
     if len <= 0 {
         return std::ptr::null_mut();

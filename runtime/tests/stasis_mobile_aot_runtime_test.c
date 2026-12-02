@@ -436,6 +436,18 @@ int main(void) {
     stasis_jit_upsert_string_literal(70, "u16-array-must-win");
     CHECK(stasis_jit_global_i32_array_load(70, 0, 1) == 0x2345);
     CHECK(stasis_jit_global_i32_array_load(70, 0, 2) == 0);
+    stasis_jit_upsert_string_literal(91, "abc");
+    {
+        uint8_t *bytes = stasis_jit_text_bytes_ptr(91, 0, 3);
+        CHECK(bytes != NULL && memcmp(bytes, "abc", 3) == 0);
+        bytes[0] = 'z';
+        CHECK(stasis_jit_text_bytes_ptr(91, 0, 3) == bytes);
+        CHECK(stasis_jit_text_bytes_ptr(91, 0, 4) == NULL);
+        CHECK(stasis_jit_collection_i32_load(91, 2) == 3);
+    }
+    CHECK(stasis_jit_text_bytes_ptr(22, 0, 4) == external_u8);
+    CHECK(stasis_jit_text_bytes_ptr(92, 0, 0) == NULL);
+    CHECK(stasis_jit_text_bytes_ptr(92, 0, 2) == stasis_jit_global_u8_array_ptr(92, 0, 2));
     stasis_jit_upsert_string_literal(90, "A\xC3\xA9");
     CHECK(stasis_jit_global_i32_array_load(90, 0, 0) == 'A');
     CHECK(stasis_jit_global_i32_array_load(90, 0, 1) == 0xC3);
