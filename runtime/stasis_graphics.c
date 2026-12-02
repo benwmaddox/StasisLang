@@ -478,6 +478,10 @@ typedef struct SpriteEntry {
     uint32_t surface_generation;
     uint32_t renderer_generation;
     int retired;         /* generation wrapped; never reuse this slot */
+    /* Guest-published straight RGBA (max_w x max_h). Such a sprite has no
+     * path: it is never re-rasterized for density or draw size, and renderer
+     * restore uploads this copy again. NULL for file-backed sprites. */
+    unsigned char* owned_rgba;
 } SpriteEntry;
 
 static SpriteEntry* g_sprites = NULL;
@@ -912,7 +916,8 @@ static int stasis_input_valid_index(int idx) {
 static void stasis_mark_density_resources_dirty(void) {
     g_density_generation++;
     for (int i = 0; i < g_sprite_capacity; i++) {
-        if (g_sprites[i].used && g_sprites[i].max_w > 0 && g_sprites[i].max_h > 0) {
+        if (g_sprites[i].used && !g_sprites[i].owned_rgba &&
+            g_sprites[i].max_w > 0 && g_sprites[i].max_h > 0) {
             g_sprites[i].needs_reraster = 1;
         }
     }
@@ -920,7 +925,8 @@ static void stasis_mark_density_resources_dirty(void) {
 
 static void stasis_mark_sprite_resources_dirty(void) {
     for (int i = 0; i < g_sprite_capacity; i++) {
-        if (g_sprites[i].used && g_sprites[i].max_w > 0 && g_sprites[i].max_h > 0) {
+        if (g_sprites[i].used && !g_sprites[i].owned_rgba &&
+            g_sprites[i].max_w > 0 && g_sprites[i].max_h > 0) {
             g_sprites[i].needs_reraster = 1;
         }
     }
@@ -7577,7 +7583,8 @@ static int sprite_publish_pixels_into_entry(
     int h,
     int required_w,
     int required_h,
-    const StasisSpriteSourceInfo* source_info
+    const StasisSpriteSourceInfo* source_info,
+    int premultiplied
 ) {
     const int replaces_existing = e->w > 0 && e->h > 0;
     const uint64_t raster_hash = stasis_sprite_atlas_pixel_hash(pixels, w, h);
@@ -7587,7 +7594,7 @@ static int sprite_publish_pixels_into_entry(
     }
 
         /* SDL expects straight alpha; convert from premultiplied. */
-        for (int i = 0; i < w * h; i++) {
+        for (int i = 0; premultiplied && i < w * h; i++) {
             unsigned char* p = pixels + i * 4;
             unsigned char a = p[3];
             if (a == 0) {
@@ -7673,7 +7680,7 @@ static int sprite_publish_pixels_into_entry(
         e->u1 = (float)(atlas_x + w) / (float)page->width;
         e->v1 = (float)(atlas_y + h) / (float)page->height;
         e->sdl_tex = page->texture;
-        e->mtime = get_file_mtime(path);
+        e->mtime = path ? get_file_mtime(path) : 0;
         e->raster_hash = raster_hash;
         e->needs_reraster = 0;
         e->surface_generation = g_resource_lifecycle.surface_generation;
@@ -7721,7 +7728,7 @@ static int sprite_build_into_entry_sized(SpriteEntry* e, const char* path, int m
         return 0;
     }
     return sprite_publish_pixels_into_entry(
-        e, path, max_w, max_h, pixels, w, h, raster_w, raster_h, &source_info);
+        e, path, max_w, max_h, pixels, w, h, raster_w, raster_h, &source_info, 1);
 }
 
 static double stasis_sprite_draw_sampling_multiplier(
@@ -8051,7 +8058,8 @@ static int stasis_gfx_publish_sprite_task(StasisAssetTask* task) {
                     task->pixel_h,
                     task->raster_w,
                     task->raster_h,
-                    &task->source_info)) {
+                    &task->source_info,
+                    1)) {
                 cached->atlas_policy = previous_atlas_policy;
                 cached->needs_reraster = previous_needs_reraster;
                 return 0;
@@ -8100,7 +8108,8 @@ static int stasis_gfx_publish_sprite_task(StasisAssetTask* task) {
             task->pixel_h,
             task->raster_w,
             task->raster_h,
-            &task->source_info)) {
+            &task->source_info,
+            1)) {
         free(entry->path);
         memset(entry, 0, sizeof(*entry));
         entry->generation = generation;
@@ -8319,6 +8328,74 @@ static void stasis_asset_task_cancel_unobserved(int task_id) {
     if (handle > 0 && kind == STASIS_ASSET_KIND_AUDIO) stasis_audio_release(handle);
 }
 
+/* Uploads the entry's retained RGBA copy one texel per source pixel. */
+static int sprite_upload_owned_rgba(SpriteEntry* e) {
+    const size_t bytes = (size_t)e->max_w * (size_t)e->max_h * 4u;
+    unsigned char* copy = (unsigned char*)malloc(bytes);
+    if (!copy) return 0;
+    memcpy(copy, e->owned_rgba, bytes);
+    return sprite_publish_pixels_into_entry(
+        e, NULL, e->max_w, e->max_h, copy, e->max_w, e->max_h, e->max_w, e->max_h, NULL, 0);
+}
+
+/* Creates a sprite from guest-painted straight-alpha RGBA bytes (row-major,
+ * width x height). The sprite is drawn from exactly these pixels: it is never
+ * rescaled for display density, so drawing it at width / content_scale
+ * logical units maps one pixel to one drawable pixel. Returns 0 on failure. */
+STASIS_EXPORT int stasis_gfx_create_sprite_rgba(const unsigned char* rgba, int width, int height) {
+    if (!rgba || !g_window || !g_renderer) return 0;
+    stasis_sprite_limits_init();
+    if (width <= 0 || height <= 0 ||
+        width > g_sprite_max_dimension || height > g_sprite_max_dimension ||
+        (int64_t)width * (int64_t)height > (int64_t)g_sprite_max_pixels) {
+        SDL_Log("gfx_create_sprite_rgba: size %dx%d is outside the sprite limits", width, height);
+        return 0;
+    }
+    if (!ensure_sprite_table_capacity(1)) return 0;
+    int slot = -1;
+    while (slot < 0) {
+        for (int i = 0; i < g_sprite_capacity; i++) {
+            if (!g_sprites[i].used && !g_sprites[i].retired) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= 0) break;
+        if (!ensure_sprite_table_capacity(g_sprite_capacity + 1)) {
+            SDL_Log("gfx_create_sprite_rgba: sprite table full sprites=%d capacity=%d",
+                    g_sprite_count, g_sprite_capacity);
+            return 0;
+        }
+    }
+    const size_t bytes = (size_t)width * (size_t)height * 4u;
+    unsigned char* owned = (unsigned char*)malloc(bytes);
+    if (!owned) return 0;
+    memcpy(owned, rgba, bytes);
+
+    SpriteEntry* e = &g_sprites[slot];
+    const uint32_t generation = e->generation;
+    memset(e, 0, sizeof(*e));
+    e->generation = generation;
+    e->page_index = -1;
+    e->atlas_policy = stasis_sprite_atlas_policy_v3_standalone();
+    e->owned_rgba = owned;
+    e->max_w = width;
+    e->max_h = height;
+    e->used = 1;
+    e->ref_count = 1;
+    e->sampling_multiplier = 1.0;
+    if (!sprite_upload_owned_rgba(e)) {
+        SDL_Log("gfx_create_sprite_rgba: upload failed for %dx%d", width, height);
+        free(owned);
+        memset(e, 0, sizeof(*e));
+        e->generation = generation;
+        e->page_index = -1;
+        return 0;
+    }
+    g_sprite_count++;
+    return sprite_handle_for_slot(slot);
+}
+
 static SpriteEntry* sprite_fallback_get(void) {
     if (g_sprite_fallback.used) return &g_sprite_fallback;
     if (!g_window) return NULL;
@@ -8377,6 +8454,7 @@ STASIS_EXPORT void stasis_gfx_release_sprite(int handle) {
     }
     e->sdl_tex = NULL;
     free(e->path);
+    free(e->owned_rgba);
     uint32_t next_generation = (e->generation + 1u) & SPRITE_HANDLE_GENERATION_MASK;
     memset(e, 0, sizeof(*e));
     e->generation = next_generation;
@@ -9983,6 +10061,13 @@ static int stasis_restore_renderer_resources(void) {
     int restored = g_renderer != NULL;
     for (int i = 0; i < g_sprite_capacity; i++) {
         SpriteEntry* entry = &g_sprites[i];
+        if (entry->used && entry->owned_rgba) {
+            if (!sprite_upload_owned_rgba(entry)) {
+                stasis_host_report_runtime_error("Renderer restore failed for a published sprite");
+                restored = 0;
+            }
+            continue;
+        }
         if (!entry->used || !entry->path) continue;
         if (!sprite_build_into_entry_sized(entry, entry->path, entry->max_w, entry->max_h)) {
             stasis_report_runtime_errorf("Renderer restore failed for sprite: %s", entry->path);

@@ -3763,6 +3763,12 @@ fn builtin_host_symbol_address(symbol: &str) -> Option<usize> {
         "stasis_jit_sprite_load_from" => {
             function_address(stasis_dynload::stasis_jit_sprite_load_from as *const ())
         }
+        "stasis_jit_sprite_publish_indexed" => {
+            function_address(stasis_dynload::stasis_jit_sprite_publish_indexed as *const ())
+        }
+        "stasis_jit_sprite_publish_rgba" => {
+            function_address(stasis_dynload::stasis_jit_sprite_publish_rgba as *const ())
+        }
         "stasis_jit_text_run_load_from" => {
             function_address(stasis_dynload::stasis_jit_text_run_load_from as *const ())
         }

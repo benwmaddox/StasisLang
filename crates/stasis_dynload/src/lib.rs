@@ -2837,6 +2837,7 @@ impl StasisGraphicsApi {
 struct StasisGraphicsAssetsApi {
     _lib: Library,
     stasis_gfx_load_sprite: usize,
+    stasis_gfx_create_sprite_rgba: Option<usize>,
     stasis_gfx_set_next_sprite_atlas_policy_v3: Option<usize>,
     stasis_asset_request_sprite_with_policy_v3: Option<usize>,
     stasis_asset_request_sprite: Option<usize>,
@@ -2915,6 +2916,7 @@ impl StasisGraphicsAssetsApi {
         verify_graphics_runtime_abi(&lib, path)?;
         Ok(Self {
             stasis_gfx_load_sprite: lib.symbol_address("stasis_gfx_load_sprite")?,
+            stasis_gfx_create_sprite_rgba: lib.symbol_address("stasis_gfx_create_sprite_rgba").ok(),
             stasis_gfx_set_next_sprite_atlas_policy_v3: lib
                 .symbol_address("stasis_gfx_set_next_sprite_atlas_policy_v3")
                 .ok(),
@@ -6826,6 +6828,8 @@ fn with_jit_text_arg_bytes<R>(value_id: i32, mut callback: impl FnMut(&[u8]) -> 
 #[derive(Clone, Copy)]
 pub struct EmbeddedGraphicsHost {
     pub load_sprite: fn(&[u8], i32, i32) -> i32,
+    /// Creates a sprite from straight-alpha RGBA bytes (width x height).
+    pub create_sprite_rgba: fn(&[u8], i32, i32) -> i32,
     pub release_sprite: fn(i32),
     pub load_font: fn(&[u8], i32) -> i32,
     pub font_status: fn(i32) -> i32,
@@ -8000,6 +8004,181 @@ pub extern "C" fn stasis_jit_sprite_load_from(
         stasis_jit_gfx_release_sprite(old_handle);
     }
     1
+}
+
+// ============================================================
+// Sprites published from guest-painted pixels
+// ============================================================
+
+/// Copies `count` elements starting at `at` from a registered global array.
+/// None when `handle` is not global storage of that lane or the range does
+/// not fit inside it.
+fn global_array_range<T: Copy>(
+    table: &Mutex<HashMap<ArrayKey, (usize, usize)>>,
+    handle: i32,
+    at: i32,
+    count: usize,
+) -> Option<Vec<T>> {
+    let (ptr, len) = table
+        .lock()
+        .expect("registered array table mutex poisoned")
+        .get(&(handle, 0))
+        .copied()?;
+    let start = usize::try_from(at).ok()?;
+    if start.checked_add(count)? > len {
+        return None;
+    }
+    // Safety: the registration owns `len` elements of `T` for the life of the
+    // program and the range was checked above. Guest code is single threaded.
+    let elements = unsafe { std::slice::from_raw_parts((ptr as *const T).add(start), count) };
+    Some(elements.to_vec())
+}
+
+/// Pixel count of a publishable image, or None for an empty or oversized one.
+fn published_pixel_count(width: i32, height: i32) -> Option<usize> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)
+}
+
+/// Appends one packed 0xRRGGBBAA color as straight-alpha RGBA bytes.
+fn push_packed_rgba(out: &mut Vec<u8>, color: i32) {
+    out.extend_from_slice(&(color as u32).to_be_bytes());
+}
+
+/// Expands `width * height` palette indices from `indices[at..]` through
+/// `palette` (packed 0xRRGGBBAA). Any index outside the palette fails the
+/// whole image rather than guessing a color.
+fn indexed_pixels_to_rgba(
+    indices: i32,
+    at: i32,
+    width: i32,
+    height: i32,
+    palette: i32,
+) -> Result<Vec<u8>, String> {
+    let count = published_pixel_count(width, height)
+        .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
+    let indices = global_array_range::<u8>(registered_u8_arrays(), indices, at, count)
+        .ok_or_else(|| {
+            format!("indices need {count} bytes from index {at} inside a global u8 array")
+        })?;
+    let palette_len = registered_i32_arrays()
+        .lock()
+        .expect("registered i32 array table mutex poisoned")
+        .get(&(palette, 0))
+        .map(|&(_, len)| len)
+        .ok_or_else(|| "palette must be a global i32 array".to_string())?;
+    let palette = global_array_range::<i32>(registered_i32_arrays(), palette, 0, palette_len)
+        .ok_or_else(|| "palette must be a global i32 array".to_string())?;
+    let mut rgba = Vec::with_capacity(count * 4);
+    for &index in &indices {
+        let color = palette.get(usize::from(index)).ok_or_else(|| {
+            format!("palette index {index} is outside the {palette_len}-entry palette")
+        })?;
+        push_packed_rgba(&mut rgba, *color);
+    }
+    Ok(rgba)
+}
+
+fn packed_pixels_to_rgba(pixels: i32, at: i32, width: i32, height: i32) -> Result<Vec<u8>, String> {
+    let count = published_pixel_count(width, height)
+        .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
+    let pixels = global_array_range::<i32>(registered_i32_arrays(), pixels, at, count)
+        .ok_or_else(|| {
+            format!("pixels need {count} values from index {at} inside a global i32 array")
+        })?;
+    let mut rgba = Vec::with_capacity(count * 4);
+    for color in pixels {
+        push_packed_rgba(&mut rgba, color);
+    }
+    Ok(rgba)
+}
+
+fn create_sprite_rgba(rgba: &[u8], width: i32, height: i32) -> i32 {
+    if let Some(host) = embedded_graphics_host() {
+        return (host.create_sprite_rgba)(rgba, width, height);
+    }
+    let api = match stasis_graphics_assets_api() {
+        Ok(api) => api,
+        Err(error) => {
+            eprintln!("sprite publish failed: {error}");
+            return 0;
+        }
+    };
+    let Some(address) = api.stasis_gfx_create_sprite_rgba else {
+        eprintln!("sprite publish failed: the graphics runtime has no stasis_gfx_create_sprite_rgba");
+        return 0;
+    };
+    #[cfg(windows)]
+    let create: extern "system" fn(*const u8, i32, i32) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    #[cfg(not(windows))]
+    let create: extern "C" fn(*const u8, i32, i32) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    create(rgba.as_ptr(), width, height)
+}
+
+/// Publishes RGBA bytes into the Sprite view, releasing the sprite it held.
+fn publish_sprite_rgba(
+    base: i32,
+    index: i32,
+    len: i32,
+    rgba: Result<Vec<u8>, String>,
+    width: i32,
+    height: i32,
+) -> i32 {
+    if index >= 0 && index >= len {
+        return 0;
+    }
+    let rgba = match rgba {
+        Ok(rgba) => rgba,
+        Err(error) => {
+            eprintln!("sprite publish failed: {error}");
+            return 0;
+        }
+    };
+    let handle = create_sprite_rgba(&rgba, width, height);
+    if handle == 0 {
+        return 0;
+    }
+    let old_handle = struct_view_i32_load(base, index, "sprite_ref");
+    struct_view_i32_store(base, index, len, "sprite_ref", handle);
+    struct_view_i32_store(base, index, len, "width", width);
+    struct_view_i32_store(base, index, len, "height", height);
+    if old_handle != 0 {
+        stasis_jit_gfx_release_sprite(old_handle);
+    }
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn stasis_jit_sprite_publish_indexed(
+    base: i32,
+    index: i32,
+    len: i32,
+    indices: i32,
+    at: i32,
+    width: i32,
+    height: i32,
+    palette: i32,
+) -> i32 {
+    let rgba = indexed_pixels_to_rgba(indices, at, width, height, palette);
+    publish_sprite_rgba(base, index, len, rgba, width, height)
+}
+
+#[no_mangle]
+pub extern "C" fn stasis_jit_sprite_publish_rgba(
+    base: i32,
+    index: i32,
+    len: i32,
+    pixels: i32,
+    at: i32,
+    width: i32,
+    height: i32,
+) -> i32 {
+    let rgba = packed_pixels_to_rgba(pixels, at, width, height);
+    publish_sprite_rgba(base, index, len, rgba, width, height)
 }
 
 #[no_mangle]
@@ -10008,6 +10187,7 @@ mod tests {
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
+            create_sprite_rgba: |_, _, _| 0,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -10043,6 +10223,7 @@ mod tests {
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
+            create_sprite_rgba: |_, _, _| 0,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -10084,6 +10265,7 @@ mod tests {
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
+            create_sprite_rgba: |_, _, _| 0,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -11081,6 +11263,38 @@ mod tests {
         assert_eq!(&bytes, b"\0iel\0\0\0\0");
         clear_registered_global_memory();
         clear_jit_string_literal_table();
+    }
+
+    #[test]
+    fn published_indexed_pixels_expand_through_the_palette() {
+        let _lock = test_lock();
+        clear_registered_global_memory();
+        let indices_id = 0x5a5a_0001i32;
+        let palette_id = 0x5a5a_0002i32;
+        let local_id = 0x5a5a_0003i32;
+        let mut indices = [9u8, 0, 1, 2, 1];
+        let mut palette = [0x0b0a_12ffu32 as i32, 0xf5b0_43ffu32 as i32, 0];
+        register_global_u8_array(indices_id, 0, indices.as_mut_ptr(), indices.len());
+        register_global_i32_array(palette_id, 0, palette.as_mut_ptr(), palette.len());
+
+        let rgba = indexed_pixels_to_rgba(indices_id, 1, 2, 2, palette_id).expect("valid image");
+        assert_eq!(
+            rgba,
+            [
+                0x0b, 0x0a, 0x12, 0xff, 0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0, 0xf5, 0xb0, 0x43, 0xff,
+            ]
+        );
+        // Index 9 is outside the palette.
+        assert!(indexed_pixels_to_rgba(indices_id, 0, 2, 2, palette_id).is_err());
+        // The range runs past the end of the indices.
+        assert!(indexed_pixels_to_rgba(indices_id, 2, 2, 2, palette_id).is_err());
+        // Not a registered global array, and an empty image.
+        assert!(indexed_pixels_to_rgba(local_id, 0, 1, 1, palette_id).is_err());
+        assert!(indexed_pixels_to_rgba(indices_id, 0, 0, 1, palette_id).is_err());
+        let packed = packed_pixels_to_rgba(palette_id, 1, 2, 1).expect("valid pixels");
+        assert_eq!(packed, [0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0]);
+        assert!(packed_pixels_to_rgba(palette_id, 2, 2, 1).is_err());
+        clear_registered_global_memory();
     }
 
     #[test]

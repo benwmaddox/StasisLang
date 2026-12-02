@@ -1053,6 +1053,7 @@ fn install_embedded_resource_host(project_root: &Path) -> Result<(), String> {
     drop(slot);
     stasis_dynload::set_embedded_graphics_host(Some(stasis_dynload::EmbeddedGraphicsHost {
         load_sprite: embedded_load_sprite,
+        create_sprite_rgba: embedded_create_sprite_rgba,
         release_sprite: embedded_release_sprite,
         load_font: embedded_load_font,
         font_status: embedded_font_status,
@@ -1296,6 +1297,22 @@ fn embedded_acquire_sprite(catalog: &mut EmbeddedResourceCatalog, handle: i32) -
         .sprite_refs
         .push(EmbeddedSpriteRef { handle, refs: 1 });
     true
+}
+
+// The Workshop renderer draws only manifest sprites, so published pixels fail
+// with a resource error instead of drawing nothing.
+fn embedded_create_sprite_rgba(_rgba: &[u8], width: i32, height: i32) -> i32 {
+    if let Ok(mut slot) = embedded_resource_catalog().lock() {
+        if let Some(catalog) = slot.as_mut() {
+            set_embedded_resource_error(
+                catalog,
+                format!(
+                    "publishing a {width}x{height} sprite from pixels is not supported in the Android Workshop yet"
+                ),
+            );
+        }
+    }
+    0
 }
 
 fn embedded_release_sprite(handle: i32) {
