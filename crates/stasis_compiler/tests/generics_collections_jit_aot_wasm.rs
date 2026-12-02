@@ -950,7 +950,7 @@ WebAssembly.instantiate(module,{env}).then((instance)=>{
 }).catch((error)=>{console.error(error);process.exit(1);});"#,
         "zero-extent generic view identity",
     );
-    assert_eq!(output, "2,16,true,true,true,11,true,true");
+    assert_eq!(output, "3,16,true,true,true,11,true,true");
 }
 
 #[test]

@@ -52,7 +52,7 @@ pub fn wasm_global_hash(path: &str) -> i32 {
     hash_global_path(path)
 }
 
-pub const COLLECTION_VIEW_ABI_VERSION: i32 = 2;
+pub const COLLECTION_VIEW_ABI_VERSION: i32 = 3;
 pub const STRING_LITERAL_TABLE_VERSION: i32 = 1;
 
 /// Physical location of one statically emitted UTF-8 literal in Wasm memory.

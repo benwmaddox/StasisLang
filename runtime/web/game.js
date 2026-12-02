@@ -304,7 +304,7 @@
     || spriteAtlasPageSize < 256 || spriteAtlasPageSize > 4096
     || (spriteAtlasPageSize & (spriteAtlasPageSize - 1)) !== 0
     ? new StasisConfigError("graphics.sprite_atlas_page_size must be a power of two between 256 and 4096") : null;
-  const COLLECTION_VIEW_ABI_VERSION = 2;
+  const COLLECTION_VIEW_ABI_VERSION = 3;
   const collectionViewAbiVersion = game.collectionViewAbiVersion ?? 1;
   const sprites = new Map();
   const fonts = new Map();
@@ -1266,21 +1266,8 @@
   const setViewField = (base, index, field, value) => {
     const path = game.views?.[String(base)]?.[field];
     if (!path) return false;
-    if (index < 0) {
-      const global = instance?.exports?.[path];
-      if (global instanceof WebAssembly.Global) {
-        global.value = value;
-        return true;
-      }
-      const metadata = game.globals?.[path];
-      if (!metadata) return false;
-      const setter = metadata.type_id === 2
-        ? instance?.exports?.__stasis_global_set_f32
-        : instance?.exports?.__stasis_global_set_i32;
-      return typeof setter === "function" && setter(metadata.hash, value) !== 0;
-    }
     const layout = game.memory?.[path];
-    if (!layout || index >= layout.length || !instance?.exports.memory) return false;
+    if (!layout || index < 0 || index >= layout.length || !instance?.exports.memory) return false;
     const offset = layout.offset + index * layout.stride;
     const view = new DataView(instance.exports.memory.buffer);
     if (layout.type_id === 2) view.setFloat32(offset, value, true);
@@ -1293,15 +1280,6 @@
   const canWriteViewField = (base, index, field) => {
     const path = game.views?.[String(base)]?.[field];
     if (!path) return false;
-    if (index < 0) {
-      const global = instance?.exports?.[path];
-      if (global instanceof WebAssembly.Global) return true;
-      const metadata = game.globals?.[path];
-      const setter = metadata?.type_id === 2
-        ? instance?.exports?.__stasis_global_set_f32
-        : instance?.exports?.__stasis_global_set_i32;
-      return Boolean(metadata) && typeof setter === "function";
-    }
     const layout = game.memory?.[path];
     return Boolean(layout && index < layout.length && instance?.exports.memory);
   };
@@ -1456,18 +1434,8 @@
   const getViewField = (base, index, field) => {
     const path = game.views?.[String(base)]?.[field];
     if (!path) return 0;
-    if (index < 0) {
-      const global = instance?.exports?.[path];
-      if (global instanceof WebAssembly.Global) return Number(global.value);
-      const metadata = game.globals?.[path];
-      if (!metadata) return 0;
-      const getter = metadata.type_id === 2
-        ? instance?.exports?.__stasis_global_get_f32
-        : instance?.exports?.__stasis_global_get_i32;
-      return typeof getter === "function" ? Number(getter(metadata.hash)) : 0;
-    }
     const layout = game.memory?.[path];
-    if (!layout || index >= layout.length || !instance?.exports.memory) return 0;
+    if (!layout || index < 0 || index >= layout.length || !instance?.exports.memory) return 0;
     const offset = layout.offset + index * layout.stride;
     const view = new DataView(instance.exports.memory.buffer);
     if (layout.type_id === 2) return view.getFloat32(offset, true);
