@@ -15,7 +15,7 @@ use crate::frontend::module_graph::ModuleGraph;
 use crate::frontend::parser::{parse_top_level_extern_functions, parse_top_level_type_layout};
 use crate::frontend::types::{
     TypeCategory, TypeId, TypeTable, TypedCollectionDescriptor, TypedCollectionKind, TYPE_ID_BOOL,
-    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_VOID,
+    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_I64, TYPE_ID_U32, TYPE_ID_VOID,
 };
 use crate::ir::hir::{
     asset_path_call, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
@@ -1045,6 +1045,9 @@ fn semantic_builtin_call_result(
         "f32_min" | "f32_max" => Some((&[TYPE_ID_F32, TYPE_ID_F32][..], TYPE_ID_F32)),
         "f64_min" | "f64_max" => Some((&[TYPE_ID_F64, TYPE_ID_F64][..], TYPE_ID_F64)),
         "fixed32_from_i32" | "fixed32_to_i32" => Some((&[TYPE_ID_I32][..], TYPE_ID_I32)),
+        "i32_to_i64" => Some((&[TYPE_ID_I32][..], TYPE_ID_I64)),
+        "u32_to_i64" => Some((&[TYPE_ID_U32][..], TYPE_ID_I64)),
+        "i64_to_i32" => Some((&[TYPE_ID_I64][..], TYPE_ID_I32)),
         "fixed32_mul" | "fixed32_div" | "fixed32_from_ratio" => {
             Some((&[TYPE_ID_I32, TYPE_ID_I32][..], TYPE_ID_I32))
         }
@@ -3437,11 +3440,31 @@ fn semantic_expression_type_with_expected(
     }) {
         return Some(expected);
     }
+    // An `i64` context also takes integer literals and arithmetic on them: they
+    // are typed `i32` otherwise, and `i32` never converts to `i64` implicitly.
+    if expected == Some(TYPE_ID_I64) && is_integer_literal_tree(expression) {
+        return Some(TYPE_ID_I64);
+    }
     let inferred = semantic_expression_type(expression, context, local_types);
     if expected == Some(TYPE_ID_F64) && inferred == Some(TYPE_ID_F32) {
         return Some(TYPE_ID_F64);
     }
     inferred
+}
+
+/// Integer literals joined by unary and binary integer operators.
+fn is_integer_literal_tree(expression: &SimpleExpr) -> bool {
+    match expression {
+        SimpleExpr::Int(_) => true,
+        SimpleExpr::Unary {
+            op: ExprUnaryOp::Negate | ExprUnaryOp::BitwiseNot,
+            operand,
+        } => is_integer_literal_tree(operand),
+        SimpleExpr::Binary { lhs, rhs, .. } => {
+            is_integer_literal_tree(lhs) && is_integer_literal_tree(rhs)
+        }
+        _ => false,
+    }
 }
 
 fn contextual_ascii_literal_type(
@@ -4335,6 +4358,20 @@ fn validate_expression_access_with_expected(
         );
     }
 
+    // Only an `i64` context may take a literal beyond `i32`; an `i32` context
+    // keeps the strict lane check that the operand-level tolerance relaxes.
+    if expected == Some(TYPE_ID_I32)
+        && expression.is_contextual_integer_expression()
+        && expression.contextual_integer_literal_value().is_some()
+    {
+        return validate_contextual_integer_expression_lane(
+            expression,
+            TYPE_ID_I32,
+            context,
+            local_types,
+        );
+    }
+
     match expression {
         SimpleExpr::Condition(condition) => {
             validate_condition_access(condition, context, local_types)
@@ -4448,12 +4485,19 @@ fn validate_expression_access_with_expected(
         SimpleExpr::Unary { op, operand } => {
             reject_enum_as_integer(operand, "an operator", context, local_types)?;
             if expression.is_contextual_integer_expression() {
-                return validate_contextual_integer_expression_lane(
+                let checked = validate_contextual_integer_expression_lane(
                     expression,
                     TYPE_ID_I32,
                     context,
                     local_types,
                 );
+                // A negative literal beyond `i32` may be an `i64` operand. Its
+                // lane comes from the enclosing context, and code generation
+                // rejects it there when that lane cannot hold it.
+                return match (checked, expression.contextual_integer_literal_value()) {
+                    (Err(_), Some(_)) => Ok(()),
+                    (checked, _) => checked,
+                };
             }
             validate_expression_access(operand, context, local_types)?;
             unary_result_type(*op, operand, context, local_types, &BTreeMap::new()).map(|_| ())
@@ -6702,6 +6746,9 @@ fn is_pure_intrinsic(target: &str) -> bool {
             | "fixed32_mul"
             | "fixed32_div"
             | "fixed32_from_ratio"
+            | "i32_to_i64"
+            | "u32_to_i64"
+            | "i64_to_i32"
             | "i32_to_f32"
             | "f32_to_i32"
             | "f32_sqrt"
