@@ -6351,7 +6351,11 @@ fn encode_array_words(
         .ok_or_else(|| format!("web array parameter type {expected} has no element type"))?;
     let width = storage_width(element, context.types, context.named_structs)?;
     match value {
-        SimpleExpr::StringLiteral(text) => {
+        SimpleExpr::StringLiteral(text)
+        | SimpleExpr::ResolvedConstant {
+            value: ResolvedConstantValue::String(text),
+            ..
+        } => {
             let handle = hash_string_literal(text);
             let literal = context
                 .string_literal_memory
