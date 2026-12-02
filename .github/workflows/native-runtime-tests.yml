@@ -1,8 +1,6 @@
 name: Native Runtime Tests
 
 on:
-  push:
-    branches: [ci/native-runtime-tests]
   workflow_dispatch:
   workflow_call:
 
