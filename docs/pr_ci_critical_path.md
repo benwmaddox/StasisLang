@@ -21,7 +21,10 @@ job because the characterization command runs the VS Code protocol tests.
 trigger. It retains the former full CI suite: the complete Rust shards,
 isolated provenance test harness, integration and web-package tests, browser
 compiler/Chromium acceptance, Linux/Windows generics package matrix, Windows
-platform seams, VS Code E2E, and Android package-link acceptance. Its final
+platform seams, VS Code E2E, Android package-link acceptance, and the native
+runtime C tests (`native-runtime-tests.yml`, Linux under Xvfb and Windows). PR
+preflight builds the native runtime without its static graphics library, so the
+C tests that link that library run only in this lane. Its final
 summary requires every lane, including the platform and editor jobs, to report
 success. Contributors can run it manually; `nightly-release.yml` calls it and
 waits for success before publication.

@@ -180,6 +180,7 @@ class PrCiSeamPlacementTests(unittest.TestCase):
             "bootstrap-smoke-windows",
             "vscode-extension-e2e",
             "android-package-link",
+            "native-runtime-tests",
         )
         for lane in full_lanes:
             with self.subTest(lane=lane):
