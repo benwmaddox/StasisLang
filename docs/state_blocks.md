@@ -142,6 +142,7 @@ is no hashed fallback.
    deleted. A string literal is a constant copy that any array operation may read, including the
    bulk byte operations, which check the range against `len`. Native array words still carry the
    hash for the remaining runtime helpers.
-8. Done: host externs cannot take a named struct. No host read one, and the native lowering
-   passed its path hash. Analysis now refuses the declaration on every backend: "host extern
-   'name' cannot take struct type 'T'; pass its fields instead".
+8. Done: a host extern's struct parameter is one address per field, in field-name order
+   (`docs/host_extern_arrays.md`). The native lowering passed the struct's path hash, and the
+   hosts looked each field up by name (native) or through a base-to-path table (web); both are
+   deleted. Only scalar fields are allowed. Sprites pass a handle back instead of a struct.

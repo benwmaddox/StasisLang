@@ -1,10 +1,10 @@
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, enum_member_ranges, fixed_array_lane_type_and_len,
-    host_struct_param_fields, is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type,
-    is_i32_scalar_lane_type, is_struct_view_type, resolve_call_signature, unambiguous_call_params,
-    validate_owned_local_fixed_array_contract, CallSignature, CallSignatureMap, CollectionInfoMap,
-    ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
-    NamedStructFieldTypeMap,
+    host_struct_param_fields, is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type,
+    is_i32_numeric_type, is_i32_scalar_lane_type, is_struct_view_type, resolve_call_signature,
+    unambiguous_call_params, validate_owned_local_fixed_array_contract, CallSignature,
+    CallSignatureMap, CollectionInfoMap, ConstantValue, ConstantValueMap, ExternImportKey,
+    ForeachCollectionInfo, GlobalPathTypeMap, NamedStructFieldTypeMap,
 };
 pub(crate) use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::compiler::{FunctionId, FunctionMeta};

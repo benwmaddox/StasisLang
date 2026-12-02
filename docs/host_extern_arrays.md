@@ -15,8 +15,23 @@ or a string-literal id.
 | `char_length` | `*mut i32` (i64): the `.char_length` cell, or null | `i32` offset, or 0 |
 
 The four words replace the single `i32` id the parameter used to take, in the
-same position. Other parameters are unchanged. A host extern cannot take a
-named struct; the compiler refuses the declaration on every backend.
+same position. Other parameters are unchanged.
+
+## Struct parameters
+
+A named struct parameter is one address word per field, in field-name order
+(not declaration order): a pointer (i64) in native code, an `i32` memory
+offset in Wasm. The struct may be a global or an array element; the caller
+checks the element index first. The host reads and writes the fields in
+place. Every field must be a scalar; a struct with an array or nested struct
+field is refused: "host extern 'name' cannot take struct type 'T': field 'f'
+is not a scalar".
+
+`TextRun` is the one struct the hosts take. Its words are `font`, `handle`,
+`height`, `width`. The web host keeps the `width` and `height` offsets of a
+run whose font is still loading and writes the measured size when the font
+is ready, if the run's `font` and `handle` cells still match. It drops them
+when the code is swapped.
 
 - Text (`string`, `ascii[]`, `utf8[]`): the current text is
   `data[0 .. *length]`. A host rejects the call (returns its failure value)

@@ -53,14 +53,17 @@ fn wasm_host_extern_writes_struct_fields_through_their_addresses() {
 }
 
 const NON_SCALAR: &str = "struct Bag { count: i32; items: i32[4]; } global bag: Bag; function @extern(\"time\") consume(bag: Bag): i32; function main(): i32 { return consume(bag); }";
-const DIAGNOSTIC: &str = "host extern 'consume' cannot take struct type 'Bag': field 'items' is not a scalar";
+const DIAGNOSTIC: &str =
+    "host extern 'consume' cannot take struct type 'Bag': field 'items' is not a scalar";
 
 #[test]
 fn jit_rejects_a_struct_with_a_non_scalar_field() {
     let mut jit = JitProcess::new();
     jit.set_required_emit_roots(&["main".to_string()]);
     jit.upsert_file("main.stasis", NON_SCALAR);
-    let error = jit.compile().expect_err("non-scalar struct field must not compile");
+    let error = jit
+        .compile()
+        .expect_err("non-scalar struct field must not compile");
     assert!(
         format!("{error:?}").contains(DIAGNOSTIC),
         "unexpected diagnostic: {error:?}"
@@ -72,7 +75,9 @@ fn wasm_rejects_a_struct_with_a_non_scalar_field() {
     let mut wasm = WasmProcess::new();
     wasm.set_required_emit_roots(&["main".to_string()]);
     wasm.upsert_file("main.stasis", NON_SCALAR);
-    let error = wasm.compile().expect_err("non-scalar struct field must not compile");
+    let error = wasm
+        .compile()
+        .expect_err("non-scalar struct field must not compile");
     assert!(
         format!("{error:?}").contains(DIAGNOSTIC),
         "unexpected diagnostic: {error:?}"

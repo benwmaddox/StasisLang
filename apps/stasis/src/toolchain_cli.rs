@@ -14562,11 +14562,13 @@ mod tests {
         let release_memory = release["memory"].as_object().expect("release memory");
         assert!(release_memory
             .iter()
-            .all(|(path, layout)| WEB_RUNTIME_BUFFERS.contains(&path.as_str())
-                || (process
-                    .imported_symbols()
-                    .contains("stasis_jit_text_run_replace")
-                    && layout["byte_backed"].as_bool() == Some(true))));
+            .all(
+                |(path, layout)| WEB_RUNTIME_BUFFERS.contains(&path.as_str())
+                    || (process
+                        .imported_symbols()
+                        .contains("stasis_jit_text_run_replace")
+                        && layout["byte_backed"].as_bool() == Some(true))
+            ));
         let retained_dynamic_text_paths = release_memory
             .iter()
             .filter(|(_, layout)| layout["byte_backed"].as_bool() == Some(true))
