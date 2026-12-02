@@ -13,6 +13,7 @@ use crate::backend::compile_analysis::{
 use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
+use crate::backend::state_blocks::LeafDefault;
 use crate::backend::state_initialization::{ScalarStorageKind, TypedScalarDefault};
 use crate::backend::state_layout::{
     build_state_layout, collection_field_element_count, is_replay_host_or_presentation_path,
@@ -222,7 +223,11 @@ impl WasmProcess {
 
         self.string_literals = collect_string_literals(&lowered, &analysis.constant_values)
             .map_err(CompileError::Backend)?;
-        let (memory_bindings, _) = build_memory_bindings(&analysis, &types, &self.string_literals)
+        let MemoryLayout {
+            bindings: memory_bindings,
+            block_offsets,
+            ..
+        } = build_memory_bindings(&analysis, &types, &self.string_literals)
             .map_err(CompileError::Backend)?;
         self.memory_layout = memory_bindings
             .into_iter()
@@ -247,7 +252,7 @@ impl WasmProcess {
         for (path, collection) in &analysis.collection_infos {
             if !collection.field_types.is_empty() {
                 self.struct_views.insert(
-                    hash_global_path(path),
+                    struct_view_base(path, &block_offsets, &analysis, &types),
                     collection
                         .field_types
                         .keys()
@@ -259,7 +264,7 @@ impl WasmProcess {
         for (path, type_id) in &analysis.global_path_types {
             if let Some(fields) = analysis.named_struct_field_types.get(type_id) {
                 self.struct_views.insert(
-                    hash_global_path(path),
+                    struct_view_base(path, &block_offsets, &analysis, &types),
                     fields
                         .keys()
                         .map(|suffix| (suffix.clone(), format!("{path}.{suffix}")))
@@ -741,7 +746,9 @@ fn build_replay_state_write_plan(
 
 fn build_struct_scalars(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
     memory: &BTreeMap<String, MemoryBinding>,
+    block_offsets: &BTreeMap<String, u32>,
 ) -> BTreeMap<String, StructScalarBinding> {
     let mut out = BTreeMap::new();
     for (path, type_id) in &analysis.global_path_types {
@@ -761,7 +768,7 @@ fn build_struct_scalars(
         out.insert(
             path.clone(),
             StructScalarBinding {
-                base: hash_global_path(path),
+                base: struct_view_base(path, block_offsets, analysis, types),
                 type_id: *type_id,
                 fields: scalar_fields,
             },
@@ -814,7 +821,9 @@ fn storage_width(
     named_structs: &crate::backend::compile_analysis::NamedStructFieldTypeMap,
 ) -> Result<u32, String> {
     match type_id {
-        TYPE_ID_BOOL | TYPE_ID_U8 => Ok(1),
+        TYPE_ID_U8 => Ok(1),
+        // Four bytes, as the native targets and state blocks store it.
+        TYPE_ID_BOOL => Ok(4),
         TYPE_ID_U16 => Ok(2),
         TYPE_ID_I32 | TYPE_ID_U32 | TYPE_ID_F32 => Ok(4),
         TYPE_ID_F64 => Ok(8),
@@ -879,14 +888,58 @@ fn build_memory_bindings(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
     string_literals: &BTreeMap<i32, String>,
-) -> Result<(BTreeMap<String, MemoryBinding>, u32), String> {
-    let mut offset = 0u32;
+) -> Result<MemoryLayout, String> {
+    // Offset 0 never holds state: hosts read a zero base as "none".
+    let mut offset = 8u32;
     let mut bindings = BTreeMap::new();
+    let mut block_offsets = BTreeMap::new();
+    // Struct state lives in blocks (docs/state_blocks.md), so a struct view is
+    // its block's offset and a field is offset arithmetic on it.
+    for block in crate::backend::state_blocks::plan_block_places(
+        &analysis.global_path_types,
+        &analysis.collection_infos,
+        &analysis.struct_block_layouts,
+        types,
+    ) {
+        offset = align_up(offset, 8)?;
+        for leaf in &block.leaves {
+            let path = match &leaf.default {
+                LeafDefault::Scalar(path) => path.clone(),
+                LeafDefault::Lane { collection, field } if field.is_empty() => collection.clone(),
+                LeafDefault::Lane { collection, field } => format!("{collection}.{field}"),
+            };
+            let width = block_leaf_width(leaf.element);
+            bindings.insert(
+                path.clone(),
+                MemoryBinding {
+                    handle: 0,
+                    offset: offset
+                        .checked_add(
+                            u32::try_from(leaf.offset)
+                                .map_err(|_| "web memory layout overflow".to_string())?,
+                        )
+                        .ok_or_else(|| "web memory layout overflow".to_string())?,
+                    type_id: leaf.element,
+                    len: i32::try_from(leaf.count)
+                        .map_err(|_| format!("web state block lane '{path}' is too long"))?,
+                    width,
+                    stride: width,
+                    scalar: !leaf.is_lane,
+                },
+            );
+        }
+        block_offsets.insert(block.path.clone(), offset);
+        offset = offset
+            .checked_add(
+                u32::try_from(block.bytes).map_err(|_| "web memory layout overflow".to_string())?,
+            )
+            .ok_or_else(|| "web memory layout overflow".to_string())?;
+    }
     for (path, collection) in &analysis.collection_infos {
         if is_nested_fixed_array_collection_path(path, &analysis.collection_infos, types) {
             continue;
         }
-        if let Some(type_id) = collection.element_type {
+        if let Some(type_id) = collection.element_type.filter(|_| !bindings.contains_key(path)) {
             let width = storage_width(type_id, types, &analysis.named_struct_field_types).map_err(
                 |error| format!("web collection '{path}' has unsupported element storage: {error}"),
             )?;
@@ -933,8 +986,11 @@ fn build_memory_bindings(
                     )
                 },
             )?;
-            offset = align_up(offset, width)?;
             let field_path = format!("{path}.{field}");
+            if bindings.contains_key(&field_path) {
+                continue;
+            }
+            offset = align_up(offset, width)?;
             bindings.insert(
                 field_path,
                 MemoryBinding {
@@ -1028,7 +1084,85 @@ fn build_memory_bindings(
             .checked_add(1)
             .ok_or_else(|| "web collection handle space exhausted".to_string())?;
     }
-    Ok((bindings, offset))
+    Ok(MemoryLayout {
+        bindings,
+        block_offsets,
+        bytes: offset,
+    })
+}
+
+/// The base a struct view of `path` carries: its sub-block's offset in linear
+/// memory. An instance outside any block keeps its path hash.
+fn struct_view_base(
+    path: &str,
+    block_offsets: &BTreeMap<String, u32>,
+    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
+) -> i32 {
+    struct_block_place(path, block_offsets, analysis, types)
+        .map(|(base, _)| base as i32)
+        .unwrap_or_else(|| hash_global_path(path))
+}
+
+/// A struct instance's sub-block: its offset and element count `N`. A member
+/// `k` of a block of `N` elements starts at `N * start_k`; an array of `m`
+/// structs inside a single struct is a sub-block of `m` elements.
+fn struct_block_place(
+    path: &str,
+    block_offsets: &BTreeMap<String, u32>,
+    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
+) -> Option<(u32, u64)> {
+    use crate::backend::state_blocks::MemberKind;
+    let (root, offset) = block_offsets.iter().find(|(root, _)| {
+        path == root.as_str()
+            || path
+                .strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+    })?;
+    let root_type = *analysis.global_path_types.get(root)?;
+    let (mut count, mut element) = match analysis.collection_infos.get(root) {
+        Some(info) => (
+            u64::try_from(info.len).ok()?,
+            types.indexed_element_type_id(root_type)?,
+        ),
+        None => (1, root_type),
+    };
+    let mut base = u64::from(*offset);
+    let rest = path[root.len()..].trim_start_matches('.');
+    for segment in rest.split('.').filter(|segment| !segment.is_empty()) {
+        let layout = analysis.struct_block_layouts.get(&element)?.as_ref().ok()?;
+        let member = layout.member(segment)?;
+        base += count * member.start;
+        match member.kind {
+            MemberKind::Struct(inner) => element = inner,
+            MemberKind::StructArray { element: inner, len } if count == 1 => {
+                element = inner;
+                count = len;
+            }
+            _ => return None,
+        }
+    }
+    Some((u32::try_from(base).ok()?, count))
+}
+
+/// Wasm linear memory: every state path's storage, and each struct instance's block.
+struct MemoryLayout {
+    bindings: BTreeMap<String, MemoryBinding>,
+    /// Block offset of each root struct instance or struct collection.
+    block_offsets: BTreeMap<String, u32>,
+    bytes: u32,
+}
+
+/// Bytes a block leaf value takes. Blocks store `bool` in four bytes (as the
+/// native targets do); Wasm reads and writes its low byte.
+fn block_leaf_width(element: TypeId) -> u32 {
+    match element {
+        TYPE_ID_U8 => 1,
+        TYPE_ID_U16 => 2,
+        TYPE_ID_F64 => 8,
+        _ => 4,
+    }
 }
 
 fn build_string_literal_memory(
@@ -1111,8 +1245,12 @@ fn wasm_typed_default_bytes(
             default.storage_kind, expected_kind
         ));
     }
-    let bytes = default.to_le_bytes();
-    if default.byte_width() != width || bytes.len() != width {
+    let mut bytes = default.to_le_bytes();
+    if type_id == TYPE_ID_BOOL {
+        // A bool's one byte sits at the low end of its four-byte slot.
+        bytes.resize(width, 0);
+    }
+    if bytes.len() != width {
         return Err(format!(
             "web state default for '{path}' has width {}, expected {width}",
             bytes.len()
@@ -1201,6 +1339,7 @@ fn build_struct_collections(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
     memory: &BTreeMap<String, MemoryBinding>,
+    block_offsets: &BTreeMap<String, u32>,
 ) -> Result<BTreeMap<String, StructCollectionBinding>, String> {
     let mut out = BTreeMap::new();
     for (path, collection) in &analysis.collection_infos {
@@ -1234,7 +1373,7 @@ fn build_struct_collections(
         out.insert(
             path.clone(),
             StructCollectionBinding {
-                base: hash_global_path(path),
+                base: struct_view_base(path, block_offsets, analysis, types),
                 collection_type_id: collection_type,
                 type_id,
                 len: collection.len,
@@ -1393,7 +1532,11 @@ fn encode_module(
         signatures.push(signature);
     }
 
-    let (memory_bindings, memory_bytes) = build_memory_bindings(analysis, types, string_literals)?;
+    let MemoryLayout {
+        bindings: memory_bindings,
+        block_offsets,
+        bytes: memory_bytes,
+    } = build_memory_bindings(analysis, types, string_literals)?;
     let (string_literal_memory, total_memory_bytes) =
         build_string_literal_memory(string_literals, memory_bytes)?;
     let string_literal_metadata = string_literal_memory
@@ -1409,7 +1552,8 @@ fn encode_module(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let struct_collections = build_struct_collections(analysis, types, &memory_bindings)?;
+    let struct_collections =
+        build_struct_collections(analysis, types, &memory_bindings, &block_offsets)?;
     let mut globals = Vec::new();
     for (name, type_id) in &analysis.global_path_types {
         let initial_i32 = initial_i32_for_path(name, analysis);
@@ -1463,7 +1607,7 @@ fn encode_module(
         || replay_state_plan
             .as_ref()
             .is_some_and(|plan| plan.required_bytes > 0);
-    let struct_scalars = build_struct_scalars(analysis, &memory_bindings);
+    let struct_scalars = build_struct_scalars(analysis, types, &memory_bindings, &block_offsets);
 
     let accessor_signatures = [
         WasmSignature {
@@ -4341,7 +4485,17 @@ fn receiver_array_binding<'a>(
                 "web receiver array storage '{memory_path}' has incompatible layout for element type {element_type} and length {declared_len}"
             ));
         }
-        let base = hash_global_path(instance_path);
+        let base = context
+            .struct_scalars
+            .get(instance_path)
+            .map(|scalar| scalar.base)
+            .or_else(|| {
+                context
+                    .struct_collections
+                    .get(instance_path)
+                    .map(|collection| collection.base)
+            })
+            .unwrap_or_else(|| hash_global_path(instance_path));
         if candidates
             .iter()
             .any(|candidate: &ReceiverArrayCandidate<'_>| candidate.base == base)
@@ -9103,7 +9257,8 @@ function render(): i32 { return consume(""); }
         process.upsert_file("literal_table.stasis", source);
         process.compile().expect("compile literal table module");
 
-        let mut expected_offset = 0;
+        // State starts at 8: offset 0 is never a state address.
+        let mut expected_offset = 8;
         for (handle, value) in process.string_literals() {
             let metadata = process
                 .string_literal_metadata()
@@ -9235,7 +9390,7 @@ function render(): i32 { return consume(""); }
             "global samples: f32[4]; extern function audio_push_f32_interleaved(values: f32[], frames: i32): i32; function main(): i32 { samples[0] = 0.25; return audio_push_f32_interleaved(samples, 2); } function tick(): i32 { return 0; } function render(): i32 { return 0; }",
         );
         process.compile().expect("compile web audio view module");
-        assert_eq!(process.memory_layout()["samples"].offset, 0);
+        assert_eq!(process.memory_layout()["samples"].offset, 8);
         assert_ne!(
             process.memory_layout()["samples"].handle,
             process.memory_layout()["samples"].offset as i32
@@ -9263,7 +9418,7 @@ function render(): i32 { return consume(""); }
         let first = &process.memory_layout()["first"];
         let second = &process.memory_layout()["second"];
         let values = &process.memory_layout()["values"];
-        assert_eq!((first.offset, second.offset, values.offset), (0, 0, 0));
+        assert_eq!((first.offset, second.offset, values.offset), (8, 8, 8));
         assert_eq!((first.length, second.length, values.length), (0, 0, 2));
         assert_ne!(first.handle, 0);
         assert_ne!(second.handle, 0);
