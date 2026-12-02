@@ -2474,3 +2474,24 @@ Verification: `struct_literals_jit_aot_wasm`, `web_print_overloads_wasm`,
 failed before its fix.
 
 Visual evidence: not applicable.
+
+## 2026-12-02 - Wasm struct views use state-block offsets
+
+- Wasm now lays every root struct instance and struct collection out as a state
+  block (`docs/state_blocks.md`). A struct view is `{block offset, index, len}`,
+  and each field, nested struct and `self.items[j]` member is offset arithmetic
+  plus one load or store. The compare chains that chose a field's storage by the
+  view's base, one branch per instance, are deleted.
+- Enum fields are `i32` block members in every target (the planner rejected them
+  by name before). Text fields (`ascii[48]`) are block lanes in Wasm only; native
+  builds keep their registered storage until text length cells have offsets.
+- The web host reads view fields at their offsets; its hash-getter branch for
+  whole structs is gone. `collectionViewAbiVersion` is 3.
+- Module sizes: brickout_defense 248316 -> 227059 bytes, swarm_field 21306 ->
+  20617, Bannerfall 89658 -> 86685, DollyHouse 65215 -> 62505, RobotTournaments
+  123793 -> 81635 (same 97 functions), TowerIdle 126535 -> 121464.
+
+Verification: `wasm_struct_view_offsets` (view code does not grow with the
+number of instances), the compiler lib suite, every `*_wasm` target, the native
+state-block and view targets, the `stasis_jit`/`stasis_dynload`/`stasis_runner`
+libs and the web host node tests.
