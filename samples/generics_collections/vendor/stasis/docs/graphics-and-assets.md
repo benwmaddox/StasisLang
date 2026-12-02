@@ -91,7 +91,9 @@ display density. Paint at the drawable's real size and draw the sprite at
 `width / content_scale` logical units, or set the logical canvas to the
 drawable size (`set_canvas_size(drawable_width_px, drawable_height_px)` from
 `HostFrame`) and draw at `width`. Publishing again replaces and releases the
-previous image. A range outside the arrays or an index outside the palette
+previous image. The host keeps no copy of the pixels: when
+`published_sprite_generation()` changes (a lost graphics device, an app
+returning from the background), paint and publish every such sprite again. A range outside the arrays or an index outside the palette
 fails the call and leaves the sprite unchanged.
 
 ```stasis

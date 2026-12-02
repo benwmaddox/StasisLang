@@ -390,6 +390,11 @@ function @internal @effects(graphics)@extern("stasis_jit_sprite_load_from") load
 // and leaves the sprite unchanged. A sprite that is published again replaces
 // and releases its previous image.
 
+// The host keeps no copy of published pixels. When this number changes (a
+// lost graphics device, an app returning from the background), every
+// published sprite has lost its image: paint and publish them again.
+function @effects(graphics)@extern("stasis_jit_gfx_published_generation") published_sprite_generation(): i32;
+
 // width * height palette indices starting at indices[at].
 function @effects(graphics)@extern("stasis_jit_sprite_publish_indexed") publish_indexed(
     self: Sprite,

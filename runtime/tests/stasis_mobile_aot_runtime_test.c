@@ -206,6 +206,7 @@ int stasis_gfx_create_sprite_rgba(const unsigned char *rgba, int width, int heig
     last_published_height = height;
     return 77;
 }
+int stasis_gfx_published_generation(void) { return 3; }
 int stasis_asset_request_sprite(const char *path, int max_w, int max_h) { return path && max_w && max_h ? 31 : 0; }
 int stasis_asset_request_audio(const char *path) { return path ? 32 : 0; }
 int stasis_asset_task_poll(int task) { return task > 0 ? 3 : 0; }
@@ -496,6 +497,7 @@ int main(void) {
         CHECK(memcmp(last_published_rgba, expected_packed, sizeof(expected_packed)) == 0);
         CHECK(released_sprite_count == 4 && released_sprite_handle == 77);
         CHECK(stasis_jit_sprite_publish_rgba(100, 0, 1, 30, 1, 2, 1) == 0);
+        CHECK(stasis_jit_gfx_published_generation() == 3);
     }
 
     stasis_jit_register_global_i32_array(101, hash_text("font"), text_font, 1);

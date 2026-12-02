@@ -46,6 +46,7 @@ void stasis_audio_set_music_volume(int asset_handle, float volume);
 int stasis_audio_play_effect(int asset_handle, float volume);
 int stasis_gfx_load_sprite(const char *path, int max_w, int max_h);
 int stasis_gfx_create_sprite_rgba(const unsigned char *rgba, int width, int height);
+int stasis_gfx_published_generation(void);
 int stasis_asset_request_sprite(const char *path, int max_w, int max_h);
 int stasis_asset_request_audio(const char *path);
 int stasis_asset_task_poll(int task);
@@ -1041,6 +1042,10 @@ static int publish_sprite_rgba(
     stasis_struct_i32_store(base, index, len, "height", height);
     if (old_handle != 0) stasis_jit_gfx_release_sprite(old_handle);
     return 1;
+}
+
+int32_t stasis_jit_gfx_published_generation(void) {
+    return stasis_gfx_published_generation();
 }
 
 int stasis_jit_sprite_publish_indexed(

@@ -2838,6 +2838,7 @@ struct StasisGraphicsAssetsApi {
     _lib: Library,
     stasis_gfx_load_sprite: usize,
     stasis_gfx_create_sprite_rgba: Option<usize>,
+    stasis_gfx_published_generation: Option<usize>,
     stasis_gfx_set_next_sprite_atlas_policy_v3: Option<usize>,
     stasis_asset_request_sprite_with_policy_v3: Option<usize>,
     stasis_asset_request_sprite: Option<usize>,
@@ -2917,6 +2918,9 @@ impl StasisGraphicsAssetsApi {
         Ok(Self {
             stasis_gfx_load_sprite: lib.symbol_address("stasis_gfx_load_sprite")?,
             stasis_gfx_create_sprite_rgba: lib.symbol_address("stasis_gfx_create_sprite_rgba").ok(),
+            stasis_gfx_published_generation: lib
+                .symbol_address("stasis_gfx_published_generation")
+                .ok(),
             stasis_gfx_set_next_sprite_atlas_policy_v3: lib
                 .symbol_address("stasis_gfx_set_next_sprite_atlas_policy_v3")
                 .ok(),
@@ -8150,6 +8154,27 @@ fn publish_sprite_rgba(
         stasis_jit_gfx_release_sprite(old_handle);
     }
     1
+}
+
+/// Changes when the host lost the pixels of published sprites (it keeps no
+/// copy), so the guest knows to publish them again. Hosts that never lose
+/// them report a constant.
+#[no_mangle]
+pub extern "C" fn stasis_jit_gfx_published_generation() -> i32 {
+    if embedded_graphics_host().is_some() {
+        return 1;
+    }
+    let Ok(api) = stasis_graphics_assets_api() else {
+        return 1;
+    };
+    let Some(address) = api.stasis_gfx_published_generation else {
+        return 1;
+    };
+    #[cfg(windows)]
+    let generation: extern "system" fn() -> i32 = unsafe { std::mem::transmute(address) };
+    #[cfg(not(windows))]
+    let generation: extern "C" fn() -> i32 = unsafe { std::mem::transmute(address) };
+    generation()
 }
 
 #[no_mangle]

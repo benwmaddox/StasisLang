@@ -478,10 +478,11 @@ typedef struct SpriteEntry {
     uint32_t surface_generation;
     uint32_t renderer_generation;
     int retired;         /* generation wrapped; never reuse this slot */
-    /* Guest-published straight RGBA (max_w x max_h). Such a sprite has no
-     * path: it is never re-rasterized for density or draw size, and renderer
-     * restore uploads this copy again. NULL for file-backed sprites. */
-    unsigned char* owned_rgba;
+    /* Guest-published pixels (max_w x max_h). Such a sprite has no path and
+     * no retained copy: it is never re-rasterized for density or draw size,
+     * and a renderer restore cannot rebuild it. The guest publishes it again
+     * when stasis_gfx_published_generation changes. */
+    int published;
 } SpriteEntry;
 
 static SpriteEntry* g_sprites = NULL;
@@ -916,7 +917,7 @@ static int stasis_input_valid_index(int idx) {
 static void stasis_mark_density_resources_dirty(void) {
     g_density_generation++;
     for (int i = 0; i < g_sprite_capacity; i++) {
-        if (g_sprites[i].used && !g_sprites[i].owned_rgba &&
+        if (g_sprites[i].used && !g_sprites[i].published &&
             g_sprites[i].max_w > 0 && g_sprites[i].max_h > 0) {
             g_sprites[i].needs_reraster = 1;
         }
@@ -925,7 +926,7 @@ static void stasis_mark_density_resources_dirty(void) {
 
 static void stasis_mark_sprite_resources_dirty(void) {
     for (int i = 0; i < g_sprite_capacity; i++) {
-        if (g_sprites[i].used && !g_sprites[i].owned_rgba &&
+        if (g_sprites[i].used && !g_sprites[i].published &&
             g_sprites[i].max_w > 0 && g_sprites[i].max_h > 0) {
             g_sprites[i].needs_reraster = 1;
         }
@@ -8328,20 +8329,19 @@ static void stasis_asset_task_cancel_unobserved(int task_id) {
     if (handle > 0 && kind == STASIS_ASSET_KIND_AUDIO) stasis_audio_release(handle);
 }
 
-/* Uploads the entry's retained RGBA copy one texel per source pixel. */
-static int sprite_upload_owned_rgba(SpriteEntry* e) {
-    const size_t bytes = (size_t)e->max_w * (size_t)e->max_h * 4u;
-    unsigned char* copy = (unsigned char*)malloc(bytes);
-    if (!copy) return 0;
-    memcpy(copy, e->owned_rgba, bytes);
-    return sprite_publish_pixels_into_entry(
-        e, NULL, e->max_w, e->max_h, copy, e->max_w, e->max_h, e->max_w, e->max_h, NULL, 0);
+static int g_published_generation = 1;
+
+/* Changes whenever published sprites lost their pixels (a renderer restore).
+ * The runtime keeps no copy of them; the guest publishes again. */
+STASIS_EXPORT int stasis_gfx_published_generation(void) {
+    return g_published_generation;
 }
 
 /* Creates a sprite from guest-painted straight-alpha RGBA bytes (row-major,
  * width x height). The sprite is drawn from exactly these pixels: it is never
  * rescaled for display density, so drawing it at width / content_scale
- * logical units maps one pixel to one drawable pixel. Returns 0 on failure. */
+ * logical units maps one pixel to one drawable pixel. The bytes are uploaded
+ * and not retained. Returns 0 on failure. */
 STASIS_EXPORT int stasis_gfx_create_sprite_rgba(const unsigned char* rgba, int width, int height) {
     if (!rgba || !g_window || !g_renderer) return 0;
     stasis_sprite_limits_init();
@@ -8368,9 +8368,10 @@ STASIS_EXPORT int stasis_gfx_create_sprite_rgba(const unsigned char* rgba, int w
         }
     }
     const size_t bytes = (size_t)width * (size_t)height * 4u;
-    unsigned char* owned = (unsigned char*)malloc(bytes);
-    if (!owned) return 0;
-    memcpy(owned, rgba, bytes);
+    /* The upload helper takes ownership of this working copy and frees it. */
+    unsigned char* upload = (unsigned char*)malloc(bytes);
+    if (!upload) return 0;
+    memcpy(upload, rgba, bytes);
 
     SpriteEntry* e = &g_sprites[slot];
     const uint32_t generation = e->generation;
@@ -8378,15 +8379,15 @@ STASIS_EXPORT int stasis_gfx_create_sprite_rgba(const unsigned char* rgba, int w
     e->generation = generation;
     e->page_index = -1;
     e->atlas_policy = stasis_sprite_atlas_policy_v3_standalone();
-    e->owned_rgba = owned;
+    e->published = 1;
     e->max_w = width;
     e->max_h = height;
     e->used = 1;
     e->ref_count = 1;
     e->sampling_multiplier = 1.0;
-    if (!sprite_upload_owned_rgba(e)) {
+    if (!sprite_publish_pixels_into_entry(
+            e, NULL, width, height, upload, width, height, width, height, NULL, 0)) {
         SDL_Log("gfx_create_sprite_rgba: upload failed for %dx%d", width, height);
-        free(owned);
         memset(e, 0, sizeof(*e));
         e->generation = generation;
         e->page_index = -1;
@@ -8454,7 +8455,6 @@ STASIS_EXPORT void stasis_gfx_release_sprite(int handle) {
     }
     e->sdl_tex = NULL;
     free(e->path);
-    free(e->owned_rgba);
     uint32_t next_generation = (e->generation + 1u) & SPRITE_HANDLE_GENERATION_MASK;
     memset(e, 0, sizeof(*e));
     e->generation = next_generation;
@@ -8513,6 +8513,12 @@ static void stasis_gfx_draw_sprite_internal(int handle, float x, float y, float 
                 e->failed_required_h = required_h;
             }
         }
+    }
+    if (e->published &&
+        (e->surface_generation != g_resource_lifecycle.surface_generation ||
+         e->renderer_generation != g_resource_lifecycle.renderer_generation)) {
+        /* Lost with the renderer; the guest publishes it again. */
+        return;
     }
     if (e->surface_generation != g_resource_lifecycle.surface_generation ||
         e->renderer_generation != g_resource_lifecycle.renderer_generation) {
@@ -10059,13 +10065,12 @@ static int stasis_restore_renderer_resources(void) {
     }
 
     int restored = g_renderer != NULL;
+    int published_lost = 0;
     for (int i = 0; i < g_sprite_capacity; i++) {
         SpriteEntry* entry = &g_sprites[i];
-        if (entry->used && entry->owned_rgba) {
-            if (!sprite_upload_owned_rgba(entry)) {
-                stasis_host_report_runtime_error("Renderer restore failed for a published sprite");
-                restored = 0;
-            }
+        if (entry->used && entry->published) {
+            /* Nothing to rebuild from: tell the guest to publish again. */
+            published_lost = 1;
             continue;
         }
         if (!entry->used || !entry->path) continue;
@@ -10080,6 +10085,7 @@ static int stasis_restore_renderer_resources(void) {
             restored = 0;
         }
     }
+    if (published_lost) g_published_generation++;
     if (!sprite_fallback_get()) {
         stasis_host_report_runtime_error("Renderer restore failed for fallback texture");
         SDL_Log("Stasis renderer restore failed: stage=fallback handle=0 path=<procedural> logical=2x2 raster=2x2 backend=%s surface_generation=%u renderer_generation=%u reason=%s failure=texture_rebuild_failed",

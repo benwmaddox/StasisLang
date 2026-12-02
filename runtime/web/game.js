@@ -129,6 +129,7 @@
     "stasis_jit_asset_task_poll", "stasis_jit_asset_task_take_handle", "stasis_jit_asset_task_cancel",
     "load_font", "stasis_load_font", "measure_text", "stasis_measure_text", "stasis_jit_measure_text",
     "stasis_jit_sprite_load_from", "stasis_jit_sprite_publish_indexed", "stasis_jit_sprite_publish_rgba",
+    "stasis_jit_gfx_published_generation",
     "stasis_jit_gfx_cache_text",
     "stasis_jit_text_run_load_from", "stasis_jit_text_run_replace_from",
     "reject_code_swap", "stasis_jit_reject_code_swap",
@@ -2965,6 +2966,7 @@
     measure_text: (font, textId) => measureText(font, textId),
     stasis_measure_text: (font, textId) => measureText(font, textId),
     stasis_jit_measure_text: (font, textId) => measureText(font, textId),
+    stasis_jit_gfx_published_generation: () => 1,
     stasis_jit_sprite_publish_indexed: (base, index, _len, indices, at, width, height, palette) =>
       publishSpriteView(base, index, indexedPixelsToRgba(indices, at, width, height, palette), width, height),
     stasis_jit_sprite_publish_rgba: (base, index, _len, pixels, at, width, height) =>
