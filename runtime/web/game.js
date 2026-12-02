@@ -128,7 +128,9 @@
     "stasis_jit_asset_request_sprite",
     "stasis_jit_asset_task_poll", "stasis_jit_asset_task_take_handle", "stasis_jit_asset_task_cancel",
     "load_font", "stasis_load_font", "measure_text", "stasis_measure_text", "stasis_jit_measure_text",
-    "stasis_jit_sprite_load_from", "stasis_jit_gfx_cache_text",
+    "stasis_jit_sprite_load_from", "stasis_jit_sprite_publish_indexed", "stasis_jit_sprite_publish_rgba",
+    "stasis_jit_gfx_published_generation",
+    "stasis_jit_gfx_cache_text",
     "stasis_jit_text_run_load_from", "stasis_jit_text_run_replace_from",
     "reject_code_swap", "stasis_jit_reject_code_swap",
   ]);
@@ -2026,6 +2028,87 @@
     startSpritePreparation(resource, onReady);
     return resource;
   };
+  // A sprite from guest-painted straight RGBA bytes. It skips raster
+  // preparation and density refresh: one painted pixel is one texel.
+  const publishPixelSprite = (rgba, width, height) => {
+    const renderer = getGpuBatcher();
+    if (!renderer || typeof document === "undefined") return 0;
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) return 0;
+    context.putImageData(new ImageData(rgba, width, height), 0, 0);
+    const resource = {
+      image: null, imagePromise: null, source: null, metadata: null, sourceIdentity: null,
+      drawable: null, sourceDrawable: null, sourceDrawableWidth: 0, sourceDrawableHeight: 0,
+      sourceDrawableOwned: false, requested: spriteDimensions(width, height),
+      logicalWidth: width, logicalHeight: height, tier: 1, tierKey: "", pendingTierKey: "",
+      width: 0, height: 0, sourceWidth: width, sourceHeight: height, sourceBytes: 0,
+      decodedWidth: width, decodedHeight: height, decodedBytes: rgba.length,
+      ready: false, error: null, generation: 1, cacheEntry: null, pendingEntry: null,
+      pendingLease: null, refreshing: false, refreshError: null, refreshFallback: "none",
+      fallback: "none", readyPromise: null, onReady: null, published: true
+    };
+    const candidate = { ...resource, drawable: canvas, width, height, ready: true };
+    try {
+      renderer.stageResource(resource, candidate, [spriteVariantFor(candidate, false)]).commit();
+    } catch (error) {
+      publishGpuError(error, resource);
+      return 0;
+    }
+    Object.assign(resource, candidate);
+    resource.readyPromise = Promise.resolve(resource);
+    const handle = nextHandle++;
+    sprites.set(handle, resource);
+    return handle;
+  };
+  // Packed 0xRRGGBBAA colors to straight RGBA bytes, or null when a source
+  // range is not inside its global array or an index is outside the palette.
+  const publishedPixelCount = (width, height) =>
+    Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0
+      && width * height <= 16 * 1024 * 1024 ? width * height : 0;
+  const putPackedColor = (rgba, pixel, color) => {
+    rgba[pixel * 4] = (color >>> 24) & 255;
+    rgba[pixel * 4 + 1] = (color >>> 16) & 255;
+    rgba[pixel * 4 + 2] = (color >>> 8) & 255;
+    rgba[pixel * 4 + 3] = color & 255;
+  };
+  const indexedPixelsToRgba = (indices, at, width, height, palette) => {
+    const count = publishedPixelCount(width, height);
+    const source = resolveU8Memory(indices);
+    const colors = resolveTypedMemory(palette, 1);
+    if (!count || !source || !colors || !Number.isInteger(at) || at < 0
+      || at + count > source.length) return null;
+    const rgba = new Uint8ClampedArray(count * 4);
+    for (let pixel = 0; pixel < count; pixel += 1) {
+      const index = readU8(source, at + pixel);
+      if (index >= colors.length) return null;
+      putPackedColor(rgba, pixel, readTyped(colors, index, 1));
+    }
+    return rgba;
+  };
+  const packedPixelsToRgba = (pixels, at, width, height) => {
+    const count = publishedPixelCount(width, height);
+    const source = resolveTypedMemory(pixels, 1);
+    if (!count || !source || !Number.isInteger(at) || at < 0 || at + count > source.length) return null;
+    const rgba = new Uint8ClampedArray(count * 4);
+    for (let pixel = 0; pixel < count; pixel += 1) {
+      putPackedColor(rgba, pixel, readTyped(source, at + pixel, 1));
+    }
+    return rgba;
+  };
+  const publishSpriteView = (base, index, rgba, width, height) => {
+    if (!rgba) return 0;
+    const handle = publishPixelSprite(rgba, width, height);
+    if (!handle) return 0;
+    const oldHandle = getViewField(base, index, "sprite_ref");
+    const stored = setViewField(base, index, "sprite_ref", handle)
+      && setViewField(base, index, "width", width)
+      && setViewField(base, index, "height", height);
+    if (oldHandle) releaseSprite(oldHandle);
+    return stored ? 1 : 0;
+  };
   const loadSprite = (pathId, width, height) => {
     const handle = nextHandle++;
     sprites.set(handle, createSpriteResource(pathId, width, height));
@@ -2034,6 +2117,8 @@
   onSpriteRasterScaleChange = () => {
     let invalidated = 0;
     for (const resource of sprites.values()) {
+      // Published pixels are kept exactly as painted; they have no source to re-prepare.
+      if (resource.published) continue;
       resource.generation += 1;
       resource.pendingLease?.cancel();
       resource.pendingLease = null;
@@ -2881,6 +2966,11 @@
     measure_text: (font, textId) => measureText(font, textId),
     stasis_measure_text: (font, textId) => measureText(font, textId),
     stasis_jit_measure_text: (font, textId) => measureText(font, textId),
+    stasis_jit_gfx_published_generation: () => 1,
+    stasis_jit_sprite_publish_indexed: (base, index, _len, indices, at, width, height, palette) =>
+      publishSpriteView(base, index, indexedPixelsToRgba(indices, at, width, height, palette), width, height),
+    stasis_jit_sprite_publish_rgba: (base, index, _len, pixels, at, width, height) =>
+      publishSpriteView(base, index, packedPixelsToRgba(pixels, at, width, height), width, height),
     stasis_jit_sprite_load_from: (base, index, _len, pathId, width, height) => {
       const handle = loadSprite(pathId, width, height);
       return setViewField(base, index, "sprite_ref", handle)
@@ -4970,6 +5060,10 @@
     } else if (flags & 4) {
       setCanvasSize(width, height);
       document.body.dataset.windowMode = "maximized";
+    } else if (flags & 8) {
+      // set_canvas_size: only the logical canvas changes; the page keeps its
+      // layout and window mode
+      setCanvasSize(width, height);
     }
     document.body.dataset.windowRequestSeq = String(sequence);
   }

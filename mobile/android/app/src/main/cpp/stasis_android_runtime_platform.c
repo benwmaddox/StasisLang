@@ -32,6 +32,17 @@ int stasis_gfx_load_sprite(const char *path, int max_w, int max_h) {
     return stable_sprite_handle(path);
 }
 
+/* The Android renderer draws sprites from the packaged manifest only, so
+ * guest-painted pixels cannot be published here yet: fail the call. */
+int stasis_gfx_create_sprite_rgba(const unsigned char *rgba, int width, int height) {
+    (void)rgba;
+    __android_log_print(ANDROID_LOG_WARN, STASIS_RUNTIME_LOG_TAG,
+        "publishing a %dx%d sprite from pixels is unavailable on Android", width, height);
+    return 0;
+}
+
+int stasis_gfx_published_generation(void) { return 1; }
+
 void stasis_gfx_release_sprite(int handle) { (void)handle; }
 void stasis_gfx_release_font(int handle) { (void)handle; }
 int stasis_gfx_dump_bmp(const char *path) { (void)path; return 0; }
