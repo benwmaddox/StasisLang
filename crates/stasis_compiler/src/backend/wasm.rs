@@ -1248,7 +1248,7 @@ fn block_leaf_width(element: TypeId) -> u32 {
     match element {
         TYPE_ID_U8 => 1,
         TYPE_ID_U16 => 2,
-        TYPE_ID_F64 => 8,
+        TYPE_ID_F64 | TYPE_ID_I64 => 8,
         _ => 4,
     }
 }

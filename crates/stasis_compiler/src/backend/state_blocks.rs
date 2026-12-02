@@ -790,12 +790,23 @@ mod tests {
     }
 
     #[test]
-    fn text_fields_have_no_block_layout() {
+    fn text_fields_are_wasm_block_lanes_but_native_keeps_them_out_of_blocks() {
         let (layouts, mut types) = plan(&[(
             "Label",
             vec![field("width", "i32"), field("text", "ascii[16]")],
         )]);
         let label = types.resolve_or_intern("Label").unwrap();
-        assert!(layouts[&label].is_err(), "{:?}", layouts[&label]);
+        let layout = layouts[&label].as_ref().expect("text has a block layout");
+        assert!(matches!(
+            layout.member("text").map(|member| &member.kind),
+            Some(MemberKind::Text { len: 16, .. })
+        ));
+        let globals = BTreeMap::from([("label".to_string(), label)]);
+        let collections = BTreeMap::new();
+        let places = plan_block_places(&globals, &collections, &layouts, &types);
+        assert_eq!(places.len(), 1);
+        assert!(places[0].leaves.iter().any(|leaf| leaf.is_text && leaf.count == 16));
+        // Native text length cells are not in blocks yet, so native places none.
+        assert!(plan_instance_blocks(&globals, &collections, &layouts, &types).is_empty());
     }
 }
