@@ -335,7 +335,15 @@ fn i64_arithmetic_matches_in_linked_native_aot() {
 }
 
 /// Forms the first slice rejects, each with a diagnostic naming `i64`.
-const REJECTED: [(&str, &str); 14] = [
+const REJECTED: [(&str, &str); 16] = [
+    (
+        "global narrow: u8; function main(): i32 { narrow = 1 + -5000000000; return 0; }",
+        "integer literal",
+    ),
+    (
+        "global wide: i32; function main(): i32 { wide = 7 + -5000000000; return wide; }",
+        "integer literal",
+    ),
     (
         "global total: i64; function main(): i32 { return 0; }",
         "i64",

@@ -7196,6 +7196,12 @@ fn encode_expr_as(
             Ok(TYPE_ID_I64)
         }
         SimpleExpr::Int(value) => {
+            // A 32-bit lane holds -2^31..=2^32-1; anything wider needs an i64 context.
+            if *value < i64::from(i32::MIN) || *value > i64::from(u32::MAX) {
+                return Err(format!(
+                    "integer literal {value} does not fit a 32-bit lane; use an i64 context"
+                ));
+            }
             out.push(0x41);
             sleb(*value as i32, out);
             Ok(expected
