@@ -405,6 +405,8 @@ pub(crate) fn is_privileged_graphics_extern(name: &str, symbol: &str) -> bool {
         || matches!(
             symbol,
             "stasis_jit_sprite_load_from"
+                | "stasis_jit_sprite_publish_indexed"
+                | "stasis_jit_sprite_publish_rgba"
                 | "stasis_jit_text_run_load_from"
                 | "stasis_jit_text_run_replace_from"
                 | "stasis_jit_asset_request_sprite"

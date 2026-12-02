@@ -3763,6 +3763,15 @@ fn builtin_host_symbol_address(symbol: &str) -> Option<usize> {
         "stasis_jit_sprite_load_from" => {
             function_address(stasis_dynload::stasis_jit_sprite_load_from as *const ())
         }
+        "stasis_jit_gfx_published_generation" => {
+            function_address(stasis_dynload::stasis_jit_gfx_published_generation as *const ())
+        }
+        "stasis_jit_sprite_publish_indexed" => {
+            function_address(stasis_dynload::stasis_jit_sprite_publish_indexed as *const ())
+        }
+        "stasis_jit_sprite_publish_rgba" => {
+            function_address(stasis_dynload::stasis_jit_sprite_publish_rgba as *const ())
+        }
         "stasis_jit_text_run_load_from" => {
             function_address(stasis_dynload::stasis_jit_text_run_load_from as *const ())
         }
@@ -4193,6 +4202,7 @@ fn runtime_helper_addresses() -> BTreeMap<String, usize> {
         stasis_jit_global_f64_array_load,
         stasis_jit_global_f64_array_store,
         stasis_jit_global_f64_array_ptr,
+        stasis_jit_text_bytes_ptr,
         stasis_jit_reject_code_swap,
         stasis_jit_debug_frame_enter,
         stasis_jit_debug_frame_leave,

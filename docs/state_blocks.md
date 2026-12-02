@@ -100,12 +100,16 @@ is no hashed fallback.
    writes a block-held field at its place inside the block.
 3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
    removed. Host-bound externs look the instance's path hash up from the base address.
-4. Array parameters by address. Done for arrays of `i32`, `bool`, `u32`, `f32` and `f64`: the
-   parameter is `{hash, data, len}`. The callee loads and stores at `data + index x width` after one
+4. Array parameters by address. Done for arrays of `u8`, `i32`, `bool`, `u32`, `f32` and `f64`
+   and for text (`ascii[]`, `utf8[]`): the parameter is `{hash, data, len}`. The callee loads and stores at `data + index x width` after one
    bounds check against `len`, and `.max_length` is `len`. The caller supplies `data` and `len`
    from the array's storage, or passes its own parameter's words on. `hash` is the array's name
    hash and is used only when the array goes to a host extern, which still takes it by name; it
    goes away when host externs take addresses.
-   Still by name hash: `u8[]`, `u16[]` and text (`ascii[]`, `utf8[]`). Text and string literals are
-   passed where `u8[]` is expected, and a text value's length lives in separate scalars, so these
-   need text headers in blocks first.
+   Text shares the `u8[]` ABI because text is passed where `u8[]` is expected. Its `len` is
+   `max_length`; `.length` and `.char_length` still live in separate scalars reached by `hash`
+   (one runtime call per use, not per byte), until text has a header in its block. A string
+   literal has no storage, so the caller asks the runtime (`stasis_jit_text_bytes_ptr`) for a
+   writable copy of its bytes that lives for the rest of the process; a write through such a
+   parameter changes only that copy. Still by name hash: `u16[]`, whose runtimes have no pointer
+   helper yet.

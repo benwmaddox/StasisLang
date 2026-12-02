@@ -8305,10 +8305,19 @@ fn web_runtime_config(
 fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTreeSet<String>) {
     let retain_byte_backed_memory = [
         "sys_memcpy_u8",
+        "stasis_jit_sprite_publish_indexed",
         "stasis_jit_storage_load_ascii",
         "stasis_jit_storage_save_ascii",
         "stasis_jit_clipboard_load_ascii",
         "stasis_jit_clipboard_save_ascii",
+    ]
+    .iter()
+    .any(|symbol| imported_symbols.contains(*symbol));
+    // Published pixels read guest i32 palettes and packed colors.
+    let retain_i32_memory = [
+        "sys_memcpy_i32",
+        "stasis_jit_sprite_publish_indexed",
+        "stasis_jit_sprite_publish_rgba",
     ]
     .iter()
     .any(|symbol| imported_symbols.contains(*symbol));
@@ -8357,8 +8366,7 @@ fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTree
                 || WEB_RUNTIME_BUFFERS.contains(&path.as_str())
                 || dynamic_text_paths.contains(path)
                 || (retain_byte_backed_memory && layout["byte_backed"].as_bool() == Some(true))
-                || (imported_symbols.contains("sys_memcpy_i32")
-                    && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_I32)))
+                || (retain_i32_memory && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_I32)))
                 || (retain_f32_memory && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_F32)))
         });
     config["globals"]
@@ -14730,6 +14738,24 @@ mod tests {
             assert!(!memory.contains_key("text"));
             assert!(!memory.contains_key("unrelated"));
         }
+
+        // Published pixels read guest u8 indices and i32 palettes or colors.
+        let mut config = runtime_config();
+        prune_release_web_runtime_config(
+            &mut config,
+            &BTreeSet::from(["stasis_jit_sprite_publish_indexed".to_string()]),
+        );
+        let memory = config["memory"].as_object().expect("release memory");
+        assert!(memory.contains_key("text") && memory.contains_key("unrelated"));
+        assert!(!memory.contains_key("samples"));
+        let mut config = runtime_config();
+        prune_release_web_runtime_config(
+            &mut config,
+            &BTreeSet::from(["stasis_jit_sprite_publish_rgba".to_string()]),
+        );
+        let memory = config["memory"].as_object().expect("release memory");
+        assert!(memory.contains_key("unrelated"));
+        assert!(!memory.contains_key("text") && !memory.contains_key("samples"));
     }
 
     #[test]
