@@ -1054,6 +1054,7 @@ fn install_embedded_resource_host(project_root: &Path) -> Result<(), String> {
     stasis_dynload::set_embedded_graphics_host(Some(stasis_dynload::EmbeddedGraphicsHost {
         load_sprite: embedded_load_sprite,
         create_sprite_rgba: embedded_create_sprite_rgba,
+        published_generation: embedded_published_generation,
         release_sprite: embedded_release_sprite,
         load_font: embedded_load_font,
         font_status: embedded_font_status,
@@ -1299,32 +1300,261 @@ fn embedded_acquire_sprite(catalog: &mut EmbeddedResourceCatalog, handle: i32) -
     true
 }
 
-// The Workshop renderer draws only manifest sprites, so published pixels fail
-// with a resource error instead of drawing nothing.
-fn embedded_create_sprite_rgba(_rgba: &[u8], width: i32, height: i32) -> i32 {
+// ---------- sprites published from guest-painted pixels ----------
+//
+// The JIT hands over straight RGBA bytes; the Workshop's GL thread takes them
+// once, on first draw, and uploads them at their exact size. Nothing is kept
+// after that. If the renderer later needs the pixels again (a lost surface,
+// a rebuilt atlas), the generation changes and the guest publishes again.
+
+/// Published handles live in their own range; a manifest handle that happens
+/// to fall in it is skipped when allocating.
+const PUBLISHED_SPRITE_BASE: i32 = 0x7F00_0000;
+const PUBLISHED_SPRITE_SPAN: i32 = 0x00FF_FFFF;
+
+struct PublishedSprite {
+    handle: i32,
+    width: i32,
+    height: i32,
+    /// Straight RGBA until the renderer takes it.
+    rgba: Option<Vec<u8>>,
+    /// The renderer asked again after the pixels were gone.
+    reported_lost: bool,
+}
+
+struct PublishedSprites {
+    next: i32,
+    generation: i32,
+    sprites: Vec<PublishedSprite>,
+}
+
+fn published_sprites() -> &'static Mutex<PublishedSprites> {
+    static TABLE: OnceLock<Mutex<PublishedSprites>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        Mutex::new(PublishedSprites {
+            next: 0,
+            generation: 1,
+            sprites: Vec::new(),
+        })
+    })
+}
+
+fn manifest_uses_handle(handle: i32) -> bool {
+    embedded_resource_catalog()
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref().map(|catalog| {
+                catalog
+                    .assets
+                    .assets
+                    .iter()
+                    .any(|asset| asset.handle.as_i32() == handle)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn report_published_sprite_error(detail: String) {
     if let Ok(mut slot) = embedded_resource_catalog().lock() {
         if let Some(catalog) = slot.as_mut() {
-            set_embedded_resource_error(
-                catalog,
-                format!(
-                    "publishing a {width}x{height} sprite from pixels is not supported in the Android Workshop yet"
-                ),
-            );
+            set_embedded_resource_error(catalog, detail);
         }
     }
-    0
+}
+
+fn embedded_create_sprite_rgba(rgba: &[u8], width: i32, height: i32) -> i32 {
+    let pixels = usize::try_from(width)
+        .ok()
+        .zip(usize::try_from(height).ok())
+        .and_then(|(w, h)| w.checked_mul(h))
+        .and_then(|count| count.checked_mul(4));
+    if width <= 0 || height <= 0 || pixels != Some(rgba.len()) {
+        report_published_sprite_error(format!(
+            "published sprite {width}x{height} does not match its {} bytes",
+            rgba.len()
+        ));
+        return 0;
+    }
+    let Ok(mut table) = published_sprites().lock() else {
+        return 0;
+    };
+    if table.sprites.len() >= MAX_EMBEDDED_SPRITES {
+        drop(table);
+        report_published_sprite_error("too many published sprites".to_string());
+        return 0;
+    }
+    let mut handle = 0;
+    for _ in 0..PUBLISHED_SPRITE_SPAN {
+        table.next = table.next % PUBLISHED_SPRITE_SPAN + 1;
+        let candidate = PUBLISHED_SPRITE_BASE + table.next;
+        let taken = table
+            .sprites
+            .iter()
+            .any(|sprite| sprite.handle == candidate)
+            || manifest_uses_handle(candidate);
+        if !taken {
+            handle = candidate;
+            break;
+        }
+    }
+    if handle == 0 {
+        return 0;
+    }
+    table.sprites.push(PublishedSprite {
+        handle,
+        width,
+        height,
+        rgba: Some(rgba.to_vec()),
+        reported_lost: false,
+    });
+    handle
+}
+
+fn embedded_published_generation() -> i32 {
+    published_sprites()
+        .lock()
+        .map(|table| table.generation)
+        .unwrap_or(1)
+}
+
+/// Removes a published sprite. True when `handle` was one.
+fn forget_published_sprite(handle: i32) -> bool {
+    let Ok(mut table) = published_sprites().lock() else {
+        return false;
+    };
+    let before = table.sprites.len();
+    table.sprites.retain(|sprite| sprite.handle != handle);
+    table.sprites.len() != before
+}
+
+/// What the renderer gets when it asks for a published sprite.
+enum PublishedPixels {
+    /// Not a published sprite.
+    Unknown,
+    /// Known, but the pixels were already taken: the guest must publish again.
+    Lost { width: i32, height: i32 },
+    /// Straight RGBA, handed over once.
+    Ready {
+        width: i32,
+        height: i32,
+        rgba: Vec<u8>,
+    },
+}
+
+fn take_published_sprite(handle: i32) -> PublishedPixels {
+    let Ok(mut table) = published_sprites().lock() else {
+        return PublishedPixels::Unknown;
+    };
+    let Some(index) = table
+        .sprites
+        .iter()
+        .position(|sprite| sprite.handle == handle)
+    else {
+        return PublishedPixels::Unknown;
+    };
+    let (width, height) = (table.sprites[index].width, table.sprites[index].height);
+    if let Some(rgba) = table.sprites[index].rgba.take() {
+        return PublishedPixels::Ready {
+            width,
+            height,
+            rgba,
+        };
+    }
+    if !table.sprites[index].reported_lost {
+        table.sprites[index].reported_lost = true;
+        table.generation = table.generation.wrapping_add(1).max(1);
+    }
+    PublishedPixels::Lost { width, height }
+}
+
+/// Hands a published sprite's pixels to the Workshop renderer, once.
+///
+/// Returns 0 when `handle` is not a published sprite, 2 when it is but its
+/// pixels are gone (the guest is told to publish again), and 1 when the size
+/// was written. With a non-null `argb` of at least width * height ints the
+/// pixels are also copied out as non-premultiplied ARGB and released here;
+/// with a null `argb` only the size is reported and the pixels stay.
+///
+/// # Safety
+/// `width` and `height` must be valid for writes; `argb`, when non-null, must
+/// be valid for `capacity` ints.
+#[no_mangle]
+pub unsafe extern "C" fn stasis_android_bridge_take_published_sprite(
+    handle: i32,
+    width: *mut i32,
+    height: *mut i32,
+    argb: *mut i32,
+    capacity: i32,
+) -> i32 {
+    if width.is_null() || height.is_null() {
+        return 0;
+    }
+    if argb.is_null() {
+        let Ok(table) = published_sprites().lock() else {
+            return 0;
+        };
+        let Some(sprite) = table.sprites.iter().find(|sprite| sprite.handle == handle) else {
+            return 0;
+        };
+        *width = sprite.width;
+        *height = sprite.height;
+        if sprite.rgba.is_some() {
+            return 1;
+        }
+        drop(table);
+        // Record the loss so the guest publishes again.
+        let _ = take_published_sprite(handle);
+        return 2;
+    }
+    match take_published_sprite(handle) {
+        PublishedPixels::Unknown => 0,
+        PublishedPixels::Lost {
+            width: w,
+            height: h,
+        } => {
+            *width = w;
+            *height = h;
+            2
+        }
+        PublishedPixels::Ready {
+            width: w,
+            height: h,
+            rgba,
+        } => {
+            *width = w;
+            *height = h;
+            let count = rgba.len() / 4;
+            if usize::try_from(capacity).map_or(true, |capacity| capacity < count) {
+                return 0;
+            }
+            let out = std::slice::from_raw_parts_mut(argb, count);
+            for (pixel, bytes) in out.iter_mut().zip(rgba.chunks_exact(4)) {
+                *pixel = i32::from_be_bytes([bytes[3], bytes[0], bytes[1], bytes[2]]);
+            }
+            1
+        }
+    }
 }
 
 fn embedded_release_sprite(handle: i32) {
     if handle == 0 {
         return;
     }
+    let published = forget_published_sprite(handle);
     let Ok(mut slot) = embedded_resource_catalog().lock() else {
         return;
     };
     let Some(catalog) = slot.as_mut() else {
         return;
     };
+    if published {
+        // Tell the GL thread to free the texture it uploaded for it.
+        if !catalog.pending_sprite_releases.contains(&handle) {
+            catalog.pending_sprite_releases.push(handle);
+        }
+        return;
+    }
     let Some(index) = catalog
         .sprite_refs
         .iter()
@@ -3691,6 +3921,69 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn published_sprite_pixels_are_handed_over_once_then_reported_lost() {
+        // straight RGBA: one opaque orange pixel, one transparent pixel
+        let rgba = [0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0];
+        let handle = embedded_create_sprite_rgba(&rgba, 2, 1);
+        assert!(handle > PUBLISHED_SPRITE_BASE);
+        assert_eq!(embedded_create_sprite_rgba(&rgba, 3, 1), 0, "size mismatch");
+        let generation = embedded_published_generation();
+
+        let (mut width, mut height) = (0, 0);
+        let mut argb = [0i32; 2];
+        // size only: the pixels stay
+        let status = unsafe {
+            stasis_android_bridge_take_published_sprite(
+                handle,
+                &mut width,
+                &mut height,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!((status, width, height), (1, 2, 1));
+        let status = unsafe {
+            stasis_android_bridge_take_published_sprite(
+                handle,
+                &mut width,
+                &mut height,
+                argb.as_mut_ptr(),
+                2,
+            )
+        };
+        assert_eq!(status, 1);
+        assert_eq!(argb, [0xfff5b043u32 as i32, 0]);
+        assert_eq!(embedded_published_generation(), generation);
+
+        // asked again: gone, and the game is told once to publish again
+        for _ in 0..2 {
+            let status = unsafe {
+                stasis_android_bridge_take_published_sprite(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    argb.as_mut_ptr(),
+                    2,
+                )
+            };
+            assert_eq!(status, 2);
+        }
+        assert_eq!(embedded_published_generation(), generation + 1);
+
+        embedded_release_sprite(handle);
+        let status = unsafe {
+            stasis_android_bridge_take_published_sprite(
+                handle,
+                &mut width,
+                &mut height,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(status, 0, "released sprites are unknown");
+    }
     use std::collections::BTreeSet;
 
     #[test]
