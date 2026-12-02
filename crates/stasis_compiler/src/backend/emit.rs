@@ -1,5 +1,5 @@
 use crate::backend::compile_analysis::{
-    are_call_argument_and_param_compatible, fixed_array_lane_type_and_len,
+    are_call_argument_and_param_compatible, enum_member_ranges, fixed_array_lane_type_and_len,
     is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type,
     is_i32_scalar_lane_type, is_struct_view_type, resolve_call_signature, unambiguous_call_params,
     validate_owned_local_fixed_array_contract, CallSignature, CallSignatureMap, CollectionInfoMap,
@@ -13352,6 +13352,53 @@ pub(crate) fn emit_simple_expression(
                 return Ok(ValueBinding {
                     value: arg_values[0],
                     type_id: TYPE_ID_I32,
+                });
+            }
+            if target == "enum_from_i32" || target == "enum_has_i32" {
+                // enum_from_i32(value, fallback) / enum_has_i32(example, value).
+                let (value_index, enum_index) = if target == "enum_from_i32" {
+                    (0, 1)
+                } else {
+                    (1, 0)
+                };
+                if args.len() != 2 || arg_values.len() != 2 {
+                    return Err(format!(
+                        "compiler intrinsic '{target}' expects 2 argument(s), found {}",
+                        args.len()
+                    ));
+                }
+                let enum_type = arg_types[enum_index];
+                if !is_enum_type(enum_type, type_table, constant_values)
+                    || arg_types[value_index] != TYPE_ID_I32
+                {
+                    return Err(format!(
+                        "compiler intrinsic '{target}' requires an i32 value and an enum, found types {} and {}",
+                        arg_types[value_index], enum_type
+                    ));
+                }
+                let value = arg_values[value_index];
+                let mut is_member = builder.ins().iconst(types::I8, 0);
+                for (low, high) in enum_member_ranges(enum_type, constant_values) {
+                    let offset = builder.ins().iadd_imm(value, -i64::from(low));
+                    let span = i64::from(high.wrapping_sub(low) as u32);
+                    let in_range =
+                        builder
+                            .ins()
+                            .icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, span);
+                    is_member = builder.ins().bor(is_member, in_range);
+                }
+                return Ok(if target == "enum_from_i32" {
+                    ValueBinding {
+                        value: builder
+                            .ins()
+                            .select(is_member, value, arg_values[enum_index]),
+                        type_id: enum_type,
+                    }
+                } else {
+                    ValueBinding {
+                        value: builder.ins().uextend(types::I32, is_member),
+                        type_id: TYPE_ID_BOOL,
+                    }
                 });
             }
             if target == "i32_to_f32" {

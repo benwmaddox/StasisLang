@@ -48,6 +48,34 @@ global box: Box;
         ("return enum_to_i32(1.5);", "requires an enum argument"),
         ("return enum_to_i32();", "expects 1 argument(s), found 0"),
         (
+            "let p: Phase = enum_from_i32(1); return 0;",
+            "expects 2 argument(s), found 1",
+        ),
+        (
+            "let p: Phase = enum_from_i32(1, 0); return 0;",
+            "'enum_from_i32' requires an enum fallback",
+        ),
+        (
+            "let p: Phase = enum_from_i32(Phase.Run, Phase.Idle); return 0;",
+            "'enum_from_i32' requires an i32 value",
+        ),
+        (
+            "let p: Phase = enum_from_i32(1.5, Phase.Idle); return 0;",
+            "'enum_from_i32' requires an i32 value",
+        ),
+        (
+            "if (enum_has_i32(1, 1)) { return 1; } return 0;",
+            "'enum_has_i32' requires an enum",
+        ),
+        (
+            "if (enum_has_i32(Phase.Idle, Phase.Run)) { return 1; } return 0;",
+            "'enum_has_i32' requires an i32 value",
+        ),
+        (
+            "let v: i32 = enum_from_i32(1, Phase.Idle); return v;",
+            "expected i32 expression but found Phase",
+        ),
+        (
             "return enum_to_i32(Phase.Idle, Phase.Run);",
             "expects 1 argument(s), found 2",
         ),

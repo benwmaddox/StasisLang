@@ -1201,11 +1201,18 @@ Rules:
 let phase: Phase = Phase.Play;
 ```
 - Enum/integer conversion uses explicit conversion calls.
-- Current conversion surface: `enum_to_i32(value: EnumType): i32`.
+- Conversion surface: `enum_to_i32`, `enum_from_i32` and `enum_has_i32`.
+- `enum_to_i32(value: EnumType): i32` returns the member's integer value.
 - `enum_to_i32` is a compiler intrinsic with a stable call shape. Its one argument must be an
   enum value; the result is the member's integer value.
-- There is no `i32` to enum conversion. Choose the member in code (`if`/`else`) when an integer,
-  such as a saved value, selects an enum.
+- `enum_from_i32(value: i32, fallback: EnumType): EnumType` returns the member of the fallback's
+  enum that has integer value `value`, or `fallback` when no member has it. It never produces a
+  value outside the enum, so loading a saved integer is safe:
+  `phase = enum_from_i32(saved, Phase.Idle);`
+- `enum_has_i32(example: EnumType, value: i32): bool` reports whether some member of the example's
+  enum has integer value `value`. The example only names the enum:
+  `enum_has_i32(Phase.Idle, saved)`.
+- Both are compiler intrinsics; arguments are evaluated once, in order.
 
 ## 9. Modules and Imports
 

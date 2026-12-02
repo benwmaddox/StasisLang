@@ -46,5 +46,38 @@ function main(): i32 {
     if (total != 2) {
         return 6;
     }
+    if (!integers_convert_to_members()) {
+        return 7;
+    }
     return 0;
+}
+
+global conversions: i32;
+
+function next_saved_value(): i32 {
+    conversions += 1;
+    return 40;
+}
+
+// An integer becomes the member with that value, or the fallback when no member has it.
+function integers_convert_to_members(): bool {
+    let saved: i32 = 2;
+    let phase: Phase = enum_from_i32(saved, Phase.Idle);
+    if (phase != Phase.Run) {
+        return false;
+    }
+    if (enum_from_i32(3, Phase.Jump) != Phase.Jump || enum_from_i32(-1, Phase.Jump) != Phase.Jump) {
+        return false;
+    }
+    actor.weight = enum_from_i32(next_saved_value(), Weight.Light);
+    if (actor.weight != Weight.Heavy || conversions != 1) {
+        return false;
+    }
+    if (enum_from_i32(-7, Weight.Light) != Weight.Negative || enum_from_i32(4, Weight.Light) != Weight.Light) {
+        return false;
+    }
+    if (!enum_has_i32(Phase.Idle, 0) || !enum_has_i32(Phase.Idle, saved) || enum_has_i32(Phase.Idle, 3)) {
+        return false;
+    }
+    return enum_has_i32(Weight.Light, 40) && enum_has_i32(actor.weight, -7) && !enum_has_i32(Weight.Light, 0) && !enum_has_i32(Weight.Light, 39);
 }

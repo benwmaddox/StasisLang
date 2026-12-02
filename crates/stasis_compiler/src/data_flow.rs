@@ -989,6 +989,33 @@ fn semantic_builtin_call_result(
         return Ok(None);
     }
     let name = target.rsplit_once('.').map_or(target, |(_, name)| name);
+    if name == "enum_from_i32" || name == "enum_has_i32" {
+        // enum_from_i32(value, fallback): Enum / enum_has_i32(example, value): bool.
+        let [first, second] = args else {
+            return Err(format!(
+                "compiler intrinsic '{name}' expects 2 argument(s), found {}",
+                args.len()
+            ));
+        };
+        let (value, enum_argument, enum_role) = if name == "enum_from_i32" {
+            (first, second, "an enum fallback as its second argument")
+        } else {
+            (second, first, "an enum as its first argument")
+        };
+        let enum_type = semantic_expression_type(enum_argument, context, local_types)
+            .filter(|type_id| is_enum_type(*type_id, context))
+            .ok_or_else(|| format!("compiler intrinsic '{name}' requires {enum_role}"))?;
+        if semantic_expression_type(value, context, local_types) != Some(TYPE_ID_I32) {
+            return Err(format!(
+                "compiler intrinsic '{name}' requires an i32 value to convert"
+            ));
+        }
+        return Ok(Some(if name == "enum_from_i32" {
+            enum_type
+        } else {
+            TYPE_ID_BOOL
+        }));
+    }
     if name == "enum_to_i32" {
         let [argument] = args else {
             return Err(format!(
@@ -4382,8 +4409,15 @@ fn validate_expression_access_with_expected(
             match semantic_builtin_call_result(target, args, context, local_types) {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) => {}
-                // enum_to_i32 has one diagnostic for every backend.
-                Err(message) if target == "enum_to_i32" => return Err(message),
+                // The enum intrinsics have one diagnostic for every backend.
+                Err(message)
+                    if matches!(
+                        target.as_str(),
+                        "enum_to_i32" | "enum_from_i32" | "enum_has_i32"
+                    ) =>
+                {
+                    return Err(message)
+                }
                 // Other compiler intrinsics and host calls retain their
                 // backend-owned diagnostics; the f32 math signatures above
                 // are validated here before reachability pruning.
@@ -6661,6 +6695,8 @@ fn is_pure_intrinsic(target: &str) -> bool {
     matches!(
         target,
         "enum_to_i32"
+            | "enum_from_i32"
+            | "enum_has_i32"
             | "fixed32_from_i32"
             | "fixed32_to_i32"
             | "fixed32_mul"

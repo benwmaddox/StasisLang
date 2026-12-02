@@ -1705,6 +1705,32 @@ pub(crate) fn is_enum_type(
         })
 }
 
+/// The member values of enum `type_id` as sorted inclusive ranges, so a
+/// membership test costs one comparison per run of consecutive values.
+pub(crate) fn enum_member_ranges(
+    type_id: TypeId,
+    constant_values: &ConstantValueMap,
+) -> Vec<(i32, i32)> {
+    let values: BTreeSet<i32> = constant_values
+        .values()
+        .filter_map(|constant| match constant {
+            ConstantValue::I32 {
+                value,
+                type_id: owner,
+            } if *owner == type_id => Some(*value),
+            _ => None,
+        })
+        .collect();
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    for value in values {
+        match ranges.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(value) => *last = value,
+            _ => ranges.push((value, value)),
+        }
+    }
+    ranges
+}
+
 pub(crate) fn is_i32_abi_compatible_type(type_id: TypeId, type_table: &TypeTable) -> bool {
     if type_table.is_typed_collection_type(type_id) {
         return false;

@@ -2464,9 +2464,10 @@ Five issues found while building a game against a toolchain from main (56a9edf7)
   (i32 target, operator, index, integer comparison) needs `enum_to_i32`.
   Assignments, `let`, returns, operators, indexes and comparisons were all
   loose before; only call arguments were checked. A struct literal now fills an
-  omitted enum field with the member that has the default value. There is no
-  `i32` to enum conversion, so games that load an integer into an enum must
-  branch to pick the member.
+  omitted enum field with the member that has the default value.
+- `enum_from_i32(value, fallback)` converts an integer to the member with that
+  value, or the fallback when none has it; `enum_has_i32(example, value)` is the
+  validity check. Both run on JIT, AOT and web.
 
 Verification: `struct_literals_jit_aot_wasm`, `web_print_overloads_wasm`,
 `enum_to_i32_jit_aot_wasm` and the `state_migration` unit tests; each new test

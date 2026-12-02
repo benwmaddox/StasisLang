@@ -6,8 +6,9 @@
 
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, build_compile_analysis_cache,
-    compute_files_fingerprint, fixed_array_lane_type_and_len, is_enum_type, is_i32_numeric_type,
-    is_nested_fixed_array_collection_path, resolve_extern_call_signatures_with, ConstantValue,
+    compute_files_fingerprint, enum_member_ranges, fixed_array_lane_type_and_len, is_enum_type,
+    is_i32_numeric_type, is_nested_fixed_array_collection_path,
+    resolve_extern_call_signatures_with, ConstantValue,
 };
 use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
@@ -2778,11 +2779,14 @@ struct ScratchLocals {
     nested_value_i32: u32,
     nested_value_f32: u32,
     nested_value_f64: u32,
+    /// Held only between the last argument and the result of an enum intrinsic.
+    enum_value: u32,
+    enum_fallback: u32,
 }
 
 impl ScratchLocals {
-    const TYPES: [u8; 16] = [
-        I32, I32, I32, I32, I32, F32, F64, I32, I32, I32, I32, I32, I32, I32, F32, F64,
+    const TYPES: [u8; 18] = [
+        I32, I32, I32, I32, I32, F32, F64, I32, I32, I32, I32, I32, I32, I32, F32, F64, I32, I32,
     ];
 
     fn starting_at(first: u32) -> Self {
@@ -2803,6 +2807,8 @@ impl ScratchLocals {
             nested_value_i32: first + 13,
             nested_value_f32: first + 14,
             nested_value_f64: first + 15,
+            enum_value: first + 16,
+            enum_fallback: first + 17,
         }
     }
 }
@@ -7697,6 +7703,8 @@ fn is_inline_intrinsic(target: &str) -> bool {
     matches!(
         target,
         "enum_to_i32"
+            | "enum_from_i32"
+            | "enum_has_i32"
             | "i32_to_f32"
             | "f32_to_i32"
             | "f32_sqrt"
@@ -7799,6 +7807,35 @@ fn encode_asset_path_select(
         .ok_or_else(|| "web string type is unavailable".to_string())
 }
 
+fn require_enum_intrinsic_type(
+    target: &str,
+    type_id: TypeId,
+    context: &EncodeContext<'_>,
+) -> Result<(), String> {
+    if is_enum_type(type_id, context.types, context.constants) {
+        Ok(())
+    } else {
+        Err(format!(
+            "compiler intrinsic '{target}' requires an enum, found type {type_id}"
+        ))
+    }
+}
+
+/// Pushes 1 when the i32 in the `enum_value` local is a member of `enum_type`, else 0.
+fn encode_enum_membership(enum_type: TypeId, context: &EncodeContext<'_>, out: &mut Vec<u8>) {
+    out.extend([0x41, 0]);
+    for (low, high) in enum_member_ranges(enum_type, context.constants) {
+        out.push(0x20);
+        uleb(context.enum_value, out);
+        out.push(0x41);
+        sleb(low, out);
+        out.push(0x6b);
+        out.push(0x41);
+        sleb(high.wrapping_sub(low), out);
+        out.extend([0x4d, 0x72]);
+    }
+}
+
 fn encode_inline_intrinsic(
     target: &str,
     args: &[SimpleExpr],
@@ -7807,7 +7844,9 @@ fn encode_inline_intrinsic(
 ) -> Result<TypeId, String> {
     let expected = if matches!(
         target,
-        "fixed32_mul"
+        "enum_from_i32"
+            | "enum_has_i32"
+            | "fixed32_mul"
             | "fixed32_div"
             | "fixed32_from_ratio"
             | "f32_min"
@@ -7835,6 +7874,32 @@ fn encode_inline_intrinsic(
                 ));
             }
             Ok(TYPE_ID_I32)
+        }
+        "enum_from_i32" => {
+            // enum_from_i32(value, fallback): select(value, fallback, is_member).
+            encode_exact_i32_arg(&args[0], context, out)?;
+            let enum_type = encode_expr_as(&args[1], None, context, out)?;
+            require_enum_intrinsic_type(target, enum_type, context)?;
+            out.push(0x21);
+            uleb(context.enum_fallback, out);
+            out.push(0x22);
+            uleb(context.enum_value, out);
+            out.push(0x20);
+            uleb(context.enum_fallback, out);
+            encode_enum_membership(enum_type, context, out);
+            out.push(0x1b);
+            Ok(enum_type)
+        }
+        "enum_has_i32" => {
+            // enum_has_i32(example, value): the example only names the enum.
+            let enum_type = encode_expr_as(&args[0], None, context, out)?;
+            require_enum_intrinsic_type(target, enum_type, context)?;
+            out.push(0x1a);
+            encode_exact_i32_arg(&args[1], context, out)?;
+            out.push(0x21);
+            uleb(context.enum_value, out);
+            encode_enum_membership(enum_type, context, out);
+            Ok(TYPE_ID_BOOL)
         }
         "i32_to_f32" => {
             let actual = encode_expr_as(&args[0], Some(TYPE_ID_I32), context, out)?;
