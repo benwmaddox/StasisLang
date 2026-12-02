@@ -105,12 +105,12 @@ impl ByteOp {
         }
     }
 
-    /// The Wasm parameters: five i32 words per array argument, one i32 otherwise.
+    /// The Wasm parameters: four i32 words per array argument, one i32 otherwise.
     pub(super) fn wasm_params(self) -> Vec<u8> {
         (0..self.parameter_count())
             .flat_map(|position| {
                 let words = if self.argument_type(position).is_none() {
-                    5
+                    4
                 } else {
                     1
                 };
@@ -148,24 +148,24 @@ fn constant(value: i32, out: &mut Vec<u8>) {
 /// destination, and reads as 0 when `src_index + k` is outside the source.
 /// Positions are computed in 64 bits so extreme indexes cannot wrap.
 fn encode_copy(has_memory: bool) -> Vec<u8> {
-    const DST_BASE: u32 = 1;
-    const DST_LEN: u32 = 2;
-    const DST_INDEX: u32 = 5;
-    const SRC_BASE: u32 = 7;
-    const SRC_LEN: u32 = 8;
-    const SRC_INDEX: u32 = 11;
-    const COUNT: u32 = 12;
+    const DST_BASE: u32 = 0;
+    const DST_LEN: u32 = 1;
+    const DST_INDEX: u32 = 4;
+    const SRC_BASE: u32 = 5;
+    const SRC_LEN: u32 = 6;
+    const SRC_INDEX: u32 = 9;
+    const COUNT: u32 = 10;
     // The part of `0..count` that is written, and the part of that also read.
-    const WRITE_LOW: u32 = 13;
-    const WRITE_HIGH: u32 = 14;
-    const READ_LOW: u32 = 15;
-    const READ_HIGH: u32 = 16;
+    const WRITE_LOW: u32 = 11;
+    const WRITE_HIGH: u32 = 12;
+    const READ_LOW: u32 = 13;
+    const READ_HIGH: u32 = 14;
 
     // The addresses, length and position of one loop.
-    const TO: u32 = 17;
-    const FROM: u32 = 18;
-    const SIZE: u32 = 19;
-    const STEP: u32 = 20;
+    const TO: u32 = 15;
+    const FROM: u32 = 16;
+    const SIZE: u32 = 17;
+    const STEP: u32 = 18;
 
     let mut out = vec![2, 4, I64, 4, I32];
     if !has_memory {
@@ -341,13 +341,13 @@ fn descending(to: u32, from: u32, size: u32, out: &mut Vec<u8>) {
 /// `copy_bytes(dst, at, src, src_at, count)`: both ranges are checked before
 /// anything is written.
 fn encode_copy_bytes(has_memory: bool, state_end: u32) -> Vec<u8> {
-    const DST_BASE: u32 = 1;
-    const DST_LEN: u32 = 2;
-    const DST_AT: u32 = 5;
-    const SRC_BASE: u32 = 7;
-    const SRC_LEN: u32 = 8;
-    const SRC_AT: u32 = 11;
-    const COUNT: u32 = 12;
+    const DST_BASE: u32 = 0;
+    const DST_LEN: u32 = 1;
+    const DST_AT: u32 = 4;
+    const SRC_BASE: u32 = 5;
+    const SRC_LEN: u32 = 6;
+    const SRC_AT: u32 = 9;
+    const COUNT: u32 = 10;
 
     let mut out = vec![0];
     if !has_memory {
@@ -393,11 +393,11 @@ pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool, state_end: u32) -> Ve
         _ => {}
     }
     // The array's words come first: its data address and capacity.
-    let base = 1;
-    let len = 2;
-    const AT: u32 = 5;
-    const COUNT: u32 = 6;
-    const VALUE: u32 = 7;
+    let base = 0;
+    let len = 1;
+    const AT: u32 = 4;
+    const COUNT: u32 = 5;
+    const VALUE: u32 = 6;
     let first_local = op.wasm_params().len() as u32;
     let cursor = first_local;
     let end = first_local + 1;

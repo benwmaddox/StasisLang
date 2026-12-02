@@ -344,7 +344,7 @@ fn lower_wasm_signature(
     for type_id in &signature.params {
         if is_wasm_struct_view_type(*type_id, types, named_structs) {
             params.extend([I32, I32, I32]);
-        } else if !signature.import && is_wasm_array_type(*type_id, types, named_structs) {
+        } else if is_wasm_array_type(*type_id, types, named_structs) {
             params.extend([I32; ARRAY_WORDS as usize]);
         } else {
             params.push(wasm_value_type(*type_id)?);
@@ -496,14 +496,14 @@ fn param_words(
     }
 }
 
-/// An array value is five i32 words, in this order: its handle (for host
-/// externs), the address of element 0, its capacity, and the addresses of its
-/// `.length` and `.char_length` cells (0 for arrays without them).
-const ARRAY_WORDS: u32 = 5;
-const ARRAY_DATA: u32 = 1;
-const ARRAY_LEN: u32 = 2;
-const ARRAY_LENGTH_ADDR: u32 = 3;
-const ARRAY_CHAR_LENGTH_ADDR: u32 = 4;
+/// An array value is four i32 words, in this order: the address of element 0,
+/// its capacity, and the addresses of its `.length` and `.char_length` cells
+/// (0 for arrays without them). Host imports take the same words.
+const ARRAY_WORDS: u32 = 4;
+const ARRAY_DATA: u32 = 0;
+const ARRAY_LEN: u32 = 1;
+const ARRAY_LENGTH_ADDR: u32 = 2;
+const ARRAY_CHAR_LENGTH_ADDR: u32 = 3;
 
 /// Arrays of scalars and text, which travel as [`ARRAY_WORDS`] words.
 fn is_wasm_array_type(
@@ -4781,26 +4781,6 @@ fn emit_struct_array_member_base(
     out.extend([0x6c, 0x6a]);
 }
 
-fn encode_receiver_array_handle(binding: &ReceiverArrayBinding<'_>, out: &mut Vec<u8>) {
-    fn select(receiver_base: u32, candidates: &[ReceiverArrayCandidate<'_>], out: &mut Vec<u8>) {
-        let Some((candidate, rest)) = candidates.split_first() else {
-            out.push(0x00);
-            return;
-        };
-        out.push(0x20);
-        uleb(receiver_base, out);
-        out.push(0x41);
-        sleb(candidate.base, out);
-        out.extend([0x46, 0x04, I32, 0x41]);
-        sleb(candidate.memory.handle, out);
-        out.push(0x05);
-        select(receiver_base, rest, out);
-        out.push(0x0b);
-    }
-
-    select(binding.receiver.index, &binding.candidates, out);
-}
-
 fn memory_binding<'a>(
     context: &'a EncodeContext<'_>,
     collection_path: &str,
@@ -6378,13 +6358,7 @@ fn encode_array_words(
                 .get(&handle)
                 .ok_or_else(|| format!("web string literal {handle} has no storage"))?;
             let header = literal.offset as i32 - STRING_LITERAL_HEADER as i32;
-            for word in [
-                handle,
-                literal.offset as i32,
-                literal.byte_len,
-                header,
-                header + 4,
-            ] {
+            for word in [literal.offset as i32, literal.byte_len, header, header + 4] {
                 push_i32(word, out);
             }
             Ok(expected)
@@ -6434,13 +6408,7 @@ fn encode_array_words(
                 } else {
                     length
                 };
-                for word in [
-                    binding.handle,
-                    binding.offset as i32,
-                    binding.len,
-                    length,
-                    char_length,
-                ] {
+                for word in [binding.offset as i32, binding.len, length, char_length] {
                     push_i32(word, out);
                 }
                 // The checker has matched the argument to the parameter.
@@ -6494,7 +6462,6 @@ fn encode_receiver_array_words(
             "web receiver array '{name}' has a different element width"
         ));
     }
-    encode_receiver_array_handle(binding, out);
     emit_view_field_address(binding.receiver.index, view.len, &[view.index], place, out);
     push_i32(len as i32, out);
     push_i32(0, out);
@@ -6642,9 +6609,7 @@ fn encode_call_arguments(
         } else if is_struct_view_type(*param_type, context.named_structs) {
             let actual = encode_struct_view_expr(arg, context, &mut encoded)?;
             require_same_struct_type(*param_type, actual, "call argument")?;
-        } else if !signature.import
-            && is_wasm_array_type(*param_type, context.types, context.named_structs)
-        {
+        } else if is_wasm_array_type(*param_type, context.types, context.named_structs) {
             let actual = encode_array_words(arg, *param_type, context, &mut encoded)?;
             if !are_call_argument_and_param_compatible(
                 actual,
@@ -7439,14 +7404,6 @@ fn encode_expr_as(
                 out.push(0x41);
                 sleb(len, out);
                 Ok(TYPE_ID_I32)
-            } else if expected
-                .is_some_and(|type_id| context.types.indexed_element_type_id(type_id).is_some())
-                && receiver_array_binding(context, name, "")?.is_some()
-            {
-                let binding = receiver_array_binding(context, name, "")?
-                    .expect("receiver array binding checked above");
-                encode_receiver_array_handle(&binding, out);
-                Ok(expected.expect("collection view expectation checked above"))
             } else if let Some((binding, suffix)) = local_struct_path(context, name) {
                 encode_struct_field_load(binding, suffix, context, out)
             } else if let Some(binding) = context.locals.get(name) {
@@ -7525,7 +7482,7 @@ fn encode_expr_as(
             if !signature.import
                 && is_wasm_array_type(signature.result, context.types, context.named_structs)
             {
-                // A single-value use (a host extern argument) keeps the handle.
+                // A single-value use (a discarded result) keeps one word.
                 out.extend([0x1a; (ARRAY_WORDS - 1) as usize]);
             }
             Ok(signature.result)
@@ -8028,12 +7985,6 @@ fn encode_asset_path_words(
     emit_path_select(paths, &index_code, header, out)?;
     out.push(0x21);
     uleb(header_local, out);
-    emit_path_select(
-        paths,
-        &index_code,
-        |path| Ok(hash_string_literal(path)),
-        out,
-    )?;
     let get_header = |out: &mut Vec<u8>| {
         out.push(0x20);
         uleb(header_local, out);

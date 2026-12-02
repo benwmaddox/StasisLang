@@ -2664,6 +2664,12 @@ pub(crate) fn append_host_abi_params_for_type_id(
             params.push(AbiParam::new(types::I32));
         }
         Ok(())
+    } else if is_address_array_type(type_id, type_table) {
+        // `{data, len, length, char_length}`: the array's words without its hash.
+        for word in [types::I64, types::I32, types::I64, types::I64] {
+            params.push(AbiParam::new(word));
+        }
+        Ok(())
     } else {
         params.push(AbiParam::new(clif_type_for_type_id(type_id, type_table)?));
         Ok(())
@@ -2864,12 +2870,12 @@ fn host_extern_arguments(
             let len = builder.ins().select(whole, host_len, len);
             out.extend([hash, index, len]);
         } else if is_address_array_type(*param, type_table) {
-            // The host reaches an array by its name hash.
-            out.push(
-                *arg_values
-                    .get(cursor)
-                    .ok_or_else(|| "array extern argument is missing ABI words".to_string())?,
-            );
+            // The host reads and writes the array at its address: every word
+            // but the leading hash.
+            let words = arg_values
+                .get(cursor + 1..cursor + ARRAY_VIEW_ABI_WORDS)
+                .ok_or_else(|| "array extern argument is missing ABI words".to_string())?;
+            out.extend_from_slice(words);
             cursor += ARRAY_VIEW_ABI_WORDS;
         } else {
             out.push(
