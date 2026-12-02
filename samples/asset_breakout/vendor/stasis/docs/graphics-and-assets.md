@@ -83,8 +83,9 @@ function draw_walker(walker: Sprite, x: f32, y: f32, walking_left: bool): void {
 `palette` is a global `i32` array of packed `0xRRGGBBAA` colors (build them
 with `sprite_tint`; alpha 0 makes an index transparent).
 `Sprite.publish_rgba(pixels, at, width, height)` takes packed colors directly.
-Both work on desktop (JIT and AOT), packaged Android and Web; the Android
-Workshop reports a resource error instead.
+Both work on desktop (JIT and AOT) and Web. Android does not support them
+yet: the call returns `false` (the Android Workshop also reports a resource
+error), because the Android renderer draws packaged manifest sprites only.
 
 The host keeps the pixels exactly as painted and never rescales them for
 display density. Paint at the drawable's real size and draw the sprite at

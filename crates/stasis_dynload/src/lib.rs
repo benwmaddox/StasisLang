@@ -8043,7 +8043,9 @@ fn published_pixel_count(width: i32, height: i32) -> Option<usize> {
     if width <= 0 || height <= 0 {
         return None;
     }
-    usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)
+    usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)
 }
 
 /// Appends one packed 0xRRGGBBAA color as straight-alpha RGBA bytes.
@@ -8063,8 +8065,8 @@ fn indexed_pixels_to_rgba(
 ) -> Result<Vec<u8>, String> {
     let count = published_pixel_count(width, height)
         .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
-    let indices = global_array_range::<u8>(registered_u8_arrays(), indices, at, count)
-        .ok_or_else(|| {
+    let indices =
+        global_array_range::<u8>(registered_u8_arrays(), indices, at, count).ok_or_else(|| {
             format!("indices need {count} bytes from index {at} inside a global u8 array")
         })?;
     let palette_len = registered_i32_arrays()
@@ -8088,8 +8090,8 @@ fn indexed_pixels_to_rgba(
 fn packed_pixels_to_rgba(pixels: i32, at: i32, width: i32, height: i32) -> Result<Vec<u8>, String> {
     let count = published_pixel_count(width, height)
         .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
-    let pixels = global_array_range::<i32>(registered_i32_arrays(), pixels, at, count)
-        .ok_or_else(|| {
+    let pixels =
+        global_array_range::<i32>(registered_i32_arrays(), pixels, at, count).ok_or_else(|| {
             format!("pixels need {count} values from index {at} inside a global i32 array")
         })?;
     let mut rgba = Vec::with_capacity(count * 4);
@@ -8111,15 +8113,16 @@ fn create_sprite_rgba(rgba: &[u8], width: i32, height: i32) -> i32 {
         }
     };
     let Some(address) = api.stasis_gfx_create_sprite_rgba else {
-        eprintln!("sprite publish failed: the graphics runtime has no stasis_gfx_create_sprite_rgba");
+        eprintln!(
+            "sprite publish failed: the graphics runtime has no stasis_gfx_create_sprite_rgba"
+        );
         return 0;
     };
     #[cfg(windows)]
     let create: extern "system" fn(*const u8, i32, i32) -> i32 =
         unsafe { std::mem::transmute(address) };
     #[cfg(not(windows))]
-    let create: extern "C" fn(*const u8, i32, i32) -> i32 =
-        unsafe { std::mem::transmute(address) };
+    let create: extern "C" fn(*const u8, i32, i32) -> i32 = unsafe { std::mem::transmute(address) };
     create(rgba.as_ptr(), width, height)
 }
 
@@ -11305,9 +11308,7 @@ mod tests {
         let rgba = indexed_pixels_to_rgba(indices_id, 1, 2, 2, palette_id).expect("valid image");
         assert_eq!(
             rgba,
-            [
-                0x0b, 0x0a, 0x12, 0xff, 0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0, 0xf5, 0xb0, 0x43, 0xff,
-            ]
+            [0x0b, 0x0a, 0x12, 0xff, 0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0, 0xf5, 0xb0, 0x43, 0xff,]
         );
         // Index 9 is outside the palette.
         assert!(indexed_pixels_to_rgba(indices_id, 0, 2, 2, palette_id).is_err());
