@@ -5058,6 +5058,10 @@
     } else if (flags & 4) {
       setCanvasSize(width, height);
       document.body.dataset.windowMode = "maximized";
+    } else if (flags & 8) {
+      // set_canvas_size: only the logical canvas changes; the page keeps its
+      // layout and window mode
+      setCanvasSize(width, height);
     }
     document.body.dataset.windowRequestSeq = String(sequence);
   }
