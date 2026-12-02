@@ -132,7 +132,7 @@ const marker = 'window.STASIS_GAME = ';
 const start = marker.length;
 const end = source.indexOf(';\n', start);
 const game = JSON.parse(source.slice(start, end));
-if (game.collectionViewAbiVersion !== 2) throw new Error('expected collectionViewAbiVersion 2');
+if (game.collectionViewAbiVersion !== 3) throw new Error('expected collectionViewAbiVersion 3');
 const byHandle = new Map(Object.values(game.memory || {})
   .filter(layout => Number.isSafeInteger(layout?.handle))
   .map(layout => [layout.handle | 0, layout]));
@@ -372,7 +372,7 @@ fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
     let package = project.join("dist");
     let runtime = fs::read_to_string(package.join("game.js")).expect("read zero-view runtime");
     let game = runtime_config(&runtime);
-    assert_eq!(game["collectionViewAbiVersion"], serde_json::json!(2));
+    assert_eq!(game["collectionViewAbiVersion"], serde_json::json!(3));
 
     let memory = game["memory"]
         .as_object()

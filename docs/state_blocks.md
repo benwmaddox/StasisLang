@@ -5,8 +5,7 @@
 A field access in compiled Stasis code is index arithmetic on an address the code already holds,
 followed by one load or store. No compiled access looks storage up by name, and none goes through
 a table. This applies to struct parameters (`self: Frame`, `enemy: Enemy`), array parameters
-(`values: i32[]`, `all: Enemy[]`) and direct global access, in JIT and AOT. Wasm already lays
-globals out in linear memory at compile-time offsets.
+(`values: i32[]`, `all: Enemy[]`) and direct global access, in JIT, AOT and Wasm.
 
 The first Stasis compiler (C#, December 2025) planned field offsets this way. The Rust rewrite moved
 to per-field storage looked up by name hash (struct-view ABI, March 2026). This document restores the
@@ -80,7 +79,9 @@ The following keep their own storage and are not addressable through a struct vi
 
 - storage the host binds (input tables, graphics command buffers);
 - typed collections (pools, maps, queues);
-- text arrays, until text headers have offsets.
+- text arrays in native builds, until their `.length` cells have offsets. Wasm blocks hold a
+  struct's text bytes (`hud: ascii[48]`) as a lane; the text cannot yet be reached through a
+  struct view.
 
 A struct that contains one of these is rejected as a view parameter with a clear diagnostic. There
 is no hashed fallback.
@@ -121,3 +122,10 @@ is no hashed fallback.
    emitter rejects any compiled call to a runtime helper that finds storage by name hash.
    `crates/stasis_compiler/tests/no_name_hash_lookups.rs` checks the AOT objects of the Brickout
    Defense and Swarm Field samples for such calls.
+5. Done: Wasm struct views. Wasm lays each root struct instance and struct collection out as a
+   block in linear memory (never at offset 0, which hosts read as "none"). A view is
+   `{block offset, index, len}` and every field is `base + len x W + index x row`, including
+   nested structs and array-of-struct members reached through `self`. The compare chains that
+   picked a field's storage by the view's base are gone. A struct type with an instance outside
+   any block is a compile error when used as a view. The web host reads view fields at their
+   offsets (`collectionViewAbiVersion` 3). Enum fields are `i32` members in every target's blocks.

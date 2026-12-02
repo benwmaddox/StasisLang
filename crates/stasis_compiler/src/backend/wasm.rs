@@ -13,6 +13,7 @@ use crate::backend::compile_analysis::{
 use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
+use crate::backend::state_blocks::LeafDefault;
 use crate::backend::state_initialization::{ScalarStorageKind, TypedScalarDefault};
 use crate::backend::state_layout::{
     build_state_layout, collection_field_element_count, is_replay_host_or_presentation_path,
@@ -51,7 +52,7 @@ pub fn wasm_global_hash(path: &str) -> i32 {
     hash_global_path(path)
 }
 
-pub const COLLECTION_VIEW_ABI_VERSION: i32 = 2;
+pub const COLLECTION_VIEW_ABI_VERSION: i32 = 3;
 pub const STRING_LITERAL_TABLE_VERSION: i32 = 1;
 
 /// Physical location of one statically emitted UTF-8 literal in Wasm memory.
@@ -222,7 +223,11 @@ impl WasmProcess {
 
         self.string_literals = collect_string_literals(&lowered, &analysis.constant_values)
             .map_err(CompileError::Backend)?;
-        let (memory_bindings, _) = build_memory_bindings(&analysis, &types, &self.string_literals)
+        let MemoryLayout {
+            bindings: memory_bindings,
+            block_offsets,
+            ..
+        } = build_memory_bindings(&analysis, &types, &self.string_literals)
             .map_err(CompileError::Backend)?;
         self.memory_layout = memory_bindings
             .into_iter()
@@ -247,7 +252,7 @@ impl WasmProcess {
         for (path, collection) in &analysis.collection_infos {
             if !collection.field_types.is_empty() {
                 self.struct_views.insert(
-                    hash_global_path(path),
+                    struct_view_base(path, &block_offsets, &analysis, &types),
                     collection
                         .field_types
                         .keys()
@@ -259,7 +264,7 @@ impl WasmProcess {
         for (path, type_id) in &analysis.global_path_types {
             if let Some(fields) = analysis.named_struct_field_types.get(type_id) {
                 self.struct_views.insert(
-                    hash_global_path(path),
+                    struct_view_base(path, &block_offsets, &analysis, &types),
                     fields
                         .keys()
                         .map(|suffix| (suffix.clone(), format!("{path}.{suffix}")))
@@ -514,7 +519,6 @@ struct StructCollectionBinding {
 struct StructScalarBinding {
     base: i32,
     type_id: TypeId,
-    fields: BTreeMap<String, MemoryBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -750,29 +754,19 @@ fn build_replay_state_write_plan(
 
 fn build_struct_scalars(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
-    memory: &BTreeMap<String, MemoryBinding>,
+    types: &TypeTable,
+    block_offsets: &BTreeMap<String, u32>,
 ) -> BTreeMap<String, StructScalarBinding> {
     let mut out = BTreeMap::new();
     for (path, type_id) in &analysis.global_path_types {
-        let Some(field_types) = analysis.named_struct_field_types.get(type_id) else {
+        if !analysis.named_struct_field_types.contains_key(type_id) {
             continue;
-        };
-        let scalar_fields = field_types
-            .iter()
-            .filter_map(|(suffix, field_type)| {
-                memory
-                    .get(&format!("{path}.{suffix}"))
-                    .filter(|binding| binding.scalar && binding.type_id == *field_type)
-                    .cloned()
-                    .map(|binding| (suffix.clone(), binding))
-            })
-            .collect::<BTreeMap<_, _>>();
+        }
         out.insert(
             path.clone(),
             StructScalarBinding {
-                base: hash_global_path(path),
+                base: struct_view_base(path, block_offsets, analysis, types),
                 type_id: *type_id,
-                fields: scalar_fields,
             },
         );
     }
@@ -823,7 +817,9 @@ fn storage_width(
     named_structs: &crate::backend::compile_analysis::NamedStructFieldTypeMap,
 ) -> Result<u32, String> {
     match type_id {
-        TYPE_ID_BOOL | TYPE_ID_U8 => Ok(1),
+        TYPE_ID_U8 => Ok(1),
+        // Four bytes, as the native targets and state blocks store it.
+        TYPE_ID_BOOL => Ok(4),
         TYPE_ID_U16 => Ok(2),
         TYPE_ID_I32 | TYPE_ID_U32 | TYPE_ID_F32 => Ok(4),
         TYPE_ID_F64 => Ok(8),
@@ -888,14 +884,61 @@ fn build_memory_bindings(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
     string_literals: &BTreeMap<i32, String>,
-) -> Result<(BTreeMap<String, MemoryBinding>, u32), String> {
-    let mut offset = 0u32;
+) -> Result<MemoryLayout, String> {
+    // Offset 0 never holds state: hosts read a zero base as "none".
+    let mut offset = 8u32;
     let mut bindings = BTreeMap::new();
+    let mut block_offsets = BTreeMap::new();
+    // Struct state lives in blocks (docs/state_blocks.md), so a struct view is
+    // its block's offset and a field is offset arithmetic on it.
+    for block in crate::backend::state_blocks::plan_block_places(
+        &analysis.global_path_types,
+        &analysis.collection_infos,
+        &analysis.struct_block_layouts,
+        types,
+    ) {
+        offset = align_up(offset, 8)?;
+        for leaf in &block.leaves {
+            let path = match &leaf.default {
+                LeafDefault::Scalar(path) => path.clone(),
+                LeafDefault::Lane { collection, field } if field.is_empty() => collection.clone(),
+                LeafDefault::Lane { collection, field } => format!("{collection}.{field}"),
+            };
+            let width = block_leaf_width(leaf.element);
+            bindings.insert(
+                path.clone(),
+                MemoryBinding {
+                    handle: 0,
+                    offset: offset
+                        .checked_add(
+                            u32::try_from(leaf.offset)
+                                .map_err(|_| "web memory layout overflow".to_string())?,
+                        )
+                        .ok_or_else(|| "web memory layout overflow".to_string())?,
+                    type_id: leaf.element,
+                    len: i32::try_from(leaf.count)
+                        .map_err(|_| format!("web state block lane '{path}' is too long"))?,
+                    width,
+                    stride: width,
+                    scalar: !leaf.is_lane,
+                },
+            );
+        }
+        block_offsets.insert(block.path.clone(), offset);
+        offset = offset
+            .checked_add(
+                u32::try_from(block.bytes).map_err(|_| "web memory layout overflow".to_string())?,
+            )
+            .ok_or_else(|| "web memory layout overflow".to_string())?;
+    }
     for (path, collection) in &analysis.collection_infos {
         if is_nested_fixed_array_collection_path(path, &analysis.collection_infos, types) {
             continue;
         }
-        if let Some(type_id) = collection.element_type {
+        if let Some(type_id) = collection
+            .element_type
+            .filter(|_| !bindings.contains_key(path))
+        {
             let width = storage_width(type_id, types, &analysis.named_struct_field_types).map_err(
                 |error| format!("web collection '{path}' has unsupported element storage: {error}"),
             )?;
@@ -942,8 +985,11 @@ fn build_memory_bindings(
                     )
                 },
             )?;
-            offset = align_up(offset, width)?;
             let field_path = format!("{path}.{field}");
+            if bindings.contains_key(&field_path) {
+                continue;
+            }
+            offset = align_up(offset, width)?;
             bindings.insert(
                 field_path,
                 MemoryBinding {
@@ -1037,7 +1083,180 @@ fn build_memory_bindings(
             .checked_add(1)
             .ok_or_else(|| "web collection handle space exhausted".to_string())?;
     }
-    Ok((bindings, offset))
+    Ok(MemoryLayout {
+        bindings,
+        block_offsets,
+        bytes: offset,
+    })
+}
+
+/// The base a struct view of `path` carries: its sub-block's offset in linear
+/// memory. An instance outside any block keeps its path hash.
+fn struct_view_base(
+    path: &str,
+    block_offsets: &BTreeMap<String, u32>,
+    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
+) -> i32 {
+    struct_block_place(path, block_offsets, analysis, types)
+        .map(|(base, _)| base as i32)
+        .unwrap_or_else(|| hash_global_path(path))
+}
+
+/// A struct instance's sub-block: its offset and element count `N`. A member
+/// `k` of a block of `N` elements starts at `N * start_k`; an array of `m`
+/// structs inside a single struct is a sub-block of `m` elements.
+fn struct_block_place(
+    path: &str,
+    block_offsets: &BTreeMap<String, u32>,
+    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
+) -> Option<(u32, u64)> {
+    use crate::backend::state_blocks::MemberKind;
+    let (root, offset) = block_offsets.iter().find(|(root, _)| {
+        path == root.as_str()
+            || path
+                .strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+    })?;
+    let root_type = *analysis.global_path_types.get(root)?;
+    let (mut count, mut element) = match analysis.collection_infos.get(root) {
+        Some(info) => (
+            u64::try_from(info.len).ok()?,
+            types.indexed_element_type_id(root_type)?,
+        ),
+        None => (1, root_type),
+    };
+    let mut base = u64::from(*offset);
+    let rest = path[root.len()..].trim_start_matches('.');
+    for segment in rest.split('.').filter(|segment| !segment.is_empty()) {
+        let layout = analysis.struct_block_layouts.get(&element)?.as_ref().ok()?;
+        let member = layout.member(segment)?;
+        base += count * member.start;
+        match member.kind {
+            MemberKind::Struct(inner) => element = inner,
+            MemberKind::StructArray {
+                element: inner,
+                len,
+            } if count == 1 => {
+                element = inner;
+                count = len;
+            }
+            _ => return None,
+        }
+    }
+    Some((u32::try_from(base).ok()?, count))
+}
+
+/// Struct block layouts, for addressing struct views by offset.
+struct StructBlocks<'a> {
+    layouts: &'a crate::backend::state_blocks::StructBlockLayouts,
+    /// A struct type with an instance outside any block, and that instance.
+    unplaced: BTreeMap<TypeId, String>,
+}
+
+impl<'a> StructBlocks<'a> {
+    fn new(
+        analysis: &'a crate::backend::compile_analysis::CompileAnalysisCache,
+        types: &TypeTable,
+        block_offsets: &BTreeMap<String, u32>,
+    ) -> Self {
+        let mut unplaced = BTreeMap::new();
+        for (path, type_id) in &analysis.global_path_types {
+            let struct_type = if analysis.named_struct_field_types.contains_key(type_id) {
+                *type_id
+            } else if let Some(element) = types
+                .indexed_element_type_id(*type_id)
+                .filter(|element| analysis.named_struct_field_types.contains_key(element))
+            {
+                element
+            } else {
+                continue;
+            };
+            if struct_block_place(path, block_offsets, analysis, types).is_none() {
+                unplaced.entry(struct_type).or_insert_with(|| path.clone());
+            }
+        }
+        Self {
+            layouts: &analysis.struct_block_layouts,
+            unplaced,
+        }
+    }
+
+    /// Where `suffix` (a field path) sits in a view of `struct_type`.
+    fn place(
+        &self,
+        struct_type: TypeId,
+        suffix: &str,
+    ) -> Result<crate::backend::state_blocks::LeafPlace, String> {
+        if let Some(path) = self.unplaced.get(&struct_type) {
+            return Err(format!(
+                "web struct view of type {struct_type} cannot be addressed: '{path}' is not in a state block"
+            ));
+        }
+        crate::backend::state_blocks::leaf_place(self.layouts, struct_type, suffix)
+    }
+
+    /// An array of `len` structs that is member `field` of `struct_type`:
+    /// the member's start, `len`, the element type and its size.
+    fn struct_array_member(
+        &self,
+        struct_type: TypeId,
+        field: &str,
+    ) -> Result<Option<(u64, u64, TypeId, u64)>, String> {
+        use crate::backend::state_blocks::MemberKind;
+        let Some(Ok(mut layout)) = self.layouts.get(&struct_type).map(|layout| layout.as_ref())
+        else {
+            return Ok(None);
+        };
+        let mut start = 0u64;
+        let mut segments = field.split('.').peekable();
+        while let Some(segment) = segments.next() {
+            let Some(member) = layout.member(segment) else {
+                return Ok(None);
+            };
+            start += member.start;
+            match (&member.kind, segments.peek().is_none()) {
+                (MemberKind::StructArray { element, len }, true) => {
+                    if let Some(path) = self.unplaced.get(&struct_type) {
+                        return Err(format!(
+                            "web struct view of type {struct_type} cannot be addressed: '{path}' is not in a state block"
+                        ));
+                    }
+                    let size = match self.layouts.get(element) {
+                        Some(Ok(inner)) => inner.size,
+                        _ => return Ok(None),
+                    };
+                    return Ok(Some((start, *len, *element, size)));
+                }
+                (MemberKind::Struct(inner), false) => match self.layouts.get(inner) {
+                    Some(Ok(inner)) => layout = inner,
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Wasm linear memory: every state path's storage, and each struct instance's block.
+struct MemoryLayout {
+    bindings: BTreeMap<String, MemoryBinding>,
+    /// Block offset of each root struct instance or struct collection.
+    block_offsets: BTreeMap<String, u32>,
+    bytes: u32,
+}
+
+/// Bytes a block leaf value takes. Blocks store `bool` in four bytes (as the
+/// native targets do); Wasm reads and writes its low byte.
+fn block_leaf_width(element: TypeId) -> u32 {
+    match element {
+        TYPE_ID_U8 => 1,
+        TYPE_ID_U16 => 2,
+        TYPE_ID_F64 | TYPE_ID_I64 => 8,
+        _ => 4,
+    }
 }
 
 fn build_string_literal_memory(
@@ -1120,8 +1339,12 @@ fn wasm_typed_default_bytes(
             default.storage_kind, expected_kind
         ));
     }
-    let bytes = default.to_le_bytes();
-    if default.byte_width() != width || bytes.len() != width {
+    let mut bytes = default.to_le_bytes();
+    if type_id == TYPE_ID_BOOL {
+        // A bool's one byte sits at the low end of its four-byte slot.
+        bytes.resize(width, 0);
+    }
+    if bytes.len() != width {
         return Err(format!(
             "web state default for '{path}' has width {}, expected {width}",
             bytes.len()
@@ -1210,6 +1433,7 @@ fn build_struct_collections(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
     memory: &BTreeMap<String, MemoryBinding>,
+    block_offsets: &BTreeMap<String, u32>,
 ) -> Result<BTreeMap<String, StructCollectionBinding>, String> {
     let mut out = BTreeMap::new();
     for (path, collection) in &analysis.collection_infos {
@@ -1243,7 +1467,7 @@ fn build_struct_collections(
         out.insert(
             path.clone(),
             StructCollectionBinding {
-                base: hash_global_path(path),
+                base: struct_view_base(path, block_offsets, analysis, types),
                 collection_type_id: collection_type,
                 type_id,
                 len: collection.len,
@@ -1402,7 +1626,11 @@ fn encode_module(
         signatures.push(signature);
     }
 
-    let (memory_bindings, memory_bytes) = build_memory_bindings(analysis, types, string_literals)?;
+    let MemoryLayout {
+        bindings: memory_bindings,
+        block_offsets,
+        bytes: memory_bytes,
+    } = build_memory_bindings(analysis, types, string_literals)?;
     let (string_literal_memory, total_memory_bytes) =
         build_string_literal_memory(string_literals, memory_bytes)?;
     let string_literal_metadata = string_literal_memory
@@ -1418,7 +1646,8 @@ fn encode_module(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let struct_collections = build_struct_collections(analysis, types, &memory_bindings)?;
+    let struct_collections =
+        build_struct_collections(analysis, types, &memory_bindings, &block_offsets)?;
     let mut globals = Vec::new();
     for (name, type_id) in &analysis.global_path_types {
         let initial_i32 = initial_i32_for_path(name, analysis);
@@ -1472,7 +1701,8 @@ fn encode_module(
         || replay_state_plan
             .as_ref()
             .is_some_and(|plan| plan.required_bytes > 0);
-    let struct_scalars = build_struct_scalars(analysis, &memory_bindings);
+    let struct_scalars = build_struct_scalars(analysis, types, &block_offsets);
+    let struct_blocks = StructBlocks::new(analysis, types, &block_offsets);
 
     let accessor_signatures = [
         WasmSignature {
@@ -1837,6 +2067,7 @@ fn encode_module(
             &signatures,
             &inline_bodies,
             &byte_op_indices,
+            &struct_blocks,
         )?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
@@ -2600,6 +2831,7 @@ fn encode_function(
     signatures: &[Signature],
     inline_bodies: &InlineBodies,
     byte_ops: &BTreeMap<ByteOp, u32>,
+    struct_blocks: &StructBlocks<'_>,
 ) -> Result<Vec<u8>, String> {
     crate::backend::compile_analysis::validate_owned_local_fixed_array_contract(hir, types)?;
     let mut local_declarations = Vec::new();
@@ -2652,6 +2884,7 @@ fn encode_function(
     );
     let mut code = Vec::new();
     let mut context = EncodeContext {
+        struct_blocks,
         locals,
         declaration_bindings: &declaration_bindings,
         globals,
@@ -2974,6 +3207,7 @@ fn collect_local(
 
 #[derive(Clone)]
 struct EncodeContext<'a> {
+    struct_blocks: &'a StructBlocks<'a>,
     /// Function index of each generated bulk byte operation.
     byte_ops: &'a BTreeMap<ByteOp, u32>,
     locals: BTreeMap<String, LocalBinding>,
@@ -3202,8 +3436,7 @@ fn encode_statements(
                             continue;
                         }
                         if suffix.is_empty()
-                            && receiver_struct_collection_candidates(collection_path, context)?
-                                .is_some()
+                            && receiver_struct_array(collection_path, context)?.is_some()
                         {
                             encode_receiver_struct_collection_copy(
                                 collection_path,
@@ -4095,7 +4328,6 @@ fn target_type(target: &AssignTarget, context: &EncodeContext<'_>) -> Result<Typ
 struct LocalNamedStructArrayBinding<'a> {
     local: &'a LocalBinding,
     element_type: TypeId,
-    candidates: Vec<&'a StructCollectionBinding>,
 }
 
 fn local_named_struct_array_binding<'a>(
@@ -4110,52 +4342,9 @@ fn local_named_struct_array_binding<'a>(
     else {
         return Ok(None);
     };
-    let candidates = context
-        .struct_collections
-        .values()
-        .filter(|collection| collection.type_id == element_type)
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return Err(format!(
-            "web named-struct array view '{collection_path}' has no compatible storage"
-        ));
-    }
-    let fields = context.named_structs.get(&element_type).ok_or_else(|| {
-        format!("web named-struct array element {element_type} has no field layout")
-    })?;
-    for (index, candidate) in candidates.iter().enumerate() {
-        if candidates[..index]
-            .iter()
-            .any(|previous| previous.base == candidate.base)
-        {
-            return Err(format!(
-                "web named-struct array view '{collection_path}' has ambiguous owner identity {}",
-                candidate.base
-            ));
-        }
-        for (suffix, field_type) in fields {
-            let field = candidate.fields.get(suffix).ok_or_else(|| {
-                format!(
-                    "web named-struct array owner {} is missing field plane '{suffix}'",
-                    candidate.base
-                )
-            })?;
-            let expected_width = storage_width(*field_type, context.types, context.named_structs)?;
-            if field.type_id != *field_type
-                || field.width != expected_width
-                || field.stride != expected_width
-            {
-                return Err(format!(
-                    "web named-struct array owner {} has incompatible field plane '{suffix}'",
-                    candidate.base
-                ));
-            }
-        }
-    }
     Ok(Some(LocalNamedStructArrayBinding {
         local,
         element_type,
-        candidates,
     }))
 }
 
@@ -4196,34 +4385,17 @@ fn encode_local_struct_array_address_for_index_local(
         .local
         .struct_view
         .ok_or_else(|| "web named-struct array binding has no view metadata".to_string())?;
-    let field_type = named_struct_array_field_type(binding, suffix, context)?;
-    let candidates = binding
-        .candidates
-        .iter()
-        .copied()
-        .filter(|candidate| {
-            candidate
-                .fields
-                .get(suffix)
-                .is_some_and(|field| field.type_id == field_type)
-        })
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return Err(format!(
-            "web named-struct array field '{}.{suffix}' has no compatible field plane",
-            binding.element_type
-        ));
-    }
-    let field = encode_selected_field_offset(binding.local.index, suffix, &candidates, out)?;
-    out.push(0x20);
-    uleb(view.index, out);
-    out.push(0x20);
-    uleb(index_local, out);
-    out.push(0x6a);
-    out.push(0x41);
-    sleb(field.stride as i32, out);
-    out.extend([0x6c, 0x6a]);
-    Ok(field)
+    // An array-of-structs view always starts at element 0 of its block, so
+    // its length is the block's element count.
+    let place = context.struct_blocks.place(binding.element_type, suffix)?;
+    emit_view_field_address(
+        binding.local.index,
+        view.len,
+        &[view.index, index_local],
+        place,
+        out,
+    );
+    Ok(place_binding(place))
 }
 
 fn encode_local_struct_array_address(
@@ -4264,6 +4436,10 @@ struct ReceiverArrayCandidate<'a> {
 struct ReceiverArrayBinding<'a> {
     receiver: &'a LocalBinding,
     element_type: TypeId,
+    /// The array member of the receiver's struct type.
+    field_name: String,
+    /// For an array of structs, the element field accessed.
+    suffix: String,
     candidates: Vec<ReceiverArrayCandidate<'a>>,
 }
 
@@ -4356,7 +4532,17 @@ fn receiver_array_binding<'a>(
                 "web receiver array storage '{memory_path}' has incompatible layout for element type {element_type} and length {declared_len}"
             ));
         }
-        let base = hash_global_path(instance_path);
+        let base = context
+            .struct_scalars
+            .get(instance_path)
+            .map(|scalar| scalar.base)
+            .or_else(|| {
+                context
+                    .struct_collections
+                    .get(instance_path)
+                    .map(|collection| collection.base)
+            })
+            .unwrap_or_else(|| hash_global_path(instance_path));
         if candidates
             .iter()
             .any(|candidate: &ReceiverArrayCandidate<'_>| candidate.base == base)
@@ -4377,6 +4563,8 @@ fn receiver_array_binding<'a>(
     Ok(Some(ReceiverArrayBinding {
         receiver,
         element_type,
+        field_name: field_name.to_string(),
+        suffix: suffix.to_string(),
         candidates,
     }))
 }
@@ -4396,41 +4584,80 @@ fn encode_receiver_array_address(
     }
     out.push(0x21);
     uleb(context.scratch_index, out);
-
-    fn select(
-        receiver_base: u32,
-        index_local: u32,
-        candidates: &[ReceiverArrayCandidate<'_>],
-        out: &mut Vec<u8>,
-    ) {
-        let Some((candidate, rest)) = candidates.split_first() else {
-            out.push(0x00);
-            return;
-        };
+    let view = binding
+        .receiver
+        .struct_view
+        .ok_or_else(|| "web receiver array has no view metadata".to_string())?;
+    let struct_type = binding.receiver.type_id;
+    if binding.suffix.is_empty() {
+        let place = context
+            .struct_blocks
+            .place(struct_type, &binding.field_name)?;
+        let len = place.array_len.ok_or_else(|| {
+            format!(
+                "web receiver field '{struct_type}.{}' is not an array",
+                binding.field_name
+            )
+        })?;
+        emit_index_bounds_check(context.scratch_index, len as i32, out);
+        emit_view_field_address(binding.receiver.index, view.len, &[view.index], place, out);
         out.push(0x20);
-        uleb(receiver_base, out);
+        uleb(context.scratch_index, out);
         out.push(0x41);
-        sleb(candidate.base, out);
-        out.extend([0x46, 0x04, I32]);
-        emit_index_bounds_check(index_local, candidate.memory.len, out);
-        out.push(0x41);
-        sleb(candidate.memory.offset as i32, out);
-        out.push(0x20);
-        uleb(index_local, out);
-        out.push(0x41);
-        sleb(candidate.memory.width as i32, out);
-        out.extend([0x6c, 0x6a, 0x05]);
-        select(receiver_base, index_local, rest, out);
-        out.push(0x0b);
+        sleb(block_leaf_width(place.kind_element) as i32, out);
+        out.extend([0x6c, 0x6a]);
+        return Ok(());
     }
-
-    select(
-        binding.receiver.index,
-        context.scratch_index,
-        &binding.candidates,
-        out,
-    );
+    let (start, len, element, size) = context
+        .struct_blocks
+        .struct_array_member(struct_type, &binding.field_name)?
+        .ok_or_else(|| {
+            format!(
+                "web receiver field '{struct_type}.{}' is not an array of structs in a block",
+                binding.field_name
+            )
+        })?;
+    let place = context.struct_blocks.place(element, &binding.suffix)?;
+    emit_index_bounds_check(context.scratch_index, len as i32, out);
+    emit_struct_array_member_base(binding.receiver.index, view, start, len, size, out);
+    // The member is a block of `len` structs: element `j` of it is at
+    // `member_base + len * scale + j * row`.
+    out.push(0x41);
+    sleb((len * place.scale) as i32, out);
+    out.push(0x6a);
+    out.push(0x20);
+    uleb(context.scratch_index, out);
+    out.push(0x41);
+    sleb(place.row as i32, out);
+    out.extend([0x6c, 0x6a]);
     Ok(())
+}
+
+/// Pushes the base of an array-of-structs member that starts at `start`: for
+/// element `index` of a block of `len` at `base`, its `count` structs of
+/// `size` bytes are at `base + len * start + index * (count * size)`.
+fn emit_struct_array_member_base(
+    base_local: u32,
+    view: StructViewBinding,
+    start: u64,
+    count: u64,
+    size: u64,
+    out: &mut Vec<u8>,
+) {
+    out.push(0x20);
+    uleb(base_local, out);
+    if start != 0 {
+        out.push(0x20);
+        uleb(view.len, out);
+        out.push(0x41);
+        sleb(start as i32, out);
+        out.extend([0x6c, 0x6a]);
+    }
+    out.push(0x20);
+    uleb(view.index, out);
+    out.push(0x41);
+    sleb((count * size) as i32, out);
+    out.extend([0x6c, 0x6a]);
 }
 
 fn encode_receiver_array_handle(binding: &ReceiverArrayBinding<'_>, out: &mut Vec<u8>) {
@@ -4681,17 +4908,23 @@ fn encode_collection_meta_store(
     Ok(())
 }
 
-struct ReceiverStructCollectionCandidate<'a> {
-    receiver_base: i32,
-    collection: &'a StructCollectionBinding,
-    slice_len: i32,
-    indexed_receiver: bool,
+/// `receiver.field` naming an array of structs inside a struct view: the
+/// member's place in the receiver's block, from the receiver's struct layout.
+#[derive(Clone, Copy)]
+struct ReceiverStructArray<'a> {
+    receiver: &'a LocalBinding,
+    view: StructViewBinding,
+    start: u64,
+    len: u64,
+    element: TypeId,
+    size: u64,
+    collection_type_id: TypeId,
 }
 
-fn receiver_struct_collection_candidates<'a>(
+fn receiver_struct_array<'a>(
     value: &str,
     context: &'a EncodeContext<'_>,
-) -> Result<Option<(&'a LocalBinding, Vec<ReceiverStructCollectionCandidate<'a>>)>, String> {
+) -> Result<Option<ReceiverStructArray<'a>>, String> {
     let Some((receiver_name, field_path)) = value.split_once('.') else {
         return Ok(None);
     };
@@ -4700,86 +4933,47 @@ fn receiver_struct_collection_candidates<'a>(
     }) else {
         return Ok(None);
     };
-    let mut candidates = Vec::new();
-    for (owner_path, owner) in context.struct_scalars {
-        if owner.type_id != receiver.type_id {
-            continue;
-        }
-        let child_path = format!("{owner_path}.{field_path}");
-        if let Some(collection) = context.struct_collections.get(&child_path) {
-            let slice_len = context
-                .types
-                .fixed_collection_len(collection.collection_type_id)
-                .unwrap_or(collection.len);
-            candidates.push(ReceiverStructCollectionCandidate {
-                receiver_base: owner.base,
-                collection,
-                slice_len,
-                indexed_receiver: false,
-            });
-        }
-    }
-    for (owner_path, owner) in context.struct_collections {
-        if owner.type_id != receiver.type_id {
-            continue;
-        }
-        let child_path = format!("{owner_path}.{field_path}");
-        if let Some(collection) = context.struct_collections.get(&child_path) {
-            let slice_len = context
-                .types
-                .fixed_collection_len(collection.collection_type_id)
-                .unwrap_or(collection.len);
-            candidates.push(ReceiverStructCollectionCandidate {
-                receiver_base: owner.base,
-                collection,
-                slice_len,
-                indexed_receiver: true,
-            });
-        }
-    }
-    if candidates.is_empty() {
+    let Some(view) = receiver.struct_view else {
         return Ok(None);
-    }
-    let element_type = candidates[0].collection.type_id;
-    if candidates
-        .iter()
-        .any(|candidate| candidate.collection.type_id != element_type)
-    {
-        return Err(format!(
-            "web receiver named-struct array '{value}' has ambiguous element types"
-        ));
-    }
-    for (index, candidate) in candidates.iter().enumerate() {
-        if candidates[..index]
-            .iter()
-            .any(|previous| previous.receiver_base == candidate.receiver_base)
-        {
-            return Err(format!(
-                "web receiver named-struct array '{value}' has ambiguous caller identity {}",
-                candidate.receiver_base
-            ));
-        }
-    }
-    Ok(Some((receiver, candidates)))
+    };
+    let Some((start, len, element, size)) = context
+        .struct_blocks
+        .struct_array_member(receiver.type_id, field_path)?
+    else {
+        return Ok(None);
+    };
+    let element_name = context
+        .types
+        .type_info(element)
+        .map(|info| info.name.clone())
+        .ok_or_else(|| format!("web receiver named-struct array '{value}' has no element type"))?;
+    let collection_type_id = context
+        .types
+        .resolve(&format!("{element_name}[{len}]"))
+        .ok_or_else(|| {
+            format!("web receiver named-struct array '{value}' has no type {element_name}[{len}]")
+        })?;
+    Ok(Some(ReceiverStructArray {
+        receiver,
+        view,
+        start,
+        len,
+        element,
+        size,
+        collection_type_id,
+    }))
 }
 
 fn receiver_struct_collection_len(
     value: &str,
     context: &EncodeContext<'_>,
 ) -> Result<Option<i32>, String> {
-    let Some((_, candidates)) = receiver_struct_collection_candidates(value, context)? else {
-        return Ok(None);
-    };
-    let len = candidates[0].slice_len;
-    if candidates
-        .iter()
-        .any(|candidate| candidate.slice_len != len)
-    {
-        return Err(format!(
-            "web receiver named-struct array '{value}' has ambiguous lengths"
-        ));
-    }
-    Ok(Some(len))
+    receiver_struct_array(value, context)?
+        .map(|array| {
+            i32::try_from(array.len)
+                .map_err(|_| format!("web receiver named-struct array '{value}' is too large"))
+        })
+        .transpose()
 }
 
 fn receiver_struct_collection_meta_len(
@@ -4803,40 +4997,36 @@ fn receiver_array_meta_len(
         .map(|binding| binding.candidates[0].memory.len))
 }
 
-fn receiver_struct_collection_field_type(
+fn receiver_struct_array_field_type(
+    array: &ReceiverStructArray<'_>,
     collection_path: &str,
     suffix: &str,
     context: &EncodeContext<'_>,
-) -> Result<Option<TypeId>, String> {
-    let Some((_, candidates)) = receiver_struct_collection_candidates(collection_path, context)?
-    else {
-        return Ok(None);
-    };
+) -> Result<TypeId, String> {
     if suffix.is_empty() {
         return Err(format!(
             "web receiver named-struct array '{collection_path}' requires field access"
         ));
     }
-    let field_type = candidates[0]
-        .collection
-        .fields
-        .get(suffix)
-        .map(|field| field.type_id)
+    context
+        .named_structs
+        .get(&array.element)
+        .and_then(|fields| fields.get(suffix))
+        .copied()
         .ok_or_else(|| {
             format!("unknown web receiver named-struct field '{collection_path}.{suffix}'")
-        })?;
-    if candidates.iter().any(|candidate| {
-        candidate
-            .collection
-            .fields
-            .get(suffix)
-            .is_none_or(|field| field.type_id != field_type)
-    }) {
-        return Err(format!(
-            "web receiver named-struct field '{collection_path}.{suffix}' has ambiguous layouts"
-        ));
-    }
-    Ok(Some(field_type))
+        })
+}
+
+fn receiver_struct_collection_field_type(
+    collection_path: &str,
+    suffix: &str,
+    context: &EncodeContext<'_>,
+) -> Result<Option<TypeId>, String> {
+    let Some(array) = receiver_struct_array(collection_path, context)? else {
+        return Ok(None);
+    };
+    receiver_struct_array_field_type(&array, collection_path, suffix, context).map(Some)
 }
 
 fn encode_receiver_struct_collection_field_address(
@@ -4846,9 +5036,7 @@ fn encode_receiver_struct_collection_field_address(
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<Option<TypeId>, String> {
-    let Some((receiver, candidates)) =
-        receiver_struct_collection_candidates(collection_path, context)?
-    else {
+    let Some(array) = receiver_struct_array(collection_path, context)? else {
         return Ok(None);
     };
     let index_type = encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
@@ -4863,137 +5051,64 @@ fn encode_receiver_struct_collection_field_address(
 
     let field_type = encode_receiver_struct_collection_field_address_for_index_local(
         collection_path,
-        receiver,
-        &candidates,
+        &array,
         suffix,
         context.scratch_index,
+        context,
         out,
     )?;
     Ok(Some(field_type))
 }
 
+/// Pushes the address of field `suffix` of element `index_local` of a
+/// receiver's struct-array member: `member + len * scale + index * row`.
 fn encode_receiver_struct_collection_field_address_for_index_local(
     collection_path: &str,
-    receiver: &LocalBinding,
-    candidates: &[ReceiverStructCollectionCandidate<'_>],
+    array: &ReceiverStructArray<'_>,
     suffix: &str,
     index_local: u32,
+    context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<TypeId, String> {
-    let field_type = candidates[0]
-        .collection
-        .fields
-        .get(suffix)
-        .map(|field| field.type_id)
-        .ok_or_else(|| {
-            format!("unknown web receiver named-struct field '{collection_path}.{suffix}'")
-        })?;
-    if candidates.iter().any(|candidate| {
-        candidate
-            .collection
-            .fields
-            .get(suffix)
-            .is_none_or(|field| field.type_id != field_type)
-    }) {
-        return Err(format!(
-            "web receiver named-struct field '{collection_path}.{suffix}' has ambiguous layouts"
-        ));
+    let field_type = receiver_struct_array_field_type(array, collection_path, suffix, context)?;
+    let place = context.struct_blocks.place(array.element, suffix)?;
+    let len = i32::try_from(array.len)
+        .map_err(|_| format!("web receiver named-struct array '{collection_path}' is too large"))?;
+    emit_index_bounds_check(index_local, len, out);
+    emit_struct_array_member_base(
+        array.receiver.index,
+        array.view,
+        array.start,
+        array.len,
+        array.size,
+        out,
+    );
+    if place.scale != 0 {
+        out.push(0x41);
+        sleb((array.len * place.scale) as i32, out);
+        out.push(0x6a);
     }
-
-    fn select(
-        receiver: &LocalBinding,
-        index_local: u32,
-        suffix: &str,
-        candidates: &[ReceiverStructCollectionCandidate<'_>],
-        out: &mut Vec<u8>,
-    ) {
-        let Some((candidate, rest)) = candidates.split_first() else {
-            out.push(0x00);
-            return;
-        };
-        let field = &candidate.collection.fields[suffix];
-        out.push(0x20);
-        uleb(receiver.index, out);
-        out.push(0x41);
-        sleb(candidate.receiver_base, out);
-        out.extend([0x46, 0x04, I32]);
-        emit_index_bounds_check(index_local, candidate.slice_len, out);
-        out.push(0x41);
-        sleb(field.offset as i32, out);
-        if candidate.indexed_receiver {
-            let view = receiver
-                .struct_view
-                .expect("receiver struct collection has view metadata");
-            out.push(0x20);
-            uleb(view.index, out);
-            out.push(0x41);
-            sleb(candidate.slice_len, out);
-            out.push(0x6c);
-            out.push(0x20);
-            uleb(index_local, out);
-            out.push(0x6a);
-        } else {
-            out.push(0x20);
-            uleb(index_local, out);
-        }
-        out.push(0x41);
-        sleb(field.stride as i32, out);
-        out.extend([0x6c, 0x6a, 0x05]);
-        select(receiver, index_local, suffix, rest, out);
-        out.push(0x0b);
-    }
-
-    select(receiver, index_local, suffix, candidates, out);
+    out.push(0x20);
+    uleb(index_local, out);
+    out.push(0x41);
+    sleb(place.row as i32, out);
+    out.extend([0x6c, 0x6a]);
     Ok(field_type)
 }
 
-#[derive(Clone, Copy)]
-enum StructCollectionViewComponent {
-    Owner,
-    Start,
-    Length,
-}
-
-fn encode_receiver_struct_collection_component(
-    receiver: &LocalBinding,
-    candidates: &[ReceiverStructCollectionCandidate<'_>],
-    component: StructCollectionViewComponent,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some((candidate, rest)) = candidates.split_first() else {
-        out.push(0x00);
-        return Ok(());
-    };
-    out.push(0x20);
-    uleb(receiver.index, out);
-    out.push(0x41);
-    sleb(candidate.receiver_base, out);
-    out.extend([0x46, 0x04, I32]);
-    match component {
-        StructCollectionViewComponent::Owner => {
-            out.push(0x41);
-            sleb(candidate.collection.base, out);
-        }
-        StructCollectionViewComponent::Start if candidate.indexed_receiver => {
-            let view = receiver
-                .struct_view
-                .ok_or_else(|| "web receiver is missing view metadata".to_string())?;
-            out.push(0x20);
-            uleb(view.index, out);
-            out.push(0x41);
-            sleb(candidate.slice_len, out);
-            out.push(0x6c);
-        }
-        StructCollectionViewComponent::Start => out.extend([0x41, 0]),
-        StructCollectionViewComponent::Length => {
-            out.push(0x41);
-            sleb(candidate.slice_len, out);
-        }
-    }
-    out.push(0x05);
-    encode_receiver_struct_collection_component(receiver, rest, component, out)?;
-    out.push(0x0b);
-    Ok(())
+/// Pushes a receiver struct-array member as an array view:
+/// `{member base, 0, len}`.
+fn encode_receiver_struct_array_view(array: &ReceiverStructArray<'_>, out: &mut Vec<u8>) {
+    emit_struct_array_member_base(
+        array.receiver.index,
+        array.view,
+        array.start,
+        array.len,
+        array.size,
+        out,
+    );
+    out.extend([0x41, 0, 0x41]);
+    sleb(array.len as i32, out);
 }
 
 fn encode_named_struct_array_view_expr(
@@ -5029,15 +5144,9 @@ fn encode_named_struct_array_view_expr(
         sleb(len, out);
         return Ok(collection.collection_type_id);
     }
-    if let Some((receiver, candidates)) = receiver_struct_collection_candidates(name, context)? {
-        for component in [
-            StructCollectionViewComponent::Owner,
-            StructCollectionViewComponent::Start,
-            StructCollectionViewComponent::Length,
-        ] {
-            encode_receiver_struct_collection_component(receiver, &candidates, component, out)?;
-        }
-        return Ok(candidates[0].collection.collection_type_id);
+    if let Some(array) = receiver_struct_array(name, context)? {
+        encode_receiver_struct_array_view(&array, out);
+        return Ok(array.collection_type_id);
     }
     Err(format!("unknown web named-struct array view '{name}'"))
 }
@@ -5056,7 +5165,7 @@ fn struct_view_source_index_is_prevalidated(
     };
     if !suffix.is_empty()
         || local_named_struct_array_binding(context, collection_path)?.is_some()
-        || receiver_struct_collection_candidates(collection_path, context)?.is_some()
+        || receiver_struct_array(collection_path, context)?.is_some()
     {
         return Ok(false);
     }
@@ -5107,9 +5216,7 @@ fn encode_struct_view_expr(
                     out.push(0x6a);
                     return Ok(collection.element_type);
                 }
-                if receiver_struct_collection_candidates(&binding.collection_path, context)?
-                    .is_some()
-                {
+                if receiver_struct_array(&binding.collection_path, context)?.is_some() {
                     let collection_type = encode_named_struct_array_view_expr(
                         &SimpleExpr::Identifier(binding.collection_path.clone()),
                         context,
@@ -5158,11 +5265,10 @@ fn encode_struct_view_expr(
                 return Ok(collection.type_id);
             }
             if let Some(binding) = context.struct_scalars.get(name) {
+                // A whole struct is a block of one element.
                 out.push(0x41);
                 sleb(binding.base, out);
-                out.push(0x41);
-                sleb(-1, out);
-                out.extend([0x41, 0]);
+                out.extend([0x41, 0, 0x41, 1]);
                 return Ok(binding.type_id);
             }
             Err(format!("unknown web struct view '{name}'"))
@@ -5198,7 +5304,7 @@ fn encode_struct_view_expr(
                 out.push(0x6a);
                 return Ok(binding.element_type);
             }
-            if receiver_struct_collection_candidates(collection_path, context)?.is_some() {
+            if receiver_struct_array(collection_path, context)?.is_some() {
                 let index_type = encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
                 if !is_web_index_type(index_type, context) {
                     return Err("web struct collection index must be i32-compatible".to_string());
@@ -5407,14 +5513,12 @@ fn encode_receiver_struct_collection_copy(
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let Some((receiver, candidates)) =
-        receiver_struct_collection_candidates(collection_path, context)?
-    else {
+    let Some(array) = receiver_struct_array(collection_path, context)? else {
         return Err(format!(
             "unknown web receiver named-struct array '{collection_path}'"
         ));
     };
-    let target_type = candidates[0].collection.type_id;
+    let target_type = array.element;
     let source_index_is_prevalidated = struct_view_source_index_is_prevalidated(source, context)?;
     let source_type = encode_struct_view_expr(source, context, out)?;
     require_same_struct_type(target_type, source_type, "collection assignment")?;
@@ -5448,10 +5552,10 @@ fn encode_receiver_struct_collection_copy(
     for suffix in fields.keys() {
         let target_field = encode_receiver_struct_collection_field_address_for_index_local(
             collection_path,
-            receiver,
-            &candidates,
+            &array,
             suffix,
             context.scratch_index,
+            context,
             out,
         )?;
         let source_field_type = encode_struct_field_load_with_prevalidated_index(
@@ -5511,68 +5615,6 @@ fn emit_index_bounds_check(index_local: u32, len: i32, out: &mut Vec<u8>) {
     out.extend([0x4f, 0x04, 0x40, 0x00, 0x0b]);
 }
 
-fn struct_field_binding<'a>(
-    context: &'a EncodeContext<'_>,
-    type_id: TypeId,
-    suffix: &str,
-) -> Result<Vec<&'a StructCollectionBinding>, String> {
-    let field_type = context
-        .named_structs
-        .get(&type_id)
-        .and_then(|fields| fields.get(suffix))
-        .copied()
-        .ok_or_else(|| format!("unknown web struct field type {type_id}.{suffix}"))?;
-    let candidates = context
-        .struct_collections
-        .values()
-        .filter(|collection| {
-            collection.type_id == type_id
-                && collection
-                    .fields
-                    .get(suffix)
-                    .is_some_and(|field| field.type_id == field_type)
-        })
-        .collect::<Vec<_>>();
-    Ok(candidates)
-}
-
-fn encode_selected_field_offset(
-    base_local: u32,
-    suffix: &str,
-    candidates: &[&StructCollectionBinding],
-    out: &mut Vec<u8>,
-) -> Result<MemoryBinding, String> {
-    let first = candidates[0]
-        .fields
-        .get(suffix)
-        .cloned()
-        .ok_or_else(|| format!("missing web SoA field '{suffix}'"))?;
-    fn branch(
-        base_local: u32,
-        suffix: &str,
-        candidates: &[&StructCollectionBinding],
-        out: &mut Vec<u8>,
-    ) -> Result<(), String> {
-        let Some((candidate, rest)) = candidates.split_first() else {
-            out.push(0x00);
-            return Ok(());
-        };
-        out.push(0x20);
-        uleb(base_local, out);
-        out.push(0x41);
-        sleb(candidate.base, out);
-        out.extend([0x46, 0x04, I32]);
-        out.push(0x41);
-        sleb(candidate.fields[suffix].offset as i32, out);
-        out.push(0x05);
-        branch(base_local, suffix, rest, out)?;
-        out.push(0x0b);
-        Ok(())
-    }
-    branch(base_local, suffix, candidates, out)?;
-    Ok(first)
-}
-
 fn encode_struct_field_address(
     binding: &LocalBinding,
     suffix: &str,
@@ -5593,65 +5635,54 @@ fn encode_struct_field_address(
         uleb(view.len, out);
         out.extend([0x4e, 0x04, 0x40, 0x00, 0x0b]);
     }
-    let candidates = struct_field_binding(context, binding.type_id, suffix)?;
-    if candidates.is_empty() {
-        let field_type = context.named_structs[&binding.type_id][suffix];
-        let width = storage_width(field_type, context.types, context.named_structs)?;
-        // A scalar-only struct receiver can never arrive with a collection index.
-        // Keep the unreachable collection arm valid without inventing storage.
-        out.push(0x00);
-        return Ok(MemoryBinding {
-            handle: 0,
-            offset: 0,
-            type_id: field_type,
-            len: 0,
-            width,
-            stride: width,
-            scalar: false,
-        });
-    }
-    let field = encode_selected_field_offset(binding.index, suffix, &candidates, out)?;
-    out.push(0x20);
-    uleb(view.index, out);
-    out.push(0x41);
-    sleb(field.stride as i32, out);
-    out.extend([0x6c, 0x6a]);
-    Ok(field)
+    let place = context.struct_blocks.place(binding.type_id, suffix)?;
+    emit_view_field_address(binding.index, view.len, &[view.index], place, out);
+    Ok(place_binding(place))
 }
 
-fn scalar_field_candidates<'a>(
-    binding: &LocalBinding,
-    suffix: &str,
-    context: &'a EncodeContext<'_>,
-) -> Vec<&'a StructScalarBinding> {
-    context
-        .struct_scalars
-        .values()
-        .filter(|scalar| scalar.type_id == binding.type_id && scalar.fields.contains_key(suffix))
-        .collect()
-}
-
-fn encode_scalar_field_load(
+/// Pushes the address of a field of element `index` (the sum of
+/// `index_locals`) in a block of `len` elements at `base`:
+/// `base + len * scale + index * row` (docs/state_blocks.md).
+fn emit_view_field_address(
     base_local: u32,
-    suffix: &str,
-    candidates: &[&StructScalarBinding],
+    len_local: u32,
+    index_locals: &[u32],
+    place: crate::backend::state_blocks::LeafPlace,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some((candidate, rest)) = candidates.split_first() else {
-        out.push(0x00);
-        return Ok(());
-    };
-    let field = &candidate.fields[suffix];
+) {
     out.push(0x20);
     uleb(base_local, out);
+    if place.scale != 0 {
+        out.push(0x20);
+        uleb(len_local, out);
+        out.push(0x41);
+        sleb(place.scale as i32, out);
+        out.extend([0x6c, 0x6a]);
+    }
+    for (position, local) in index_locals.iter().enumerate() {
+        out.push(0x20);
+        uleb(*local, out);
+        if position > 0 {
+            out.push(0x6a);
+        }
+    }
     out.push(0x41);
-    sleb(candidate.base, out);
-    out.extend([0x46, 0x04, wasm_value_type(field.type_id)?]);
-    encode_scalar_memory_load(field, out)?;
-    out.push(0x05);
-    encode_scalar_field_load(base_local, suffix, rest, out)?;
-    out.push(0x0b);
-    Ok(())
+    sleb(place.row as i32, out);
+    out.extend([0x6c, 0x6a]);
+}
+
+/// The storage shape of a block leaf whose address is on the stack.
+fn place_binding(place: crate::backend::state_blocks::LeafPlace) -> MemoryBinding {
+    let width = block_leaf_width(place.kind_element);
+    MemoryBinding {
+        handle: 0,
+        offset: 0,
+        type_id: place.kind_element,
+        len: place.array_len.map_or(1, |len| len as i32),
+        width,
+        stride: width,
+        scalar: place.array_len.is_none(),
+    }
 }
 
 fn encode_struct_field_load(
@@ -5671,47 +5702,10 @@ fn encode_struct_field_load_with_prevalidated_index(
     out: &mut Vec<u8>,
 ) -> Result<TypeId, String> {
     let field_type = context.named_structs[&binding.type_id][suffix];
-    let view = binding
-        .struct_view
-        .ok_or_else(|| "web struct binding has no view metadata".to_string())?;
-    out.push(0x20);
-    uleb(view.index, out);
-    out.extend([0x41, 0, 0x48, 0x04, wasm_value_type(field_type)?]);
-    let scalar_candidates = scalar_field_candidates(binding, suffix, context);
-    encode_scalar_field_load(binding.index, suffix, &scalar_candidates, out)?;
-    out.push(0x05);
     let field =
         encode_struct_field_address(binding, suffix, context, view_index_prevalidated, out)?;
     encode_memory_load(field.type_id, out)?;
-    out.push(0x0b);
     Ok(field_type)
-}
-
-fn encode_scalar_field_store(
-    base_local: u32,
-    suffix: &str,
-    value_local: u32,
-    candidates: &[&StructScalarBinding],
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let Some((candidate, rest)) = candidates.split_first() else {
-        out.push(0x00);
-        return Ok(());
-    };
-    let field = &candidate.fields[suffix];
-    out.push(0x20);
-    uleb(base_local, out);
-    out.push(0x41);
-    sleb(candidate.base, out);
-    out.extend([0x46, 0x04, 0x40, 0x41]);
-    sleb(field.offset as i32, out);
-    out.push(0x20);
-    uleb(value_local, out);
-    encode_memory_store(field.type_id, out)?;
-    out.push(0x05);
-    encode_scalar_field_store(base_local, suffix, value_local, rest, out)?;
-    out.push(0x0b);
-    Ok(())
 }
 
 fn encode_struct_field_store_from_local(
@@ -5721,20 +5715,10 @@ fn encode_struct_field_store_from_local(
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let view = binding
-        .struct_view
-        .ok_or_else(|| "web struct binding has no view metadata".to_string())?;
-    out.push(0x20);
-    uleb(view.index, out);
-    out.extend([0x41, 0, 0x48, 0x04, 0x40]);
-    let scalar_candidates = scalar_field_candidates(binding, suffix, context);
-    encode_scalar_field_store(binding.index, suffix, value_local, &scalar_candidates, out)?;
-    out.push(0x05);
     let field = encode_struct_field_address(binding, suffix, context, false, out)?;
     out.push(0x20);
     uleb(value_local, out);
     encode_memory_store(field.type_id, out)?;
-    out.push(0x0b);
     Ok(())
 }
 
@@ -6842,14 +6826,10 @@ fn infer_struct_view_type(value: &SimpleExpr, context: &EncodeContext<'_>) -> Op
                     .map(|binding| binding.collection_type_id)
             })
             .or_else(|| {
-                receiver_struct_collection_candidates(name, context)
+                receiver_struct_array(name, context)
                     .ok()
                     .flatten()
-                    .and_then(|(_, candidates)| {
-                        candidates
-                            .first()
-                            .map(|candidate| candidate.collection.collection_type_id)
-                    })
+                    .map(|array| array.collection_type_id)
             })
             .or_else(|| {
                 context.foreach.get(name).and_then(|binding| {
@@ -6864,14 +6844,10 @@ fn infer_struct_view_type(value: &SimpleExpr, context: &EncodeContext<'_>) -> Op
                             )
                         })
                         .or_else(|| {
-                            receiver_struct_collection_candidates(&binding.collection_path, context)
+                            receiver_struct_array(&binding.collection_path, context)
                                 .ok()
                                 .flatten()
-                                .and_then(|(_, candidates)| {
-                                    candidates
-                                        .first()
-                                        .map(|candidate| candidate.collection.type_id)
-                                })
+                                .map(|array| array.element)
                         })
                         .or_else(|| {
                             context
@@ -6898,14 +6874,10 @@ fn infer_struct_view_type(value: &SimpleExpr, context: &EncodeContext<'_>) -> Op
                 named_struct_array_element_type(local.type_id, context.types, context.named_structs)
             })
             .or_else(|| {
-                receiver_struct_collection_candidates(collection_path, context)
+                receiver_struct_array(collection_path, context)
                     .ok()
                     .flatten()
-                    .and_then(|(_, candidates)| {
-                        candidates
-                            .first()
-                            .map(|candidate| candidate.collection.type_id)
-                    })
+                    .map(|array| array.element)
             })
             .or_else(|| {
                 context
@@ -9253,7 +9225,8 @@ function render(): i32 { return consume(""); }
         process.upsert_file("literal_table.stasis", source);
         process.compile().expect("compile literal table module");
 
-        let mut expected_offset = 0;
+        // State starts at 8: offset 0 is never a state address.
+        let mut expected_offset = 8;
         for (handle, value) in process.string_literals() {
             let metadata = process
                 .string_literal_metadata()
@@ -9385,7 +9358,7 @@ function render(): i32 { return consume(""); }
             "global samples: f32[4]; extern function audio_push_f32_interleaved(values: f32[], frames: i32): i32; function main(): i32 { samples[0] = 0.25; return audio_push_f32_interleaved(samples, 2); } function tick(): i32 { return 0; } function render(): i32 { return 0; }",
         );
         process.compile().expect("compile web audio view module");
-        assert_eq!(process.memory_layout()["samples"].offset, 0);
+        assert_eq!(process.memory_layout()["samples"].offset, 8);
         assert_ne!(
             process.memory_layout()["samples"].handle,
             process.memory_layout()["samples"].offset as i32
@@ -9413,7 +9386,7 @@ function render(): i32 { return consume(""); }
         let first = &process.memory_layout()["first"];
         let second = &process.memory_layout()["second"];
         let values = &process.memory_layout()["values"];
-        assert_eq!((first.offset, second.offset, values.offset), (0, 0, 0));
+        assert_eq!((first.offset, second.offset, values.offset), (8, 8, 8));
         assert_eq!((first.length, second.length, values.length), (0, 0, 2));
         assert_ne!(first.handle, 0);
         assert_ne!(second.handle, 0);

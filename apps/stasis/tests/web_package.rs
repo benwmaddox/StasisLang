@@ -545,7 +545,7 @@ function render(): i32 {
     let output = package(&workspace, Path::new("build/web-package"));
     let runtime = fs::read_to_string(output.join("game.js")).expect("byte memcpy runtime");
     let game = runtime_config(&runtime);
-    assert_eq!(game["collectionViewAbiVersion"], serde_json::json!(2));
+    assert_eq!(game["collectionViewAbiVersion"], serde_json::json!(3));
     for path in ["source", "destination"] {
         assert_eq!(
             game["memory"][path]["byte_backed"],

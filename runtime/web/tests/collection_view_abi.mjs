@@ -1,4 +1,4 @@
-export const COLLECTION_VIEW_ABI_VERSION = 2;
+export const COLLECTION_VIEW_ABI_VERSION = 3;
 
 export function collectionViewAbiGlobal(value = COLLECTION_VIEW_ABI_VERSION) {
   return new WebAssembly.Global({ value: "i32", mutable: false }, value);

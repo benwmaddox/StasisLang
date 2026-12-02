@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(metadata["entrypoints"]["main"]["returnType"], "i32");
         assert_eq!(metadata["hookPresent"], false);
         assert_eq!(metadata["imports"], json!([]));
-        assert_eq!(metadata["config"]["collectionViewAbiVersion"], 2);
+        assert_eq!(metadata["config"]["collectionViewAbiVersion"], 3);
         assert_eq!(metadata["config"]["stringLiteralTableVersion"], 1);
         assert_eq!(metadata["stateLayout"]["scalars"][0]["path"], "score");
         assert!(metadata["config"]["memory"].is_object());

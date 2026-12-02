@@ -34,6 +34,12 @@ pub(crate) enum MemberKind {
         element: TypeId,
         len: u64,
     },
+    /// `ascii[len]` / `utf8[len]` text bytes. Its length cells live outside the
+    /// block, so only Wasm places blocks that hold text (see `plan_instance_blocks`).
+    Text {
+        element: TypeId,
+        len: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +61,6 @@ pub(crate) struct StructBlockLayout {
     pub(crate) members: Vec<BlockMember>,
 }
 
-#[cfg(test)]
 impl StructBlockLayout {
     pub(crate) fn member(&self, name: &str) -> Option<&BlockMember> {
         self.members.iter().find(|member| member.name == name)
@@ -67,7 +72,6 @@ pub(crate) type StructBlockLayouts = BTreeMap<TypeId, Result<StructBlockLayout, 
 
 /// Where a leaf field (`hp`, `pos.x`, `slots`) sits in a block of `N` elements:
 /// at `N * scale + i * row`.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LeafPlace {
     pub(crate) scale: u64,
@@ -78,7 +82,6 @@ pub(crate) struct LeafPlace {
 }
 
 /// Resolves a dotted leaf path through nested struct members.
-#[cfg(test)]
 pub(crate) fn leaf_place(
     layouts: &StructBlockLayouts,
     struct_type: TypeId,
@@ -127,6 +130,15 @@ pub(crate) fn leaf_place(
         }
     }
     Err(format!("empty field path '{path}'"))
+}
+
+/// A primitive scalar or enum type named `type_name`: a block stores either as one value.
+fn resolve_block_scalar(type_name: &str, type_table: &TypeTable) -> Option<TypeId> {
+    resolve_primitive_scalar_type_id(type_name, type_table).or_else(|| {
+        type_table
+            .resolve(type_name.trim())
+            .filter(|type_id| type_table.is_enum(*type_id))
+    })
 }
 
 fn scalar_width(type_id: TypeId, type_table: &TypeTable) -> Option<u64> {
@@ -186,7 +198,7 @@ fn plan_struct(
     let mut problem = None;
     for field in fields {
         let type_name = field.type_name.trim();
-        let member = if let Some(element) = resolve_primitive_scalar_type_id(type_name, type_table)
+        let member = if let Some(element) = resolve_block_scalar(type_name, type_table)
             .filter(|element| scalar_width(*element, type_table).is_some())
         {
             let width = scalar_width(element, type_table).unwrap_or(4);
@@ -205,7 +217,14 @@ fn plan_struct(
                     None
                 }
                 Some(len) => {
-                    if struct_fields_by_name.contains_key(element_name) {
+                    let text_element = matches!(element_name, "ascii" | "utf8")
+                        .then(|| type_table.resolve_or_intern(type_name).ok())
+                        .flatten()
+                        .and_then(|text| type_table.indexed_element_type_id(text))
+                        .filter(|element| scalar_width(*element, type_table) == Some(1));
+                    if let Some(element) = text_element {
+                        Some((len, 1, MemberKind::Text { element, len }))
+                    } else if struct_fields_by_name.contains_key(element_name) {
                         let element = plan_struct(
                             element_name,
                             struct_fields_by_name,
@@ -226,9 +245,8 @@ fn plan_struct(
                             }
                             None => None,
                         }
-                    } else if let Some(element) =
-                        resolve_primitive_scalar_type_id(element_name, type_table)
-                            .filter(|element| scalar_width(*element, type_table).is_some())
+                    } else if let Some(element) = resolve_block_scalar(element_name, type_table)
+                        .filter(|element| scalar_width(*element, type_table).is_some())
                     {
                         let width = scalar_width(element, type_table).unwrap_or(4);
                         Some((width * len, width, MemberKind::Array { element, len }))
@@ -301,12 +319,201 @@ fn plan_struct(
     Ok(type_id)
 }
 
-#[cfg(feature = "native")]
 /// Where a block field's default comes from in the state initialization plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeafDefault {
     Scalar(String),
     Lane { collection: String, field: String },
+}
+
+/// One leaf field of a planned block, for any target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedLeaf {
+    pub(crate) default: LeafDefault,
+    /// Bytes from the start of the block.
+    pub(crate) offset: u64,
+    pub(crate) element: TypeId,
+    /// Values the leaf holds: 1 for a scalar, the lane length otherwise.
+    pub(crate) count: u64,
+    /// An array or collection lane rather than one scalar.
+    pub(crate) is_lane: bool,
+    /// Text bytes, whose length cells are outside the block.
+    pub(crate) is_text: bool,
+}
+
+/// One root instance's block: a global struct (N = 1) or global array of structs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedBlock {
+    pub(crate) path: String,
+    /// Elements in the block: 1 for a single struct.
+    pub(crate) count: u64,
+    pub(crate) bytes: u64,
+    pub(crate) leaves: Vec<PlannedLeaf>,
+}
+
+/// Plans a block for every root struct instance and struct collection whose type
+/// has a block layout. Leaf keys match the per-field registry keys.
+pub(crate) fn plan_block_places(
+    global_path_types: &crate::backend::compile_analysis::GlobalPathTypeMap,
+    collection_infos: &crate::backend::compile_analysis::CollectionInfoMap,
+    layouts: &StructBlockLayouts,
+    type_table: &TypeTable,
+) -> Vec<PlannedBlock> {
+    let is_struct = |type_id: &TypeId| layouts.contains_key(type_id);
+    // A root has no ancestor path that is itself a struct global.
+    let is_root = |path: &str| {
+        let mut prefix = String::new();
+        for segment in path
+            .split('.')
+            .take(path.split('.').count().saturating_sub(1))
+        {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(segment);
+            if global_path_types.get(&prefix).is_some_and(|t| is_struct(t))
+                || collection_infos.contains_key(&prefix)
+            {
+                return false;
+            }
+        }
+        true
+    };
+    let host_owned = |path: &str| path.contains("gfx_cmd") || path.starts_with("host_");
+
+    fn walk_whole(
+        layouts: &StructBlockLayouts,
+        layout: &StructBlockLayout,
+        prefix: &str,
+        base: u64,
+        leaves: &mut Vec<PlannedLeaf>,
+        collection_infos: &crate::backend::compile_analysis::CollectionInfoMap,
+    ) -> Option<()> {
+        for member in &layout.members {
+            let path = format!("{prefix}.{}", member.name);
+            let offset = base + member.start;
+            match &member.kind {
+                MemberKind::Scalar(element) => leaves.push(PlannedLeaf {
+                    default: LeafDefault::Scalar(path),
+                    offset,
+                    element: *element,
+                    count: 1,
+                    is_lane: false,
+                    is_text: false,
+                }),
+                MemberKind::Array { element, len } => leaves.push(PlannedLeaf {
+                    default: LeafDefault::Lane {
+                        collection: path,
+                        field: String::new(),
+                    },
+                    offset,
+                    element: *element,
+                    count: *len,
+                    is_lane: true,
+                    is_text: false,
+                }),
+                MemberKind::Text { element, len } => leaves.push(PlannedLeaf {
+                    default: LeafDefault::Lane {
+                        collection: path,
+                        field: String::new(),
+                    },
+                    offset,
+                    element: *element,
+                    count: *len,
+                    is_lane: true,
+                    is_text: true,
+                }),
+                MemberKind::Struct(inner) => {
+                    let inner = layouts.get(inner)?.as_ref().ok()?;
+                    walk_whole(layouts, inner, &path, offset, leaves, collection_infos)?;
+                }
+                MemberKind::StructArray { element, len } => {
+                    if !collection_infos.contains_key(&path) {
+                        return None;
+                    }
+                    let inner = layouts.get(element)?.as_ref().ok()?;
+                    walk_lanes(layouts, inner, &path, "", offset, *len, leaves)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn walk_lanes(
+        layouts: &StructBlockLayouts,
+        layout: &StructBlockLayout,
+        collection: &str,
+        field_prefix: &str,
+        base: u64,
+        count: u64,
+        leaves: &mut Vec<PlannedLeaf>,
+    ) -> Option<()> {
+        for member in &layout.members {
+            let field = if field_prefix.is_empty() {
+                member.name.clone()
+            } else {
+                format!("{field_prefix}.{}", member.name)
+            };
+            let offset = base + count * member.start;
+            let (element, values) = match &member.kind {
+                MemberKind::Scalar(element) => (*element, count),
+                MemberKind::Array { element, len } => (*element, count * len),
+                MemberKind::Struct(inner) => {
+                    let inner = layouts.get(inner)?.as_ref().ok()?;
+                    walk_lanes(layouts, inner, collection, &field, offset, count, leaves)?;
+                    continue;
+                }
+                // Arrays of structs inside collection elements have no lane storage.
+                MemberKind::StructArray { .. } | MemberKind::Text { .. } => return None,
+            };
+            leaves.push(PlannedLeaf {
+                default: LeafDefault::Lane {
+                    collection: collection.to_string(),
+                    field,
+                },
+                offset,
+                element,
+                count: values,
+                is_lane: true,
+                is_text: false,
+            });
+        }
+        Some(())
+    }
+
+    let mut blocks = Vec::new();
+    for (path, type_id) in global_path_types {
+        if !is_root(path) || host_owned(path) {
+            continue;
+        }
+        let mut leaves = Vec::new();
+        let (count, element_type) = if let Some(info) = collection_infos.get(path) {
+            let Some(element) = type_table.indexed_element_type_id(*type_id) else {
+                continue;
+            };
+            (u64::try_from(info.len).unwrap_or(0), element)
+        } else {
+            (1, *type_id)
+        };
+        let Some(Ok(layout)) = layouts.get(&element_type) else {
+            continue;
+        };
+        let planned = if collection_infos.contains_key(path) {
+            walk_lanes(layouts, layout, path, "", 0, count, &mut leaves)
+        } else {
+            walk_whole(layouts, layout, path, 0, &mut leaves, collection_infos)
+        };
+        if planned.is_none() || leaves.is_empty() {
+            continue;
+        }
+        blocks.push(PlannedBlock {
+            path: path.clone(),
+            count,
+            bytes: layout.size * count,
+            leaves,
+        });
+    }
+    blocks
 }
 
 #[cfg(feature = "native")]
@@ -320,7 +527,7 @@ pub(crate) struct BlockLeaf {
 }
 
 #[cfg(feature = "native")]
-/// One root instance's block: a global struct (N = 1) or global array of structs.
+/// One root instance's block, keyed for the native runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InstanceBlockPlan {
     pub(crate) path: String,
@@ -414,190 +621,70 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
 }
 
 #[cfg(feature = "native")]
-/// Plans a block for every root struct instance and struct collection whose type
-/// has a block layout. Field keys match the per-field registry keys, so the
-/// registry and slots can point into the block.
+/// The blocks of `plan_block_places`, keyed for the native runtime.
 pub(crate) fn plan_instance_blocks(
     global_path_types: &crate::backend::compile_analysis::GlobalPathTypeMap,
     collection_infos: &crate::backend::compile_analysis::CollectionInfoMap,
     layouts: &StructBlockLayouts,
     type_table: &TypeTable,
 ) -> Vec<InstanceBlockPlan> {
-    let is_struct = |type_id: &TypeId| layouts.contains_key(type_id);
-    // A root has no ancestor path that is itself a struct global.
-    let is_root = |path: &str| {
-        let mut prefix = String::new();
-        for segment in path
-            .split('.')
-            .take(path.split('.').count().saturating_sub(1))
-        {
-            if !prefix.is_empty() {
-                prefix.push('.');
-            }
-            prefix.push_str(segment);
-            if global_path_types.get(&prefix).is_some_and(|t| is_struct(t))
-                || collection_infos.contains_key(&prefix)
-            {
-                return false;
-            }
-        }
-        true
-    };
-    let host_owned = |path: &str| path.contains("gfx_cmd") || path.starts_with("host_");
-
-    fn walk_whole(
-        layouts: &StructBlockLayouts,
-        layout: &StructBlockLayout,
-        prefix: &str,
-        base: u64,
-        leaves: &mut Vec<BlockLeaf>,
-        collection_infos: &crate::backend::compile_analysis::CollectionInfoMap,
-    ) -> Option<()> {
-        for member in &layout.members {
-            let path = format!("{prefix}.{}", member.name);
-            let offset = base + member.start;
-            match &member.kind {
-                MemberKind::Scalar(element) => {
-                    let (kind, width) = storage_kind(*element);
-                    leaves.push(BlockLeaf {
+    plan_block_places(global_path_types, collection_infos, layouts, type_table)
+        .into_iter()
+        // Native text keeps its registered storage until its length cells move
+        // into blocks too.
+        .filter(|block| block.leaves.iter().all(|leaf| !leaf.is_text))
+        .map(|block| {
+            let leaves = block
+                .leaves
+                .into_iter()
+                .map(|leaf| {
+                    let (kind, width) = storage_kind(leaf.element);
+                    let (collection_hash, field_hash) = match &leaf.default {
+                        LeafDefault::Scalar(path) => {
+                            (crate::backend::emit::hash_global_path(path), 0)
+                        }
+                        LeafDefault::Lane { collection, field } => (
+                            crate::backend::emit::hash_global_path(collection),
+                            if field.is_empty() {
+                                0
+                            } else {
+                                crate::backend::emit::hash_foreach_field_suffix(field)
+                            },
+                        ),
+                    };
+                    BlockLeaf {
                         field: stasis_dynload::StateBlockField {
                             kind,
-                            collection_hash: crate::backend::emit::hash_global_path(&path),
-                            field_hash: 0,
-                            offset: offset as usize,
-                            len: None,
+                            collection_hash,
+                            field_hash,
+                            offset: leaf.offset as usize,
+                            len: leaf.is_lane.then_some(leaf.count as usize),
                         },
-                        default: LeafDefault::Scalar(path),
-                        count: 1,
+                        default: leaf.default,
+                        count: leaf.count as usize,
                         width,
-                    });
-                }
-                MemberKind::Array { element, len } => {
-                    let (kind, width) = storage_kind(*element);
-                    leaves.push(BlockLeaf {
-                        field: stasis_dynload::StateBlockField {
-                            kind,
-                            collection_hash: crate::backend::emit::hash_global_path(&path),
-                            field_hash: 0,
-                            offset: offset as usize,
-                            len: Some(*len as usize),
-                        },
-                        default: LeafDefault::Lane {
-                            collection: path,
-                            field: String::new(),
-                        },
-                        count: *len as usize,
-                        width,
-                    });
-                }
-                MemberKind::Struct(inner) => {
-                    let inner = layouts.get(inner)?.as_ref().ok()?;
-                    walk_whole(layouts, inner, &path, offset, leaves, collection_infos)?;
-                }
-                MemberKind::StructArray { element, len } => {
-                    if !collection_infos.contains_key(&path) {
-                        return None;
                     }
-                    let inner = layouts.get(element)?.as_ref().ok()?;
-                    walk_lanes(layouts, inner, &path, "", offset, *len, leaves)?;
-                }
+                })
+                .collect::<Vec<_>>();
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            fnv(&mut digest, block.path.as_bytes());
+            fnv(&mut digest, &block.count.to_le_bytes());
+            for leaf in &leaves {
+                let field = &leaf.field;
+                fnv(&mut digest, &[field.kind as u8]);
+                fnv(&mut digest, &field.collection_hash.to_le_bytes());
+                fnv(&mut digest, &field.field_hash.to_le_bytes());
+                fnv(&mut digest, &field.offset.to_le_bytes());
+                fnv(&mut digest, &field.len.unwrap_or(0).to_le_bytes());
             }
-        }
-        Some(())
-    }
-
-    fn walk_lanes(
-        layouts: &StructBlockLayouts,
-        layout: &StructBlockLayout,
-        collection: &str,
-        field_prefix: &str,
-        base: u64,
-        count: u64,
-        leaves: &mut Vec<BlockLeaf>,
-    ) -> Option<()> {
-        for member in &layout.members {
-            let field = if field_prefix.is_empty() {
-                member.name.clone()
-            } else {
-                format!("{field_prefix}.{}", member.name)
-            };
-            let offset = base + count * member.start;
-            let (element, values) = match &member.kind {
-                MemberKind::Scalar(element) => (*element, count),
-                MemberKind::Array { element, len } => (*element, count * len),
-                MemberKind::Struct(inner) => {
-                    let inner = layouts.get(inner)?.as_ref().ok()?;
-                    walk_lanes(layouts, inner, collection, &field, offset, count, leaves)?;
-                    continue;
-                }
-                // Arrays of structs inside collection elements have no lane storage.
-                MemberKind::StructArray { .. } => return None,
-            };
-            let (kind, width) = storage_kind(element);
-            leaves.push(BlockLeaf {
-                field: stasis_dynload::StateBlockField {
-                    kind,
-                    collection_hash: crate::backend::emit::hash_global_path(collection),
-                    field_hash: crate::backend::emit::hash_foreach_field_suffix(&field),
-                    offset: offset as usize,
-                    len: Some(values as usize),
-                },
-                default: LeafDefault::Lane {
-                    collection: collection.to_string(),
-                    field,
-                },
-                count: values as usize,
-                width,
-            });
-        }
-        Some(())
-    }
-
-    let mut plans = Vec::new();
-    for (path, type_id) in global_path_types {
-        if !is_root(path) || host_owned(path) {
-            continue;
-        }
-        let mut leaves = Vec::new();
-        let (count, element_type) = if let Some(info) = collection_infos.get(path) {
-            let Some(element) = type_table.indexed_element_type_id(*type_id) else {
-                continue;
-            };
-            (u64::try_from(info.len).unwrap_or(0), element)
-        } else {
-            (1, *type_id)
-        };
-        let Some(Ok(layout)) = layouts.get(&element_type) else {
-            continue;
-        };
-        let planned = if collection_infos.contains_key(path) {
-            walk_lanes(layouts, layout, path, "", 0, count, &mut leaves)
-        } else {
-            walk_whole(layouts, layout, path, 0, &mut leaves, collection_infos)
-        };
-        if planned.is_none() || leaves.is_empty() {
-            continue;
-        }
-        let bytes = (layout.size * count) as usize;
-        let mut digest = 0xcbf2_9ce4_8422_2325u64;
-        fnv(&mut digest, path.as_bytes());
-        fnv(&mut digest, &count.to_le_bytes());
-        for leaf in &leaves {
-            let field = &leaf.field;
-            fnv(&mut digest, &[field.kind as u8]);
-            fnv(&mut digest, &field.collection_hash.to_le_bytes());
-            fnv(&mut digest, &field.field_hash.to_le_bytes());
-            fnv(&mut digest, &field.offset.to_le_bytes());
-            fnv(&mut digest, &field.len.unwrap_or(0).to_le_bytes());
-        }
-        plans.push(InstanceBlockPlan {
-            path: path.clone(),
-            key: (crate::backend::emit::hash_global_path(path), digest),
-            bytes,
-            leaves,
-        });
-    }
-    plans
+            InstanceBlockPlan {
+                key: (crate::backend::emit::hash_global_path(&block.path), digest),
+                path: block.path,
+                bytes: block.bytes as usize,
+                leaves,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -704,12 +791,26 @@ mod tests {
     }
 
     #[test]
-    fn text_fields_have_no_block_layout() {
+    fn text_fields_are_wasm_block_lanes_but_native_keeps_them_out_of_blocks() {
         let (layouts, mut types) = plan(&[(
             "Label",
             vec![field("width", "i32"), field("text", "ascii[16]")],
         )]);
         let label = types.resolve_or_intern("Label").unwrap();
-        assert!(layouts[&label].is_err(), "{:?}", layouts[&label]);
+        let layout = layouts[&label].as_ref().expect("text has a block layout");
+        assert!(matches!(
+            layout.member("text").map(|member| &member.kind),
+            Some(MemberKind::Text { len: 16, .. })
+        ));
+        let globals = BTreeMap::from([("label".to_string(), label)]);
+        let collections = BTreeMap::new();
+        let places = plan_block_places(&globals, &collections, &layouts, &types);
+        assert_eq!(places.len(), 1);
+        assert!(places[0]
+            .leaves
+            .iter()
+            .any(|leaf| leaf.is_text && leaf.count == 16));
+        // Native text length cells are not in blocks yet, so native places none.
+        assert!(plan_instance_blocks(&globals, &collections, &layouts, &types).is_empty());
     }
 }
