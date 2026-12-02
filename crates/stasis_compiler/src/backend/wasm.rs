@@ -24,7 +24,7 @@ use crate::compiler::{
 };
 use crate::frontend::types::{
     TypeCategory, TypeId, TypeTable, TYPE_ID_BOOL, TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32,
-    TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8, TYPE_ID_VOID,
+    TYPE_ID_I64, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8, TYPE_ID_VOID,
 };
 use crate::ir::hir::FunctionHIR;
 use crate::ir::hir::{
@@ -45,7 +45,7 @@ mod bytes;
 
 use bytes::{append_target_features_section, encode_byte_op, ByteArray, ByteOp};
 
-use binary::{append_name_section, section, sleb, sleb64, string, uleb, F32, F64, I32};
+use binary::{append_name_section, section, sleb, sleb64, string, uleb, F32, F64, I32, I64};
 
 pub fn wasm_global_hash(path: &str) -> i32 {
     hash_global_path(path)
@@ -372,6 +372,13 @@ fn is_i32_lane(type_id: TypeId) -> bool {
     )
 }
 
+/// The source spelling of a type, for diagnostics.
+fn web_type_name(types: &TypeTable, type_id: TypeId) -> String {
+    types
+        .type_info(type_id)
+        .map_or_else(|| type_id.to_string(), |info| info.name.clone())
+}
+
 fn is_unsigned_i32_lane(type_id: TypeId) -> bool {
     matches!(type_id, TYPE_ID_U8 | TYPE_ID_U16 | TYPE_ID_U32)
 }
@@ -387,6 +394,8 @@ const HOST_PRINT_IMPORTS: [&str; 4] = ["print_i32", "print_int", "print_char", "
 fn wasm_value_type(type_id: TypeId) -> Result<u8, String> {
     if is_i32_lane(type_id) {
         Ok(I32)
+    } else if type_id == TYPE_ID_I64 {
+        Ok(I64)
     } else if type_id == TYPE_ID_F32 {
         Ok(F32)
     } else if type_id == TYPE_ID_F64 {
@@ -3580,6 +3589,11 @@ fn arithmetic_opcode(op: AssignOp, type_id: TypeId) -> Result<u8, String> {
         (AssignOp::Div, I32) => Ok(0x6d),
         (AssignOp::Mod, I32) if is_unsigned_i32_lane(type_id) => Ok(0x70),
         (AssignOp::Mod, I32) => Ok(0x6f),
+        (AssignOp::Add, I64) => Ok(0x7c),
+        (AssignOp::Sub, I64) => Ok(0x7d),
+        (AssignOp::Mul, I64) => Ok(0x7e),
+        (AssignOp::Div, I64) => Ok(0x7f),
+        (AssignOp::Mod, I64) => Ok(0x81),
         (AssignOp::Add, F32) => Ok(0x92),
         (AssignOp::Sub, F32) => Ok(0x93),
         (AssignOp::Mul, F32) => Ok(0x94),
@@ -4222,7 +4236,8 @@ fn encode_local_struct_array_address(
     let index_type = encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
     if !is_web_index_type(index_type, context) {
         return Err(format!(
-            "web collection index must be i32-compatible, found type {index_type}"
+            "web collection index must be i32-compatible, found type {}",
+            web_type_name(context.types, index_type)
         ));
     }
     out.push(0x21);
@@ -4375,7 +4390,8 @@ fn encode_receiver_array_address(
     let index_type = encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
     if !is_web_index_type(index_type, context) {
         return Err(format!(
-            "web collection index must be i32-compatible, found type {index_type}"
+            "web collection index must be i32-compatible, found type {}",
+            web_type_name(context.types, index_type)
         ));
     }
     out.push(0x21);
@@ -4838,7 +4854,8 @@ fn encode_receiver_struct_collection_field_address(
     let index_type = encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
     if !is_web_index_type(index_type, context) {
         return Err(format!(
-            "web collection index must be i32-compatible, found type {index_type}"
+            "web collection index must be i32-compatible, found type {}",
+            web_type_name(context.types, index_type)
         ));
     }
     out.push(0x21);
@@ -5883,7 +5900,8 @@ fn encode_memory_address(
     let index_type = encode_expr(index, context, out)?;
     if !is_web_index_type(index_type, context) {
         return Err(format!(
-            "web collection index must be i32-compatible, found type {index_type}"
+            "web collection index must be i32-compatible, found type {}",
+            web_type_name(context.types, index_type)
         ));
     }
     out.push(0x21);
@@ -5960,14 +5978,16 @@ fn encode_nested_memory_address(
     let outer_type = encode_expr_as(outer_index, Some(TYPE_ID_I32), context, out)?;
     if !is_web_index_type(outer_type, context) {
         return Err(format!(
-            "web outer collection index must be i32-compatible, found type {outer_type}"
+            "web outer collection index must be i32-compatible, found type {}",
+            web_type_name(context.types, outer_type)
         ));
     }
 
     let inner_type = encode_expr_as(inner_index, Some(TYPE_ID_I32), context, out)?;
     if !is_web_index_type(inner_type, context) {
         return Err(format!(
-            "web inner collection index must be i32-compatible, found type {inner_type}"
+            "web inner collection index must be i32-compatible, found type {}",
+            web_type_name(context.types, inner_type)
         ));
     }
     out.push(0x21);
@@ -6365,7 +6385,18 @@ fn encode_memory_store(type_id: TypeId, out: &mut Vec<u8>) -> Result<(), String>
     Ok(())
 }
 
+/// `i64` never converts implicitly, so mixing it with another lane is an error
+/// that names the explicit conversions.
+fn mixed_i64_error(context: &str, lhs: TypeId, rhs: TypeId) -> String {
+    format!(
+        "web {context} mixes i64 with another type (type ids {lhs} and {rhs}); i64 never converts implicitly (use i32_to_i64, u32_to_i64 or i64_to_i32)"
+    )
+}
+
 fn require_same_type(expected: TypeId, actual: TypeId, context: &str) -> Result<(), String> {
+    if (expected == TYPE_ID_I64 || actual == TYPE_ID_I64) && expected != actual {
+        return Err(mixed_i64_error(context, expected, actual));
+    }
     if wasm_value_type(expected)? == wasm_value_type(actual)? {
         Ok(())
     } else {
@@ -6397,6 +6428,13 @@ fn numeric_binary_result_type(
     rhs: TypeId,
     types: &TypeTable,
 ) -> Result<TypeId, String> {
+    if lhs == TYPE_ID_I64 || rhs == TYPE_ID_I64 {
+        return if lhs == rhs {
+            Ok(TYPE_ID_I64)
+        } else {
+            Err(mixed_i64_error("binary expression", lhs, rhs))
+        };
+    }
     let lhs_integer = is_i32_numeric_type(lhs, types);
     let rhs_integer = is_i32_numeric_type(rhs, types);
     if lhs_integer && rhs_integer {
@@ -6469,20 +6507,15 @@ fn encode_binary_operands(
     let mut rhs_bytes = Vec::new();
     let (lhs_type, rhs_type) = if child_expected.is_none() && matches!(lhs, SimpleExpr::Int(_)) {
         let rhs_type = encode_expr_as(rhs, None, context, &mut rhs_bytes)?;
-        let lhs_expected = context
-            .types
-            .unsigned_integer_bits(rhs_type)
-            .is_some()
+        let lhs_expected = (context.types.unsigned_integer_bits(rhs_type).is_some()
+            || rhs_type == TYPE_ID_I64)
             .then_some(rhs_type);
         let lhs_type = encode_expr_as(lhs, lhs_expected, context, &mut lhs_bytes)?;
         (lhs_type, rhs_type)
     } else {
         let lhs_type = encode_expr_as(lhs, child_expected, context, &mut lhs_bytes)?;
         let rhs_expected = child_expected.or_else(|| {
-            context
-                .types
-                .unsigned_integer_bits(lhs_type)
-                .is_some()
+            (context.types.unsigned_integer_bits(lhs_type).is_some() || lhs_type == TYPE_ID_I64)
                 .then_some(lhs_type)
         });
         let rhs_type = encode_expr_as(rhs, rhs_expected, context, &mut rhs_bytes)?;
@@ -6935,6 +6968,11 @@ fn encode_contextual_bitwise_operand(
                 "integer literal {value} does not fit contextual web type {type_id}"
             ));
         }
+        if type_id == TYPE_ID_I64 {
+            out.push(0x42);
+            sleb64(value, out);
+            return Ok(type_id);
+        }
         out.push(0x41);
         sleb(value as i32, out);
         return Ok(type_id);
@@ -6954,6 +6992,16 @@ fn encode_narrow_integer_normalization(type_id: TypeId, types: &TypeTable, out: 
 }
 
 fn bitwise_opcode(op: ExprBinaryOp, result_type: TypeId, types: &TypeTable) -> Result<u8, String> {
+    if result_type == TYPE_ID_I64 {
+        return match op {
+            ExprBinaryOp::BitAnd => Ok(0x83),
+            ExprBinaryOp::BitOr => Ok(0x84),
+            ExprBinaryOp::BitXor => Ok(0x85),
+            ExprBinaryOp::ShiftLeft => Ok(0x86),
+            ExprBinaryOp::ShiftRight => Ok(0x87),
+            _ => Err(format!("unsupported web i64 operator '{}'", op.spelling())),
+        };
+    }
     match op {
         ExprBinaryOp::BitAnd => Ok(0x71),
         ExprBinaryOp::BitOr => Ok(0x72),
@@ -7099,9 +7147,23 @@ fn encode_integer_bitwise_operands(
     out.extend(lhs_bytes);
     out.extend(rhs_bytes);
     if op.is_shift() {
-        out.push(0x41);
-        sleb(i32::from(lhs_width - 1), out);
-        out.push(0x71);
+        // A shift count is taken modulo the width of the shifted lane. An
+        // `i64` shifts by an `i64` count and any other lane by an `i32` one.
+        if lhs_type == TYPE_ID_I64 {
+            if rhs_type != TYPE_ID_I64 {
+                out.push(0xad); // i64.extend_i32_u
+            }
+            out.push(0x42);
+            sleb64(i64::from(lhs_width - 1), out);
+            out.push(0x83); // i64.and
+        } else {
+            if rhs_type == TYPE_ID_I64 {
+                out.push(0xa7); // i32.wrap_i64
+            }
+            out.push(0x41);
+            sleb(i32::from(lhs_width - 1), out);
+            out.push(0x71);
+        }
     }
     Ok(lhs_type)
 }
@@ -7123,11 +7185,23 @@ fn encode_expr_as(
                     out.push(0x44);
                     out.extend(0.0_f64.to_le_bytes());
                 }
+                TYPE_ID_I64 => out.extend([0x42, 0x00]),
                 _ => out.extend([0x41, 0x00]),
             }
             Ok(*type_id)
         }
+        SimpleExpr::Int(value) if expected == Some(TYPE_ID_I64) => {
+            out.push(0x42);
+            sleb64(*value, out);
+            Ok(TYPE_ID_I64)
+        }
         SimpleExpr::Int(value) => {
+            // A 32-bit lane holds -2^31..=2^32-1; anything wider needs an i64 context.
+            if *value < i64::from(i32::MIN) || *value > i64::from(u32::MAX) {
+                return Err(format!(
+                    "integer literal {value} does not fit a 32-bit lane; use an i64 context"
+                ));
+            }
             out.push(0x41);
             sleb(*value as i32, out);
             Ok(expected
@@ -7410,6 +7484,11 @@ fn encode_expr_as(
                         "integer literal {value} does not fit contextual web type {type_id}"
                     ));
                 }
+                if type_id == TYPE_ID_I64 {
+                    out.push(0x42);
+                    sleb64(value, out);
+                    return Ok(type_id);
+                }
                 out.push(0x41);
                 sleb(value as i32, out);
                 return Ok(type_id);
@@ -7431,6 +7510,12 @@ fn encode_expr_as(
                 out.extend(operand_bytes);
                 out.push(0x9a); // f64.neg
                 return Ok(TYPE_ID_F64);
+            }
+            if operand_type == TYPE_ID_I64 {
+                out.extend([0x42, 0x00]);
+                out.extend(operand_bytes);
+                out.push(0x7d); // i64.sub
+                return Ok(TYPE_ID_I64);
             }
             if context.types.integer_width_bits(operand_type).is_some() {
                 out.push(0x41);
@@ -7471,6 +7556,12 @@ fn encode_expr_as(
                     "web '{}' requires an exact builtin integer operand, found type {operand_type}",
                     ExprUnaryOp::BitwiseNot.spelling(),
                 ));
+            }
+            if operand_type == TYPE_ID_I64 {
+                out.push(0x42);
+                sleb64(-1, out);
+                out.push(0x85); // i64.xor
+                return Ok(TYPE_ID_I64);
             }
             out.push(0x41);
             sleb(-1, out);
@@ -7720,6 +7811,9 @@ fn is_inline_intrinsic(target: &str) -> bool {
             | "f64_min"
             | "f64_max"
             | "f32_to_bits"
+            | "i32_to_i64"
+            | "u32_to_i64"
+            | "i64_to_i32"
             | "fixed32_from_i32"
             | "fixed32_to_i32"
             | "fixed32_mul"
@@ -7943,6 +8037,31 @@ fn encode_inline_intrinsic(
             out.push(opcode);
             Ok(lane)
         }
+        "i32_to_i64" | "u32_to_i64" => {
+            let (from, opcode) = if target == "i32_to_i64" {
+                (TYPE_ID_I32, 0xac) // i64.extend_i32_s
+            } else {
+                (TYPE_ID_U32, 0xad) // i64.extend_i32_u
+            };
+            let actual = encode_expr_as(&args[0], Some(from), context, out)?;
+            if actual != from {
+                return Err(format!(
+                    "web conversion '{target}' requires type {from}, found {actual}"
+                ));
+            }
+            out.push(opcode);
+            Ok(TYPE_ID_I64)
+        }
+        "i64_to_i32" => {
+            let actual = encode_expr_as(&args[0], Some(TYPE_ID_I64), context, out)?;
+            if actual != TYPE_ID_I64 {
+                return Err(format!(
+                    "web conversion 'i64_to_i32' requires i64, found type {actual}"
+                ));
+            }
+            out.push(0xa7); // i32.wrap_i64
+            Ok(TYPE_ID_I32)
+        }
         "f32_to_bits" => {
             let actual = encode_expr_as(&args[0], Some(TYPE_ID_F32), context, out)?;
             require_same_type(TYPE_ID_F32, actual, "intrinsic argument")?;
@@ -8040,6 +8159,18 @@ fn encode_condition(
 ) -> Result<(), String> {
     match value {
         SimpleCondition::Comparison { lhs, op, rhs } => {
+            if is_wide_literal(lhs) {
+                // `4294967296 < value`: the literal takes the `i64` lane of
+                // the other side. Both are encoded in order into buffers, so
+                // the right side is only probed first when it is an `i64`.
+                let mut probe = Vec::new();
+                if encode_expr(rhs, context, &mut probe)? == TYPE_ID_I64 {
+                    let lhs_type = encode_expr_as(lhs, Some(TYPE_ID_I64), context, out)?;
+                    out.extend(probe);
+                    out.push(comparison_opcode(*op, lhs_type)?);
+                    return Ok(());
+                }
+            }
             let lhs_type = encode_expr(lhs, context, out)?;
             let rhs_type = encode_expr_as(rhs, Some(lhs_type), context, out)?;
             require_same_type(lhs_type, rhs_type, "comparison")?;
@@ -8068,6 +8199,18 @@ fn encode_condition(
     Ok(())
 }
 
+/// An integer literal, possibly negated.
+fn is_wide_literal(expression: &SimpleExpr) -> bool {
+    match expression {
+        SimpleExpr::Int(_) => true,
+        SimpleExpr::Unary {
+            op: ExprUnaryOp::Negate,
+            operand,
+        } => is_wide_literal(operand),
+        _ => false,
+    }
+}
+
 fn comparison_opcode(op: ComparisonOp, type_id: TypeId) -> Result<u8, String> {
     match (op, wasm_value_type(type_id)?) {
         (ComparisonOp::Eq, I32) => Ok(0x46),
@@ -8080,6 +8223,12 @@ fn comparison_opcode(op: ComparisonOp, type_id: TypeId) -> Result<u8, String> {
         (ComparisonOp::Le, I32) => Ok(0x4c),
         (ComparisonOp::Ge, I32) if is_unsigned_i32_lane(type_id) => Ok(0x4f),
         (ComparisonOp::Ge, I32) => Ok(0x4e),
+        (ComparisonOp::Eq, I64) => Ok(0x51),
+        (ComparisonOp::Ne, I64) => Ok(0x52),
+        (ComparisonOp::Lt, I64) => Ok(0x53),
+        (ComparisonOp::Gt, I64) => Ok(0x55),
+        (ComparisonOp::Le, I64) => Ok(0x57),
+        (ComparisonOp::Ge, I64) => Ok(0x59),
         (ComparisonOp::Eq, F32) => Ok(0x5b),
         (ComparisonOp::Ne, F32) => Ok(0x5c),
         (ComparisonOp::Lt, F32) => Ok(0x5d),
@@ -8119,6 +8268,7 @@ fn expression_returns_value(
 fn encode_zero(type_id: TypeId, out: &mut Vec<u8>) -> Result<(), String> {
     match wasm_value_type(type_id)? {
         I32 => out.extend([0x41, 0]),
+        I64 => out.extend([0x42, 0]),
         F32 => {
             out.push(0x43);
             out.extend(0.0f32.to_le_bytes());

@@ -67,8 +67,17 @@ Additional reserved keywords may be introduced later.
 ### 4.1 Primitive Types
 
 ```text
-u8 u16 u32 i32 f32 f64 bool void
+u8 u16 u32 i32 i64 f32 f64 bool void
 ```
+
+`i64` is a signed 64-bit integer lane for values only: locals, parameters,
+returns, literals, arithmetic, comparison, bitwise operations and shifts. It
+cannot be stored in globals, arrays, struct fields or extern signatures, and it
+never mixes implicitly with other lanes. Convert explicitly with `i32_to_i64`,
+`u32_to_i64` (widening) and `i64_to_i32` (wrapping to the low 32 bits). An
+unsuffixed literal takes the `i64` lane from its context. Division or remainder
+by zero, and `i64::MIN / -1`, trap. A shift count is reduced to its low 6 bits;
+`>>` is arithmetic. Host exports do not yet accept or return `i64`.
 
 ### 4.2 Composite Types
 
@@ -514,7 +523,7 @@ Method-style arithmetic/comparison forms are not part of the language surface.
 
 Integer bitwise operators are `&`, `^`, and `|`; unary `~` complements every
 bit in its integer lane. Shifts use `<<` and `>>`. These operators accept only
-the builtin integer lanes `u8`, `u16`, `u32`, and `i32`; booleans, floating
+the builtin integer lanes `u8`, `u16`, `u32`, `i32`, and `i64`; booleans, floating
 point values, and named types are not integer lanes.
 
 Bitwise binary operands for `&`, `^`, and `|` must use the same lane, and the
