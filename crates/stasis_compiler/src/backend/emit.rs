@@ -2772,21 +2772,33 @@ pub(crate) fn emit_host_print_call_statement(
         named_struct_field_types,
         foreach_bindings,
     )?;
+    if target == "print_string" {
+        // The host reads the text at its address, like any extern argument.
+        let words = emit_array_view_words(
+            builder,
+            &args[0],
+            argument.type_id,
+            argument.value,
+            values_by_name,
+            runtime_call_refs,
+            internal_calls,
+            constant_values,
+            type_table,
+        )?;
+        builder
+            .ins()
+            .call(runtime_call_refs.print_string, &words.values());
+        return Ok(true);
+    }
     if !is_i32_abi_compatible_type(argument.type_id, type_table) {
         return Err(format!(
             "host extern '{}' requires i32-abi-compatible argument, found type {}",
             target, argument.type_id
         ));
     }
-    if target == "print_i32" || target == "print_int" || target == "print_char" {
-        builder
-            .ins()
-            .call(runtime_call_refs.print_i32, &[argument.value]);
-    } else {
-        builder
-            .ins()
-            .call(runtime_call_refs.print_string, &[argument.value]);
-    }
+    builder
+        .ins()
+        .call(runtime_call_refs.print_i32, &[argument.value]);
     Ok(true)
 }
 
@@ -18268,7 +18280,12 @@ fn build_direct_runtime_call_import_ids(
         fallback
     };
     let print_string = if referenced_call_targets.contains("print_string") {
-        declare_void_call_import(module, "stasis_jit_print_string", linkage, 1)?
+        // `{data, len, length, char_length}` of the text.
+        let mut signature = module.make_signature();
+        for word in [types::I64, types::I32, types::I64, types::I64] {
+            signature.params.push(AbiParam::new(word));
+        }
+        declare_runtime_helper(module, "stasis_jit_print_string", signature, linkage)?
     } else {
         fallback
     };

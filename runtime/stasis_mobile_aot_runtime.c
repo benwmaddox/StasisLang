@@ -653,36 +653,60 @@ static const char *find_string(int32_t id) {
     return NULL;
 }
 
-static int32_t collection_meta_hash(int32_t hash, int32_t kind);
-static char *resolve_text(int32_t id);
+/* Text and array arguments of host externs arrive as four words
+ * (data, len, length, chars); see docs/host_extern_arrays.md. */
+static int stasis_text_view(const uint8_t *data, int32_t len, const int32_t *length, int32_t *out_length) {
+    int32_t count;
+    if (length == NULL || len < 0) return 0;
+    count = *length;
+    if (count < 0 || count > len || (count > 0 && data == NULL)) return 0;
+    *out_length = count;
+    return 1;
+}
+
+static char *stasis_text_copy(const uint8_t *data, int32_t len, const int32_t *length) {
+    int32_t count;
+    char *text;
+    int32_t index;
+    if (!stasis_text_view(data, len, length, &count)) return NULL;
+    text = (char *)malloc((size_t)count + 1);
+    if (text == NULL) return NULL;
+    for (index = 0; index < count; index += 1) {
+        if (data[index] == 0) {
+            free(text);
+            return NULL;
+        }
+        text[index] = (char)data[index];
+    }
+    text[count] = '\0';
+    return text;
+}
+
+static int stasis_text_write(
+    uint8_t *data, int32_t len, int32_t *length, int32_t *chars,
+    const char *value, int32_t count, int32_t char_count
+) {
+    if (data == NULL || length == NULL || len < 0 || count < 0 || count > len) return 0;
+    if (count > 0) memcpy(data, value, (size_t)count);
+    *length = count;
+    if (chars != NULL && chars != length) *chars = char_count;
+    return 1;
+}
+
 static StasisMobileExternalUrlOpener external_url_opener;
 
 void stasis_mobile_set_external_url_opener(StasisMobileExternalUrlOpener opener) {
     external_url_opener = opener;
 }
 
-int32_t stasis_jit_open_external_url(int32_t url) {
-    StasisArray *entry = find_array(url, 0, STASIS_VALUE_U8, 0);
+int32_t stasis_jit_open_external_url(uint8_t *url, int32_t url_len, int32_t *url_length, int32_t *url_chars) {
     int32_t length;
     char *value;
-    const char *literal;
-    size_t literal_length;
     int32_t result;
-    if (entry == NULL) entry = find_array(url, 0, STASIS_VALUE_I32, 0);
-    if (entry != NULL) {
-        length = stasis_jit_global_i32_load(collection_meta_hash(url, 1));
-        if (length <= 0 || length > STASIS_EXTERNAL_URL_MAX_BYTES ||
-            (size_t)length > entry->length) return -1;
-    } else {
-        literal = find_string(url);
-        if (literal == NULL) return -1;
-        literal_length = 0;
-        while (literal_length <= STASIS_EXTERNAL_URL_MAX_BYTES &&
-               literal[literal_length] != '\0') literal_length += 1;
-        if (literal_length == 0 || literal_length > STASIS_EXTERNAL_URL_MAX_BYTES) return -1;
-        length = (int32_t)literal_length;
-    }
-    value = resolve_text(url);
+    if (!stasis_text_view(url, url_len, url_length, &length)) return -1;
+    if (length <= 0 || length > STASIS_EXTERNAL_URL_MAX_BYTES) return -1;
+    (void)url_chars;
+    value = stasis_text_copy(url, url_len, url_length);
     if (value == NULL) return -1;
     if (!stasis_external_url_validate(value, length)) {
         free(value);
@@ -697,37 +721,6 @@ int32_t stasis_jit_open_external_url(int32_t url) {
     return result < 0 ? -1 : (result > 0 ? 1 : 0);
 }
 
-static char *resolve_text(int32_t id) {
-    StasisArray *entry = find_array(id, 0, STASIS_VALUE_U8, 0);
-    int32_t length;
-    char *text;
-    size_t index;
-    const char *literal;
-
-    if (entry == NULL) entry = find_array(id, 0, STASIS_VALUE_I32, 0);
-    if (entry != NULL) {
-        length = stasis_jit_global_i32_load(collection_meta_hash(id, 1));
-        if (length < 0 || (size_t)length > entry->length) return NULL;
-        text = (char *)malloc((size_t)length + 1);
-        if (text == NULL) return NULL;
-        for (index = 0; index < (size_t)length; index += 1) {
-            int32_t value = stasis_jit_global_i32_array_load(id, 0, (int32_t)index);
-            if (value <= 0 || value > 255) {
-                free(text);
-                return NULL;
-            }
-            text[index] = (char)value;
-        }
-        text[length] = '\0';
-        return text;
-    }
-
-    literal = find_string(id);
-    if (literal == NULL) return NULL;
-    text = (char *)malloc(strlen(literal) + 1);
-    if (text != NULL) strcpy(text, literal);
-    return text;
-}
 
 static int stasis_valid_utf8(const unsigned char *text) {
     const unsigned char *cursor = text;
@@ -777,17 +770,19 @@ int stasis_jit_audio_get_sample_rate(void) { return stasis_audio_get_sample_rate
 int stasis_jit_audio_get_channels(void) { return stasis_audio_get_channels(); }
 int stasis_jit_audio_get_queued_frames(void) { return stasis_audio_get_queued_frames(); }
 int stasis_jit_audio_get_underruns(void) { return stasis_audio_get_underruns(); }
-int stasis_jit_audio_push_f32_interleaved(int32_t samples, int32_t frames) {
+int stasis_jit_audio_push_f32_interleaved(uint8_t *samples, int32_t samples_len, int32_t *samples_length, int32_t *samples_chars, int32_t frames) {
     int32_t channels = stasis_audio_get_channels();
-    float *values;
-    if (frames <= 0 || channels <= 0) return 0;
-    values = stasis_jit_global_f32_array_ptr(samples, 0, frames * channels);
-    return values == NULL ? 0 : stasis_audio_push_f32_interleaved(values, frames);
+    (void)samples_length;
+    (void)samples_chars;
+    if (frames <= 0 || channels <= 0 || samples == NULL) return 0;
+    if ((int64_t)frames * (int64_t)channels > (int64_t)samples_len) return 0;
+    return stasis_audio_push_f32_interleaved((const float *)samples, frames);
 }
-int stasis_jit_audio_load_wav(int32_t path) {
-    char *value = resolve_text(path);
+int stasis_jit_audio_load_wav(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_audio_load_wav(value);
     free(value);
+    (void)path_chars;
     return result;
 }
 void stasis_jit_audio_release(int32_t asset_handle) { stasis_audio_release(asset_handle); }
@@ -804,16 +799,18 @@ void stasis_jit_audio_voice_set_paused(int32_t voice_handle, int32_t paused) {
 void stasis_jit_audio_voice_set_volume_pan(int32_t voice_handle, float volume, float pan) {
     stasis_audio_voice_set_volume_pan(voice_handle, volume, pan);
 }
-int stasis_jit_audio_load_music(int32_t path) {
-    char *value = resolve_text(path);
+int stasis_jit_audio_load_music(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_audio_load_music(value);
     free(value);
+    (void)path_chars;
     return result;
 }
-int stasis_jit_audio_load_effect(int32_t path) {
-    char *value = resolve_text(path);
+int stasis_jit_audio_load_effect(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_audio_load_effect(value);
     free(value);
+    (void)path_chars;
     return result;
 }
 int stasis_jit_audio_play_music(int32_t asset_handle, int32_t loop, float volume) {
@@ -830,22 +827,25 @@ int stasis_jit_audio_play_effect(int32_t asset_handle, float volume) {
     return stasis_audio_play_effect(asset_handle, volume);
 }
 
-int stasis_jit_gfx_load_sprite(int32_t path, int32_t max_w, int32_t max_h) {
-    char *value = resolve_text(path);
+int stasis_jit_gfx_load_sprite(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t max_w, int32_t max_h) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_gfx_load_sprite(value, max_w, max_h);
     free(value);
+    (void)path_chars;
     return result;
 }
-int stasis_jit_asset_request_sprite(int32_t path, int32_t max_w, int32_t max_h) {
-    char *value = resolve_text(path);
+int stasis_jit_asset_request_sprite(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t max_w, int32_t max_h) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_asset_request_sprite(value, max_w, max_h);
     free(value);
+    (void)path_chars;
     return result;
 }
-int stasis_jit_asset_request_audio(int32_t path) {
-    char *value = resolve_text(path);
+int stasis_jit_asset_request_audio(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_asset_request_audio(value);
     free(value);
+    (void)path_chars;
     return result;
 }
 int stasis_jit_asset_task_poll(int32_t task) { return stasis_asset_task_poll(task); }
@@ -870,37 +870,35 @@ void stasis_jit_ad_release(int32_t handle) { (void)handle; }
 void stasis_jit_portal_lifecycle(int32_t event) { (void)event; }
 void stasis_jit_gfx_release_sprite(int32_t handle) { stasis_gfx_release_sprite(handle); }
 void stasis_jit_gfx_release_font(int32_t handle) { stasis_gfx_release_font(handle); }
-int stasis_jit_gfx_dump_bmp(int32_t path) {
-    char *value = resolve_text(path);
+int stasis_jit_gfx_dump_bmp(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_gfx_dump_bmp(value);
     free(value);
+    (void)path_chars;
     return result;
 }
-int stasis_jit_gfx_dump_png(int32_t path) {
-    char *value = resolve_text(path);
+int stasis_jit_gfx_dump_png(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_gfx_dump_png(value);
     free(value);
+    (void)path_chars;
     return result;
 }
-int stasis_jit_gfx_cache_text(int32_t font, int32_t text) {
-    char *value = resolve_text(text);
+int stasis_jit_gfx_cache_text(int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
+    char *value = stasis_text_copy(text, text_len, text_length);
     int result = value == NULL || !stasis_valid_utf8((const unsigned char *)value)
         ? 0
         : stasis_gfx_cache_text(font, value);
+    (void)text_chars;
     free(value);
     return result;
 }
-int stasis_jit_platform_service_submit(
-    int32_t service,
-    int32_t action,
-    int32_t request_id,
-    int32_t key,
-    int32_t key_length
-) {
+int stasis_jit_platform_service_submit(int32_t service, int32_t action, int32_t request_id, uint8_t *key_text, int32_t key_text_len, int32_t *key_text_length, int32_t *key_text_chars, int32_t key_length) {
     char *value;
     int result;
     if (key_length <= 0) return STASIS_PLATFORM_SERVICE_SUBMIT_INVALID;
-    value = resolve_text(key);
+    (void)key_text_chars;
+    value = stasis_text_copy(key_text, key_text_len, key_text_length);
     if (value == NULL || (int32_t)strlen(value) < key_length) {
         free(value);
         return STASIS_PLATFORM_SERVICE_SUBMIT_INVALID;
@@ -910,19 +908,15 @@ int stasis_jit_platform_service_submit(
     free(value);
     return result;
 }
-int stasis_jit_platform_service_poll(
-    int32_t out_fields,
-    int32_t out_field_capacity,
-    int32_t out_text,
-    int32_t out_text_capacity
-) {
+int stasis_jit_platform_service_poll(uint8_t *out_fields, int32_t out_fields_len, int32_t *out_fields_length, int32_t *out_fields_chars, int32_t out_field_capacity, uint8_t *out_text, int32_t out_text_len, int32_t *out_text_length, int32_t *out_text_chars, int32_t out_text_capacity) {
     StasisPlatformServiceResponse response;
     int result;
-    int index;
-    int32_t fields[5];
+    int32_t *fields = (int32_t *)out_fields;
+    (void)out_fields_length;
+    (void)out_fields_chars;
     if (out_field_capacity < 5 || out_text_capacity <= 0) return -1;
-    stasis_jit_collection_i32_store(out_text, 1, 0);
-    stasis_jit_collection_i32_store(out_text, 3, 0);
+    if (fields == NULL || out_fields_len < out_field_capacity || out_text_len < out_text_capacity) return -1;
+    if (!stasis_text_write(out_text, out_text_len, out_text_length, out_text_chars, "", 0, 0)) return -1;
     memset(&response, 0, sizeof(response));
     result = stasis_platform_service_poll(&response, out_text_capacity);
     if (result != 1) return result;
@@ -931,15 +925,8 @@ int stasis_jit_platform_service_poll(
     fields[2] = response.request_id;
     fields[3] = response.status;
     fields[4] = response.value;
-    for (index = 0; index < 5; index += 1) {
-        stasis_jit_global_i32_array_store(out_fields, 0, index, fields[index]);
-    }
-    for (index = 0; index < response.text_length; index += 1) {
-        stasis_jit_global_i32_array_store(
-            out_text, 0, index, (int32_t)(unsigned char)response.text[index]);
-    }
-    stasis_jit_collection_i32_store(out_text, 1, response.text_length);
-    stasis_jit_collection_i32_store(out_text, 3, response.text_char_length);
+    if (!stasis_text_write(out_text, out_text_len, out_text_length, out_text_chars,
+            response.text, (int32_t)response.text_length, (int32_t)response.text_char_length)) return -1;
     return 1;
 }
 int stasis_jit_gfx_poll_reload(int32_t handle) { return stasis_gfx_poll_reload(handle); }
@@ -988,11 +975,11 @@ static void stasis_struct_f32_store(int32_t base, int32_t index, int32_t len, co
     else if (index < len) stasis_jit_global_f32_array_store(base, stasis_suffix_hash(suffix), index, value);
 }
 
-int stasis_jit_sprite_load_from(int32_t base, int32_t index, int32_t len, int32_t path, int32_t width, int32_t height) {
+int stasis_jit_sprite_load_from(int32_t base, int32_t index, int32_t len, uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t width, int32_t height) {
     int32_t loaded_handle;
     int32_t old_handle;
     if (width <= 0 || height <= 0 || (index >= 0 && index >= len)) return 0;
-    loaded_handle = stasis_jit_gfx_load_sprite(path, width, height);
+    loaded_handle = stasis_jit_gfx_load_sprite(path, path_len, path_length, path_chars, width, height);
     if (loaded_handle == 0) return 0;
     old_handle = stasis_struct_i32_load(base, index, "sprite_ref");
     stasis_struct_i32_store(base, index, len, "sprite_ref", loaded_handle);
@@ -1011,13 +998,11 @@ static size_t published_pixel_count(int32_t width, int32_t height) {
     return (size_t)width * (size_t)height;
 }
 
-static const void *published_range(int32_t handle, int kind, int32_t at, size_t count, size_t element) {
-    StasisArray *entry = find_array(handle, 0, kind, 0);
-    if (entry == NULL || entry->data == NULL || at < 0 ||
-        (size_t)at > entry->length || count > entry->length - (size_t)at) {
+static const void *published_range(const uint8_t *data, int32_t len, int32_t at, size_t count, size_t element) {
+    if (data == NULL || len < 0 || at < 0 || (size_t)at > (size_t)len || count > (size_t)len - (size_t)at) {
         return NULL;
     }
-    return (const unsigned char *)entry->data + (size_t)at * element;
+    return data + (size_t)at * element;
 }
 
 static void put_packed_rgba(unsigned char *out, int32_t color) {
@@ -1049,38 +1034,40 @@ int32_t stasis_jit_gfx_published_generation(void) {
 }
 
 int stasis_jit_sprite_publish_indexed(
-    int32_t base, int32_t index, int32_t len, int32_t indices, int32_t at,
-    int32_t width, int32_t height, int32_t palette
+    int32_t base, int32_t index, int32_t len, uint8_t *indices, int32_t indices_len, int32_t *indices_length, int32_t *indices_chars, int32_t at,
+    int32_t width, int32_t height, uint8_t *palette, int32_t palette_len, int32_t *palette_length, int32_t *palette_chars
 ) {
     size_t count = published_pixel_count(width, height);
-    StasisArray *colors = find_array(palette, 0, STASIS_VALUE_I32, 0);
+    const int32_t *colors = (const int32_t *)palette;
     const uint8_t *source;
     unsigned char *rgba;
     size_t i;
+    (void)indices_length; (void)indices_chars; (void)palette_length; (void)palette_chars;
     if (count == 0 || (index >= 0 && index >= len)) return 0;
-    source = (const uint8_t *)published_range(indices, STASIS_VALUE_U8, at, count, 1);
-    if (source == NULL || colors == NULL || colors->data == NULL) return 0;
+    source = (const uint8_t *)published_range(indices, indices_len, at, count, 1);
+    if (source == NULL || colors == NULL || palette_len < 0) return 0;
     rgba = (unsigned char *)malloc(count * 4u);
     if (rgba == NULL) return 0;
     for (i = 0; i < count; i += 1) {
-        if (source[i] >= colors->length) {
+        if (source[i] >= (size_t)palette_len) {
             free(rgba);
             return 0;
         }
-        put_packed_rgba(rgba + i * 4u, ((const int32_t *)colors->data)[source[i]]);
+        put_packed_rgba(rgba + i * 4u, colors[source[i]]);
     }
     return publish_sprite_rgba(base, index, len, rgba, width, height);
 }
 
 int stasis_jit_sprite_publish_rgba(
-    int32_t base, int32_t index, int32_t len, int32_t pixels, int32_t at, int32_t width, int32_t height
+    int32_t base, int32_t index, int32_t len, uint8_t *pixels, int32_t pixels_len, int32_t *pixels_length, int32_t *pixels_chars, int32_t at, int32_t width, int32_t height
 ) {
     size_t count = published_pixel_count(width, height);
     const int32_t *source;
     unsigned char *rgba;
     size_t i;
+    (void)pixels_length; (void)pixels_chars;
     if (count == 0 || (index >= 0 && index >= len)) return 0;
-    source = (const int32_t *)published_range(pixels, STASIS_VALUE_I32, at, count, sizeof(int32_t));
+    source = (const int32_t *)published_range(pixels, pixels_len, at, count, sizeof(int32_t));
     if (source == NULL) return 0;
     rgba = (unsigned char *)malloc(count * 4u);
     if (rgba == NULL) return 0;
@@ -1088,10 +1075,10 @@ int stasis_jit_sprite_publish_rgba(
     return publish_sprite_rgba(base, index, len, rgba, width, height);
 }
 
-int stasis_jit_text_run_load_from(int32_t base, int32_t index, int32_t len, int32_t font, int32_t text) {
+int stasis_jit_text_run_load_from(int32_t base, int32_t index, int32_t len, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
     int32_t loaded_handle;
     if (font <= 0 || (index >= 0 && index >= len)) return 0;
-    loaded_handle = stasis_jit_gfx_cache_text(font, text);
+    loaded_handle = stasis_jit_gfx_cache_text(font, text, text_len, text_length, text_chars);
     if (loaded_handle <= 0) return 0;
     stasis_struct_i32_store(base, index, len, "font", font);
     stasis_struct_i32_store(base, index, len, "handle", loaded_handle);
@@ -1099,12 +1086,13 @@ int stasis_jit_text_run_load_from(int32_t base, int32_t index, int32_t len, int3
     stasis_struct_f32_store(base, index, len, "height", stasis_jit_gfx_measure_text_cached_height(loaded_handle));
     return 1;
 }
-int stasis_jit_text_run_replace_from(int32_t base, int32_t index, int32_t len, int32_t font, int32_t text) {
+int stasis_jit_text_run_replace_from(int32_t base, int32_t index, int32_t len, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
     int32_t old_handle;
     int32_t loaded_handle;
     char *value;
     if (font <= 0 || (index >= 0 && index >= len)) return 0;
-    value = resolve_text(text);
+    (void)text_chars;
+    value = stasis_text_copy(text, text_len, text_length);
     if (value == NULL) return 0;
     old_handle = stasis_struct_i32_load(base, index, "handle");
     loaded_handle = stasis_gfx_replace_text(old_handle, font, value);
@@ -1116,38 +1104,45 @@ int stasis_jit_text_run_replace_from(int32_t base, int32_t index, int32_t len, i
     stasis_struct_f32_store(base, index, len, "height", stasis_jit_gfx_measure_text_cached_height(loaded_handle));
     return 1;
 }
-int stasis_jit_load_font(int32_t path, int32_t size) {
-    char *value = resolve_text(path);
+int stasis_jit_load_font(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t size) {
+    char *value = stasis_text_copy(path, path_len, path_length);
     int result = value == NULL ? 0 : stasis_load_font(value, size);
     free(value);
+    (void)path_chars;
     return result;
 }
 int stasis_jit_font_status(int32_t handle) { return stasis_font_status(handle); }
-float stasis_jit_measure_text(int32_t font, int32_t text) {
-    char *value = resolve_text(text);
+float stasis_jit_measure_text(int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
+    char *value = stasis_text_copy(text, text_len, text_length);
     float result = value == NULL ? 0.0f : stasis_measure_text(font, value);
+    (void)text_chars;
     free(value);
     return result;
 }
 void stasis_jit_sleep_ms(int32_t ms) { stasis_sleep_ms(ms); }
-static int stasis_write_ascii_result(int32_t out, const char *value, int length, int capacity) {
+static int stasis_ascii_result(
+    const char *value, int length, int capacity,
+    uint8_t *out, int32_t out_len, int32_t *out_length, int32_t *out_chars
+) {
     int index;
     if (length < 0 || length > capacity) return -1;
     for (index = 0; index < length; index += 1) {
         unsigned char ch = (unsigned char)value[index];
         if (ch < 32 || ch > 126) return -1;
-        stasis_jit_global_i32_array_store(out, 0, index, (int32_t)ch);
     }
-    return length;
+    return stasis_text_write(out, out_len, out_length, out_chars, value, length, length) ? length : -1;
 }
-int stasis_jit_storage_load_ascii(int32_t scope, int32_t key, int32_t out, int32_t capacity) {
+int stasis_jit_storage_load_ascii(uint8_t *scope, int32_t scope_len, int32_t *scope_length, int32_t *scope_chars, uint8_t *key, int32_t key_len, int32_t *key_length, int32_t *key_chars, uint8_t *out, int32_t out_len, int32_t *out_length, int32_t *out_chars, int32_t capacity) {
     char *scope_value;
     char *key_value;
     char *buffer;
     int loaded;
     if (capacity <= 0) return -1;
-    scope_value = resolve_text(scope);
-    key_value = resolve_text(key);
+    if (capacity > out_len) capacity = out_len;
+    if (capacity <= 0) return -1;
+    (void)scope_chars; (void)key_chars;
+    scope_value = stasis_text_copy(scope, scope_len, scope_length);
+    key_value = stasis_text_copy(key, key_len, key_length);
     buffer = (char *)malloc((size_t)capacity);
     if (scope_value == NULL || key_value == NULL || buffer == NULL) {
         free(scope_value);
@@ -1156,17 +1151,24 @@ int stasis_jit_storage_load_ascii(int32_t scope, int32_t key, int32_t out, int32
         return -1;
     }
     loaded = stasis_storage_load_ascii(scope_value, key_value, buffer, capacity);
-    loaded = stasis_write_ascii_result(out, buffer, loaded, capacity);
+    loaded = stasis_ascii_result(buffer, loaded, capacity, out, out_len, out_length, out_chars);
     free(scope_value);
     free(key_value);
     free(buffer);
     return loaded;
 }
-int stasis_jit_storage_save_ascii(int32_t scope, int32_t key, int32_t value, int32_t length) {
-    char *scope_value = resolve_text(scope);
-    char *key_value = resolve_text(key);
-    char *text_value = resolve_text(value);
-    int result = scope_value == NULL || key_value == NULL || text_value == NULL || length < 0
+int stasis_jit_storage_save_ascii(uint8_t *scope, int32_t scope_len, int32_t *scope_length, int32_t *scope_chars, uint8_t *key, int32_t key_len, int32_t *key_length, int32_t *key_chars, uint8_t *value, int32_t value_len, int32_t *value_length, int32_t *value_chars, int32_t length) {
+    char *scope_value;
+    char *key_value;
+    char *text_value;
+    int result;
+    int32_t value_count;
+    (void)scope_chars; (void)key_chars; (void)value_chars;
+    scope_value = stasis_text_copy(scope, scope_len, scope_length);
+    key_value = stasis_text_copy(key, key_len, key_length);
+    text_value = stasis_text_copy(value, value_len, value_length);
+    result = scope_value == NULL || key_value == NULL || text_value == NULL || length < 0 ||
+            !stasis_text_view(value, value_len, value_length, &value_count) || length > value_count
         ? 0
         : stasis_storage_save_ascii(scope_value, key_value, text_value, length);
     free(scope_value);
@@ -1174,41 +1176,46 @@ int stasis_jit_storage_save_ascii(int32_t scope, int32_t key, int32_t value, int
     free(text_value);
     return result;
 }
-int stasis_jit_clipboard_load_ascii(int32_t out, int32_t capacity) {
+int stasis_jit_clipboard_load_ascii(uint8_t *out, int32_t out_len, int32_t *out_length, int32_t *out_chars, int32_t capacity) {
     char *buffer;
     int loaded;
+    if (capacity <= 0) return -1;
+    if (capacity > out_len) capacity = out_len;
     if (capacity <= 0) return -1;
     buffer = (char *)malloc((size_t)capacity);
     if (buffer == NULL) return -1;
     loaded = stasis_clipboard_load_ascii(buffer, capacity);
-    loaded = stasis_write_ascii_result(out, buffer, loaded, capacity);
+    loaded = stasis_ascii_result(buffer, loaded, capacity, out, out_len, out_length, out_chars);
     free(buffer);
     return loaded;
 }
-int stasis_jit_clipboard_save_ascii(int32_t value, int32_t length) {
-    char *text_value = resolve_text(value);
-    int result = text_value == NULL || length < 0
+int stasis_jit_clipboard_save_ascii(uint8_t *value, int32_t value_len, int32_t *value_length, int32_t *value_chars, int32_t length) {
+    char *text_value = stasis_text_copy(value, value_len, value_length);
+    int result = text_value == NULL || length < 0 || length > *value_length
         ? 0
         : stasis_clipboard_save_ascii(text_value, length);
+    (void)value_chars;
     free(text_value);
     return result;
 }
-int stasis_jit_storage_load_i32(int32_t scope, int32_t key, int32_t fallback) {
-    char *scope_value = resolve_text(scope);
-    char *key_value = resolve_text(key);
+int stasis_jit_storage_load_i32(uint8_t *scope, int32_t scope_len, int32_t *scope_length, int32_t *scope_chars, uint8_t *key, int32_t key_len, int32_t *key_length, int32_t *key_chars, int32_t fallback) {
+    char *scope_value = stasis_text_copy(scope, scope_len, scope_length);
+    char *key_value = stasis_text_copy(key, key_len, key_length);
     int result = scope_value == NULL || key_value == NULL
         ? fallback
         : stasis_storage_load_i32(scope_value, key_value, fallback);
+    (void)scope_chars; (void)key_chars;
     free(scope_value);
     free(key_value);
     return result;
 }
-int stasis_jit_storage_save_i32(int32_t scope, int32_t key, int32_t value) {
-    char *scope_value = resolve_text(scope);
-    char *key_value = resolve_text(key);
+int stasis_jit_storage_save_i32(uint8_t *scope, int32_t scope_len, int32_t *scope_length, int32_t *scope_chars, uint8_t *key, int32_t key_len, int32_t *key_length, int32_t *key_chars, int32_t value) {
+    char *scope_value = stasis_text_copy(scope, scope_len, scope_length);
+    char *key_value = stasis_text_copy(key, key_len, key_length);
     int result = scope_value == NULL || key_value == NULL
         ? 0
         : stasis_storage_save_i32(scope_value, key_value, value);
+    (void)scope_chars; (void)key_chars;
     free(scope_value);
     free(key_value);
     return result;
@@ -1235,8 +1242,8 @@ int32_t stasis_jit_network_host_random_seed(void) {
     return 0;
 #endif
 }
-int32_t stasis_jit_network_host_start(int32_t content_id, int32_t content_length) {
-    return stasis_jit_network_host_start_bind(content_id, content_length, 0);
+int32_t stasis_jit_network_host_start(uint8_t *content_bytes, int32_t content_bytes_len, int32_t *content_bytes_length, int32_t *content_bytes_chars, int32_t content_length) {
+    return stasis_jit_network_host_start_bind(content_bytes, content_bytes_len, content_bytes_length, content_bytes_chars, content_length, 0);
 }
 static int32_t stasis_jit_network_host_start_bytes(const uint8_t *bundle, size_t length, int32_t bind_ipv4) {
 #if defined(STASIS_NETWORK_ENABLED)
@@ -1250,42 +1257,39 @@ static int32_t stasis_jit_network_host_start_bytes(const uint8_t *bundle, size_t
     (void)bundle; (void)length; (void)bind_ipv4; return -4;
 #endif
 }
-int32_t stasis_jit_network_host_start_bind(int32_t content_id, int32_t content_length, int32_t bind_ipv4) {
+int32_t stasis_jit_network_host_start_bind(uint8_t *content_bytes, int32_t content_bytes_len, int32_t *content_bytes_length, int32_t *content_bytes_chars, int32_t content_length, int32_t bind_ipv4) {
 #if defined(STASIS_NETWORK_ENABLED)
     if (stasis_network_handle != NULL || content_length <= 0 || content_length > 32 * 1024 * 1024) return -1;
-    uint8_t *bundle = stasis_jit_global_u8_array_ptr(content_id, 0, content_length);
-    if (bundle == NULL) return -1;
+    if (content_bytes == NULL || content_length > content_bytes_len) return -1;
     uint16_t port = 0;
-    stasis_network_host *host = stasis_network_host_start_bind(0, (uint32_t)bind_ipv4, bundle, (size_t)content_length, &port);
+    stasis_network_host *host = stasis_network_host_start_bind(0, (uint32_t)bind_ipv4, content_bytes, (size_t)content_length, &port);
     if (host == NULL) return -3;
     stasis_network_handle = host;
     return (int32_t)port;
 #else
-    (void)content_id; (void)content_length; (void)bind_ipv4; return -4;
+    (void)content_bytes; (void)content_bytes_len; (void)content_bytes_length; (void)content_bytes_chars;
+    (void)content_length; (void)bind_ipv4; return -4;
 #endif
 }
-int32_t stasis_jit_network_host_start_text(int32_t content_id) {
+int32_t stasis_jit_network_host_start_text(uint8_t *content, int32_t content_len, int32_t *content_length, int32_t *content_chars) {
 #if defined(STASIS_NETWORK_ENABLED)
-    char *bundle = resolve_text(content_id);
-    if (bundle == NULL) return -1;
-    int32_t result = stasis_jit_network_host_start_bytes(
-        (const uint8_t *)bundle, strlen(bundle), 0x7f000001);
-    free(bundle);
-    return result;
+    int32_t count;
+    if (!stasis_text_view(content, content_len, content_length, &count)) return -1;
+    (void)content_chars;
+    return stasis_jit_network_host_start_bytes(content, (size_t)count, 0x7f000001);
 #else
-    (void)content_id; return -4;
+    (void)content; (void)content_len; (void)content_length; (void)content_chars; return -4;
 #endif
 }
-int32_t stasis_jit_network_host_start_bind_text(int32_t content_id, int32_t bind_ipv4) {
+int32_t stasis_jit_network_host_start_bind_text(uint8_t *content, int32_t content_len, int32_t *content_length, int32_t *content_chars, int32_t bind_ipv4) {
 #if defined(STASIS_NETWORK_ENABLED)
-    char *bundle = resolve_text(content_id);
-    if (bundle == NULL) return -1;
-    int32_t result = stasis_jit_network_host_start_bytes(
-        (const uint8_t *)bundle, strlen(bundle), bind_ipv4);
-    free(bundle);
-    return result;
+    int32_t count;
+    if (!stasis_text_view(content, content_len, content_length, &count)) return -1;
+    (void)content_chars;
+    return stasis_jit_network_host_start_bytes(content, (size_t)count, bind_ipv4);
 #else
-    (void)content_id; (void)bind_ipv4; return -4;
+    (void)content; (void)content_len; (void)content_length; (void)content_chars;
+    (void)bind_ipv4; return -4;
 #endif
 }
 int32_t stasis_jit_network_host_status(void) {
@@ -1309,43 +1313,50 @@ int32_t stasis_jit_network_host_port(void) {
     return 0;
 #endif
 }
-int32_t stasis_jit_network_host_poll(int32_t fields_id, int32_t field_capacity, int32_t payload_id, int32_t payload_capacity) {
+int32_t stasis_jit_network_host_poll(uint8_t *fields, int32_t fields_len, int32_t *fields_length, int32_t *fields_chars, int32_t field_capacity, uint8_t *payload, int32_t payload_len, int32_t *payload_length, int32_t *payload_chars, int32_t payload_capacity) {
 #if defined(STASIS_NETWORK_ENABLED)
+    int32_t *field_values = (int32_t *)fields;
+    int32_t *payload_values = (int32_t *)payload;
     if (stasis_network_handle == NULL || field_capacity < 3 || payload_capacity < 0) return -1;
+    if (field_values == NULL || fields_len < field_capacity || payload_len < payload_capacity) return -1;
+    if (payload_capacity > 0 && payload_values == NULL) return -1;
     stasis_network_event event;
     int32_t result = stasis_network_host_poll(stasis_network_handle, &event);
     if (result <= 0) return result;
     if ((int32_t)event.length > payload_capacity) return -1;
-    stasis_jit_global_i32_array_store(fields_id, 0, 0, (int32_t)event.kind);
-    stasis_jit_global_i32_array_store(fields_id, 0, 1, (int32_t)event.connection);
-    stasis_jit_global_i32_array_store(fields_id, 0, 2, (int32_t)event.length);
-    for (uint32_t index = 0; index < event.length; index += 1) stasis_jit_global_i32_array_store(payload_id, 0, (int32_t)index, (int32_t)event.payload[index]);
+    field_values[0] = (int32_t)event.kind;
+    field_values[1] = (int32_t)event.connection;
+    field_values[2] = (int32_t)event.length;
+    for (uint32_t index = 0; index < event.length; index += 1) payload_values[index] = (int32_t)event.payload[index];
     return result;
 #else
-    (void)fields_id; (void)field_capacity; (void)payload_id; (void)payload_capacity; return -4;
+    (void)fields; (void)fields_len; (void)fields_length; (void)fields_chars; (void)field_capacity;
+    (void)payload; (void)payload_len; (void)payload_length; (void)payload_chars; (void)payload_capacity; return -4;
 #endif
 }
 int32_t stasis_mobile_network_copy_i32_payload(
-    int32_t payload_id,
+    const int32_t *payload,
     int32_t payload_length,
     uint8_t *out,
     int32_t out_capacity
 ) {
-    if (payload_length < 0 || out == NULL || out_capacity < payload_length) return -1;
+    if (payload_length < 0 || out == NULL || out_capacity < payload_length ||
+        (payload_length > 0 && payload == NULL)) return -1;
     /* Validate the complete source first so a malformed i32 mailbox never
      * produces a partially narrowed network frame. */
     for (int32_t index = 0; index < payload_length; index += 1) {
-        int32_t value = stasis_jit_global_i32_array_load(payload_id, 0, index);
+        int32_t value = payload[index];
         if (value < 0 || value > 255) return -1;
     }
     for (int32_t index = 0; index < payload_length; index += 1) {
-        out[index] = (uint8_t)stasis_jit_global_i32_array_load(payload_id, 0, index);
+        out[index] = (uint8_t)payload[index];
     }
     return payload_length;
 }
-int32_t stasis_jit_network_host_send(int32_t connection, int32_t payload_id, int32_t payload_length) {
+int32_t stasis_jit_network_host_send(int32_t connection, uint8_t *packet, int32_t packet_len, int32_t *packet_length, int32_t *packet_chars, int32_t payload_length) {
 #if defined(STASIS_NETWORK_ENABLED)
     if (stasis_network_handle == NULL || connection <= 0 || payload_length < 0 || payload_length > 64 * 1024) return -1;
+    if (payload_length > packet_len) return -1;
     /* The host mailbox contract uses i32[] so poll and send share one Stasis
      * buffer type. Match the desktop/JIT bridge by validating and narrowing
      * every element at this native boundary. */
@@ -1353,7 +1364,7 @@ int32_t stasis_jit_network_host_send(int32_t connection, int32_t payload_id, int
     uint8_t *payload = (uint8_t *)malloc(allocation);
     if (payload == NULL) return -1;
     if (stasis_mobile_network_copy_i32_payload(
-        payload_id, payload_length, payload, payload_length
+        (const int32_t *)packet, payload_length, payload, payload_length
     ) != payload_length) {
         free(payload);
         return -1;
@@ -1367,7 +1378,8 @@ int32_t stasis_jit_network_host_send(int32_t connection, int32_t payload_id, int
     free(payload);
     return result;
 #else
-    (void)connection; (void)payload_id; (void)payload_length; return -4;
+    (void)connection; (void)packet; (void)packet_len; (void)packet_length; (void)packet_chars;
+    (void)payload_length; return -4;
 #endif
 }
 void stasis_jit_network_host_stop(void) {
@@ -1453,12 +1465,9 @@ static stasis_network_client *stasis_network_client_handle;
 static atomic_flag stasis_network_client_lock = ATOMIC_FLAG_INIT;
 static int32_t stasis_network_client_background;
 
-static uint8_t *stasis_mobile_registered_u8(int32_t id, int32_t length) {
-    StasisArray *entry;
-    if (length < 0 || length > 64 * 1024) return NULL;
-    entry = find_array(id, 0, STASIS_VALUE_U8, 0);
-    if (entry == NULL || (size_t)length > entry->length) return NULL;
-    return (uint8_t *)entry->data;
+static uint8_t *stasis_mobile_registered_u8(uint8_t *data, int32_t len, int32_t length) {
+    if (length < 0 || length > 64 * 1024 || length > len || data == NULL) return NULL;
+    return data;
 }
 
 static void stasis_mobile_network_client_lock(void) {
@@ -1564,33 +1573,35 @@ int32_t stasis_web_network_status(void) {
 #endif
 }
 
-int32_t stasis_web_network_poll(int32_t out_id, int32_t capacity) {
+int32_t stasis_web_network_poll(uint8_t *out, int32_t out_len, int32_t *out_length, int32_t *out_chars, int32_t capacity) {
 #if defined(STASIS_NETWORK_CLIENT_ENABLED)
-    uint8_t *out;
+    uint8_t *buffer;
     int32_t result;
-    out = stasis_mobile_registered_u8(out_id, capacity);
-    if (out == NULL) return -1;
+    (void)out_length; (void)out_chars;
+    buffer = stasis_mobile_registered_u8(out, out_len, capacity);
+    if (buffer == NULL) return -1;
     stasis_mobile_network_client_lock();
     result = stasis_network_client_handle == NULL ? -4
         : stasis_network_client_poll(
-            stasis_network_client_handle, out, (size_t)capacity);
+            stasis_network_client_handle, buffer, (size_t)capacity);
     stasis_mobile_network_client_unlock();
     return result;
 #else
-    (void)out_id; (void)capacity;
+    (void)out; (void)out_len; (void)out_length; (void)out_chars; (void)capacity;
     return -4;
 #endif
 }
 
-int32_t stasis_web_network_send(int32_t payload_id, int32_t length) {
+int32_t stasis_web_network_send(uint8_t *packet, int32_t packet_len, int32_t *packet_length, int32_t *packet_chars, int32_t length) {
 #if defined(STASIS_NETWORK_CLIENT_ENABLED)
     static const uint8_t empty_payload = 0;
     uint8_t *payload;
     int32_t result;
+    (void)packet_length; (void)packet_chars;
     if (length == 0) {
         payload = (uint8_t *)&empty_payload;
     } else {
-        payload = stasis_mobile_registered_u8(payload_id, length);
+        payload = stasis_mobile_registered_u8(packet, packet_len, length);
         if (payload == NULL) return -1;
     }
     stasis_mobile_network_client_lock();
@@ -1600,7 +1611,7 @@ int32_t stasis_web_network_send(int32_t payload_id, int32_t length) {
     stasis_mobile_network_client_unlock();
     return result;
 #else
-    (void)payload_id; (void)length;
+    (void)packet; (void)packet_len; (void)packet_length; (void)packet_chars; (void)length;
     return -4;
 #endif
 }
@@ -1830,139 +1841,118 @@ void stasis_jit_collection_i32_store(int32_t hash, int32_t kind, int32_t value) 
 }
 
 void stasis_jit_print_i32(int32_t value) { printf("%d", value); }
-void stasis_jit_print_string(int32_t id) {
-    char *value = resolve_text(id);
-    if (value != NULL) fputs(value, stdout);
-    free(value);
+void stasis_jit_print_string(uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
+    int32_t count;
+    (void)text_chars;
+    if (!stasis_text_view(text, text_len, text_length, &count)) return;
+    if (count > 0) fwrite(text, 1, (size_t)count, stdout);
 }
 float stasis_jit_sin_fast(float value) { return sinf(value); }
 float stasis_jit_cos_fast(float value) { return cosf(value); }
 
-static void copy_i32_values(int32_t dst, int32_t di, int32_t src, int32_t si, int32_t count) {
-    int32_t index;
-    if (count <= 0 || di < 0 || si < 0) return;
-    if (dst == src && di > si && di < si + count) {
-        for (index = count; index > 0; index -= 1) {
-            int32_t value = stasis_jit_global_i32_array_load(src, 0, si + index - 1);
-            stasis_jit_global_i32_array_store(dst, 0, di + index - 1, value);
-        }
-        return;
-    }
-    for (index = 0; index < count; index += 1) {
-        int32_t value = stasis_jit_global_i32_array_load(src, 0, si + index);
-        stasis_jit_global_i32_array_store(dst, 0, di + index, value);
-    }
-}
-
-static int mobile_text_array_is_registered(int32_t collection_hash) {
-    return find_array(collection_hash, 0, STASIS_VALUE_U8, 0) != NULL ||
-        find_array(collection_hash, 0, STASIS_VALUE_I32, 0) != NULL;
-}
-
-static int32_t saturating_index_add(int32_t base, int32_t offset) {
-    int64_t value = (int64_t)base + (int64_t)offset;
-    if (value > INT32_MAX) return INT32_MAX;
-    if (value < INT32_MIN) return INT32_MIN;
-    return (int32_t)value;
-}
-
-static void copy_u8_values(int32_t dst, int32_t di, int32_t src, int32_t si, int32_t count) {
-    int32_t *values;
+/* Bulk element copies. `len` is the element count of each array. A source
+ * read outside its array yields 0 and a store outside its array is dropped;
+ * fully in-range copies use memmove. */
+static void copy_elements(
+    uint8_t *dst, int32_t dst_len, int32_t di,
+    const uint8_t *src, int32_t src_len, int32_t si,
+    int32_t count, size_t element, int reject_negative
+) {
     int32_t offset;
-    const char *literal = NULL;
-
-    if (count <= 0) return;
-    if (!mobile_text_array_is_registered(src)) literal = find_string(src);
-    if (literal != NULL) {
-        const size_t byte_length = strlen(literal);
-        for (offset = 0; offset < count; offset += 1) {
-            const int32_t source_index = saturating_index_add(si, offset);
-            const int32_t destination_index = saturating_index_add(di, offset);
-            int32_t value = 0;
-            if (source_index >= 0 && (size_t)source_index < byte_length) {
-                value = (unsigned char)literal[source_index];
-            }
-            stasis_jit_global_i32_array_store(dst, 0, destination_index, value);
-        }
+    uint8_t *values;
+    if (count <= 0 || dst == NULL || src == NULL) return;
+    if (reject_negative && (di < 0 || si < 0)) return;
+    if (di >= 0 && si >= 0 && di <= dst_len && si <= src_len &&
+        count <= dst_len - di && count <= src_len - si) {
+        memmove(dst + (size_t)di * element, src + (size_t)si * element, (size_t)count * element);
         return;
     }
-
-    if ((size_t)count > SIZE_MAX / sizeof(*values)) return;
-    values = (int32_t *)malloc((size_t)count * sizeof(*values));
+    if ((size_t)count > SIZE_MAX / element) return;
+    values = (uint8_t *)calloc((size_t)count, element);
     if (values == NULL) return;
     for (offset = 0; offset < count; offset += 1) {
-        values[offset] = stasis_jit_global_i32_array_load(
-            src, 0, saturating_index_add(si, offset));
+        int64_t from = (int64_t)si + offset;
+        if (from >= 0 && from < src_len) {
+            memcpy(values + (size_t)offset * element, src + (size_t)from * element, element);
+        }
     }
     for (offset = 0; offset < count; offset += 1) {
-        stasis_jit_global_i32_array_store(
-            dst, 0, saturating_index_add(di, offset), values[offset]);
+        int64_t to = (int64_t)di + offset;
+        if (to >= 0 && to < dst_len) {
+            memcpy(dst + (size_t)to * element, values + (size_t)offset * element, element);
+        }
     }
     free(values);
 }
 
-static void copy_f32_values(int32_t dst, int32_t di, int32_t src, int32_t si, int32_t count) {
-    int32_t index;
-    if (count <= 0 || di < 0 || si < 0) return;
-    if (dst == src && di > si && di < si + count) {
-        for (index = count; index > 0; index -= 1) {
-            float value = stasis_jit_global_f32_array_load(src, 0, si + index - 1);
-            stasis_jit_global_f32_array_store(dst, 0, di + index - 1, value);
-        }
-        return;
-    }
-    for (index = 0; index < count; index += 1) {
-        float value = stasis_jit_global_f32_array_load(src, 0, si + index);
-        stasis_jit_global_f32_array_store(dst, 0, di + index, value);
-    }
-}
-
-/* Bulk byte operations: the range must lie inside global byte storage, or the
+/* Bulk byte operations: the range must lie inside the byte array, or the
  * call is fatal before any byte is touched. */
-static uint8_t *global_byte_range(int32_t data, int32_t at, int32_t count) {
-    StasisArray *entry = find_array(data, 0, STASIS_VALUE_U8, 0);
-    if (entry == NULL || entry->data == NULL || at < 0 || count < 0 ||
-        (size_t)at > entry->length || (size_t)count > entry->length - (size_t)at) {
+static uint8_t *global_byte_range(uint8_t *data, int32_t len, int32_t at, int32_t count) {
+    if (len < 0 || at < 0 || count < 0 || at > len || count > len - at ||
+        (count > 0 && data == NULL)) {
         fprintf(stderr,
-            "stasis: fatal: bulk byte operation needs a range inside a global byte array "
+            "stasis: fatal: bulk byte operation needs a range inside a byte array "
             "(index %" PRId32 ", count %" PRId32 ")\n", at, count);
         abort();
     }
-    return (uint8_t *)entry->data + at;
+    return data + at;
 }
 
-int32_t stasis_jit_sys_index_of_u8(int32_t data, int32_t at, int32_t count, int32_t value) {
-    const uint8_t *start = global_byte_range(data, at, count);
-    const uint8_t *match = memchr(start, (uint8_t)value, (size_t)count);
+int32_t stasis_jit_sys_index_of_u8(uint8_t *data, int32_t data_len, int32_t *data_length, int32_t *data_chars, int32_t at, int32_t count, int32_t value) {
+    const uint8_t *start = global_byte_range(data, data_len, at, count);
+    const uint8_t *match = count == 0 ? NULL : memchr(start, (uint8_t)value, (size_t)count);
+    (void)data_length; (void)data_chars;
     return match == NULL ? -1 : at + (int32_t)(match - start);
 }
 
-int32_t stasis_jit_sys_index_of_non_ascii_u8(int32_t data, int32_t at, int32_t count) {
-    const uint8_t *start = global_byte_range(data, at, count);
+int32_t stasis_jit_sys_index_of_non_ascii_u8(uint8_t *data, int32_t data_len, int32_t *data_length, int32_t *data_chars, int32_t at, int32_t count) {
+    const uint8_t *start = global_byte_range(data, data_len, at, count);
     int32_t index;
+    (void)data_length; (void)data_chars;
     for (index = 0; index < count; index += 1) {
         if (start[index] >= 128) return at + index;
     }
     return -1;
 }
 
-void stasis_jit_sys_copy_u8(int32_t dst, int32_t at, int32_t src, int32_t src_at, int32_t count) {
+void stasis_jit_sys_copy_u8(uint8_t *dst, int32_t dst_len, int32_t *dst_length, int32_t *dst_chars, int32_t at, uint8_t *src, int32_t src_len, int32_t *src_length, int32_t *src_chars, int32_t src_at, int32_t count) {
     /* Both ranges are checked before anything is written. */
-    uint8_t *to = global_byte_range(dst, at, count);
-    const uint8_t *from = global_byte_range(src, src_at, count);
-    memmove(to, from, (size_t)count);
+    uint8_t *to = global_byte_range(dst, dst_len, at, count);
+    const uint8_t *from = global_byte_range(src, src_len, src_at, count);
+    (void)dst_length; (void)dst_chars; (void)src_length; (void)src_chars;
+    if (count > 0) memmove(to, from, (size_t)count);
 }
 
-void stasis_jit_sys_fill_u8(int32_t data, int32_t at, int32_t count, int32_t value) {
-    memset(global_byte_range(data, at, count), (uint8_t)value, (size_t)count);
+void stasis_jit_sys_fill_u8(uint8_t *data, int32_t data_len, int32_t *data_length, int32_t *data_chars, int32_t at, int32_t count, int32_t value) {
+    (void)data_length; (void)data_chars;
+    if (count > 0) memset(global_byte_range(data, data_len, at, count), (uint8_t)value, (size_t)count);
+    else (void)global_byte_range(data, data_len, at, count);
 }
-
-void stasis_jit_sys_memcpy_u8(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_u8_values(d, di, s, si, n); }
-void stasis_jit_sys_memcpy_i32(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_i32_values(d, di, s, si, n); }
-void stasis_jit_sys_memcpy_f32(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_f32_values(d, di, s, si, n); }
 
 /* Mobile AOT has no live swap coordinator; retain the shared import contract as a no-op. */
 void stasis_jit_reject_code_swap(void) {}
-void stasis_jit_sys_memmove_u8(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_u8_values(d, di, s, si, n); }
-void stasis_jit_sys_memmove_i32(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_i32_values(d, di, s, si, n); }
-void stasis_jit_sys_memmove_f32(int32_t d, int32_t di, int32_t s, int32_t si, int32_t n) { copy_f32_values(d, di, s, si, n); }
+
+void stasis_jit_sys_memcpy_u8(uint8_t *d, int32_t d_len, int32_t *d_length, int32_t *d_chars, int32_t di, uint8_t *s, int32_t s_len, int32_t *s_length, int32_t *s_chars, int32_t si, int32_t n) {
+    (void)d_length; (void)d_chars; (void)s_length; (void)s_chars;
+    copy_elements(d, d_len, di, s, s_len, si, n, 1, 0);
+}
+void stasis_jit_sys_memmove_u8(uint8_t *d, int32_t d_len, int32_t *d_length, int32_t *d_chars, int32_t di, uint8_t *s, int32_t s_len, int32_t *s_length, int32_t *s_chars, int32_t si, int32_t n) {
+    (void)d_length; (void)d_chars; (void)s_length; (void)s_chars;
+    copy_elements(d, d_len, di, s, s_len, si, n, 1, 0);
+}
+void stasis_jit_sys_memcpy_i32(uint8_t *d, int32_t d_len, int32_t *d_length, int32_t *d_chars, int32_t di, uint8_t *s, int32_t s_len, int32_t *s_length, int32_t *s_chars, int32_t si, int32_t n) {
+    (void)d_length; (void)d_chars; (void)s_length; (void)s_chars;
+    copy_elements(d, d_len, di, s, s_len, si, n, 4, 1);
+}
+void stasis_jit_sys_memmove_i32(uint8_t *d, int32_t d_len, int32_t *d_length, int32_t *d_chars, int32_t di, uint8_t *s, int32_t s_len, int32_t *s_length, int32_t *s_chars, int32_t si, int32_t n) {
+    (void)d_length; (void)d_chars; (void)s_length; (void)s_chars;
+    copy_elements(d, d_len, di, s, s_len, si, n, 4, 1);
+}
+void stasis_jit_sys_memcpy_f32(uint8_t *d, int32_t d_len, int32_t *d_length, int32_t *d_chars, int32_t di, uint8_t *s, int32_t s_len, int32_t *s_length, int32_t *s_chars, int32_t si, int32_t n) {
+    (void)d_length; (void)d_chars; (void)s_length; (void)s_chars;
+    copy_elements(d, d_len, di, s, s_len, si, n, 4, 1);
+}
+void stasis_jit_sys_memmove_f32(uint8_t *d, int32_t d_len, int32_t *d_length, int32_t *d_chars, int32_t di, uint8_t *s, int32_t s_len, int32_t *s_length, int32_t *s_chars, int32_t si, int32_t n) {
+    (void)d_length; (void)d_chars; (void)s_length; (void)s_chars;
+    copy_elements(d, d_len, di, s, s_len, si, n, 4, 1);
+}

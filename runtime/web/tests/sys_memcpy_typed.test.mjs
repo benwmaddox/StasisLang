@@ -88,60 +88,55 @@ async function loadRuntime(game, memory) {
 }
 
 function typedGame() {
-  return {
-    memory: {
-      i32Source: { hash: 101, handle: 1101, offset: 0, type_id: 1, length: 5, stride: 8 },
-      i32Destination: { hash: 202, handle: 1202, offset: 64, type_id: 1, length: 5, stride: 8 },
-      f32Source: { hash: 303, handle: 1303, offset: 128, type_id: 2, length: 4, stride: 12 },
-      f32Destination: { hash: 404, handle: 1404, offset: 192, type_id: 2, length: 4, stride: 12 },
-      invalid: { hash: 505, handle: 1505, offset: 65535, type_id: 1, length: 4, stride: 8 },
-    },
-    strings: {},
-    assets: {},
-  };
+  return { memory: {}, strings: {}, assets: {} };
 }
 
-test("web typed memcpy imports copy strided i32/f32 values by opaque handle", async () => {
+// Array words: data (memory offset), len (capacity), lengthAddr, charLengthAddr.
+const i32Source = [0, 5, 0, 0];
+const i32Destination = [64, 5, 0, 0];
+const f32Source = [128, 4, 0, 0];
+const f32Destination = [192, 4, 0, 0];
+const outOfMemory = [65535, 4, 0, 0];
+
+test("web typed memcpy imports copy i32/f32 values by address", async () => {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const game = typedGame();
   const view = new DataView(memory.buffer);
-  for (let index = 0; index < 5; index += 1) view.setInt32(index * 8, index * 11 - 7, true);
-  for (let index = 0; index < 4; index += 1) view.setFloat32(128 + index * 12, index + 0.25, true);
+  for (let index = 0; index < 5; index += 1) view.setInt32(index * 4, index * 11 - 7, true);
+  for (let index = 0; index < 4; index += 1) view.setFloat32(128 + index * 4, index + 0.25, true);
   const env = await loadRuntime(game, memory);
-
-  env.sys_memcpy_i32(1202, 1, 1101, 0, 4);
+  env.sys_memcpy_i32(...i32Destination, 1, ...i32Source, 0, 4);
   assert.deepEqual(
-    Array.from({ length: 5 }, (_, index) => view.getInt32(64 + index * 8, true)),
+    Array.from({ length: 5 }, (_, index) => view.getInt32(64 + index * 4, true)),
     [0, -7, 4, 15, 26]
   );
-  env.sys_memcpy_f32(1404, 0, 1303, 0, 4);
+  env.sys_memcpy_f32(...f32Destination, 0, ...f32Source, 0, 4);
   assert.deepEqual(
-    Array.from({ length: 4 }, (_, index) => view.getFloat32(192 + index * 12, true)),
+    Array.from({ length: 4 }, (_, index) => view.getFloat32(192 + index * 4, true)),
     [0.25, 1.25, 2.25, 3.25]
   );
 });
 
-test("web typed memcpy uses opaque handles and preserves overlap", async () => {
+test("web typed memcpy by address preserves overlap", async () => {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const game = typedGame();
   const view = new DataView(memory.buffer);
-  for (let index = 0; index < 5; index += 1) view.setInt32(index * 8, index + 1, true);
-  for (let index = 0; index < 4; index += 1) view.setFloat32(128 + index * 12, index + 10.5, true);
+  for (let index = 0; index < 5; index += 1) view.setInt32(index * 4, index + 1, true);
+  for (let index = 0; index < 4; index += 1) view.setFloat32(128 + index * 4, index + 10.5, true);
   const env = await loadRuntime(game, memory);
-
-  env.sys_memcpy_i32(1101, 1, 1101, 0, 4);
+  env.sys_memcpy_i32(...i32Source, 1, ...i32Source, 0, 4);
   assert.deepEqual(
-    Array.from({ length: 5 }, (_, index) => view.getInt32(index * 8, true)),
+    Array.from({ length: 5 }, (_, index) => view.getInt32(index * 4, true)),
     [1, 1, 2, 3, 4]
   );
-  env.sys_memcpy_f32(1404, 0, 1303, 1, 3);
+  env.sys_memcpy_f32(...f32Destination, 0, ...f32Source, 1, 3);
   assert.deepEqual(
-    Array.from({ length: 4 }, (_, index) => view.getFloat32(192 + index * 12, true)),
+    Array.from({ length: 4 }, (_, index) => view.getFloat32(192 + index * 4, true)),
     [11.5, 12.5, 13.5, 0]
   );
 });
 
-test("web typed memcpy ignores invalid layouts and out-of-range elements", async () => {
+test("web typed memcpy ignores out-of-memory arrays and out-of-range elements", async () => {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const game = typedGame();
   const view = new DataView(memory.buffer);
@@ -149,15 +144,14 @@ test("web typed memcpy ignores invalid layouts and out-of-range elements", async
   view.setInt32(64, 77, true);
   view.setFloat32(128, 6.5, true);
   const env = await loadRuntime(game, memory);
-
-  env.sys_memcpy_i32(1202, 4, 1101, 4, 3);
-  assert.equal(view.getInt32(64 + 4 * 8, true), 0);
-  env.sys_memcpy_i32(1505, 0, 1101, 0, 2);
+  env.sys_memcpy_i32(...i32Destination, 4, ...i32Source, 4, 3);
+  assert.equal(view.getInt32(64 + 4 * 4, true), 0);
+  env.sys_memcpy_i32(...outOfMemory, 0, ...i32Source, 0, 2);
   assert.equal(view.getInt32(64, true), 77);
-  env.sys_memcpy_i32(1202, 0, 1505, 0, 2);
+  env.sys_memcpy_i32(...i32Destination, 0, ...outOfMemory, 0, 2);
   assert.equal(view.getInt32(64, true), 0);
-  env.sys_memcpy_f32(1404, 0, 1303, -1, 2);
+  env.sys_memcpy_f32(...f32Destination, 0, ...f32Source, -1, 2);
   assert.equal(view.getFloat32(192, true), 0);
-  env.sys_memcpy_f32(1404, 0, 1303, 0, 0);
+  env.sys_memcpy_f32(...f32Destination, 0, ...f32Source, 0, 0);
   assert.equal(view.getFloat32(192, true), 0);
 });

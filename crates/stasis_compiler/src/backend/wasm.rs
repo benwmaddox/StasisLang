@@ -2176,7 +2176,7 @@ fn encode_module(
         code_section.extend(body);
     }
     for op in &byte_ops {
-        let body = encode_byte_op(*op, has_memory, memory_bytes);
+        let body = encode_byte_op(*op, has_memory);
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
     }

@@ -340,7 +340,7 @@ fn descending(to: u32, from: u32, size: u32, out: &mut Vec<u8>) {
 
 /// `copy_bytes(dst, at, src, src_at, count)`: both ranges are checked before
 /// anything is written.
-fn encode_copy_bytes(has_memory: bool, state_end: u32) -> Vec<u8> {
+fn encode_copy_bytes(has_memory: bool) -> Vec<u8> {
     const DST_BASE: u32 = 0;
     const DST_LEN: u32 = 1;
     const DST_AT: u32 = 4;
@@ -354,8 +354,7 @@ fn encode_copy_bytes(has_memory: bool, state_end: u32) -> Vec<u8> {
         out.extend([UNREACHABLE, END]);
         return out;
     }
-    for (base, at, len) in [(DST_BASE, DST_AT, DST_LEN), (SRC_BASE, SRC_AT, SRC_LEN)] {
-        trap_outside_state(base, state_end, &mut out);
+    for (at, len) in [(DST_AT, DST_LEN), (SRC_AT, SRC_LEN)] {
         local(LOCAL_GET, at, &mut out);
         local(LOCAL_GET, len, &mut out);
         out.push(I32_GT_U);
@@ -375,21 +374,11 @@ fn encode_copy_bytes(has_memory: bool, state_end: u32) -> Vec<u8> {
     out
 }
 
-/// Traps unless the array at `base` is global state. Literals and other
-/// read-only data follow the state in memory, at `state_end` and above.
-fn trap_outside_state(base: u32, state_end: u32, out: &mut Vec<u8>) {
-    local(LOCAL_GET, base, out);
-    constant(state_end as i32, out);
-    out.extend([I32_GE_U, IF, VOID_BLOCK, UNREACHABLE, END]);
-}
-
-/// The size-prefixed-ready body (locals and code) of one operation. The
-/// checked operations (all but `Copy`) trap for an array outside the global
-/// state, which ends at `state_end`.
-pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool, state_end: u32) -> Vec<u8> {
+/// The size-prefixed-ready body (locals and code) of one operation.
+pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool) -> Vec<u8> {
     match op {
         ByteOp::Copy => return encode_copy(has_memory),
-        ByteOp::CopyBytes => return encode_copy_bytes(has_memory, state_end),
+        ByteOp::CopyBytes => return encode_copy_bytes(has_memory),
         _ => {}
     }
     // The array's words come first: its data address and capacity.
@@ -411,7 +400,6 @@ pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool, state_end: u32) -> Ve
         return out;
     }
 
-    trap_outside_state(base, state_end, &mut out);
     // Unsigned comparisons also reject a negative `at` or `count`.
     local(LOCAL_GET, AT, &mut out);
     local(LOCAL_GET, len, &mut out);

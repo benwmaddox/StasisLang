@@ -70,14 +70,27 @@ export async function loadRuntime(game, options = {}) {
       width: 0, height: 0, getContext: kind => kind === "2d" ? context2d : null
     } : {},
   };
+  // Writes game.strings[id] into linear memory (as the compiler lays out a
+  // literal: {length, char_length} then the bytes) and returns the four
+  // argument words (data, len, lengthAddr, charLengthAddr).
+  const words = id => {
+    const text = game.strings?.[id] ?? "";
+    const bytes = new TextEncoder().encode(text);
+    const header = 1024 + id * 256;
+    const view = new DataView(memory.buffer);
+    view.setInt32(header, bytes.length, true);
+    view.setInt32(header + 4, [...text].length, true);
+    new Uint8Array(memory.buffer, header + 8, bytes.length).set(bytes);
+    return [header + 8, bytes.length, header, header + 4];
+  };
   const instance = {
     exports: {
       memory,
       ...options.exports,
       __stasis_global_get_i32: hash => options.globalGetI32?.(hash) ?? 0,
-      main: () => { options.main?.(env, memory); return 0; },
-      tick: () => { options.tick?.(env, memory); return 0; },
-      render: () => { options.render?.(env, memory); return 0; },
+      main: () => { options.main?.(env, memory, words); return 0; },
+      tick: () => { options.tick?.(env, memory, words); return 0; },
+      render: () => { options.render?.(env, memory, words); return 0; },
     }
   };
   installCollectionViewAbi(game, instance.exports, {
@@ -145,7 +158,7 @@ export async function loadRuntime(game, options = {}) {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(typeof env?.gfx_load_sprite, "function", errorBox.textContent);
   return {
-    env, memory, imageSources, measurements, animationFrames, addedFonts, fontSources,
+    env, memory, words, imageSources, measurements, animationFrames, addedFonts, fontSources,
     document, errorBox, runtimePromise, contextState,
     runFrame(timestamp = 0) {
       const callback = frameCallbacks.shift();
@@ -164,19 +177,19 @@ test("web asset paths normalize fallback values and preserve explicit overrides"
       "4": "../assets/explicit-empty.png",
     },
   };
-  const { env, imageSources } = await loadRuntime(game);
+  const { env, words, imageSources } = await loadRuntime(game);
 
-  env.gfx_load_sprite(1);
+  env.gfx_load_sprite(...words(1));
   game.assets = {};
   game.asset_urls = { "assets/empty-map.png": "assets/hashed/empty-map.png?hash=empty" };
-  env.gfx_load_sprite(2);
+  env.gfx_load_sprite(...words(2));
   game.assets = {
     "assets/override.png": "assets/packed/override-123.png",
     "assets/explicit-empty.png": "",
   };
   game.asset_urls["assets/override.png"] = "assets/hashed/override.png?hash=asset-url";
-  env.gfx_load_sprite(3);
-  env.gfx_load_sprite(4);
+  env.gfx_load_sprite(...words(3));
+  env.gfx_load_sprite(...words(4));
 
   assert.deepEqual(imageSources, [
     "assets/missing-map.png",
@@ -204,8 +217,8 @@ test("release metadata projection does not affect loading paths or fallback", as
     ...base, asset_metadata: { "assets/sprite.svg": { ...retained, ...auditOnly } }
   });
 
-  projected.env.gfx_load_sprite(1);
-  diagnostic.env.gfx_load_sprite(1);
+  projected.env.gfx_load_sprite(...projected.words(1));
+  diagnostic.env.gfx_load_sprite(...diagnostic.words(1));
   assert.deepEqual(projected.imageSources, diagnostic.imageSources);
   assert.deepEqual(projected.imageSources, ["assets/prepared/sprite.svg"]);
 });
@@ -224,12 +237,12 @@ test("web rooted sprite and font paths use package-relative asset keys", async (
       "assets/rooted.ttf": "assets/packed/rooted-456.ttf",
     },
   };
-  const { env, imageSources, fontSources } = await loadRuntime(game);
+  const { env, words, imageSources, fontSources } = await loadRuntime(game);
 
-  env.gfx_load_sprite(1);
-  env.gfx_load_sprite(2);
-  env.load_font(3, 20);
-  env.gfx_load_sprite(4);
+  env.gfx_load_sprite(...words(1));
+  env.gfx_load_sprite(...words(2));
+  env.load_font(...words(3), 20);
+  env.gfx_load_sprite(...words(4));
 
   assert.deepEqual(imageSources, [
     "assets/rooted-fallback.png",
@@ -244,11 +257,11 @@ test("web measure_text uses the registered Canvas font and string handle", async
     memory: {},
     strings: { "1": "marble" },
   };
-  const { env, measurements } = await loadRuntime(game);
+  const { env, words, measurements } = await loadRuntime(game);
 
-  const font = env.load_font(7, 20);
+  const font = env.load_font(...words(7), 20);
   assert.equal(typeof env.measure_text, "function");
-  assert.equal(env.measure_text(font, 1), 42);
+  assert.equal(env.measure_text(font, ...words(1)), 42);
   assert.deepEqual(measurements, [{ font: "20px stasis-font-1", value: "marble" }]);
 });
 
@@ -269,9 +282,9 @@ test("web cached text matches native pixel-height metrics before the first frame
   };
   let loadedFont = 0;
   const result = await loadRuntime(game, {
-    main: env => {
-      loadedFont = env.load_font(1, 24);
-      assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, loadedFont, 2), 1);
+    main: (env, _memory, words) => {
+      loadedFont = env.load_font(...words(1), 24);
+      assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, loadedFont, ...words(2)), 1);
     },
     measureText: metrics => {
       assert.equal(metrics.textBaseline, "alphabetic");
@@ -301,7 +314,7 @@ test("web startup fails visibly when a declared font cannot load", async () => {
     memory: {},
     strings: { "7": "assets/missing.ttf" },
   }, {
-    main: env => env.load_font(7, 20),
+    main: (env, _memory, words) => env.load_font(...words(7), 20),
     fontLoad: () => Promise.reject(new Error("font fetch failed")),
   });
   await assert.rejects(result.runtimePromise, /font fetch failed/);
@@ -320,9 +333,9 @@ test("web startup waits for every FontFace load before the fonts-ready signal", 
     memory: {},
     strings: { "7": "assets/first.ttf", "8": "assets/second.ttf" },
   }, {
-    main: env => {
-      env.load_font(7, 20);
-      env.load_font(8, 24);
+    main: (env, _memory, words) => {
+      env.load_font(...words(7), 20);
+      env.load_font(...words(8), 24);
     },
     fontLoad: font => new Promise(resolve => releases.push(() => resolve(font))),
     fontsReady: Promise.resolve().then(() => { fontsReadyResolved = true; }),
@@ -451,9 +464,9 @@ test("web loading progress advances as each startup asset settles and fills only
     strings: { "7": "assets/first.ttf", "8": "assets/second.ttf" },
   }, {
     elements: progress.elements,
-    main: env => {
-      env.load_font(7, 20);
-      env.load_font(8, 24);
+    main: (env, _memory, words) => {
+      env.load_font(...words(7), 20);
+      env.load_font(...words(8), 24);
     },
     fontLoad: font => new Promise(resolve => releases.push(() => resolve(font))),
   });
@@ -491,10 +504,10 @@ test("web loading progress measures one-at-a-time requests against the packaged 
   }, {
     elements: progress.elements,
     imageDecode: () => new Promise((_resolve, reject) => decodes.push(reject)),
-    tick: env => {
+    tick: (env, _memory, words) => {
       ticks += 1;
-      if (ticks === 1) env.stasis_jit_asset_request_sprite(7, 32, 32);
-      if (ticks === 3) env.stasis_jit_asset_request_sprite(8, 32, 32);
+      if (ticks === 1) env.stasis_jit_asset_request_sprite(...words(7), 32, 32);
+      if (ticks === 3) env.stasis_jit_asset_request_sprite(...words(8), 32, 32);
     },
   });
   await runtime.runtimePromise;
@@ -542,10 +555,10 @@ test("web loading shell stays up while assets requested from early ticks are out
   }, {
     elements: progress.elements,
     imageDecode: () => new Promise((_resolve, reject) => decodes.push(reject)),
-    tick: env => {
+    tick: (env, _memory, words) => {
       ticks += 1;
-      if (ticks === 2) task = env.stasis_jit_asset_request_sprite(7, 32, 32);
-      if (ticks === 7) lateTask = env.stasis_jit_asset_request_sprite(8, 32, 32);
+      if (ticks === 2) task = env.stasis_jit_asset_request_sprite(...words(7), 32, 32);
+      if (ticks === 7) lateTask = env.stasis_jit_asset_request_sprite(...words(8), 32, 32);
     },
   });
   await runtime.runtimePromise;

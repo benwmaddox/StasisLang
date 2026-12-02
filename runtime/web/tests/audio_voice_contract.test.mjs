@@ -97,7 +97,7 @@ async function createRuntime({ deferredDecode = false, stereoPanner = true } = {
     focus() {},
   };
   const body = { dataset: {} };
-  const game = { memory: {}, strings: { 7: "sound.wav" }, assets: {} };
+  const game = { memory: {}, assets: {} };
   const instance = { exports: { memory, main: () => 0, tick() {}, render() {} } };
   installCollectionViewAbi(game, instance.exports);
   const contextObject = {
@@ -150,7 +150,12 @@ async function createRuntime({ deferredDecode = false, stereoPanner = true } = {
     gains,
     panners,
     load: async () => {
-      const handle = imports.audio_load_wav(7);
+      const path = new TextEncoder().encode("sound.wav");
+      const view = new DataView(memory.buffer);
+      view.setInt32(1024, path.length, true);
+      view.setInt32(1028, path.length, true);
+      new Uint8Array(memory.buffer, 1032, path.length).set(path);
+      const handle = imports.audio_load_wav(1032, path.length, 1024, 1028);
       await settle();
       return handle;
     },

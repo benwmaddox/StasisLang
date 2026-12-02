@@ -70,6 +70,17 @@ async function loadRuntime({ blocked = false, headless = false, recording = fals
     14: "https://[::ffff:127.0.0.1]/path",
     15: "https://[::1]:443/path",
   };
+  // Writes strings[id] into linear memory and returns its four argument words.
+  const words = id => {
+    if (!(id in strings)) return [0, 0, 0, 0];
+    const bytes = new TextEncoder().encode(strings[id]);
+    const header = 1024;
+    const view = new DataView(memory.buffer);
+    view.setInt32(header, bytes.length, true);
+    view.setInt32(header + 4, [...strings[id]].length, true);
+    new Uint8Array(memory.buffer, header + 8, bytes.length).set(bytes);
+    return [header + 8, bytes.length, header, header + 4];
+  };
   const instance = { exports: { memory, main: () => 0, tick: () => 0, render: () => 0 } };
   const window = {
     STASIS_GAME: { strings, memory: {}, globals: {}, views: {}, assets: {}, headless, recording },
@@ -99,7 +110,7 @@ async function loadRuntime({ blocked = false, headless = false, recording = fals
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   await window.STASIS_RUNTIME_PROMISE;
-  return { body, canvasListeners, context, documentListeners, globalListeners, imports, navigations, opened, testing: window.__STASIS_CHARACTERIZATION__ };
+  return { words, body, canvasListeners, context, documentListeners, globalListeners, imports, navigations, opened, testing: window.__STASIS_CHARACTERIZATION__ };
 }
 
 const pointerEvent = () => ({
@@ -111,7 +122,7 @@ test("external URL import accepts bounded HTTP(S) only", async () => {
   const open = runtime.imports.stasis_jit_open_external_url;
   for (const id of [1, 2, 15]) {
     runtime.canvasListeners.get("pointerdown")(pointerEvent());
-    assert.equal(open(id), 1);
+    assert.equal(open(...runtime.words(id)), 1);
     runtime.canvasListeners.get("pointerup")(pointerEvent());
   }
   assert.deepEqual(runtime.navigations.map(value => value.href), [
@@ -130,7 +141,7 @@ test("external URL import rejects unsupported, unsafe, and oversized values", as
   const open = runtime.imports.stasis_jit_open_external_url;
   for (const id of [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 999]) {
     runtime.testing.markExternalActionGesture();
-    assert.equal(open(id), -1, `string ${id}`);
+    assert.equal(open(...runtime.words(id)), -1, `string ${id}`);
     assert.equal(runtime.body.dataset.externalUrlResult, "invalid");
   }
   assert.equal(runtime.opened.length, 0);
@@ -140,17 +151,17 @@ test("external URL request consumes one input edge and reports a blocked popup",
   const runtime = await loadRuntime({ blocked: true });
   const open = runtime.imports.stasis_jit_open_external_url;
   runtime.canvasListeners.get("pointerdown")(pointerEvent());
-  assert.equal(open(1), 0);
+  assert.equal(open(...runtime.words(1)), 0);
   assert.equal(runtime.body.dataset.externalUrlResult, "blocked");
-  assert.equal(open(1), 0, "held input cannot retry the consumed request");
+  assert.equal(open(...runtime.words(1)), 0, "held input cannot retry the consumed request");
   assert.equal(runtime.opened.length, 1);
 
   runtime.canvasListeners.get("pointerdown")(pointerEvent());
-  assert.equal(open(1), 0, "a duplicate down event while held is not a new edge");
+  assert.equal(open(...runtime.words(1)), 0, "a duplicate down event while held is not a new edge");
   assert.equal(runtime.opened.length, 1);
   runtime.canvasListeners.get("pointerup")(pointerEvent());
   runtime.canvasListeners.get("pointerdown")(pointerEvent());
-  assert.equal(open(1), 0, "a later pointer edge may make one new attempt");
+  assert.equal(open(...runtime.words(1)), 0, "a later pointer edge may make one new attempt");
   assert.equal(runtime.opened.length, 2);
 });
 
@@ -159,12 +170,12 @@ test("external URL request expires after its frame and is unavailable without ac
   const open = runtime.imports.stasis_jit_open_external_url;
   runtime.testing.markExternalActionGesture();
   runtime.testing.clearExternalActionGesture();
-  assert.equal(open(1), 0);
+  assert.equal(open(...runtime.words(1)), 0);
   assert.equal(runtime.body.dataset.externalUrlResult, "ignored");
 
   runtime.testing.markExternalActionGesture();
   runtime.context.navigator.userActivation.isActive = false;
-  assert.equal(open(1), 0);
+  assert.equal(open(...runtime.words(1)), 0);
   assert.equal(runtime.body.dataset.externalUrlResult, "unavailable");
   assert.equal(runtime.opened.length, 0);
 });
@@ -173,7 +184,7 @@ test("headless and recording web modes never open a browser", async () => {
   for (const mode of [{ headless: true }, { recording: true }]) {
     const runtime = await loadRuntime(mode);
     runtime.testing.markExternalActionGesture();
-    assert.equal(runtime.imports.stasis_jit_open_external_url(1), 0);
+    assert.equal(runtime.imports.stasis_jit_open_external_url(...runtime.words(1)), 0);
     assert.equal(runtime.body.dataset.externalUrlResult, "unavailable");
     assert.equal(runtime.opened.length, 0);
   }

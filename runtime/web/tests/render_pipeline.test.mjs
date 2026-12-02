@@ -73,6 +73,16 @@ function fakeGl(stats, available = true, throwing = false, textureThrow = false,
   return gl;
 }
 
+// Text and array arguments arrive as four words: data, len, lengthAddr, charLengthAddr.
+function writeText(memory, text, at = 920000) {
+  const bytes = new TextEncoder().encode(text);
+  const view = new DataView(memory.buffer);
+  view.setInt32(at, bytes.length, true);
+  view.setInt32(at + 4, [...text].length, true);
+  new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes);
+  return [at + 8, Math.max(256, bytes.length), at, at + 4];
+}
+
 async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered = null, clips = [], sprites = 0, spriteHandles = [], spriteSize = null, spriteSizes = null, spriteUv = [0.1, 0.2, 0.9, 0.8], spriteXOffset = null, spritePivot = [4, 5], spriteScale = [1, 1], instanceFlags = 0, runMetadata = [0, 0, 0, 0, 0], webgl = true, throwing = false, textureThrow = false, textureFailureAt = 0, drawError = false, textureGlErrorAt = 0, imageReady = true, timing = false, realTime = false, dpr = 1, cssExtent = [640, 360], imageExtent = [16, 16], assetMetadata = {}, assets = {}, createImageBitmap = null, imageDecode = null, fetchBlob = null, hudQuery = "", atlasBudgetBytes = undefined, spriteAtlasPageSize = 512, omitSpriteAtlasPageSize = false, maxTextureSize = 4096, expectReady = true, renderContractVersion = 7, renderFlags = 0, clearColor = [0, 0, 0, 0], textRasterUnavailable = false } = {}) {
   const memory = new WebAssembly.Memory({ initial: 16 });
   const i32 = new Int32Array(memory.buffer, 0, I32_COUNT);
@@ -150,7 +160,7 @@ async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered
       if (timing) env.web_draw_rect(1, 2, 3, 4, 10, 20, 30);
       for (let index = 0; index < Math.max(1, new Set(spriteHandles).size); index += 1) {
         const dimensions = spriteSizes?.[index] || spriteSize;
-        env.gfx_load_sprite(0, dimensions?.[0], dimensions?.[1]);
+        env.gfx_load_sprite(0, 0, 0, 0, dimensions?.[0], dimensions?.[1]);
       }
       return 0;
     },
@@ -305,13 +315,11 @@ async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered
     queueLegacyClear() { legacyClearOnNextRender = true; },
     failNextTextureUpload() { stats.failNextTextureUpload = true; },
     setTextRasterUnavailable(unavailable) { activeTextRasterUnavailable = unavailable; },
-    setTextFixture(font, text, textId = 1) {
-      contextObject.window.STASIS_GAME.strings[textId] = text;
-      textFixture = { font, handle: env.stasis_jit_gfx_cache_text(font, textId) };
+    setTextFixture(font, text) {
+      textFixture = { font, handle: env.stasis_jit_gfx_cache_text(font, ...writeText(memory, text)) };
     },
     replaceTextFixture(font, text) {
-      game.strings[1] = text;
-      const replaced = env.stasis_jit_text_run_replace_from(101, 0, 1, font, 1);
+      const replaced = env.stasis_jit_text_run_replace_from(101, 0, 1, font, ...writeText(memory, text));
       textFixture = { font, handle: new DataView(memory.buffer).getInt32(910004, true) };
       return replaced;
     },
@@ -453,7 +461,7 @@ test("atlas preparation failure keeps the accepted WebGL image until a later fra
   const runtime = await loadRuntime({ rects: 1, renderContractVersion: 8, renderFlags: 2 });
   runtime.frame();
   assert.equal(runtime.stats.instanced, 1);
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   await new Promise(resolve => setImmediate(resolve));
   runtime.setTextFixture(font, "atlas failure");
   runtime.queueLegacyRect();
@@ -474,7 +482,7 @@ test("atlas preparation failure keeps the accepted WebGL image until a later fra
 test("text resource preparation failure leaves the prior accepted image untouched", async () => {
   const runtime = await loadRuntime({ rects: 1, renderContractVersion: 8, renderFlags: 2 });
   runtime.frame();
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   await new Promise(resolve => setImmediate(resolve));
   runtime.setTextFixture(font, "unavailable");
   runtime.setTextRasterUnavailable(true);
@@ -625,7 +633,7 @@ test("density changes select one bounded sprite tier and reuse its cache", async
   assert.equal(runtime.body.dataset.spriteRasterCount, "2");
   assert.equal(runtime.body.dataset.spriteDecodedCount, "1", "density rebuild reuses the decoded source");
 
-  runtime.env.gfx_load_sprite(0, 16, 16);
+  runtime.env.gfx_load_sprite(0, 0, 0, 0, 16, 16);
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.body.dataset.spriteCacheHits, "1");
@@ -1082,7 +1090,7 @@ test("equivalent density scales reuse one stable requested-tier preparation", as
   const firstRasterScale = runtime.body.dataset.rasterScale;
   runtime.contextObject.devicePixelRatio = 1.2;
   runtime.frame();
-  runtime.env.gfx_load_sprite(0, 16, 16);
+  runtime.env.gfx_load_sprite(0, 0, 0, 0, 16, 16);
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.body.dataset.spriteCacheHits, "1");
@@ -1261,7 +1269,7 @@ test("released atlas allocations are reused by a later sprite variant", async ()
   assert.equal(runtime.body.dataset.atlasLiveEntries, "4");
   const atlasBytes = runtime.body.dataset.assetAtlasBytes;
   runtime.env.gfx_release_sprite(1);
-  const replacement = runtime.env.gfx_load_sprite(0, 16, 16);
+  const replacement = runtime.env.gfx_load_sprite(0, 0, 0, 0, 16, 16);
   assert.equal(replacement, 5);
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
@@ -1783,7 +1791,7 @@ test("configured solid and text residency returns bytes when the text resource i
   assert.equal(runtime.body.dataset.gpuError, undefined);
   assert.equal(runtime.body.dataset.atlasPages, "1");
   assert.equal(runtime.body.dataset.assetAtlasBytes, String(pageBytes));
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   assert.equal(runtime.env.font_status(font), 2);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.env.font_status(font), 3);
@@ -1816,7 +1824,7 @@ test("released atlas pages return budget capacity for later allocation", async (
   assert.equal(runtime.body.dataset.assetAtlasBytes, "0");
   assert.equal(runtime.stats.deletedTextures, 1);
 
-  const replacement = runtime.env.gfx_load_sprite(0, 256, 256);
+  const replacement = runtime.env.gfx_load_sprite(0, 0, 0, 0, 256, 256);
   handles.fill(replacement);
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
@@ -1848,7 +1856,7 @@ test("releasing one page preserves the other page and returns only its budget by
   assert.equal(runtime.body.dataset.atlasPages, "1");
   assert.equal(runtime.stats.deletedTextures, 1);
 
-  handles[0] = runtime.env.gfx_load_sprite(0, 1016, 1016);
+  handles[0] = runtime.env.gfx_load_sprite(0, 0, 0, 0, 1016, 1016);
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   runtime.frame();
@@ -1899,7 +1907,7 @@ test("a successful frame preserves an unrelated resource GPU error", async () =>
   });
   assert.match(runtime.body.dataset.gpuError, /MAX_TEXTURE_SIZE/);
 
-  const healthyHandle = runtime.env.gfx_load_sprite(0, 16, 16);
+  const healthyHandle = runtime.env.gfx_load_sprite(0, 0, 0, 0, 16, 16);
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   handles[0] = healthyHandle;
@@ -1919,7 +1927,7 @@ test("stale ordinary draw errors are drained before a targeted atlas upload", as
   assert.equal(runtime.body.dataset.gpuError, undefined);
   const pollsAfterDraw = runtime.stats.getErrorCalls;
 
-  runtime.env.gfx_load_sprite(0, 16, 16);
+  runtime.env.gfx_load_sprite(0, 0, 0, 0, 16, 16);
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(runtime.stats.getErrorCalls > pollsAfterDraw);
@@ -1986,7 +1994,7 @@ test("failed context restore disposes pages rebuilt before the failing resource"
 
 test("prepared text rasterizes at the physical tier while submitting logical metrics", async () => {
   const runtime = await loadRuntime({ dpr: 4 });
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.env.font_status(font), 3);
   runtime.setTextFixture(font, "density");
@@ -2015,7 +2023,7 @@ test("prepared text rasterizes at the physical tier while submitting logical met
 
 test("same density tier reuses text while a tier transition rebuilds its physical resource", async () => {
   const runtime = await loadRuntime({ dpr: 1.1 });
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.env.font_status(font), 3);
   runtime.setTextFixture(font, "reuse");
@@ -2049,7 +2057,7 @@ test("same density tier reuses text while a tier transition rebuilds its physica
 test("text sampling covers fitted and nonuniform backing axes beyond density tiers", async () => {
   for (const [width, height, scale] of [[1280, 360, 2], [640, 900, 3], [5760, 360, 9], [5500, 360, 5500 / 640]]) {
     const runtime = await loadRuntime({ cssExtent: [width, height] });
-    const font = runtime.env.load_font(0, 18);
+    const font = runtime.env.load_font(0, 0, 0, 0, 18);
     await new Promise(resolve => setImmediate(resolve));
     runtime.setTextFixture(font, "physical");
     runtime.frame();
@@ -2087,7 +2095,7 @@ test("text rebuilds when the larger backing axis changes within an unchanged den
 
 test("dynamic text replacement and restore retain physical sampling and logical placement", async () => {
   const runtime = await loadRuntime({ cssExtent: [5760, 360] });
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.replaceTextFixture(font, "old"), 1);
   runtime.frame();
@@ -2108,7 +2116,7 @@ test("dynamic text replacement and restore retain physical sampling and logical 
 
 test("context restoration reuploads physical text without changing its logical quad", async () => {
   const runtime = await loadRuntime({ dpr: 2 });
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.env.font_status(font), 3);
   runtime.setTextFixture(font, "restore");
@@ -2152,7 +2160,7 @@ test("legacy direct text follows the physical density tier without changing its 
 
 test("text over the WebGL texture extent fails before Canvas allocation without a logical fallback", async () => {
   const runtime = await loadRuntime({ dpr: 4, maxTextureSize: 256 });
-  const font = runtime.env.load_font(0, 18);
+  const font = runtime.env.load_font(0, 0, 0, 0, 18);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.env.font_status(font), 3);
   const canvasesBefore = runtime.rasterStats.canvases;
@@ -2205,7 +2213,7 @@ test("prepared text LRU remains bounded and releases evicted atlas entries", asy
 
 test("oversized prepared text is transient and releases its atlas page after drawing", async () => {
   const runtime = await loadRuntime();
-  const font = runtime.env.load_font(0, 1024);
+  const font = runtime.env.load_font(0, 0, 0, 0, 1024);
   assert.equal(runtime.env.font_status(font), 2);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runtime.env.font_status(font), 3);
