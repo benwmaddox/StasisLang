@@ -491,8 +491,9 @@ pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool) -> Vec<u8> {
 
 /// The standard `target_features` custom section. Tools such as `wasm-opt`
 /// reject SIMD and bulk memory instructions unless the module declares them.
-/// Only what the module's operations use is declared, and nothing at all for
-/// the standard library's copy.
+/// Once the section exists, `wasm-opt` turns off every feature it does not
+/// list, so it also declares multivalue, which text and struct returns use.
+/// A module without byte operations gets no section and keeps the defaults.
 pub(super) fn append_target_features_section(
     ops: impl IntoIterator<Item = ByteOp>,
     module: &mut Vec<u8>,
@@ -508,6 +509,7 @@ pub(super) fn append_target_features_section(
     if features.is_empty() {
         return;
     }
+    features.push("multivalue");
     let mut payload = Vec::new();
     string("target_features", &mut payload);
     uleb(features.len() as u32, &mut payload);
