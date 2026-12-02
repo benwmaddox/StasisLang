@@ -1661,6 +1661,21 @@ pub(crate) fn build_extern_symbol_candidates(
     out
 }
 
+/// Whether `type_id` is a declared enum: a nominal type that owns integer
+/// member constants (docs/spec.md section 8).
+pub(crate) fn is_enum_type(
+    type_id: TypeId,
+    type_table: &TypeTable,
+    constant_values: &ConstantValueMap,
+) -> bool {
+    type_table
+        .type_info(type_id)
+        .is_some_and(|info| info.category == TypeCategory::Named)
+        && constant_values.values().any(|constant| {
+            matches!(constant, ConstantValue::I32 { type_id: owner, .. } if *owner == type_id)
+        })
+}
+
 pub(crate) fn is_i32_abi_compatible_type(type_id: TypeId, type_table: &TypeTable) -> bool {
     if type_table.is_typed_collection_type(type_id) {
         return false;

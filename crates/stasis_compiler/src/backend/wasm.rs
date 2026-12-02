@@ -6,7 +6,7 @@
 
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, build_compile_analysis_cache,
-    compute_files_fingerprint, fixed_array_lane_type_and_len, is_i32_numeric_type,
+    compute_files_fingerprint, fixed_array_lane_type_and_len, is_enum_type, is_i32_numeric_type,
     is_nested_fixed_array_collection_path, resolve_extern_call_signatures_with, ConstantValue,
 };
 use crate::backend::hash::{hash_global_path, hash_string_literal};
@@ -7696,7 +7696,8 @@ fn encode_inlined_call(
 fn is_inline_intrinsic(target: &str) -> bool {
     matches!(
         target,
-        "i32_to_f32"
+        "enum_to_i32"
+            | "i32_to_f32"
             | "f32_to_i32"
             | "f32_sqrt"
             | "f32_abs"
@@ -7820,11 +7821,21 @@ fn encode_inline_intrinsic(
     };
     if args.len() != expected {
         return Err(format!(
-            "web intrinsic '{target}' expects {expected} argument(s), found {}",
+            "compiler intrinsic '{target}' expects {expected} argument(s), found {}",
             args.len()
         ));
     }
     match target {
+        "enum_to_i32" => {
+            // An enum value already is its i32 member value.
+            let actual = encode_expr_as(&args[0], None, context, out)?;
+            if !is_enum_type(actual, context.types, context.constants) {
+                return Err(format!(
+                    "compiler intrinsic 'enum_to_i32' requires an enum argument, found type {actual}"
+                ));
+            }
+            Ok(TYPE_ID_I32)
+        }
         "i32_to_f32" => {
             let actual = encode_expr_as(&args[0], Some(TYPE_ID_I32), context, out)?;
             require_same_type(TYPE_ID_I32, actual, "intrinsic argument")?;

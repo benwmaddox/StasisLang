@@ -989,6 +989,28 @@ fn semantic_builtin_call_result(
         return Ok(None);
     }
     let name = target.rsplit_once('.').map_or(target, |(_, name)| name);
+    if name == "enum_to_i32" {
+        let [argument] = args else {
+            return Err(format!(
+                "compiler intrinsic 'enum_to_i32' expects 1 argument(s), found {}",
+                args.len()
+            ));
+        };
+        let found = semantic_expression_type(argument, context, local_types).ok_or_else(|| {
+            "compiler intrinsic 'enum_to_i32' argument 1 type could not be inferred".to_string()
+        })?;
+        let is_enum = context
+            .types
+            .type_info(found)
+            .is_some_and(|info| info.category == TypeCategory::Named)
+            && context.constant_types.values().any(|owner| *owner == found);
+        if !is_enum {
+            return Err(format!(
+                "compiler intrinsic 'enum_to_i32' requires an enum argument, found type {found}"
+            ));
+        }
+        return Ok(Some(TYPE_ID_I32));
+    }
     let signature = match name {
         "i32_to_f32" => Some((&[TYPE_ID_I32][..], TYPE_ID_F32)),
         "f32_to_i32" | "f32_to_bits" => Some((&[TYPE_ID_F32][..], TYPE_ID_I32)),
@@ -4349,6 +4371,8 @@ fn validate_expression_access_with_expected(
             match semantic_builtin_call_result(target, args, context, local_types) {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) => {}
+                // enum_to_i32 has one diagnostic for every backend.
+                Err(message) if target == "enum_to_i32" => return Err(message),
                 // Other compiler intrinsics and host calls retain their
                 // backend-owned diagnostics; the f32 math signatures above
                 // are validated here before reachability pruning.
@@ -6574,7 +6598,8 @@ fn builtin_host_effect(target: &str) -> Option<&'static str> {
 fn is_pure_intrinsic(target: &str) -> bool {
     matches!(
         target,
-        "fixed32_from_i32"
+        "enum_to_i32"
+            | "fixed32_from_i32"
             | "fixed32_to_i32"
             | "fixed32_mul"
             | "fixed32_div"

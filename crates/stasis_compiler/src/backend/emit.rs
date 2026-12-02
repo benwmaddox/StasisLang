@@ -1,6 +1,6 @@
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, fixed_array_lane_type_and_len,
-    is_collection_handle_type, is_i32_abi_compatible_type, is_i32_numeric_type,
+    is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type,
     is_i32_scalar_lane_type, is_struct_view_type, resolve_call_signature, unambiguous_call_params,
     validate_owned_local_fixed_array_contract, CallSignature, CallSignatureMap, CollectionInfoMap,
     ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
@@ -13189,6 +13189,25 @@ pub(crate) fn emit_simple_expression(
                 };
                 return Ok(ValueBinding {
                     value,
+                    type_id: TYPE_ID_I32,
+                });
+            }
+            if target == "enum_to_i32" {
+                if args.len() != 1 {
+                    return Err(format!(
+                        "compiler intrinsic 'enum_to_i32' expects 1 argument(s), found {}",
+                        args.len()
+                    ));
+                }
+                if !is_enum_type(arg_types[0], type_table, constant_values) {
+                    return Err(format!(
+                        "compiler intrinsic 'enum_to_i32' requires an enum argument, found type {}",
+                        arg_types[0]
+                    ));
+                }
+                // An enum value already is its i32 member value.
+                return Ok(ValueBinding {
+                    value: arg_values[0],
                     type_id: TYPE_ID_I32,
                 });
             }
