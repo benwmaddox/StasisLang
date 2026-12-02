@@ -66,7 +66,6 @@ pub(crate) type StructBlockLayouts = BTreeMap<TypeId, Result<StructBlockLayout, 
 
 /// Where a leaf field (`hp`, `pos.x`, `slots`) sits in a block of `N` elements:
 /// at `N * scale + i * row`.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LeafPlace {
     pub(crate) scale: u64,
@@ -77,7 +76,6 @@ pub(crate) struct LeafPlace {
 }
 
 /// Resolves a dotted leaf path through nested struct members.
-#[cfg(test)]
 pub(crate) fn leaf_place(
     layouts: &StructBlockLayouts,
     struct_type: TypeId,
@@ -126,6 +124,15 @@ pub(crate) fn leaf_place(
         }
     }
     Err(format!("empty field path '{path}'"))
+}
+
+/// A primitive scalar or enum type named `type_name`: a block stores either as one value.
+fn resolve_block_scalar(type_name: &str, type_table: &TypeTable) -> Option<TypeId> {
+    resolve_primitive_scalar_type_id(type_name, type_table).or_else(|| {
+        type_table
+            .resolve(type_name.trim())
+            .filter(|type_id| type_table.is_enum(*type_id))
+    })
 }
 
 fn scalar_width(type_id: TypeId, type_table: &TypeTable) -> Option<u64> {
@@ -185,7 +192,7 @@ fn plan_struct(
     let mut problem = None;
     for field in fields {
         let type_name = field.type_name.trim();
-        let member = if let Some(element) = resolve_primitive_scalar_type_id(type_name, type_table)
+        let member = if let Some(element) = resolve_block_scalar(type_name, type_table)
             .filter(|element| scalar_width(*element, type_table).is_some())
         {
             let width = scalar_width(element, type_table).unwrap_or(4);
@@ -226,7 +233,7 @@ fn plan_struct(
                             None => None,
                         }
                     } else if let Some(element) =
-                        resolve_primitive_scalar_type_id(element_name, type_table)
+                        resolve_block_scalar(element_name, type_table)
                             .filter(|element| scalar_width(*element, type_table).is_some())
                     {
                         let width = scalar_width(element, type_table).unwrap_or(4);
