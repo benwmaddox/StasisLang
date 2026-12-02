@@ -2342,6 +2342,7 @@ pub(crate) fn collect_top_level_constant_values(
         }
         for parsed_enum in parsed.enums {
             let enum_type_id = type_table.resolve_or_intern(&parsed_enum.name)?;
+            type_table.mark_enum(enum_type_id);
             let mut next_value: i32 = 0;
             for variant in parsed_enum.variants {
                 let value = if let Some(explicit) = variant.value {
