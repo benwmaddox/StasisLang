@@ -98,7 +98,8 @@ function main(): i32 {
     let mut jit = JitProcess::new();
     jit.set_required_emit_roots(&["main".to_string()]);
     jit.upsert_file("generic_neighbor.stasis", source);
-    jit.compile().expect("compile literal next to generic struct");
+    jit.compile()
+        .expect("compile literal next to generic struct");
     assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(25));
 
     // Diagnostics keep the declared name, not the generated one.

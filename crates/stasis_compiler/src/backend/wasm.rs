@@ -381,6 +381,8 @@ fn is_web_index_type(type_id: TypeId, context: &EncodeContext<'_>) -> bool {
         && context.types.indexed_element_type_id(type_id).is_none()
 }
 
+const HOST_PRINT_IMPORTS: [&str; 4] = ["print_i32", "print_int", "print_char", "print_string"];
+
 fn wasm_value_type(type_id: TypeId) -> Result<u8, String> {
     if is_i32_lane(type_id) {
         Ok(I32)
@@ -1288,7 +1290,7 @@ fn collect_imports(
             ));
         }
     }
-    for name in ["print_i32", "print_int", "print_char", "print_string"] {
+    for name in HOST_PRINT_IMPORTS {
         if called.contains(name) {
             imports.push((
                 name.to_string(),
@@ -6515,7 +6517,7 @@ fn encode_call_arguments(
             if let Some(actual) = infer_web_call_argument_type(arg, context) {
                 if is_ascii_utf8_buffer_mismatch(actual, *param_type, context.types) {
                     return Err(format!(
-                        "web call argument type mismatch: expected {param_type}, found {actual}"
+                        "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
                     ));
                 }
             }
@@ -6527,7 +6529,7 @@ fn encode_call_arguments(
                 .is_argument_compatible_with_param(actual, *param_type)
             {
                 return Err(format!(
-                    "web call argument type mismatch: expected {param_type}, found {actual}"
+                    "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
                 ));
             }
         } else if is_struct_view_type(*param_type, context.named_structs) {
@@ -6542,7 +6544,7 @@ fn encode_call_arguments(
                 context.named_structs,
             ) {
                 return Err(format!(
-                    "web call argument type mismatch: expected {param_type}, found {actual}"
+                    "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
                 ));
             }
         }
@@ -6600,6 +6602,30 @@ fn infer_web_call_argument_type(value: &SimpleExpr, context: &EncodeContext<'_>)
         SimpleExpr::Unary { operand, .. } => infer_web_call_argument_type(operand, context),
         SimpleExpr::Call { .. } | SimpleExpr::Binary { .. } => None,
     }
+}
+
+/// The host print imports take one i32 lane. Like the native backends, they
+/// accept any i32-ABI value: integers, and text handles such as a `string`
+/// parameter, which the host resolves to its bytes.
+fn encode_host_print_argument(
+    target: &str,
+    args: &[SimpleExpr],
+    context: &EncodeContext<'_>,
+) -> Result<Vec<u8>, String> {
+    let [argument] = args else {
+        return Err(format!(
+            "host extern '{target}' expects exactly one argument, found {}",
+            args.len()
+        ));
+    };
+    let mut encoded = Vec::new();
+    let actual = encode_expr_as(argument, None, context, &mut encoded)?;
+    if !context.types.is_i32_abi_compatible(actual) {
+        return Err(format!(
+            "host extern '{target}' requires i32-abi-compatible argument, found type {actual}"
+        ));
+    }
+    Ok(encoded)
 }
 
 fn resolve_call(
@@ -6678,6 +6704,12 @@ fn resolve_call(
             .signatures
             .get(index as usize)
             .ok_or_else(|| format!("missing web signature for '{target}'"))?;
+        if HOST_PRINT_IMPORTS.contains(&target)
+            && context.imports.contains_key(target)
+            && signature.extern_identity.is_none()
+        {
+            return Ok((index, encode_host_print_argument(target, args, context)?));
+        }
         return Ok((
             index,
             encode_call_arguments(target, args, signature, context)?,
