@@ -1167,6 +1167,7 @@ impl Compiler {
                     match parse_simple_statements_with_debug(body, &mut self.types, literals) {
                         Ok(artifacts) => artifacts,
                         Err(message) => {
+                            let message = self.types.with_declared_type_names(&message);
                             let function = function.clone();
                             self.record_function_diagnostic(&function, &message);
                             if let Some(diagnostic) = self.last_source_diagnostic.as_mut() {

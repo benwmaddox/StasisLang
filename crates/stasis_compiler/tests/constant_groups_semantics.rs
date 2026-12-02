@@ -180,7 +180,7 @@ function main(): i32 { return library.VALUE; }
     const ENUM_MAIN: &str = r#"
 import "one.stasis";
 import "two.stasis";
-function main(): i32 { return one.READY; }
+function main(): i32 { return enum_to_i32(one.READY); }
 "#;
     const ONE: &str = "const OTHER: i32 = 1;\n";
     const TWO: &str = "enum one { READY = 3, }\n";

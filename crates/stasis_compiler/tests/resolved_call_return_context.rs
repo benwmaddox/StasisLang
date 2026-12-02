@@ -2,7 +2,7 @@ use stasis_compiler::backend::jit::JitProcess;
 use stasis_compiler::compiler::CompileError;
 
 #[test]
-fn unrelated_enum_return_context_is_rejected_by_backend() {
+fn unrelated_enum_return_context_is_rejected() {
     let mut process = JitProcess::new();
     process.upsert_file(
         "sample.stasis",
@@ -12,11 +12,12 @@ fn unrelated_enum_return_context_is_rejected_by_backend() {
     let error = process
         .compile()
         .expect_err("a Horizontal result must not satisfy a Vertical return");
+    // Semantic analysis reports it first: an enum only exchanges values with itself.
     match error {
-        CompileError::Backend(message) => assert!(
-            message.contains("returns type") && message.contains("incompatible with expected type"),
-            "unexpected backend diagnostic: {message}"
+        CompileError::Frontend(message) => assert!(
+            message.contains("expected Vertical expression but found Horizontal"),
+            "unexpected diagnostic: {message}"
         ),
-        other => panic!("expected backend rejection, got {other:?}"),
+        other => panic!("expected frontend rejection, got {other:?}"),
     }
 }

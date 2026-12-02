@@ -1576,6 +1576,28 @@ pub fn invoke_i32_to_i32(address: usize, arg0: i32) -> Result<i32, String> {
     }
 }
 
+/// Calls a guest function whose only parameter is a pointer, such as the hidden array return
+/// record of a no-argument function that returns an array.
+pub fn invoke_ptr_to_i32(address: usize, arg0: usize) -> Result<i32, String> {
+    if address == 0 {
+        return Err("cannot invoke null function pointer".to_string());
+    }
+    let _dispatch_lock = jit_dispatch_lock()
+        .lock()
+        .expect("jit dispatch lock mutex poisoned");
+    let _execution = JitExecutionGuard::enter();
+    #[cfg(windows)]
+    {
+        let callback: extern "system" fn(usize) -> i32 = unsafe { std::mem::transmute(address) };
+        return Ok(callback(arg0));
+    }
+    #[cfg(not(windows))]
+    {
+        let callback: extern "C" fn(usize) -> i32 = unsafe { std::mem::transmute(address) };
+        Ok(callback(arg0))
+    }
+}
+
 pub fn invoke_i32_i32_to_i32(address: usize, left: i32, right: i32) -> Result<i32, String> {
     if address == 0 {
         return Err("cannot invoke null function pointer".to_string());
@@ -5445,48 +5467,17 @@ pub extern "C" fn stasis_jit_global_f32_array_ptr(
         .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut f32)
 }
 
-/// Bytes of a `u8[]`, `ascii[]` or `utf8[]` argument that compiled code reaches
-/// by address. A registered byte array wins, as it does for element access by
-/// hash. A string literal has no storage of its own, so it gets a writable
-/// copy of its bytes that lives for the rest of the process; a write through
-/// such a parameter changes only that copy. Anything else gets a byte array.
-#[no_mangle]
-pub extern "C" fn stasis_jit_text_bytes_ptr(
-    collection_hash: i32,
-    field_hash: i32,
-    len: i32,
-) -> *mut u8 {
-    if len <= 0 {
-        return std::ptr::null_mut();
-    }
-    let registered = registered_u8_arrays()
-        .lock()
-        .expect("registered u8 array table mutex poisoned")
-        .contains_key(&(collection_hash, field_hash));
-    if !registered && field_hash == 0 {
-        let literal = jit_string_literal_table()
-            .lock()
-            .expect("jit string literal table mutex poisoned")
-            .get(&collection_hash)
-            .cloned();
-        if let Some(text) = literal {
-            if text.len() < len as usize {
-                return std::ptr::null_mut();
-            }
-            return literal_bytes_copy(collection_hash, text);
-        }
-    }
-    global_u8_array_ptr(collection_hash, field_hash, len)
-}
-
-/// Address of the writable copy of string literal `id`'s bytes, for code the
-/// JIT compiles with that address as a constant.
+/// Address of the header of string literal `id`'s process-lifetime writable
+/// copy, for code the JIT compiles with that address as a constant: `.length`
+/// and `.char_length` as two `i32`, then the bytes and a zero.
 pub fn literal_bytes_address(id: i32, value: &str) -> usize {
-    literal_bytes_copy(id, value.to_string()) as usize
+    literal_text_copy(id, value.to_string()) as usize
 }
 
-/// The process-lifetime writable copy of a string literal's bytes.
-fn literal_bytes_copy(id: i32, text: String) -> *mut u8 {
+/// Bytes before a literal copy's text: its `.length` and `.char_length`.
+pub const LITERAL_HEADER_BYTES: usize = 8;
+
+fn literal_text_copy(id: i32, text: String) -> *mut u8 {
     static COPIES: OnceLock<Mutex<HashMap<i32, (String, usize)>>> = OnceLock::new();
     let mut copies = COPIES
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -5497,12 +5488,22 @@ fn literal_bytes_copy(id: i32, text: String) -> *mut u8 {
             return *address as *mut u8;
         }
     }
-    // Never freed: a pointer handed to compiled code must stay valid even if the
-    // literal table is replaced while that code runs.
-    let bytes: &'static mut [u8] = Box::leak(text.clone().into_bytes().into_boxed_slice());
-    let address = bytes.as_mut_ptr();
-    copies.insert(id, (text, address as usize));
-    address
+    let len = i32::try_from(text.len()).unwrap_or(i32::MAX);
+    let char_len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+    // Words keep the header aligned. Never freed: a pointer handed to compiled
+    // code must stay valid even if the literal table is replaced while that
+    // code runs.
+    let words = (LITERAL_HEADER_BYTES + text.len() + 1).div_ceil(4);
+    let storage: &'static mut [u32] = Box::leak(vec![0u32; words].into_boxed_slice());
+    let header = storage.as_mut_ptr().cast::<u8>();
+    // Safety: `storage` holds the header, the text and its zero.
+    unsafe {
+        header.cast::<i32>().write(len);
+        header.add(4).cast::<i32>().write(char_len);
+        std::ptr::copy_nonoverlapping(text.as_ptr(), header.add(LITERAL_HEADER_BYTES), text.len());
+    }
+    copies.insert(id, (text, header as usize));
+    header
 }
 
 fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut u8 {

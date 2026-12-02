@@ -687,6 +687,9 @@ pub(crate) enum StructLiteralFieldKind {
     /// Storage a literal cannot reset field by field (arrays, text buffers);
     /// the literal must name it.
     Unsupported(String),
+    /// An enum field whose default value (or zero) is not one of its members;
+    /// the literal must name it. Holds the enum name and the value.
+    EnumWithoutDefaultMember(String, i32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -756,25 +759,54 @@ pub(crate) fn struct_literal_catalog(
         constant_index,
     )
     .map_err(|error| error.message)?;
-    let struct_names: BTreeSet<&str> = initializers
-        .structs
-        .values()
-        .filter(|structure| structure.definition.generic_parameters.is_empty())
-        .map(|structure| structure.definition.name.as_str())
+    // Declarations come from the layouts: the initializer catalog only
+    // carries them when the program has at least one explicit default.
+    let concrete_structs = || {
+        files
+            .iter()
+            .filter_map(|file| Some((&file.path, layouts.get(&file.path)?)))
+            .flat_map(|(path, layout)| layout.structs.iter().map(move |s| (path, s)))
+            .filter(|(_, structure)| structure.generic_parameters.is_empty())
+    };
+    let struct_names: BTreeSet<&str> = concrete_structs()
+        .map(|(_, structure)| structure.name.as_str())
+        .collect();
+    let enum_names: BTreeSet<&str> = files
+        .iter()
+        .filter_map(|file| layouts.get(&file.path))
+        .flat_map(|layout| layout.enums.iter().map(|item| item.name.as_str()))
         .collect();
     let mut catalog = StructLiteralCatalog::new();
-    for ((path, name), structure) in &initializers.structs {
-        if !structure.definition.generic_parameters.is_empty() {
-            continue;
-        }
+    for (path, structure) in concrete_structs() {
+        let name = &structure.name;
         let mut fields = Vec::new();
-        for field in &structure.definition.fields {
+        for field in &structure.fields {
             let type_name = field.type_name.trim();
             let bare = type_name.rsplit('.').next().unwrap_or(type_name);
             let kind = if type_name.contains('[') || type_name == "string" {
                 StructLiteralFieldKind::Unsupported(type_name.to_string())
             } else if struct_names.contains(bare) {
                 StructLiteralFieldKind::Struct(bare.to_string())
+            } else if enum_names.contains(bare) {
+                // There is no implicit i32 -> enum conversion (docs/spec.md
+                // section 8), so an omitted enum field stores the member that
+                // has its default value.
+                let wanted = initializers
+                    .struct_defaults
+                    .get(&(path.clone(), name.clone(), field.name.clone()))
+                    .map_or(0, |default| default.bits as u32 as i32);
+                let prefix = format!("{bare}.");
+                let member = constants.iter().find_map(|(constant, value)| {
+                    let member = constant.strip_prefix(&prefix)?;
+                    matches!(value, ConstantValue::I32 { value, .. } if *value == wanted)
+                        .then_some(member)
+                });
+                match member {
+                    Some(member) => StructLiteralFieldKind::Scalar(format!("{type_name}.{member}")),
+                    None => {
+                        StructLiteralFieldKind::EnumWithoutDefaultMember(bare.to_string(), wanted)
+                    }
+                }
             } else {
                 let default = initializers.struct_defaults.get(&(
                     path.clone(),
@@ -1657,6 +1689,48 @@ pub(crate) fn build_extern_symbol_candidates(
     out
 }
 
+/// Whether `type_id` is a declared enum: a nominal type that owns integer
+/// member constants (docs/spec.md section 8).
+pub(crate) fn is_enum_type(
+    type_id: TypeId,
+    type_table: &TypeTable,
+    constant_values: &ConstantValueMap,
+) -> bool {
+    !type_table.is_sealed_sprite_ref(type_id)
+        && type_table
+            .type_info(type_id)
+            .is_some_and(|info| info.category == TypeCategory::Named)
+        && constant_values.values().any(|constant| {
+            matches!(constant, ConstantValue::I32 { type_id: owner, .. } if *owner == type_id)
+        })
+}
+
+/// The member values of enum `type_id` as sorted inclusive ranges, so a
+/// membership test costs one comparison per run of consecutive values.
+pub(crate) fn enum_member_ranges(
+    type_id: TypeId,
+    constant_values: &ConstantValueMap,
+) -> Vec<(i32, i32)> {
+    let values: BTreeSet<i32> = constant_values
+        .values()
+        .filter_map(|constant| match constant {
+            ConstantValue::I32 {
+                value,
+                type_id: owner,
+            } if *owner == type_id => Some(*value),
+            _ => None,
+        })
+        .collect();
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    for value in values {
+        match ranges.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(value) => *last = value,
+            _ => ranges.push((value, value)),
+        }
+    }
+    ranges
+}
+
 pub(crate) fn is_i32_abi_compatible_type(type_id: TypeId, type_table: &TypeTable) -> bool {
     if type_table.is_typed_collection_type(type_id) {
         return false;
@@ -2342,6 +2416,7 @@ pub(crate) fn collect_top_level_constant_values(
         }
         for parsed_enum in parsed.enums {
             let enum_type_id = type_table.resolve_or_intern(&parsed_enum.name)?;
+            type_table.mark_enum(enum_type_id);
             let mut next_value: i32 = 0;
             for variant in parsed_enum.variants {
                 let value = if let Some(explicit) = variant.value {

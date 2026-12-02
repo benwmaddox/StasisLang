@@ -91,8 +91,8 @@ function main(): i32 {
     if (sdl_scancodes.SCANCODE.DIGIT_0 != 39) { return 11; }
 
     // Keep the existing enum source surface available during migration.
-    if (sdl_scancodes.Scancode.W != 26) { return 12; }
-    if (sdl_scancodes.Scancode.Left != 80) { return 13; }
+    if (enum_to_i32(sdl_scancodes.Scancode.W) != 26) { return 12; }
+    if (enum_to_i32(sdl_scancodes.Scancode.Left) != 80) { return 13; }
 "#;
 
 fn expected_scancodes() -> Vec<(String, i32)> {

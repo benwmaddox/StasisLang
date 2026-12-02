@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub type TypeId = u16;
 pub const TYPE_ID_VOID: TypeId = 0;
@@ -219,6 +219,7 @@ pub struct TypeTable {
     type_keys: Vec<TypeKey>,
     by_key: HashMap<TypeKey, TypeId>,
     source_type_origins: BTreeMap<String, SourceTypeOrigin>,
+    enum_types: BTreeSet<TypeId>,
 }
 
 impl TypeTable {
@@ -228,6 +229,7 @@ impl TypeTable {
             type_keys: Vec::new(),
             by_key: HashMap::new(),
             source_type_origins: BTreeMap::new(),
+            enum_types: BTreeSet::new(),
         };
         table.intern_builtin("void", BuiltinType::Void, 0);
         table.intern_builtin("i32", BuiltinType::I32, 4);
@@ -243,6 +245,15 @@ impl TypeTable {
 
     pub fn resolve(&self, type_name: &str) -> Option<TypeId> {
         self.resolve_existing(type_name.trim())
+    }
+
+    /// Records that a named type is an enum, whose values are `i32`.
+    pub fn mark_enum(&mut self, type_id: TypeId) {
+        self.enum_types.insert(type_id);
+    }
+
+    pub fn is_enum(&self, type_id: TypeId) -> bool {
+        self.enum_types.contains(&type_id)
     }
 
     pub fn resolve_or_intern(&mut self, type_name: &str) -> Result<TypeId, String> {
@@ -494,6 +505,17 @@ impl TypeTable {
         source_type_origins: BTreeMap<String, SourceTypeOrigin>,
     ) {
         self.source_type_origins = source_type_origins;
+    }
+
+    /// `message` with generated type names replaced by their declared names.
+    pub(crate) fn with_declared_type_names(&self, message: &str) -> String {
+        let mut text = message.to_string();
+        for (generated, origin) in &self.source_type_origins {
+            if generated != &origin.name && text.contains(generated.as_str()) {
+                text = text.replace(generated.as_str(), &origin.name);
+            }
+        }
+        text
     }
 
     pub(crate) fn source_type_origin(&self, type_id: TypeId) -> Option<&SourceTypeOrigin> {

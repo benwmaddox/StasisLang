@@ -53,8 +53,9 @@ The block is aligned to 8 bytes.
   callers that pass only whole structs, the compiler knows `len = 1` and `index = 0`, and the
   address is `base + W_k`.
 - A nested view (`self.player`, `self.pointers[j]`) is plain arithmetic on the parent's base.
-- An array parameter is `{data, len}`: the first element's address and the element count. For now
-  it also carries the array's name hash for host externs (see Status).
+- An array parameter is `{data, len}`: the first element's address and the element count, plus
+  the addresses of its `.length` and `.char_length` cells. For now it also carries the array's
+  name hash for host externs (see Status).
 
 ## Storage and the runtime
 
@@ -100,16 +101,23 @@ is no hashed fallback.
    writes a block-held field at its place inside the block.
 3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
    removed. Host-bound externs look the instance's path hash up from the base address.
-4. Array parameters by address. Done for arrays of `u8`, `i32`, `bool`, `u32`, `f32` and `f64`
-   and for text (`ascii[]`, `utf8[]`): the parameter is `{hash, data, len}`. The callee loads and stores at `data + index x width` after one
-   bounds check against `len`, and `.max_length` is `len`. The caller supplies `data` and `len`
-   from the array's storage, or passes its own parameter's words on. `hash` is the array's name
-   hash and is used only when the array goes to a host extern, which still takes it by name; it
-   goes away when host externs take addresses.
-   Text shares the `u8[]` ABI because text is passed where `u8[]` is expected. Its `len` is
-   `max_length`; `.length` and `.char_length` still live in separate scalars reached by `hash`
-   (one runtime call per use, not per byte), until text has a header in its block. A string
-   literal has no storage, so the caller asks the runtime (`stasis_jit_text_bytes_ptr`) for a
-   writable copy of its bytes that lives for the rest of the process; a write through such a
-   parameter changes only that copy. Still by name hash: `u16[]`, whose runtimes have no pointer
-   helper yet.
+4. Array parameters by address. Done for arrays of `u8`, `u16`, `i32`, `bool`, `u32`, `f32`,
+   `f64` and enums (an enum value is an `i32`) and for text (`ascii[]`, `utf8[]`): the parameter is
+   `{hash, data, len, length, char_length}`. The callee loads and stores at
+   `data + index x width` after one bounds check against `len`, and `.max_length` is `len`.
+   `length` and `char_length` are the addresses of the array's `.length` and `.char_length` cells,
+   so reading or setting them is one load or store. For text other than `utf8`, `char_length` is
+   the `.length` cell. The caller supplies the words from the array's storage, or passes its own
+   parameter's words on. `hash` is the array's name hash and is used only when the array goes to a
+   host extern, which still takes it by name; it goes away when host externs take addresses.
+   Text shares the `u8[]` ABI because text is passed where `u8[]` is expected. A string literal
+   has no storage, so it is passed as constant data: a writable copy that starts with its
+   `.length` and `.char_length` (two `i32`) and then holds its bytes. The JIT bakes in the address
+   of a process-lifetime copy; AOT emits a data object. A write through such a parameter changes
+   only that copy.
+   A function that returns an array returns its hash and writes the other four words to a record
+   the caller passes as a hidden last parameter (five values do not fit in return registers). Such
+   a function is never expanded inline. Any other array expression is a compile error, and the
+   emitter rejects any compiled call to a runtime helper that finds storage by name hash.
+   `crates/stasis_compiler/tests/no_name_hash_lookups.rs` checks the AOT objects of the Brickout
+   Defense and Swarm Field samples for such calls.
