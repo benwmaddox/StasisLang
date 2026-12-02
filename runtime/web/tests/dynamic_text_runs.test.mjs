@@ -15,19 +15,16 @@ test("web dynamic text replacement reuses a bounded handle and ignores stale fon
       "run.width": { hash: 103, handle: 1103, offset: 8, length: 1, stride: 4, type_id: 2 },
       "run.height": { hash: 104, handle: 1104, offset: 12, length: 1, stride: 4, type_id: 2 },
       dynamic_text: { hash: 202, handle: 1202, offset: 32, length: 32, stride: 1, type_id: 5, byte_backed: true },
+      "dynamic_text.length": { hash: 203, handle: 1203, offset: 16, length: 1, stride: 4, type_id: 1 },
     },
-    globals: {
-      "dynamic_text.length": { hash: 203, type_id: 1 },
-    },
+    globals: {},
     views: {
       "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" },
     },
     strings: { "1": "assets/font.ttf", "2": "fixed" },
   };
   let stableHandle = 0;
-  let dynamicTextLength = 0;
   const result = await loadRuntime(game, {
-    globalGetI32: hash => hash === 203 ? dynamicTextLength : 0,
     main: (env, memory) => {
       const font = env.load_font(1, 20);
       const fixed = env.stasis_jit_gfx_cache_text(font, 2);
@@ -43,16 +40,16 @@ test("web dynamic text replacement reuses a bounded handle and ignores stale fon
       const dynamicBytes = new Uint8Array(memory.buffer, 32, 32);
       const localized = new TextEncoder().encode("Punktzahl 7");
       dynamicBytes.set(localized);
-      dynamicTextLength = localized.length;
+      new DataView(memory.buffer).setInt32(16, localized.length, true);
       assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, 1202), 1);
       assert.equal(view.getInt32(4, true), stableHandle);
       dynamicBytes.set(new TextEncoder().encode("OK"));
-      dynamicTextLength = 2;
+      new DataView(memory.buffer).setInt32(16, 2, true);
       assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, 1202), 1);
       assert.equal(view.getInt32(4, true), stableHandle);
       const before = [view.getInt32(0, true), view.getInt32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)];
       dynamicBytes.set([0xc3, 0x28]);
-      dynamicTextLength = 2;
+      new DataView(memory.buffer).setInt32(16, 2, true);
       assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, 1202), 0);
       assert.deepEqual(
         [view.getInt32(0, true), view.getInt32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)],
@@ -91,10 +88,9 @@ test("web dynamic text buffer wins over a colliding string literal handle", asyn
       "run.width": { hash: 103, handle: 1103, offset: 8, length: 1, stride: 4, type_id: 2 },
       "run.height": { hash: 104, handle: 1104, offset: 12, length: 1, stride: 4, type_id: 2 },
       dynamic_text: { hash: 202, handle: 1202, offset: 32, length: 32, stride: 1, type_id: 5, byte_backed: true },
+      "dynamic_text.length": { hash: 203, handle: 1203, offset: 16, length: 1, stride: 4, type_id: 1 },
     },
-    globals: {
-      "dynamic_text.length": { hash: 203, type_id: 1 },
-    },
+    globals: {},
     views: {
       "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" },
     },
@@ -106,10 +102,9 @@ test("web dynamic text buffer wins over a colliding string literal handle", asyn
     strings: {},
   };
   const encoded = new TextEncoder().encode("buffer wins");
-  let currentLength = encoded.length;
   const result = await loadRuntime(game, {
-    globalGetI32: hash => hash === 203 ? currentLength : 0,
     main: (env, memory) => {
+      new DataView(memory.buffer).setInt32(16, encoded.length, true);
       const bytes = new Uint8Array(memory.buffer);
       bytes.set(fontBytes, 64);
       bytes.set(literalBytes, 96);
@@ -120,7 +115,7 @@ test("web dynamic text buffer wins over a colliding string literal handle", asyn
       const view = new DataView(memory.buffer);
       const before = [view.getInt32(0, true), view.getInt32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)];
       dynamicBytes.set([0xc3, 0x28]);
-      currentLength = 2;
+      new DataView(memory.buffer).setInt32(16, 2, true);
       assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, 1202), 0);
       assert.deepEqual(
         [view.getInt32(0, true), view.getInt32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)],
@@ -141,10 +136,9 @@ test("web stale immutable font readiness cannot overwrite a replacement receiver
       "run.width": { hash: 103, handle: 1103, offset: 8, length: 1, stride: 4, type_id: 2 },
       "run.height": { hash: 104, handle: 1104, offset: 12, length: 1, stride: 4, type_id: 2 },
       dynamic_text: { hash: 202, handle: 1202, offset: 32, length: 32, stride: 1, type_id: 5, byte_backed: true },
+      "dynamic_text.length": { hash: 203, handle: 1203, offset: 16, length: 1, stride: 4, type_id: 1 },
     },
-    globals: {
-      "dynamic_text.length": { hash: 203, type_id: 1 },
-    },
+    globals: {},
     views: {
       "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" },
     },
@@ -159,13 +153,13 @@ test("web stale immutable font readiness cannot overwrite a replacement receiver
   let replacementFont = 0;
   let replacementHandle = 0;
   const result = await loadRuntime(game, {
-    globalGetI32: hash => hash === 203 ? replacement.length : 0,
     fontLoad: font => new Promise(resolve => releases.set(font.source, () => resolve(font))),
     main: (env, memory) => {
       replacementFont = env.load_font(1, 30);
       const staleFont = env.load_font(2, 20);
       assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, staleFont, 3), 1);
       new Uint8Array(memory.buffer, 32, 32).set(replacement);
+      new DataView(memory.buffer).setInt32(16, replacement.length, true);
       assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, replacementFont, 1202), 1);
       replacementHandle = new DataView(memory.buffer).getInt32(4, true);
     },
