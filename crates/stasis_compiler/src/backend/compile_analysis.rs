@@ -756,19 +756,23 @@ pub(crate) fn struct_literal_catalog(
         constant_index,
     )
     .map_err(|error| error.message)?;
-    let struct_names: BTreeSet<&str> = initializers
-        .structs
-        .values()
-        .filter(|structure| structure.definition.generic_parameters.is_empty())
-        .map(|structure| structure.definition.name.as_str())
+    // Declarations come from the layouts: the initializer catalog only
+    // carries them when the program has at least one explicit default.
+    let concrete_structs = || {
+        files
+            .iter()
+            .filter_map(|file| Some((&file.path, layouts.get(&file.path)?)))
+            .flat_map(|(path, layout)| layout.structs.iter().map(move |s| (path, s)))
+            .filter(|(_, structure)| structure.generic_parameters.is_empty())
+    };
+    let struct_names: BTreeSet<&str> = concrete_structs()
+        .map(|(_, structure)| structure.name.as_str())
         .collect();
     let mut catalog = StructLiteralCatalog::new();
-    for ((path, name), structure) in &initializers.structs {
-        if !structure.definition.generic_parameters.is_empty() {
-            continue;
-        }
+    for (path, structure) in concrete_structs() {
+        let name = &structure.name;
         let mut fields = Vec::new();
-        for field in &structure.definition.fields {
+        for field in &structure.fields {
             let type_name = field.type_name.trim();
             let bare = type_name.rsplit('.').next().unwrap_or(type_name);
             let kind = if type_name.contains('[') || type_name == "string" {
