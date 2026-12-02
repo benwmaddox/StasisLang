@@ -729,7 +729,7 @@
             }
           ],
           "global_type_ids": {
-            "samples": 10,
+            "samples": 11,
             "samples.length": 1,
             "samples.max_length": 1,
             "score": 1
@@ -1128,7 +1128,7 @@
             }
           ],
           "global_type_ids": {
-            "samples": 10,
+            "samples": 11,
             "samples.length": 1,
             "samples.max_length": 1,
             "score": 1
@@ -1584,7 +1584,7 @@
             }
           ],
           "global_type_ids": {
-            "samples": 10,
+            "samples": 11,
             "samples.length": 1,
             "samples.max_length": 1,
             "score": 1

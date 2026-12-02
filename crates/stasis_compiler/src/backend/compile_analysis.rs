@@ -16,7 +16,8 @@ use crate::frontend::parser::{
 };
 use crate::frontend::types::{
     SourceTypeOrigin, TypeCategory, TypeId, TypeTable, TypedCollectionDescriptor, TYPE_ID_BOOL,
-    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8, TYPE_ID_VOID,
+    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_I64, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8,
+    TYPE_ID_VOID,
 };
 use crate::ir::hir::{ExternCallIdentity, FunctionHIR, SimpleCondition, SimpleExpr, SimpleStmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -331,6 +332,7 @@ pub(crate) fn is_supported_call_lane_type(
     }
     type_id == TYPE_ID_F32
         || type_id == TYPE_ID_F64
+        || type_id == TYPE_ID_I64
         || is_i32_abi_compatible_type(type_id, type_table)
 }
 
@@ -356,6 +358,7 @@ pub(crate) fn collect_supported_extern_call_signatures(
                 ) || crate::frontend::module_graph::is_explicit_graphics_test_seam_path(&file.path);
             signature.source_start = declaration.name_range.start;
             signature.source_end = declaration.name_range.end;
+            reject_i64_in_extern_signatures(std::slice::from_ref(&signature))?;
             out.push(signature);
         }
     }
@@ -504,6 +507,12 @@ pub(crate) fn build_compile_analysis_cache_from_resolved_externs_with_index(
         type_table,
         &constant_values,
     )?;
+    reject_i64_storage(
+        &global_path_types,
+        &collection_infos,
+        &named_struct_field_types,
+        type_table,
+    )?;
     let struct_block_layouts = crate::backend::state_blocks::plan_struct_blocks(
         &struct_definitions(&normalized_layouts)?,
         type_table,
@@ -540,6 +549,56 @@ pub(crate) fn build_compile_analysis_cache_from_resolved_externs_with_index(
         extern_symbol_addresses,
         initialization_plan,
     })
+}
+
+const I64_STORAGE_NOTE: &str =
+    "i64 is supported only as a local, parameter or return type; storage, constants and extern signatures are not supported yet";
+
+/// `i64` has no storage lane: state layout, replay, hot swap and the host
+/// runtimes are 32-bit. Refuse it everywhere it would be stored, so it can never
+/// be silently narrowed.
+fn reject_i64_storage(
+    global_path_types: &GlobalPathTypeMap,
+    collection_infos: &CollectionInfoMap,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    types: &TypeTable,
+) -> Result<(), String> {
+    let is_i64 = |type_id: TypeId| {
+        type_id == TYPE_ID_I64 || types.indexed_element_type_id(type_id) == Some(TYPE_ID_I64)
+    };
+    for (path, type_id) in global_path_types {
+        if is_i64(*type_id) {
+            return Err(format!("'{path}' has type i64: {I64_STORAGE_NOTE}"));
+        }
+    }
+    for (path, info) in collection_infos {
+        if info.element_type.is_some_and(is_i64) || info.field_types.values().any(|ty| is_i64(*ty))
+        {
+            return Err(format!(
+                "collection '{path}' holds i64 values: {I64_STORAGE_NOTE}"
+            ));
+        }
+    }
+    for fields in named_struct_field_types.values() {
+        if let Some((field, _)) = fields.iter().find(|(_, type_id)| is_i64(**type_id)) {
+            return Err(format!(
+                "struct field '{field}' has type i64: {I64_STORAGE_NOTE}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_i64_in_extern_signatures(signatures: &[ExternCallSignature]) -> Result<(), String> {
+    for signature in signatures {
+        if signature.return_type == TYPE_ID_I64 || signature.params.contains(&TYPE_ID_I64) {
+            return Err(format!(
+                "extern function '{}' uses i64: {I64_STORAGE_NOTE}",
+                signature.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_state_field_defaults(
@@ -2018,6 +2077,9 @@ pub(crate) fn is_i32_numeric_type(type_id: TypeId, type_table: &TypeTable) -> bo
     if type_table.is_sealed_sprite_ref(type_id) {
         return false;
     }
+    if type_id == TYPE_ID_I64 {
+        return false;
+    }
     if type_table.is_integer(type_id) {
         return true;
     }
@@ -2500,6 +2562,11 @@ pub(crate) fn parse_top_level_constant_literal(
             type_name, name
         )
     })?;
+    if type_id == TYPE_ID_I64 {
+        return Err(format!(
+            "constant '{name}' has type i64: {I64_STORAGE_NOTE}"
+        ));
+    }
     if type_table.is_integer(type_id) {
         let value = parse_integer_initializer(name, initializer, type_id, type_table)?;
         return Ok(Some(ConstantValue::I32 { value, type_id }));

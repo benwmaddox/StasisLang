@@ -9,6 +9,7 @@ pub const TYPE_ID_F64: TypeId = 4;
 pub const TYPE_ID_U8: TypeId = 5;
 pub const TYPE_ID_U16: TypeId = 6;
 pub const TYPE_ID_U32: TypeId = 7;
+pub const TYPE_ID_I64: TypeId = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GenericArgument {
@@ -26,6 +27,7 @@ enum BuiltinType {
     U8,
     U16,
     U32,
+    I64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -240,6 +242,7 @@ impl TypeTable {
         table.intern_builtin("u8", BuiltinType::U8, 1);
         table.intern_builtin("u16", BuiltinType::U16, 2);
         table.intern_builtin("u32", BuiltinType::U32, 4);
+        table.intern_builtin("i64", BuiltinType::I64, 8);
         table
     }
 
@@ -931,6 +934,7 @@ impl TypeTable {
     pub fn integer_width_bits(&self, type_id: TypeId) -> Option<u8> {
         match self.type_key(type_id)? {
             TypeKey::Builtin(BuiltinType::I32) => Some(32),
+            TypeKey::Builtin(BuiltinType::I64) => Some(64),
             _ => self.unsigned_integer_bits(type_id),
         }
     }
@@ -941,6 +945,10 @@ impl TypeTable {
         let Some(bits) = self.integer_width_bits(type_id) else {
             return false;
         };
+        if type_id == TYPE_ID_I64 {
+            // Every `i64` value is a representable literal.
+            return true;
+        }
         if self.unsigned_integer_bits(type_id).is_some() {
             value >= 0 && value <= (1_i64 << bits) - 1
         } else {
@@ -952,7 +960,11 @@ impl TypeTable {
         matches!(
             self.type_key(type_id),
             Some(TypeKey::Builtin(
-                BuiltinType::I32 | BuiltinType::U8 | BuiltinType::U16 | BuiltinType::U32
+                BuiltinType::I32
+                    | BuiltinType::U8
+                    | BuiltinType::U16
+                    | BuiltinType::U32
+                    | BuiltinType::I64
             ))
         )
     }
