@@ -1,7 +1,9 @@
 //! Bulk byte operations over global `u8` storage.
 //!
 //! The Web target does not import these: each operation a program uses becomes
-//! one generated function that resolves the array handles once.
+//! one generated function. Array arguments arrive as the five array words
+//! (handle, data, len, length and char_length addresses), so an operation reads
+//! an array's address and capacity directly.
 //!
 //! `sys_memcpy_u8` is used by the standard library, including text drawing, so
 //! it must not raise the browser requirement: it keeps its lenient contract and
@@ -16,7 +18,6 @@ const V128: u8 = 0x7b;
 const I64: u8 = 0x7e;
 const ELSE: u8 = 0x05;
 const SELECT: u8 = 0x1b;
-const I32_LT_S: u8 = 0x48;
 const I32_LE_S: u8 = 0x4c;
 const I64_CONST: u8 = 0x42;
 const I64_LT_S: u8 = 0x53;
@@ -95,13 +96,27 @@ impl ByteOp {
         }
     }
 
-    /// The type an argument is checked against; `None` for an array handle.
+    /// The type an argument is checked against; `None` for an array.
     pub(super) fn argument_type(self, position: usize) -> Option<TypeId> {
         match (self, position) {
             (_, 0) | (Self::Copy | Self::CopyBytes, 2) => None,
             (Self::IndexOf | Self::Fill, 3) => Some(TYPE_ID_U8),
             _ => Some(TYPE_ID_I32),
         }
+    }
+
+    /// The Wasm parameters: five i32 words per array argument, one i32 otherwise.
+    pub(super) fn wasm_params(self) -> Vec<u8> {
+        (0..self.parameter_count())
+            .flat_map(|position| {
+                let words = if self.argument_type(position).is_none() {
+                    5
+                } else {
+                    1
+                };
+                std::iter::repeat_n(I32, words)
+            })
+            .collect()
     }
 
     pub(super) fn returns_index(self) -> bool {
@@ -117,14 +132,6 @@ impl ByteOp {
     }
 }
 
-/// One global byte array: its view handle, address and capacity.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ByteArray {
-    pub(super) handle: i32,
-    pub(super) offset: u32,
-    pub(super) len: i32,
-}
-
 fn local(opcode: u8, index: u32, out: &mut Vec<u8>) {
     out.push(opcode);
     uleb(index, out);
@@ -135,62 +142,33 @@ fn constant(value: i32, out: &mut Vec<u8>) {
     sleb(value, out);
 }
 
-/// Sets `base` and `len` for the entry named by `handle`, searching the sorted
-/// entries by halves: a program can have many string literals. An unknown
-/// handle leaves both at zero.
-fn lookup(entries: &[ByteArray], handle: u32, base: u32, len: u32, out: &mut Vec<u8>) {
-    if entries.len() <= 4 {
-        for entry in entries {
-            local(LOCAL_GET, handle, out);
-            constant(entry.handle, out);
-            out.extend([I32_EQ, IF, VOID_BLOCK]);
-            constant(entry.offset as i32, out);
-            local(LOCAL_SET, base, out);
-            constant(entry.len, out);
-            local(LOCAL_SET, len, out);
-            out.push(END);
-        }
-        return;
-    }
-    let (low, high) = entries.split_at(entries.len() / 2);
-    local(LOCAL_GET, handle, out);
-    constant(high[0].handle, out);
-    out.extend([I32_LT_S, IF, VOID_BLOCK]);
-    lookup(low, handle, base, len, out);
-    out.push(ELSE);
-    lookup(high, handle, base, len, out);
-    out.push(END);
-}
-
 /// `sys_memcpy_u8(dst, dst_index, src, src_index, count)`.
 ///
 /// Element `k` of `0..count` is written only when `dst_index + k` is inside the
 /// destination, and reads as 0 when `src_index + k` is outside the source.
 /// Positions are computed in 64 bits so extreme indexes cannot wrap.
-fn encode_copy(arrays: &[ByteArray], literals: &[ByteArray]) -> Vec<u8> {
-    const DST: u32 = 0;
-    const DST_INDEX: u32 = 1;
-    const SRC: u32 = 2;
-    const SRC_INDEX: u32 = 3;
-    const COUNT: u32 = 4;
-    const DST_BASE: u32 = 5;
-    const DST_LEN: u32 = 6;
+fn encode_copy(has_memory: bool) -> Vec<u8> {
+    const DST_BASE: u32 = 1;
+    const DST_LEN: u32 = 2;
+    const DST_INDEX: u32 = 5;
     const SRC_BASE: u32 = 7;
     const SRC_LEN: u32 = 8;
+    const SRC_INDEX: u32 = 11;
+    const COUNT: u32 = 12;
     // The part of `0..count` that is written, and the part of that also read.
-    const WRITE_LOW: u32 = 9;
-    const WRITE_HIGH: u32 = 10;
-    const READ_LOW: u32 = 11;
-    const READ_HIGH: u32 = 12;
+    const WRITE_LOW: u32 = 13;
+    const WRITE_HIGH: u32 = 14;
+    const READ_LOW: u32 = 15;
+    const READ_HIGH: u32 = 16;
 
     // The addresses, length and position of one loop.
-    const TO: u32 = 13;
-    const FROM: u32 = 14;
-    const SIZE: u32 = 15;
-    const STEP: u32 = 16;
+    const TO: u32 = 17;
+    const FROM: u32 = 18;
+    const SIZE: u32 = 19;
+    const STEP: u32 = 20;
 
-    let mut out = vec![3, 4, I32, 4, I64, 4, I32];
-    if arrays.is_empty() {
+    let mut out = vec![2, 4, I64, 4, I32];
+    if !has_memory {
         // Nothing can be written, and the module may have no memory at all.
         out.push(END);
         return out;
@@ -198,13 +176,6 @@ fn encode_copy(arrays: &[ByteArray], literals: &[ByteArray]) -> Vec<u8> {
     local(LOCAL_GET, COUNT, &mut out);
     constant(0, &mut out);
     out.extend([I32_LE_S, IF, VOID_BLOCK, RETURN, END]);
-
-    let mut destinations = arrays.to_vec();
-    destinations.sort_by_key(|entry| entry.handle);
-    lookup(&destinations, DST, DST_BASE, DST_LEN, &mut out);
-    let mut sources = arrays.iter().chain(literals).copied().collect::<Vec<_>>();
-    sources.sort_by_key(|entry| entry.handle);
-    lookup(&sources, SRC, SRC_BASE, SRC_LEN, &mut out);
 
     let get = |index: u32| {
         let mut bytes = Vec::new();
@@ -369,35 +340,22 @@ fn descending(to: u32, from: u32, size: u32, out: &mut Vec<u8>) {
 
 /// `copy_bytes(dst, at, src, src_at, count)`: both ranges are checked before
 /// anything is written.
-fn encode_copy_bytes(arrays: &[ByteArray]) -> Vec<u8> {
-    const DST: u32 = 0;
-    const DST_AT: u32 = 1;
-    const SRC: u32 = 2;
-    const SRC_AT: u32 = 3;
-    const COUNT: u32 = 4;
-    const DST_BASE: u32 = 5;
-    const DST_LEN: u32 = 6;
+fn encode_copy_bytes(has_memory: bool, state_end: u32) -> Vec<u8> {
+    const DST_BASE: u32 = 1;
+    const DST_LEN: u32 = 2;
+    const DST_AT: u32 = 5;
     const SRC_BASE: u32 = 7;
     const SRC_LEN: u32 = 8;
+    const SRC_AT: u32 = 11;
+    const COUNT: u32 = 12;
 
-    let mut out = vec![1, 4, I32];
-    if arrays.is_empty() {
+    let mut out = vec![0];
+    if !has_memory {
         out.extend([UNREACHABLE, END]);
         return out;
     }
-    let mut sorted = arrays.to_vec();
-    sorted.sort_by_key(|entry| entry.handle);
-    for (handle, at, base, len) in [
-        (DST, DST_AT, DST_BASE, DST_LEN),
-        (SRC, SRC_AT, SRC_BASE, SRC_LEN),
-    ] {
-        // A negative length marks a handle that names no array.
-        constant(-1, &mut out);
-        local(LOCAL_SET, len, &mut out);
-        lookup(&sorted, handle, base, len, &mut out);
-        local(LOCAL_GET, len, &mut out);
-        constant(0, &mut out);
-        out.extend([I32_LT_S, IF, VOID_BLOCK, UNREACHABLE, END]);
+    for (base, at, len) in [(DST_BASE, DST_AT, DST_LEN), (SRC_BASE, SRC_AT, SRC_LEN)] {
+        trap_outside_state(base, state_end, &mut out);
         local(LOCAL_GET, at, &mut out);
         local(LOCAL_GET, len, &mut out);
         out.push(I32_GT_U);
@@ -417,49 +375,43 @@ fn encode_copy_bytes(arrays: &[ByteArray]) -> Vec<u8> {
     out
 }
 
-/// The size-prefixed-ready body (locals and code) of one operation.
-pub(super) fn encode_byte_op(op: ByteOp, arrays: &[ByteArray], literals: &[ByteArray]) -> Vec<u8> {
+/// Traps unless the array at `base` is global state. Literals and other
+/// read-only data follow the state in memory, at `state_end` and above.
+fn trap_outside_state(base: u32, state_end: u32, out: &mut Vec<u8>) {
+    local(LOCAL_GET, base, out);
+    constant(state_end as i32, out);
+    out.extend([I32_GE_U, IF, VOID_BLOCK, UNREACHABLE, END]);
+}
+
+/// The size-prefixed-ready body (locals and code) of one operation. The
+/// checked operations (all but `Copy`) trap for an array outside the global
+/// state, which ends at `state_end`.
+pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool, state_end: u32) -> Vec<u8> {
     match op {
-        ByteOp::Copy => return encode_copy(arrays, literals),
-        ByteOp::CopyBytes => return encode_copy_bytes(arrays),
+        ByteOp::Copy => return encode_copy(has_memory),
+        ByteOp::CopyBytes => return encode_copy_bytes(has_memory, state_end),
         _ => {}
     }
-    const HANDLE: u32 = 0;
-    const AT: u32 = 1;
-    const COUNT: u32 = 2;
-    const VALUE: u32 = 3;
-    let first_local = op.parameter_count() as u32;
-    let base = first_local;
-    let len = first_local + 1;
-    let found = first_local + 2;
-    let cursor = first_local + 3;
-    let end = first_local + 4;
-    let mask = first_local + 5;
-    let needle = first_local + 6;
+    // The array's words come first: its data address and capacity.
+    let base = 1;
+    let len = 2;
+    const AT: u32 = 5;
+    const COUNT: u32 = 6;
+    const VALUE: u32 = 7;
+    let first_local = op.wasm_params().len() as u32;
+    let cursor = first_local;
+    let end = first_local + 1;
+    let mask = first_local + 2;
+    let needle = first_local + 3;
 
-    let mut out = vec![2, 6, I32, 1, V128];
-    if arrays.is_empty() {
+    let mut out = vec![2, 3, I32, 1, V128];
+    if !has_memory {
         // No array can be named, and the module may have no memory at all.
         out.extend([UNREACHABLE, END]);
         return out;
     }
 
-    // Resolve the handle once; an unknown handle is fatal.
-    for array in arrays {
-        local(LOCAL_GET, HANDLE, &mut out);
-        constant(array.handle, &mut out);
-        out.extend([I32_EQ, IF, VOID_BLOCK]);
-        constant(array.offset as i32, &mut out);
-        local(LOCAL_SET, base, &mut out);
-        constant(array.len, &mut out);
-        local(LOCAL_SET, len, &mut out);
-        constant(1, &mut out);
-        local(LOCAL_SET, found, &mut out);
-        out.push(END);
-    }
-    local(LOCAL_GET, found, &mut out);
-    out.extend([0x45, IF, VOID_BLOCK, UNREACHABLE, END]);
-
+    trap_outside_state(base, state_end, &mut out);
     // Unsigned comparisons also reject a negative `at` or `count`.
     local(LOCAL_GET, AT, &mut out);
     local(LOCAL_GET, len, &mut out);

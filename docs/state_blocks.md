@@ -129,3 +129,12 @@ is no hashed fallback.
    picked a field's storage by the view's base are gone. A struct type with an instance outside
    any block is a compile error when used as a view. The web host reads view fields at their
    offsets (`collectionViewAbiVersion` 3). Enum fields are `i32` members in every target's blocks.
+6. Done: Wasm arrays by address. An array argument is the same five words as in item 4, passed as
+   five `i32` values, and a function that returns an array returns five values. Each string
+   literal sits in memory as `{length, char_length}` and then its bytes, so a literal is passed
+   like any array (`binding.offset` still points at the bytes). The `.length` and `.char_length`
+   cells of top-level text globals are memory cells, and the web host reads them at their
+   offsets. The lookups that found an array's storage, length cell or literal bytes by handle are
+   deleted. The checked byte operations trap for an array that is not global state (a literal):
+   its data address is at or past the end of the state. Host externs still take the handle
+   word.

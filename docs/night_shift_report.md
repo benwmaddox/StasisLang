@@ -2495,3 +2495,28 @@ Verification: `wasm_struct_view_offsets` (view code does not grow with the
 number of instances), the compiler lib suite, every `*_wasm` target, the native
 state-block and view targets, the `stasis_jit`/`stasis_dynload`/`stasis_runner`
 libs and the web host node tests.
+
+## 2026-12-02 - Wasm arrays by address
+
+- Wasm array arguments are five `i32` words: handle, data address, capacity,
+  and the addresses of the `.length` and `.char_length` cells
+  (`docs/state_blocks.md`, Status 6). Array-returning functions return five
+  values. Indexing a parameter is one bounds check and one load or store, and
+  `.length` is one load.
+- String literals carry an 8-byte `{length, char_length}` header in memory, so
+  a literal is passed like any array. Top-level text `.length` cells are memory
+  cells, read by the web host at their offsets.
+- Deleted the registered-collection, collection-meta, literal-meta and byte-op
+  lookup chains (1600 literal-meta, 576 byte-op, 148 meta and 19 store
+  chain sites across six games before).
+- The checked byte operations (`index_of_byte`, `index_of_non_ascii`,
+  `fill_bytes`, `copy_bytes`) trap for arrays outside global state, as JIT and
+  AOT do, with one compare against the end of the state.
+- Module sizes (B1 -> B2): brickout_defense 227059 -> 201116, swarm_field
+  20617 -> 20654, Bannerfall 86685 -> 88035, DollyHouse 62505 -> 63412,
+  RobotTournaments 81635 -> 82038, TowerIdle 121464 -> 103998. Games with few
+  arrays grow slightly from the wider argument words.
+
+Verification: `wasm_array_param_offsets` (fails before this change: 3975 vs
+1672 bytes of growth from 2 to 8 arrays; passes after), the compiler lib
+suite, every `*_wasm` target, `no_name_hash_lookups`, the web host node tests.
