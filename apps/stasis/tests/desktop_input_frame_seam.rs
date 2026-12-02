@@ -133,11 +133,20 @@ fn run_guest_frame(
 
     let trace = unsafe {
         stasis_dynload::stasis_jit_render_trace(
-            global_path_hash("gfx_cmd_i32"),
+            gfx_i32.as_ptr().cast(),
             gfx_i32.len() as i32,
-            global_path_hash("gfx_cmd_f32"),
+            std::ptr::null(),
+            std::ptr::null(),
+            gfx_i32.len() as i32,
+            gfx_f32.as_ptr().cast(),
             gfx_f32.len() as i32,
-            global_path_hash("gfx_cmd_u8"),
+            std::ptr::null(),
+            std::ptr::null(),
+            gfx_f32.len() as i32,
+            gfx_u8.as_ptr().cast(),
+            gfx_u8.len() as i32,
+            std::ptr::null(),
+            std::ptr::null(),
             gfx_u8.len() as i32,
         )
     };

@@ -239,7 +239,6 @@
   });
   const STRING_LITERAL_TABLE_VERSION = 1;
   let stringLiteralTableVersion = game.stringLiteralTableVersion ?? 1;
-  let stringLiteralTable = game.stringLiteralTable ?? game.literalTable ?? game.string_literals ?? {};
   const replaySource = (() => {
     if (!globalThis.location || typeof URLSearchParams !== "function") return null;
     return new URLSearchParams(globalThis.location.search).get("stasis-replay");
@@ -311,7 +310,6 @@
   const fontLoads = new Map();
   const cachedText = new Map();
   const immutableTextHandles = new Map();
-  const literalTextCache = new Map();
   // Keep these values aligned with the public AssetState enum in asset_tasks.stasis.
   const ASSET_STATE_NONE = 0;
   const ASSET_STATE_PENDING = 1;
@@ -395,9 +393,6 @@
   const MAX_SPRITE_CACHE_ENTRIES = 128;
   let nextHandle = 1;
   let instance;
-  let wasmModuleGeneration = 0;
-  let literalCacheGeneration = -1;
-  let literalCacheBuffer = null;
   let replayController = null;
   let replayTick = 1;
   // @stasis-feature network begin
@@ -503,22 +498,21 @@
       return 0;
     } catch (_) { networkClient.state = -2; networkClient.error = -2; return -2; }
   };
-  const networkPoll = (outId, capacity) => {
-    const output = resolveU8Memory(outId);
-    if (!output || !Number.isInteger(capacity) || capacity < 0 || capacity > output.length) return -1;
+  const networkPoll = (data, len, _lengthAddr, _charLengthAddr, capacity) => {
+    const buffer = arrayWindow(data, len);
+    if (!buffer || !Number.isInteger(capacity) || capacity < 0 || capacity > len) return -1;
     const next = networkClient.queue[0];
     if (!next) return networkClient.error || 0;
     if (next.byteLength > capacity) return -1;
-    for (let index = 0; index < next.byteLength; index += 1) writeU8(output, index, next[index]);
+    new Uint8Array(buffer, data, next.byteLength).set(next);
     networkClient.queue.shift();
     networkClient.queuedBytes -= next.byteLength;
     return next.byteLength;
   };
-  const networkSend = (payloadId, length) => {
-    const source = resolveU8Memory(payloadId);
-    if (!source || !Number.isInteger(length) || length < 0 || length > NETWORK_MAX_MESSAGE || length > source.length) return -1;
-    const bytes = new Uint8Array(length);
-    for (let index = 0; index < length; index += 1) bytes[index] = readU8(source, index);
+  const networkSend = (data, len, _lengthAddr, _charLengthAddr, length) => {
+    const buffer = arrayWindow(data, len);
+    if (!buffer || !Number.isInteger(length) || length < 0 || length > NETWORK_MAX_MESSAGE || length > len) return -1;
+    const bytes = new Uint8Array(buffer, data, length).slice();
     if (!networkClient.socket || networkClient.socket.readyState === WebSocket.CONNECTING) {
       if (networkClient.outboundBytes + length > NETWORK_MAX_BUFFERED || networkClient.outbound.length >= 256) return -3;
       networkClient.outbound.push(bytes);
@@ -732,75 +726,65 @@
     };
     return missingSpriteResource;
   };
-  const literalMetadata = id => {
-    const key = String(id);
-    if (!stringLiteralTable || typeof stringLiteralTable !== "object"
-      || !Object.prototype.hasOwnProperty.call(stringLiteralTable, key)) {
-      return { present: false, valid: false, offset: 0, byteLength: 0 };
-    }
-    const raw = stringLiteralTable[key];
-    const offset = Array.isArray(raw) ? raw[0] : raw?.offset;
-    const byteLength = Array.isArray(raw)
-      ? raw[1]
-      : raw?.byte_length ?? raw?.byte_len ?? raw?.length;
-    return {
-      present: true,
-      valid: Number.isSafeInteger(offset) && offset >= 0
-        && Number.isSafeInteger(byteLength) && byteLength >= 0,
-      offset, byteLength,
-    };
+  // Array and text arguments of an env import arrive as four i32 words:
+  // data (memory offset of element 0), len (capacity), lengthAddr and
+  // charLengthAddr (offsets of the i32 `.length` / `.char_length` cells, or 0).
+  const linearBuffer = () => {
+    const buffer = instance?.exports?.memory?.buffer;
+    return buffer && typeof buffer.byteLength === "number" ? buffer : null;
   };
-  const clearLiteralTextCache = () => {
-    literalTextCache.clear();
-    literalCacheGeneration = wasmModuleGeneration;
-    literalCacheBuffer = null;
+  const arrayWindow = (data, len, elementBytes = 1) => {
+    const buffer = linearBuffer();
+    if (!buffer || !Number.isSafeInteger(data) || !Number.isSafeInteger(len)
+      || data < 0 || len < 0 || data + len * elementBytes > buffer.byteLength) return null;
+    return buffer;
   };
-  const literalText = id => {
-    const metadata = literalMetadata(id);
-    if (!metadata.present) return undefined;
-    if (!metadata.valid) return null;
-    const memory = instance?.exports?.memory;
-    const buffer = memory?.buffer;
-    if (!buffer || typeof buffer.byteLength !== "number") return null;
-    if (literalCacheGeneration !== wasmModuleGeneration || literalCacheBuffer !== buffer) {
-      literalTextCache.clear();
-      literalCacheGeneration = wasmModuleGeneration;
-      literalCacheBuffer = buffer;
-    }
-    const key = String(id);
-    if (literalTextCache.has(key)) return literalTextCache.get(key);
-    const end = metadata.offset + metadata.byteLength;
-    if (!Number.isSafeInteger(end) || end > buffer.byteLength) return null;
+  const cellAddressOk = (buffer, address) =>
+    Number.isSafeInteger(address) && address > 0 && address + 4 <= buffer.byteLength;
+  const textBytes = (data, len, lengthAddr) => {
+    const buffer = arrayWindow(data, len);
+    if (!buffer || !cellAddressOk(buffer, lengthAddr)) return null;
+    const length = new DataView(buffer).getInt32(lengthAddr, true);
+    return length >= 0 && length <= len ? new Uint8Array(buffer, data, length) : null;
+  };
+  const textValue = (data, len, lengthAddr, maxBytes = Number.POSITIVE_INFINITY) => {
+    const bytes = textBytes(data, len, lengthAddr);
+    if (!bytes || bytes.length > maxBytes) return null;
     try {
-      const bytes = new Uint8Array(buffer, metadata.offset, metadata.byteLength);
-      const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      literalTextCache.set(key, value);
-      return value;
+      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), bytes: bytes.length };
     } catch {
       return null;
     }
   };
-  const stringValue = id => {
-    const literal = literalText(id);
-    if (literal !== undefined) return literal || "";
-    return game.strings?.[String(id)] || "";
+  const stringValue = (data, len, lengthAddr) => textValue(data, len, lengthAddr)?.text ?? "";
+  // Writes at most `len` bytes, then the length cell and, when it is a separate
+  // cell, the char-length cell.
+  const writeTextBytes = (data, len, lengthAddr, charLengthAddr, bytes, chars) => {
+    const buffer = arrayWindow(data, len);
+    if (!buffer || bytes.length > len) return false;
+    new Uint8Array(buffer, data, bytes.length).set(bytes);
+    const view = new DataView(buffer);
+    if (cellAddressOk(buffer, lengthAddr)) view.setInt32(lengthAddr, bytes.length, true);
+    if (charLengthAddr !== lengthAddr && cellAddressOk(buffer, charLengthAddr)) {
+      view.setInt32(charLengthAddr, chars, true);
+    }
+    return true;
   };
   const assetKey = value => {
     if (value === "/assets") return "assets";
     if (value.startsWith("/assets/")) return value.slice(1);
     return value.replace(/^(?:\.\.\/|\.\/)+/, "");
   };
-  const assetValue = id => {
-    const value = stringValue(id);
-    const key = assetKey(value);
+  const assetValue = path => {
+    const key = assetKey(path);
     const overrides = game.assets || {};
     if (Object.prototype.hasOwnProperty.call(overrides, key)) return overrides[key];
     const urls = game.asset_urls || {};
     if (Object.prototype.hasOwnProperty.call(urls, key)) return urls[key];
     return playgroundEnabled ? "data:," : key;
   };
-  const assetMetadata = id => {
-    const key = assetKey(stringValue(id));
+  const assetMetadata = path => {
+    const key = assetKey(path);
     return game.asset_metadata?.[key] || game.assetMetadata?.[key] || null;
   };
   const finitePositive = (value, fallback = 0) =>
@@ -1095,7 +1079,11 @@
   if (globalThis.STASIS_CHARACTERIZATION_TEST === true) {
     window.__STASIS_DISPLAY__ = displaySnapshot;
   }
-  const storageKey = (scopeId, keyId) => `stasis:${stringValue(scopeId)}:${stringValue(keyId)}`;
+  const storageKey = (scope, key) => {
+    const scopeText = textValue(...scope);
+    const keyText = textValue(...key);
+    return scopeText && keyText ? `stasis:${scopeText.text}:${keyText.text}` : null;
+  };
   const storageGet = key => {
     try { return localStorage.getItem(key); } catch (_) { return volatileStorage.get(key) ?? null; }
   };
@@ -1120,148 +1108,64 @@
       networkClient,
     };
   }
-  const readAscii = (reference, length) => {
-    const memory = resolveU8Memory(reference);
-    if (!memory || length < 0 || length > memory.length) return "";
-    const bytes = Array.from({ length }, (_, index) => readU8(memory, index));
+  const readAscii = (data, len, length) => {
+    const buffer = arrayWindow(data, len);
+    if (!buffer || !Number.isInteger(length) || length < 0 || length > len) return "";
+    return String.fromCharCode(...new Uint8Array(buffer, data, length));
+  };
+  const readPrintableAscii = (data, len, length) => {
+    const buffer = arrayWindow(data, len);
+    if (!buffer || !Number.isSafeInteger(length) || length < 0 || length > len) return null;
+    const bytes = new Uint8Array(buffer, data, length);
+    for (const byte of bytes) if (byte < 32 || byte > 126) return null;
     return String.fromCharCode(...bytes);
   };
-  const readPrintableAscii = (reference, length) => {
-    const memory = resolveU8Memory(reference);
-    if (!memory || !Number.isSafeInteger(length) || length < 0 || length > memory.length) return null;
-    let value = "";
-    for (let index = 0; index < length; index += 1) {
-      const byte = readU8(memory, index);
-      if (byte < 32 || byte > 126) return null;
-      value += String.fromCharCode(byte);
-    }
-    return value;
-  };
-  const writeAscii = (reference, capacity, value) => {
-    const memory = resolveU8Memory(reference);
-    if (!memory || capacity <= 0 || capacity > memory.length) return -1;
+  const writeAscii = (data, len, lengthAddr, charLengthAddr, capacity, value) => {
+    const buffer = arrayWindow(data, len);
+    if (!buffer || !Number.isInteger(capacity) || capacity <= 0 || capacity > len) return -1;
     const bytes = Array.from(value, character => character.codePointAt(0));
     if (bytes.some(value => value < 32 || value > 126) || bytes.length >= capacity) return -1;
-    for (let index = 0; index < capacity; index += 1) writeU8(memory, index, 0);
-    bytes.forEach((value, index) => writeU8(memory, index, value));
-    return bytes.length;
+    new Uint8Array(buffer, data, capacity).fill(0);
+    return writeTextBytes(data, len, lengthAddr, charLengthAddr, Uint8Array.from(bytes), bytes.length)
+      ? bytes.length : -1;
   };
-  const memoryLayouts = typeId => Object.values(game.memory || {})
-    .filter(layout => layout?.type_id === typeId
-      && Number.isSafeInteger(layout.hash));
-  const memoryLayoutsByHash = typeId => new Map(
-    memoryLayouts(typeId).map(layout => [layout.hash | 0, layout])
-  );
-  const memoryLayoutsByHandle = typeId => new Map(
-    memoryLayouts(typeId)
-      .filter(layout => Number.isSafeInteger(layout.handle) && layout.handle !== 0)
-      .map(layout => [layout.handle | 0, layout])
-  );
-  const memoryLayoutsByOffset = typeId => new Map(
-    Object.values(game.memory || {})
-      .filter(layout => layout?.type_id === typeId
-        && Number.isSafeInteger(layout.offset))
-      .map(layout => [layout.offset | 0, layout])
-  );
-  const u8MemoryLayouts = new Map();
-  const u8MemoryLayoutsByOffset = new Map();
-  const u8MemoryLayoutsByHandle = new Map();
-  const rebuildU8MemoryLayouts = () => {
-    u8MemoryLayouts.clear();
-    u8MemoryLayoutsByOffset.clear();
-    u8MemoryLayoutsByHandle.clear();
-    for (const [path, layout] of Object.entries(game.memory || {})) {
-      if (layout?.byte_backed !== true && layout?.type_id !== 5) continue;
-      if (Number.isSafeInteger(layout.hash)) u8MemoryLayouts.set(layout.hash | 0, { ...layout, path });
-      if (Number.isSafeInteger(layout.offset)) u8MemoryLayoutsByOffset.set(layout.offset | 0, { ...layout, path });
-      if (Number.isSafeInteger(layout.handle) && layout.handle !== 0) {
-        u8MemoryLayoutsByHandle.set(layout.handle | 0, { ...layout, path });
-      }
-    }
-  };
-  rebuildU8MemoryLayouts();
-  const legacyMemoryLayout = (byHash, byOffset, reference) =>
-    byHash.get(reference | 0) || byOffset.get(reference | 0);
-  const resolveU8Memory = reference => {
-    const layout = collectionViewAbiVersion === COLLECTION_VIEW_ABI_VERSION
-      ? u8MemoryLayoutsByHandle.get(reference | 0)
-      : legacyMemoryLayout(u8MemoryLayouts, u8MemoryLayoutsByOffset, reference);
-    const memory = instance?.exports?.memory;
-    if (!layout) return null;
-    const { offset, stride, length } = layout;
-    if (![offset, stride, length].every(Number.isSafeInteger)
-      || offset < 0 || stride <= 0 || length < 0) return null;
-    if (length === 0) return { bytes: null, offset, stride, length, path: layout.path };
-    if (!(memory instanceof WebAssembly.Memory)) return null;
-    const span = length === 0 ? 0 : (length - 1) * stride + 1;
-    const end = offset + span;
-    if (!Number.isSafeInteger(span) || !Number.isSafeInteger(end)
-      || end > memory.buffer.byteLength) return null;
-    return { bytes: new Uint8Array(memory.buffer), offset, stride, length, path: layout.path };
-  };
-  const readU8 = (memory, index) => {
-    if (!memory || !Number.isInteger(index) || index < 0 || index >= memory.length) return 0;
-    return memory.bytes[memory.offset + index * memory.stride];
-  };
-  const writeU8 = (memory, index, value) => {
-    if (!memory || !Number.isInteger(index) || index < 0 || index >= memory.length) return;
-    memory.bytes[memory.offset + index * memory.stride] = value;
-  };
-  const typedMemoryLayouts = new Map();
-  const rebuildTypedMemoryLayouts = () => {
-    typedMemoryLayouts.clear();
-    typedMemoryLayouts.set(1, { byHandle: memoryLayoutsByHandle(1), byHash: memoryLayoutsByHash(1), byOffset: memoryLayoutsByOffset(1), width: 4 });
-    typedMemoryLayouts.set(2, { byHandle: memoryLayoutsByHandle(2), byHash: memoryLayoutsByHash(2), byOffset: memoryLayoutsByOffset(2), width: 4 });
-  };
-  rebuildTypedMemoryLayouts();
-  const resolveTypedMemory = (reference, typeId) => {
-    const metadata = typedMemoryLayouts.get(typeId);
-    const layout = collectionViewAbiVersion === COLLECTION_VIEW_ABI_VERSION
-      ? metadata?.byHandle.get(reference | 0)
-      : legacyMemoryLayout(metadata?.byHash || new Map(), metadata?.byOffset || new Map(), reference);
-    const memory = instance?.exports?.memory;
-    if (!layout) return null;
-    const { offset, stride, length } = layout;
-    if (![offset, stride, length].every(Number.isSafeInteger)
-      || offset < 0 || stride <= 0 || length < 0) return null;
-    if (length === 0) return { view: null, offset, stride, length };
-    if (!(memory instanceof WebAssembly.Memory)) return null;
-    const span = length === 0 ? 0 : (length - 1) * stride + metadata.width;
-    const end = offset + span;
-    if (!Number.isSafeInteger(span) || !Number.isSafeInteger(end)
-      || end > memory.buffer.byteLength) return null;
-    return { view: new DataView(memory.buffer), offset, stride, length };
+  // An i32[] or f32[] argument: `len` four-byte elements at `data`.
+  const typedMemory = (data, len) => {
+    if (!Number.isSafeInteger(len) || len < 0) return null;
+    if (len === 0) return { view: null, data, len };
+    const buffer = arrayWindow(data, len, 4);
+    return buffer ? { view: new DataView(buffer), data, len } : null;
   };
   const readTyped = (memory, index, typeId) => {
-    if (!memory || !Number.isInteger(index) || index < 0 || index >= memory.length) return 0;
-    const offset = memory.offset + index * memory.stride;
+    if (!memory || !Number.isInteger(index) || index < 0 || index >= memory.len) return 0;
+    const offset = memory.data + index * 4;
     return typeId === 1
       ? memory.view.getInt32(offset, true)
       : memory.view.getFloat32(offset, true);
   };
   const writeTyped = (memory, index, value, typeId) => {
-    if (!memory || !Number.isInteger(index) || index < 0 || index >= memory.length) return;
-    const offset = memory.offset + index * memory.stride;
+    if (!memory || !Number.isInteger(index) || index < 0 || index >= memory.len) return;
+    const offset = memory.data + index * 4;
     if (typeId === 1) memory.view.setInt32(offset, value, true);
     else memory.view.setFloat32(offset, value, true);
   };
-  const sysMemcpyTyped = (dst, dstIndex, src, srcIndex, count, typeId) => {
+  const sysMemcpyTyped = (typeId, dst, dstIndex, src, srcIndex, count) => {
     if (!Number.isInteger(count) || count <= 0) return;
-    const source = resolveTypedMemory(src, typeId);
+    const source = typedMemory(src[0], src[1]);
     const values = typeId === 1 ? new Int32Array(count) : new Float32Array(count);
     for (let offset = 0; offset < count; offset += 1) {
       values[offset] = readTyped(source, srcIndex + offset, typeId);
     }
-    const destination = resolveTypedMemory(dst, typeId);
+    const destination = typedMemory(dst[0], dst[1]);
     for (let offset = 0; offset < count; offset += 1) {
       writeTyped(destination, dstIndex + offset, values[offset], typeId);
     }
   };
-  const sysMemcpyI32 = (dst, dstIndex, src, srcIndex, count) => {
-    sysMemcpyTyped(dst, dstIndex, src, srcIndex, count, 1);
+  const sysMemcpyI32 = (dd, dl, _da, _dc, dstIndex, sd, sl, _sa, _sc, srcIndex, count) => {
+    sysMemcpyTyped(1, [dd, dl], dstIndex, [sd, sl], srcIndex, count);
   };
-  const sysMemcpyF32 = (dst, dstIndex, src, srcIndex, count) => {
-    sysMemcpyTyped(dst, dstIndex, src, srcIndex, count, 2);
+  const sysMemcpyF32 = (dd, dl, _da, _dc, dstIndex, sd, sl, _sa, _sc, srcIndex, count) => {
+    sysMemcpyTyped(2, [dd, dl], dstIndex, [sd, sl], srcIndex, count);
   };
   const setViewField = (base, index, field, value) => {
     const path = game.views?.[String(base)]?.[field];
@@ -1285,42 +1189,6 @@
   };
   const canWriteTextRun = (base, index) => ["font", "handle", "width", "height"]
     .every(field => canWriteViewField(base, index, field));
-  const runtimeCollectionLength = memory => {
-    const path = memory?.path;
-    if (!path) return null;
-    // Text `.length` cells live in linear memory at their layout offset.
-    const cell = game.memory?.[`${path}.length`];
-    if (!cell || !instance?.exports?.memory) return null;
-    const length = new DataView(instance.exports.memory.buffer).getInt32(cell.offset, true);
-    return Number.isInteger(length) && length >= 0 && length <= memory.length ? length : null;
-  };
-  const runtimeTextValue = (reference, maxBytes = Number.POSITIVE_INFINITY) => {
-    const memory = resolveU8Memory(reference);
-    if (memory) {
-      const length = runtimeCollectionLength(memory);
-      if (length === null || length > maxBytes) return null;
-      const bytes = Array.from({ length }, (_, index) => readU8(memory, index));
-      try {
-        return { text: new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes)), bytes: bytes.length };
-      } catch {
-        return null;
-      }
-    }
-    const literal = literalText(reference);
-    if (literal !== undefined) {
-      if (literal === null) return null;
-      const text = literal;
-      const bytes = new TextEncoder().encode(text).length;
-      return bytes <= maxBytes ? { text, bytes } : null;
-    }
-    if (Object.prototype.hasOwnProperty.call(game.strings || {}, String(reference))) {
-      const text = String(game.strings[String(reference)]);
-      if (text.length > maxBytes) return null;
-      const bytes = new TextEncoder().encode(text).length;
-      return bytes <= maxBytes ? { text, bytes } : null;
-    }
-    return null;
-  };
   const EXTERNAL_URL_MAX_BYTES = 2048;
   const publishExternalUrlResult = result => {
     if (document.body?.dataset) document.body.dataset.externalUrlResult = result;
@@ -1355,8 +1223,8 @@
     return validExternalUrlDnsHost(host)
       && (colon < 0 || validExternalUrlPort(value.slice(colon + 1)));
   };
-  const validatedExternalUrl = reference => {
-    const value = runtimeTextValue(reference, EXTERNAL_URL_MAX_BYTES);
+  const validatedExternalUrl = (data, len, lengthAddr) => {
+    const value = textValue(data, len, lengthAddr, EXTERNAL_URL_MAX_BYTES);
     if (!value || value.bytes < 1 || value.bytes > EXTERNAL_URL_MAX_BYTES
         || /[\u0000-\u0020\u007f-\u009f]/u.test(value.text)
         || value.text.includes("\\") || /%(?![0-9a-fA-F]{2})/.test(value.text)
@@ -1375,8 +1243,8 @@
       return null;
     }
   };
-  const openExternalUrl = reference => {
-    const url = validatedExternalUrl(reference);
+  const openExternalUrl = (data, len, lengthAddr) => {
+    const url = validatedExternalUrl(data, len, lengthAddr);
     if (url === null) { publishExternalUrlResult("invalid"); return -1; }
     if (pendingExternalActionGeneration === 0) {
       publishExternalUrlResult("ignored");
@@ -1971,10 +1839,10 @@
       });
     return resource.readyPromise;
   };
-  const createSpriteResource = (pathId, width, height, onReady) => {
-    const source = assetValue(pathId);
+  const createSpriteResource = (path, width, height, onReady) => {
+    const source = assetValue(path);
     const resource = {
-      image: null, imagePromise: null, source, metadata: assetMetadata(pathId), sourceIdentity: source,
+      image: null, imagePromise: null, source, metadata: assetMetadata(path), sourceIdentity: source,
       drawable: null, sourceDrawable: null, sourceDrawableWidth: 0, sourceDrawableHeight: 0,
       sourceDrawableOwned: false,
       requested: spriteDimensions(width, height),
@@ -2037,22 +1905,23 @@
   };
   const indexedPixelsToRgba = (indices, at, width, height, palette) => {
     const count = publishedPixelCount(width, height);
-    const source = resolveU8Memory(indices);
-    const colors = resolveTypedMemory(palette, 1);
-    if (!count || !source || !colors || !Number.isInteger(at) || at < 0
-      || at + count > source.length) return null;
+    const buffer = arrayWindow(indices[0], indices[1]);
+    const colors = typedMemory(palette[0], palette[1]);
+    if (!count || !buffer || !colors || !Number.isInteger(at) || at < 0
+      || at + count > indices[1]) return null;
+    const source = new Uint8Array(buffer, indices[0], indices[1]);
     const rgba = new Uint8ClampedArray(count * 4);
     for (let pixel = 0; pixel < count; pixel += 1) {
-      const index = readU8(source, at + pixel);
-      if (index >= colors.length) return null;
+      const index = source[at + pixel];
+      if (index >= colors.len) return null;
       putPackedColor(rgba, pixel, readTyped(colors, index, 1));
     }
     return rgba;
   };
   const packedPixelsToRgba = (pixels, at, width, height) => {
     const count = publishedPixelCount(width, height);
-    const source = resolveTypedMemory(pixels, 1);
-    if (!count || !source || !Number.isInteger(at) || at < 0 || at + count > source.length) return null;
+    const source = typedMemory(pixels[0], pixels[1]);
+    if (!count || !source || !Number.isInteger(at) || at < 0 || at + count > source.len) return null;
     const rgba = new Uint8ClampedArray(count * 4);
     for (let pixel = 0; pixel < count; pixel += 1) {
       putPackedColor(rgba, pixel, readTyped(source, at + pixel, 1));
@@ -2070,9 +1939,9 @@
     if (oldHandle) releaseSprite(oldHandle);
     return stored ? 1 : 0;
   };
-  const loadSprite = (pathId, width, height) => {
+  const loadSprite = (path, width, height) => {
     const handle = nextHandle++;
-    sprites.set(handle, createSpriteResource(pathId, width, height));
+    sprites.set(handle, createSpriteResource(path, width, height));
     return handle;
   };
   onSpriteRasterScaleChange = () => {
@@ -2249,16 +2118,16 @@
     }
     return loaded;
   };
-  const loadFont = (pathId, size) => {
+  const loadFont = (path, size) => {
     const handle = nextHandle++;
     const family = `stasis-font-${handle}`;
-    const source = assetValue(pathId);
+    const source = assetValue(path);
     const font = new FontFace(family, `url(${source})`);
     const fontInfo = {
       handle, face: font, family, size, renderSize: size, baseline: size, ready: false,
       status: ASSET_STATE_PENDING, error: null, released: false, registered: false,
       calibrationGeneration: 0,
-      pendingRuns: [], source, metadata: assetMetadata(pathId),
+      pendingRuns: [], source, metadata: assetMetadata(path),
       densityTier: display.densityTier, densityGeneration: display.densityGeneration,
       cacheKey: [source, size, display.densityTier, RASTER_OPTIONS].join(":")
     };
@@ -2311,13 +2180,13 @@
     if (font.registered && font.face && document.fonts?.delete) document.fonts.delete(font.face);
     fonts.delete(handle);
   };
-  const measureText = (fontHandle, textId) => {
+  const measureText = (fontHandle, text) => {
     const font = fonts.get(fontHandle);
     if (!font) return 0;
     const { context } = resourcePreparationContext();
     context.save();
     setPreparationFont(context, font);
-    const width = context.measureText(stringValue(textId)).width;
+    const width = context.measureText(text).width;
     context.restore();
     return width;
   };
@@ -2355,13 +2224,13 @@
       }
     }
   };
-  const requestSprite = (pathId, width, height) => {
+  const requestSprite = (path, width, height) => {
     const task = nextAssetTask++;
     const handle = nextHandle++;
     const entry = { state: 1, handle, kind: "sprite", settle: trackStartupLoad() };
     assetTasks.set(task, entry);
     entry.state = 2;
-    sprites.set(handle, createSpriteResource(pathId, width, height,
+    sprites.set(handle, createSpriteResource(path, width, height,
       (_resource, ready) => {
         if (entry.state < 3) entry.state = ready ? 3 : 4;
         entry.settle();
@@ -2397,21 +2266,21 @@
       if (entry.start() === false) break;
     }
   };
-  const loadAudio = pathId => {
+  const loadAudio = path => {
     const handle = nextHandle++;
-    const uri = assetValue(pathId);
+    const uri = assetValue(path);
     const decoded = fetch(uri)
       .then(response => response.arrayBuffer())
       .then(bytes => ensureAudio().decodeAudioData(bytes));
     audioAssets.set(handle, decoded);
     return handle;
   };
-  const requestAudio = pathId => {
+  const requestAudio = path => {
     const task = nextAssetTask++;
     const handle = nextHandle++;
     const entry = { state: 2, handle, kind: "audio", settle: trackStartupLoad() };
     assetTasks.set(task, entry);
-    fetch(assetValue(pathId))
+    fetch(assetValue(path))
       .then(response => response.arrayBuffer())
       .then(bytes => ensureAudio().decodeAudioData(bytes))
       .then(decoded => {
@@ -2685,9 +2554,9 @@
     if (closingContext && closingContext.state !== "closed") void closingContext.close().catch(() => {});
     updateAudioState();
   };
-  const pushAudio = (reference, frameCount) => {
+  const pushAudio = (data, len, _lengthAddr, _charLengthAddr, frameCount) => {
     if (!audioStreamAvailable() || frameCount <= 0) return 0;
-    const sampleMemory = resolveTypedMemory(reference, 2);
+    const sampleMemory = typedMemory(data, len);
     if (!sampleMemory || !sampleMemory.view) return 0;
     const suspended = !audioContext || audioContext.state !== "running";
     const acceptedFrames = suspended
@@ -2695,8 +2564,8 @@
       : Math.min(frameCount, Math.max(0, audioStreamCapacity - queuedAudioFrames()));
     if (acceptedFrames <= 0 || (suspended && pendingAudio.length >= PENDING_AUDIO_ENTRY_LIMIT)) return 0;
     const sampleCount = acceptedFrames * audioChannels;
-    if (sampleCount > sampleMemory.length) return 0;
-    const byteOffset = sampleMemory.offset;
+    if (sampleCount > sampleMemory.len) return 0;
+    const byteOffset = sampleMemory.data;
     if (byteOffset % 4 !== 0) return 0;
     if (byteOffset < 0 || byteOffset + sampleCount * 4 > instance.exports.memory.buffer.byteLength) return 0;
     const samples = new Float32Array(instance.exports.memory.buffer, byteOffset, sampleCount).slice();
@@ -2835,9 +2704,9 @@
     print_i32: value => console.log(value),
     print_int: value => console.log(value),
     print_char: value => console.log(String.fromCodePoint(value)),
-    print_string: value => console.log(stringValue(value)),
+    print_string: (data, len, lengthAddr) => console.log(stringValue(data, len, lengthAddr)),
     stasis_jit_print_i32: value => console.log(value),
-    stasis_jit_print_string: value => console.log(stringValue(value)),
+    stasis_jit_print_string: (data, len, lengthAddr) => console.log(stringValue(data, len, lengthAddr)),
     sys_memcpy_i32: sysMemcpyI32,
     sys_memcpy_f32: sysMemcpyF32,
     sys_memmove_i32: sysMemcpyI32,
@@ -2899,8 +2768,10 @@
       document.body.dataset.audioEvents = String(audioEvents);
     },
     // @stasis-feature audio end
-    gfx_load_sprite: (pathId, width, height) => loadSprite(pathId, width, height),
-    stasis_gfx_load_sprite: (pathId, width, height) => loadSprite(pathId, width, height),
+    gfx_load_sprite: (data, len, lengthAddr, _chars, width, height) =>
+      loadSprite(stringValue(data, len, lengthAddr), width, height),
+    stasis_gfx_load_sprite: (data, len, lengthAddr, _chars, width, height) =>
+      loadSprite(stringValue(data, len, lengthAddr), width, height),
     gfx_release_sprite: handle => releaseSprite(handle),
     stasis_gfx_release_sprite: handle => releaseSprite(handle),
     stasis_jit_gfx_release_sprite: handle => releaseSprite(handle),
@@ -2910,9 +2781,11 @@
     font_status: handle => fontStatus(handle),
     stasis_font_status: handle => fontStatus(handle),
     stasis_jit_font_status: handle => fontStatus(handle),
-    stasis_jit_asset_request_sprite: (pathId, width, height) => requestSprite(pathId, width, height),
+    stasis_jit_asset_request_sprite: (data, len, lengthAddr, _chars, width, height) =>
+      requestSprite(stringValue(data, len, lengthAddr), width, height),
     // @stasis-feature audio begin
-    stasis_jit_asset_request_audio: pathId => requestAudio(pathId),
+    stasis_jit_asset_request_audio: (data, len, lengthAddr) =>
+      requestAudio(stringValue(data, len, lengthAddr)),
     // @stasis-feature audio end
     stasis_jit_asset_task_poll: task => assetTasks.get(task)?.state || 0,
     stasis_jit_asset_task_take_handle: task => {
@@ -2922,25 +2795,32 @@
       return entry.handle;
     },
     stasis_jit_asset_task_cancel: task => cancelAssetTask(task),
-    load_font: (pathId, size) => loadFont(pathId, size),
-    stasis_load_font: (pathId, size) => loadFont(pathId, size),
-    measure_text: (font, textId) => measureText(font, textId),
-    stasis_measure_text: (font, textId) => measureText(font, textId),
-    stasis_jit_measure_text: (font, textId) => measureText(font, textId),
+    load_font: (data, len, lengthAddr, _chars, size) =>
+      loadFont(stringValue(data, len, lengthAddr), size),
+    stasis_load_font: (data, len, lengthAddr, _chars, size) =>
+      loadFont(stringValue(data, len, lengthAddr), size),
+    measure_text: (font, data, len, lengthAddr) =>
+      measureText(font, stringValue(data, len, lengthAddr)),
+    stasis_measure_text: (font, data, len, lengthAddr) =>
+      measureText(font, stringValue(data, len, lengthAddr)),
+    stasis_jit_measure_text: (font, data, len, lengthAddr) =>
+      measureText(font, stringValue(data, len, lengthAddr)),
     stasis_jit_gfx_published_generation: () => 1,
-    stasis_jit_sprite_publish_indexed: (base, index, _len, indices, at, width, height, palette) =>
-      publishSpriteView(base, index, indexedPixelsToRgba(indices, at, width, height, palette), width, height),
-    stasis_jit_sprite_publish_rgba: (base, index, _len, pixels, at, width, height) =>
-      publishSpriteView(base, index, packedPixelsToRgba(pixels, at, width, height), width, height),
-    stasis_jit_sprite_load_from: (base, index, _len, pathId, width, height) => {
-      const handle = loadSprite(pathId, width, height);
+    stasis_jit_sprite_publish_indexed: (base, index, _len, id, il, _ia, _ic, at, width, height, pd, pl) =>
+      publishSpriteView(base, index,
+        indexedPixelsToRgba([id, il], at, width, height, [pd, pl]), width, height),
+    stasis_jit_sprite_publish_rgba: (base, index, _len, data, dataLen, _a, _c, at, width, height) =>
+      publishSpriteView(base, index,
+        packedPixelsToRgba([data, dataLen], at, width, height), width, height),
+    stasis_jit_sprite_load_from: (base, index, _len, data, dataLen, lengthAddr, _chars, width, height) => {
+      const handle = loadSprite(stringValue(data, dataLen, lengthAddr), width, height);
       return setViewField(base, index, "sprite_ref", handle)
         && setViewField(base, index, "width", width)
         && setViewField(base, index, "height", height) ? 1 : 0;
     },
-    stasis_jit_gfx_cache_text: (font, textId) => {
+    stasis_jit_gfx_cache_text: (font, data, len, lengthAddr) => {
       if (!fonts.has(font)) return 0;
-      const value = runtimeTextValue(textId);
+      const value = textValue(data, len, lengthAddr);
       if (!value) return 0;
       const { text, bytes } = value;
       const key = `${font}:${text}`;
@@ -2953,9 +2833,9 @@
       cachedTextBytes += bytes;
       return handle;
     },
-    stasis_jit_text_run_load_from: (base, index, _len, font, textId) => {
+    stasis_jit_text_run_load_from: (base, index, _len, font, data, dataLen, lengthAddr) => {
       if (!canWriteTextRun(base, index)) return 0;
-      const value = runtimeTextValue(textId);
+      const value = textValue(data, dataLen, lengthAddr);
       if (!value) return 0;
       const { text } = value;
       const key = `${font}:${text}`;
@@ -2978,9 +2858,9 @@
       if (loaded) settleTextRun(fontInfo, run);
       return loaded ? 1 : 0;
     },
-    stasis_jit_text_run_replace_from: (base, index, _len, font, textId) => {
+    stasis_jit_text_run_replace_from: (base, index, _len, font, data, dataLen, lengthAddr) => {
       if (font <= 0 || !canWriteTextRun(base, index)) return 0;
-      const value = runtimeTextValue(textId);
+      const value = textValue(data, dataLen, lengthAddr);
       if (!value) return 0;
       const { text, bytes } = value;
       if (bytes === 0 || bytes > DYNAMIC_TEXT_MAX_BYTES) return 0;
@@ -3012,25 +2892,31 @@
       settleTextRun(fontInfo, run);
       return 1;
     },
-    storage_load_i32: (scope, key, fallback) => {
-      const value = storageGet(storageKey(scope, key));
+    storage_load_i32: (sd, sl, sa, _sc, kd, kl, ka, _kc, fallback) => {
+      const name = storageKey([sd, sl, sa], [kd, kl, ka]);
+      const value = name === null ? null : storageGet(name);
       if (value === null || !/^-?\d+$/.test(value)) return fallback;
       const parsed = Number(value);
       return Number.isSafeInteger(parsed) ? parsed | 0 : fallback;
     },
-    storage_save_i32: (scope, key, value) => storageSet(storageKey(scope, key), String(value | 0)),
-    stasis_jit_storage_load_ascii: (scope, key, out, capacity) => {
-      const value = storageGet(storageKey(scope, key));
-      return value === null ? -1 : writeAscii(out, capacity, value);
+    storage_save_i32: (sd, sl, sa, _sc, kd, kl, ka, _kc, value) => {
+      const name = storageKey([sd, sl, sa], [kd, kl, ka]);
+      return name === null ? 0 : storageSet(name, String(value | 0));
     },
-    stasis_jit_storage_save_ascii: (scope, key, value, length) => {
-      const text = readPrintableAscii(value, length);
-      return text === null ? 0 : storageSet(storageKey(scope, key), text);
+    stasis_jit_storage_load_ascii: (sd, sl, sa, _sc, kd, kl, ka, _kc, od, ol, oa, oc, capacity) => {
+      const name = storageKey([sd, sl, sa], [kd, kl, ka]);
+      const value = name === null ? null : storageGet(name);
+      return value === null ? -1 : writeAscii(od, ol, oa, oc, capacity, value);
     },
-    stasis_jit_clipboard_load_ascii: (out, capacity) =>
-      clipboardText ? writeAscii(out, capacity, clipboardText) : -1,
-    stasis_jit_clipboard_save_ascii: (value, length) => {
-      clipboardText = readAscii(value, length);
+    stasis_jit_storage_save_ascii: (sd, sl, sa, _sc, kd, kl, ka, _kc, vd, vl, _va, _vc, length) => {
+      const name = storageKey([sd, sl, sa], [kd, kl, ka]);
+      const text = readPrintableAscii(vd, vl, length);
+      return name === null || text === null ? 0 : storageSet(name, text);
+    },
+    stasis_jit_clipboard_load_ascii: (data, len, lengthAddr, charLengthAddr, capacity) =>
+      clipboardText ? writeAscii(data, len, lengthAddr, charLengthAddr, capacity, clipboardText) : -1,
+    stasis_jit_clipboard_save_ascii: (data, len, _lengthAddr, _charLengthAddr, length) => {
+      clipboardText = readAscii(data, len, length);
       if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(clipboardText).catch(() => {});
       return 1;
     },
@@ -3051,7 +2937,7 @@
     stasis_jit_audio_get_queued_frames: () => queuedAudioFrames(),
     stasis_jit_audio_get_underruns: () => audioUnderruns,
     stasis_jit_audio_push_f32_interleaved: pushAudio,
-    audio_load_wav: pathId => loadAudio(pathId),
+    audio_load_wav: (data, len, lengthAddr) => loadAudio(stringValue(data, len, lengthAddr)),
     audio_release: handle => { audioAssets.delete(handle); stopAudioAsset(handle); },
     audio_play: (handle, loop, volume, pan) => startAudio(handle, loop, volume, pan),
     audio_stop: handle => stopAudio(handle),
@@ -3063,8 +2949,8 @@
     stasis_jit_audio_voice_is_playing: handle => audioVoices.has(handle) ? 1 : 0,
     stasis_jit_audio_voice_set_paused: (handle, paused) => setAudioVoicePaused(handle, paused),
     stasis_jit_audio_voice_set_volume_pan: (handle, volume, pan) => setAudioVoiceVolumePan(handle, volume, pan),
-    stasis_jit_audio_load_music: pathId => loadAudio(pathId),
-    stasis_jit_audio_load_effect: pathId => loadAudio(pathId),
+    stasis_jit_audio_load_music: (data, len, lengthAddr) => loadAudio(stringValue(data, len, lengthAddr)),
+    stasis_jit_audio_load_effect: (data, len, lengthAddr) => loadAudio(stringValue(data, len, lengthAddr)),
     stasis_jit_audio_play_music: (handle, loop, volume) => {
       stopAudioAsset(handle);
       const voice = startAudio(handle, loop, volume, 0);
@@ -3281,9 +3167,6 @@
     game = config;
     playgroundMetadata = metadata;
     stringLiteralTableVersion = game.stringLiteralTableVersion ?? 1;
-    stringLiteralTable = game.stringLiteralTable ?? game.literalTable ?? game.string_literals ?? {};
-    rebuildU8MemoryLayouts();
-    rebuildTypedMemoryLayouts();
   }
   function playgroundSnapshotBytes(candidate, metadata) {
     if (!metadata?.snapshotSupported) throw new Error("canonical state snapshots are unavailable for this project");
@@ -3407,8 +3290,6 @@
       instance = pending.candidate;
       applyPlaygroundConfig(pending.config, pending.metadata);
       activeHostFunctions = pending.hostFunctions;
-      wasmModuleGeneration += 1;
-      clearLiteralTextCache();
       playgroundGeneration += 1;
       pending.gate.mode = "active";
       activePlaygroundGate = pending.gate;
@@ -5385,8 +5266,6 @@
         instance = result.instance;
       }
       setLoadingProgress(LOADING_CODE_SHARE);
-      wasmModuleGeneration += 1;
-      clearLiteralTextCache();
       if (stringLiteralTableVersion !== STRING_LITERAL_TABLE_VERSION) {
         throw new Error(`string literal table version mismatch: package=${stringLiteralTableVersion} runtime=${STRING_LITERAL_TABLE_VERSION}`);
       }

@@ -2664,6 +2664,12 @@ pub(crate) fn append_host_abi_params_for_type_id(
             params.push(AbiParam::new(types::I32));
         }
         Ok(())
+    } else if is_address_array_type(type_id, type_table) {
+        // `{data, len, length, char_length}`: the array's words without its hash.
+        for word in [types::I64, types::I32, types::I64, types::I64] {
+            params.push(AbiParam::new(word));
+        }
+        Ok(())
     } else {
         params.push(AbiParam::new(clif_type_for_type_id(type_id, type_table)?));
         Ok(())
@@ -2766,21 +2772,33 @@ pub(crate) fn emit_host_print_call_statement(
         named_struct_field_types,
         foreach_bindings,
     )?;
+    if target == "print_string" {
+        // The host reads the text at its address, like any extern argument.
+        let words = emit_array_view_words(
+            builder,
+            &args[0],
+            argument.type_id,
+            argument.value,
+            values_by_name,
+            runtime_call_refs,
+            internal_calls,
+            constant_values,
+            type_table,
+        )?;
+        builder
+            .ins()
+            .call(runtime_call_refs.print_string, &words.values());
+        return Ok(true);
+    }
     if !is_i32_abi_compatible_type(argument.type_id, type_table) {
         return Err(format!(
             "host extern '{}' requires i32-abi-compatible argument, found type {}",
             target, argument.type_id
         ));
     }
-    if target == "print_i32" || target == "print_int" || target == "print_char" {
-        builder
-            .ins()
-            .call(runtime_call_refs.print_i32, &[argument.value]);
-    } else {
-        builder
-            .ins()
-            .call(runtime_call_refs.print_string, &[argument.value]);
-    }
+    builder
+        .ins()
+        .call(runtime_call_refs.print_i32, &[argument.value]);
     Ok(true)
 }
 
@@ -2864,12 +2882,12 @@ fn host_extern_arguments(
             let len = builder.ins().select(whole, host_len, len);
             out.extend([hash, index, len]);
         } else if is_address_array_type(*param, type_table) {
-            // The host reaches an array by its name hash.
-            out.push(
-                *arg_values
-                    .get(cursor)
-                    .ok_or_else(|| "array extern argument is missing ABI words".to_string())?,
-            );
+            // The host reads and writes the array at its address: every word
+            // but the leading hash.
+            let words = arg_values
+                .get(cursor + 1..cursor + ARRAY_VIEW_ABI_WORDS)
+                .ok_or_else(|| "array extern argument is missing ABI words".to_string())?;
+            out.extend_from_slice(words);
             cursor += ARRAY_VIEW_ABI_WORDS;
         } else {
             out.push(
@@ -18262,7 +18280,12 @@ fn build_direct_runtime_call_import_ids(
         fallback
     };
     let print_string = if referenced_call_targets.contains("print_string") {
-        declare_void_call_import(module, "stasis_jit_print_string", linkage, 1)?
+        // `{data, len, length, char_length}` of the text.
+        let mut signature = module.make_signature();
+        for word in [types::I64, types::I32, types::I64, types::I64] {
+            signature.params.push(AbiParam::new(word));
+        }
+        declare_runtime_helper(module, "stasis_jit_print_string", signature, linkage)?
     } else {
         fallback
     };

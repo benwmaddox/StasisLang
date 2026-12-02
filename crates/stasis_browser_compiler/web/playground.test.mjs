@@ -204,7 +204,7 @@ test("export entries include runnable files, source manifest, and local asset pa
     layoutDigest: "0123456789abcdef",
     imports: ["web_begin_frame"],
     provenance: { compiler: "test", build: "browser" },
-    config: { strings: {}, assets: {}, stringLiteralTable: {}, collectionViewAbiVersion: 3 },
+    config: { strings: {}, assets: {}, collectionViewAbiVersion: 3 },
   };
   const entries = await createExportEntries({
     entry: "main.stasis",

@@ -344,7 +344,7 @@ fn lower_wasm_signature(
     for type_id in &signature.params {
         if is_wasm_struct_view_type(*type_id, types, named_structs) {
             params.extend([I32, I32, I32]);
-        } else if !signature.import && is_wasm_array_type(*type_id, types, named_structs) {
+        } else if is_wasm_array_type(*type_id, types, named_structs) {
             params.extend([I32; ARRAY_WORDS as usize]);
         } else {
             params.push(wasm_value_type(*type_id)?);
@@ -496,14 +496,14 @@ fn param_words(
     }
 }
 
-/// An array value is five i32 words, in this order: its handle (for host
-/// externs), the address of element 0, its capacity, and the addresses of its
-/// `.length` and `.char_length` cells (0 for arrays without them).
-const ARRAY_WORDS: u32 = 5;
-const ARRAY_DATA: u32 = 1;
-const ARRAY_LEN: u32 = 2;
-const ARRAY_LENGTH_ADDR: u32 = 3;
-const ARRAY_CHAR_LENGTH_ADDR: u32 = 4;
+/// An array value is four i32 words, in this order: the address of element 0,
+/// its capacity, and the addresses of its `.length` and `.char_length` cells
+/// (0 for arrays without them). Host imports take the same words.
+const ARRAY_WORDS: u32 = 4;
+const ARRAY_DATA: u32 = 0;
+const ARRAY_LEN: u32 = 1;
+const ARRAY_LENGTH_ADDR: u32 = 2;
+const ARRAY_CHAR_LENGTH_ADDR: u32 = 3;
 
 /// Arrays of scalars and text, which travel as [`ARRAY_WORDS`] words.
 fn is_wasm_array_type(
@@ -1573,6 +1573,7 @@ fn build_struct_collections(
 fn collect_imports(
     functions: &[(FunctionMeta, FunctionHIR)],
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>, Vec<WasmImport>), String> {
     let mut called = BTreeSet::new();
     let mut resolved_call_names = BTreeSet::new();
@@ -1620,11 +1621,19 @@ fn collect_imports(
     }
     for name in HOST_PRINT_IMPORTS {
         if called.contains(name) {
+            // `print_string` takes its text's address words.
+            let param = if name == "print_string" {
+                types
+                    .string_literal_type_id()
+                    .ok_or_else(|| "web print_string needs the string type".to_string())?
+            } else {
+                TYPE_ID_I32
+            };
             imports.push((
                 name.to_string(),
                 name.to_string(),
                 Signature {
-                    params: vec![TYPE_ID_I32],
+                    params: vec![param],
                     result: TYPE_ID_VOID,
                     extern_identity: None,
                     import: true,
@@ -1665,7 +1674,7 @@ fn encode_module(
             .push(index);
     }
 
-    let (called, resolved_call_names, imports) = collect_imports(functions, analysis)?;
+    let (called, resolved_call_names, imports) = collect_imports(functions, analysis, types)?;
 
     for (name, _, signature) in &imports {
         if signature.params.iter().any(|type_id| {
@@ -2176,7 +2185,7 @@ fn encode_module(
         code_section.extend(body);
     }
     for op in &byte_ops {
-        let body = encode_byte_op(*op, has_memory, memory_bytes);
+        let body = encode_byte_op(*op, has_memory);
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
     }
@@ -4781,26 +4790,6 @@ fn emit_struct_array_member_base(
     out.extend([0x6c, 0x6a]);
 }
 
-fn encode_receiver_array_handle(binding: &ReceiverArrayBinding<'_>, out: &mut Vec<u8>) {
-    fn select(receiver_base: u32, candidates: &[ReceiverArrayCandidate<'_>], out: &mut Vec<u8>) {
-        let Some((candidate, rest)) = candidates.split_first() else {
-            out.push(0x00);
-            return;
-        };
-        out.push(0x20);
-        uleb(receiver_base, out);
-        out.push(0x41);
-        sleb(candidate.base, out);
-        out.extend([0x46, 0x04, I32, 0x41]);
-        sleb(candidate.memory.handle, out);
-        out.push(0x05);
-        select(receiver_base, rest, out);
-        out.push(0x0b);
-    }
-
-    select(binding.receiver.index, &binding.candidates, out);
-}
-
 fn memory_binding<'a>(
     context: &'a EncodeContext<'_>,
     collection_path: &str,
@@ -6376,21 +6365,7 @@ fn encode_array_words(
             value: ResolvedConstantValue::String(text),
             ..
         } => {
-            let handle = hash_string_literal(text);
-            let literal = context
-                .string_literal_memory
-                .get(&handle)
-                .ok_or_else(|| format!("web string literal {handle} has no storage"))?;
-            let header = literal.offset as i32 - STRING_LITERAL_HEADER as i32;
-            for word in [
-                handle,
-                literal.offset as i32,
-                literal.byte_len,
-                header,
-                header + 4,
-            ] {
-                push_i32(word, out);
-            }
+            encode_literal_words(text, context, out)?;
             Ok(expected)
         }
         SimpleExpr::Call {
@@ -6421,6 +6396,12 @@ fn encode_array_words(
                     ));
                 }
             }
+            if !context.locals.contains_key(name) {
+                if let Some(ConstantValue::String { value, .. }) = context.constants.get(name) {
+                    encode_literal_words(value, context, out)?;
+                    return Ok(expected);
+                }
+            }
             if let Some(binding) = receiver_array_binding(context, name, "")? {
                 return encode_receiver_array_words(&binding, name, expected, width, context, out);
             }
@@ -6438,13 +6419,7 @@ fn encode_array_words(
                 } else {
                     length
                 };
-                for word in [
-                    binding.handle,
-                    binding.offset as i32,
-                    binding.len,
-                    length,
-                    char_length,
-                ] {
+                for word in [binding.offset as i32, binding.len, length, char_length] {
                     push_i32(word, out);
                 }
                 // The checker has matched the argument to the parameter.
@@ -6456,6 +6431,24 @@ fn encode_array_words(
             "web array argument must be a variable, a string literal or a call, found {value:?}"
         )),
     }
+}
+
+/// Pushes a string literal's words: its bytes, length, and header cells.
+fn encode_literal_words(
+    text: &str,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let handle = hash_string_literal(text);
+    let literal = context
+        .string_literal_memory
+        .get(&handle)
+        .ok_or_else(|| format!("web string literal {handle} has no storage"))?;
+    let header = literal.offset as i32 - STRING_LITERAL_HEADER as i32;
+    for word in [literal.offset as i32, literal.byte_len, header, header + 4] {
+        push_i32(word, out);
+    }
+    Ok(())
 }
 
 /// Pushes a receiver's array member (`self.keys`) as array words.
@@ -6498,7 +6491,6 @@ fn encode_receiver_array_words(
             "web receiver array '{name}' has a different element width"
         ));
     }
-    encode_receiver_array_handle(binding, out);
     emit_view_field_address(binding.receiver.index, view.len, &[view.index], place, out);
     push_i32(len as i32, out);
     push_i32(0, out);
@@ -6646,9 +6638,7 @@ fn encode_call_arguments(
         } else if is_struct_view_type(*param_type, context.named_structs) {
             let actual = encode_struct_view_expr(arg, context, &mut encoded)?;
             require_same_struct_type(*param_type, actual, "call argument")?;
-        } else if !signature.import
-            && is_wasm_array_type(*param_type, context.types, context.named_structs)
-        {
+        } else if is_wasm_array_type(*param_type, context.types, context.named_structs) {
             let actual = encode_array_words(arg, *param_type, context, &mut encoded)?;
             if !are_call_argument_and_param_compatible(
                 actual,
@@ -6744,6 +6734,14 @@ fn encode_host_print_argument(
         ));
     };
     let mut encoded = Vec::new();
+    if target == "print_string" {
+        let text = context
+            .types
+            .string_literal_type_id()
+            .ok_or_else(|| "web print_string needs the string type".to_string())?;
+        encode_array_words(argument, text, context, &mut encoded)?;
+        return Ok(encoded);
+    }
     let actual = encode_expr_as(argument, None, context, &mut encoded)?;
     if !context.types.is_i32_abi_compatible(actual) {
         return Err(format!(
@@ -7443,14 +7441,6 @@ fn encode_expr_as(
                 out.push(0x41);
                 sleb(len, out);
                 Ok(TYPE_ID_I32)
-            } else if expected
-                .is_some_and(|type_id| context.types.indexed_element_type_id(type_id).is_some())
-                && receiver_array_binding(context, name, "")?.is_some()
-            {
-                let binding = receiver_array_binding(context, name, "")?
-                    .expect("receiver array binding checked above");
-                encode_receiver_array_handle(&binding, out);
-                Ok(expected.expect("collection view expectation checked above"))
             } else if let Some((binding, suffix)) = local_struct_path(context, name) {
                 encode_struct_field_load(binding, suffix, context, out)
             } else if let Some(binding) = context.locals.get(name) {
@@ -7529,7 +7519,7 @@ fn encode_expr_as(
             if !signature.import
                 && is_wasm_array_type(signature.result, context.types, context.named_structs)
             {
-                // A single-value use (a host extern argument) keeps the handle.
+                // A single-value use (a discarded result) keeps one word.
                 out.extend([0x1a; (ARRAY_WORDS - 1) as usize]);
             }
             Ok(signature.result)
@@ -8032,12 +8022,6 @@ fn encode_asset_path_words(
     emit_path_select(paths, &index_code, header, out)?;
     out.push(0x21);
     uleb(header_local, out);
-    emit_path_select(
-        paths,
-        &index_code,
-        |path| Ok(hash_string_literal(path)),
-        out,
-    )?;
     let get_header = |out: &mut Vec<u8>| {
         out.push(0x20);
         uleb(header_local, out);

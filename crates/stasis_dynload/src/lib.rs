@@ -5570,19 +5570,19 @@ pub extern "C" fn stasis_jit_print_i32(value: i32) {
     write_jit_output(&value.to_string());
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_print_string(value_id: i32) {
-    if let Some(bytes) = jit_text_arg_bytes(value_id) {
-        write_jit_output(&String::from_utf8_lossy(&bytes));
-        return;
-    }
-
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    if let Some(text) = guard.get(&value_id) {
-        write_jit_output(text);
+pub unsafe extern "C" fn stasis_jit_print_string(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) {
+    // SAFETY: forwarded from this function's contract.
+    if let Some(bytes) = unsafe { text_arg(data, len, length) } {
+        write_jit_output(&String::from_utf8_lossy(bytes));
     }
 }
 
@@ -5854,39 +5854,59 @@ pub fn current_render_trace(cmd_i32: &[i32], cmd_f32: &[f32], cmd_u8: &[u8]) -> 
     unsafe { stasis_render_trace_native(cmd_i32.as_ptr(), cmd_f32.as_ptr(), cmd_u8.as_ptr()) }
 }
 
+/// Computes the render command trace over the three command arrays, read in place.
+///
+/// # Safety
+/// Each array must satisfy the host extern array contract (`docs/host_extern_arrays.md`) for
+/// the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn stasis_jit_render_trace(
-    cmd_i32_id: i32,
+    cmd_i32_data: *const u8,
+    cmd_i32_cap: i32,
+    _cmd_i32_length: *const i32,
+    _cmd_i32_char_length: *const i32,
     cmd_i32_len: i32,
-    cmd_f32_id: i32,
+    cmd_f32_data: *const u8,
+    cmd_f32_cap: i32,
+    _cmd_f32_length: *const i32,
+    _cmd_f32_char_length: *const i32,
     cmd_f32_len: i32,
-    cmd_u8_id: i32,
+    cmd_u8_data: *const u8,
+    cmd_u8_cap: i32,
+    _cmd_u8_length: *const i32,
+    _cmd_u8_char_length: *const i32,
     cmd_u8_len: i32,
 ) -> i32 {
     if cmd_i32_len as usize != STASIS_RENDER_I32_COUNT
         || cmd_f32_len as usize != STASIS_RENDER_F32_COUNT
         || cmd_u8_len != STASIS_RENDER_U8_COUNT as i32
+        || cmd_i32_cap < cmd_i32_len
+        || cmd_f32_cap < cmd_f32_len
+        || cmd_u8_cap < cmd_u8_len
     {
         return 0;
     }
-    let cmd_i32_header = stasis_jit_global_i32_array_ptr(cmd_i32_id, 0, 2);
-    if cmd_i32_header.is_null() {
+    // SAFETY: forwarded from this function's contract; the capacities were checked above.
+    let (Some(cmd_i32), Some(cmd_f32), Some(cmd_u8)) = (unsafe {
+        (
+            array_arg::<i32>(cmd_i32_data, cmd_i32_len),
+            array_arg::<f32>(cmd_f32_data, cmd_f32_len),
+            array_arg::<u8>(cmd_u8_data, cmd_u8_len),
+        )
+    }) else {
         return 0;
-    }
-    let magic = *cmd_i32_header;
-    let version = *cmd_i32_header.add(1);
+    };
+    let magic = cmd_i32[0];
+    let version = cmd_i32[1];
     if magic != STASIS_RENDER_MAGIC
         || (version != STASIS_RENDER_VERSION && version != STASIS_RENDER_LEGACY_VERSION)
     {
         return 0;
     }
-    let cmd_i32 = stasis_jit_global_i32_array_ptr(cmd_i32_id, 0, cmd_i32_len);
-    let cmd_f32 = stasis_jit_global_f32_array_ptr(cmd_f32_id, 0, cmd_f32_len);
-    let cmd_u8 = global_u8_array_ptr(cmd_u8_id, 0, STASIS_RENDER_U8_COUNT as i32);
-    if cmd_i32.is_null() || cmd_f32.is_null() || cmd_u8.is_null() {
-        return 0;
+    // SAFETY: the slices have the exact canonical lengths the native tracer reads.
+    unsafe {
+        stasis_render_trace_native(cmd_i32.as_ptr(), cmd_f32.as_ptr(), cmd_u8.as_ptr()) as i32
     }
-    stasis_render_trace_native(cmd_i32, cmd_f32, cmd_u8) as i32
 }
 fn jit_text_buffer_is_registered(value_id: i32) -> bool {
     if jit_collection_runtime_metadata_is_registered(value_id) {
@@ -5913,24 +5933,156 @@ fn jit_text_buffer_is_registered(value_id: i32) -> bool {
         .any(|(collection_hash, field_hash, _)| *collection_hash == value_id && *field_hash == 0)
 }
 
-fn jit_global_text_bytes(value_id: i32) -> Option<Vec<u8>> {
-    if !jit_text_buffer_is_registered(value_id) {
-        return None;
-    }
-    let byte_len = stasis_jit_collection_i32_load(value_id, 1);
-    if byte_len < 0 {
-        return None;
-    }
+// ---------------------------------------------------------------------------
+// Host extern array words (docs/host_extern_arrays.md)
+//
+// Compiled code passes every array or text argument of a host extern as four
+// words `(data, len, length, char_length)`. The helpers below turn those words
+// into checked slices. Every host extern that takes such words is an
+// `unsafe extern "C" fn` whose contract is: the words describe live guest
+// storage (`data` points at `len` elements, `length`/`char_length` are null or
+// point at aligned i32 cells) for the duration of the call, and no other
+// reference to that storage is used while the host holds the slice.
+// ---------------------------------------------------------------------------
 
-    let mut bytes = Vec::with_capacity(byte_len as usize);
-    for index in 0..byte_len {
-        let byte = stasis_jit_global_i32_array_load(value_id, 0, index);
-        let Ok(byte) = u8::try_from(byte) else {
-            return None;
-        };
-        bytes.push(byte);
+/// The text `data[..*length]`, or `None` when the words do not describe valid
+/// text (negative or oversized length, null `length`, null `data` for a
+/// non-empty text, or a misaligned `length` cell).
+///
+/// # Safety
+/// `data` points at `len` readable bytes and `length` is null or points at a
+/// readable i32, for the lifetime `'a` chosen by the caller (the call).
+unsafe fn text_arg<'a>(data: *const u8, len: i32, length: *const i32) -> Option<&'a [u8]> {
+    if length.is_null() || !length.is_aligned() || len < 0 {
+        return None;
     }
-    Some(bytes)
+    // SAFETY: `length` is non-null and aligned; the caller guarantees it is readable.
+    let count = usize::try_from(unsafe { *length }).ok()?;
+    if count > len as usize || (count > 0 && data.is_null()) {
+        return None;
+    }
+    if count == 0 {
+        return Some(&[]);
+    }
+    // SAFETY: `count <= len` readable bytes at the non-null `data`.
+    Some(unsafe { std::slice::from_raw_parts(data, count) })
+}
+
+/// Like [`text_arg`], rejecting text longer than `limit` bytes.
+///
+/// # Safety
+/// Same as [`text_arg`].
+unsafe fn bounded_text_arg<'a>(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    limit: usize,
+) -> Option<&'a [u8]> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { text_arg(data, len, length) }.filter(|text| text.len() <= limit)
+}
+
+/// Like [`text_arg`], rejecting text that is not valid UTF-8.
+///
+/// # Safety
+/// Same as [`text_arg`].
+unsafe fn utf8_text_arg<'a>(data: *const u8, len: i32, length: *const i32) -> Option<&'a [u8]> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { text_arg(data, len, length) }.filter(|text| std::str::from_utf8(text).is_ok())
+}
+
+/// The bytes of an input buffer that is text (`length` non-null: `data[..*length]`) or a
+/// plain `u8[]` (`length` null: all `len` bytes).
+///
+/// # Safety
+/// Same as [`text_arg`].
+#[cfg(feature = "network")]
+unsafe fn byte_buffer_arg<'a>(data: *const u8, len: i32, length: *const i32) -> Option<&'a [u8]> {
+    if length.is_null() {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { array_arg::<u8>(data, len) }
+    } else {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { text_arg(data, len, length) }
+    }
+}
+
+/// The `len` elements of a numeric array, or `None` for a negative length, a null
+/// non-empty array, or a misaligned address.
+///
+/// # Safety
+/// `data` points at `len` readable elements of `T` for the lifetime `'a`.
+unsafe fn array_arg<'a, T>(data: *const u8, len: i32) -> Option<&'a [T]> {
+    let count = usize::try_from(len).ok()?;
+    if count == 0 {
+        return Some(&[]);
+    }
+    let data = data.cast::<T>();
+    if data.is_null() || !data.is_aligned() {
+        return None;
+    }
+    // SAFETY: non-null, aligned, and the caller guarantees `count` readable elements.
+    Some(unsafe { std::slice::from_raw_parts(data, count) })
+}
+
+/// Mutable form of [`array_arg`].
+///
+/// # Safety
+/// `data` points at `len` writable elements of `T`, with no other live reference.
+unsafe fn array_arg_mut<'a, T>(data: *mut u8, len: i32) -> Option<&'a mut [T]> {
+    let count = usize::try_from(len).ok()?;
+    if count == 0 {
+        return Some(&mut []);
+    }
+    let data = data.cast::<T>();
+    if data.is_null() || !data.is_aligned() {
+        return None;
+    }
+    // SAFETY: non-null, aligned, and the caller guarantees `count` writable elements.
+    Some(unsafe { std::slice::from_raw_parts_mut(data, count) })
+}
+
+/// Writes `bytes` at `data` and records the count in `*length` (and `chars` in
+/// `*char_length` when that cell exists and is distinct). False, writing nothing,
+/// when the text does not fit in `len` or the length cell is missing.
+///
+/// # Safety
+/// `data` points at `len` writable bytes; `length` and `char_length` are null or
+/// point at writable, aligned i32 cells.
+unsafe fn write_text_out(
+    data: *mut u8,
+    len: i32,
+    length: *mut i32,
+    char_length: *mut i32,
+    bytes: &[u8],
+    chars: usize,
+) -> bool {
+    if length.is_null()
+        || !length.is_aligned()
+        || len < 0
+        || bytes.len() > len as usize
+        || (!bytes.is_empty() && data.is_null())
+        || (!char_length.is_null() && !char_length.is_aligned())
+    {
+        return false;
+    }
+    if !bytes.is_empty() {
+        // SAFETY: `data` is non-null with `len >= bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    }
+    // SAFETY: `length` is non-null and aligned; `char_length` is checked below.
+    unsafe {
+        *length = bytes.len() as i32;
+        if !char_length.is_null() && char_length != length {
+            *char_length = chars as i32;
+        }
+    }
+    true
+}
+
+fn bytes_to_cstring(bytes: &[u8]) -> Result<CString, String> {
+    CString::new(bytes)
+        .map_err(|_| "string contains interior NUL byte; cannot pass to C runtime".to_string())
 }
 
 #[no_mangle]
@@ -5967,7 +6119,13 @@ pub extern "C" fn stasis_jit_offline_web_network_status() -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn stasis_jit_offline_web_network_poll(_out_id: i32, capacity: i32) -> i32 {
+pub extern "C" fn stasis_jit_offline_web_network_poll(
+    _out_data: *mut u8,
+    _out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
+    capacity: i32,
+) -> i32 {
     if !(0..=OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES).contains(&capacity) {
         return -1;
     }
@@ -5975,7 +6133,13 @@ pub extern "C" fn stasis_jit_offline_web_network_poll(_out_id: i32, capacity: i3
 }
 
 #[no_mangle]
-pub extern "C" fn stasis_jit_offline_web_network_send(_payload_id: i32, length: i32) -> i32 {
+pub extern "C" fn stasis_jit_offline_web_network_send(
+    _payload_data: *const u8,
+    _payload_len: i32,
+    _payload_length: *const i32,
+    _payload_char_length: *const i32,
+    length: i32,
+) -> i32 {
     if !(0..=OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES).contains(&length) {
         return -1;
     }
@@ -6012,14 +6176,39 @@ pub extern "C" fn stasis_jit_network_host_random_seed() -> i32 {
     }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start(content_id: i32, content_length: i32) -> i32 {
-    stasis_jit_network_host_start_bind(content_id, content_length, 0x7f000001)
+pub unsafe extern "C" fn stasis_jit_network_host_start(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    char_length: *const i32,
+    content_length: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_network_host_start_bind(
+            data,
+            len,
+            length,
+            char_length,
+            content_length,
+            0x7f000001,
+        )
+    }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start_bind(
-    content_id: i32,
+pub unsafe extern "C" fn stasis_jit_network_host_start_bind(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
     content_length: i32,
     bind_ipv4: i32,
 ) -> i32 {
@@ -6028,7 +6217,7 @@ pub extern "C" fn stasis_jit_network_host_start_bind(
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = (content_id, content_length, bind_ipv4);
+        let _ = (data, len, length, bind_ipv4);
         return -4;
     }
     #[cfg(feature = "network")]
@@ -6036,7 +6225,8 @@ pub extern "C" fn stasis_jit_network_host_start_bind(
         let Ok(mut reservation) = NetworkHostReservation::claim() else {
             return -2;
         };
-        let Some(content) = jit_text_arg_bytes(content_id) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(content) = (unsafe { byte_buffer_arg(data, len, length) }) else {
             return -1;
         };
         let length = content_length as usize;
@@ -6064,35 +6254,53 @@ pub extern "C" fn stasis_jit_network_host_start_bind(
     }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start_text(content_id: i32) -> i32 {
-    #[cfg(not(feature = "network"))]
-    {
-        let _ = content_id;
-        return -4;
-    }
-    #[cfg(feature = "network")]
-    {
-        let Some(content) = jit_text_arg_bytes(content_id) else {
-            return -1;
-        };
-        stasis_jit_network_host_start_bind(content_id, content.len() as i32, 0x7f000001)
-    }
+pub unsafe extern "C" fn stasis_jit_network_host_start_text(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { stasis_jit_network_host_start_bind_text(data, len, length, char_length, 0x7f000001) }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start_bind_text(content_id: i32, bind_ipv4: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_network_host_start_bind_text(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    char_length: *const i32,
+    bind_ipv4: i32,
+) -> i32 {
     #[cfg(not(feature = "network"))]
     {
-        let _ = (content_id, bind_ipv4);
-        return -4;
+        let _ = (data, len, length, char_length, bind_ipv4);
+        -4
     }
     #[cfg(feature = "network")]
     {
-        let Some(content) = jit_text_arg_bytes(content_id) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(content) = (unsafe { text_arg(data, len, length) }) else {
             return -1;
         };
-        stasis_jit_network_host_start_bind(content_id, content.len() as i32, bind_ipv4)
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            stasis_jit_network_host_start_bind(
+                data,
+                len,
+                length,
+                char_length,
+                content.len() as i32,
+                bind_ipv4,
+            )
+        }
     }
 }
 
@@ -6155,19 +6363,32 @@ pub extern "C" fn stasis_jit_network_host_port() -> i32 {
         0
     }
 }
+/// # Safety
+/// Both i32 arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_poll(
-    out_fields_id: i32,
+pub unsafe extern "C" fn stasis_jit_network_host_poll(
+    fields_data: *mut u8,
+    fields_len: i32,
+    _fields_length: *mut i32,
+    _fields_char_length: *mut i32,
     out_field_capacity: i32,
-    out_payload_id: i32,
+    payload_data: *mut u8,
+    payload_len: i32,
+    _payload_length: *mut i32,
+    _payload_char_length: *mut i32,
     out_payload_capacity: i32,
 ) -> i32 {
-    if out_field_capacity < 3 || out_payload_capacity < 0 {
+    if out_field_capacity < 3
+        || out_payload_capacity < 0
+        || fields_len < out_field_capacity
+        || payload_len < out_payload_capacity
+    {
         return -1;
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = (out_fields_id, out_payload_id);
+        let _ = (fields_data, payload_data);
         return -4;
     }
     #[cfg(feature = "network")]
@@ -6196,31 +6417,40 @@ pub extern "C" fn stasis_jit_network_host_poll(
         if event.length as usize > out_payload_capacity as usize {
             return -1;
         }
-        for (index, value) in [
+        // One slice is live at a time, so aliasing outputs stay sound.
+        // SAFETY: forwarded from this function's contract.
+        let Some(fields) = (unsafe { array_arg_mut::<i32>(fields_data, fields_len) }) else {
+            return -1;
+        };
+        fields[..3].copy_from_slice(&[
             event.kind as i32,
             event.connection as i32,
             event.length as i32,
-        ]
-        .into_iter()
-        .enumerate()
+        ]);
+        // SAFETY: forwarded from this function's contract.
+        let Some(payload) = (unsafe { array_arg_mut::<i32>(payload_data, payload_len) }) else {
+            return -1;
+        };
+        for (slot, byte) in payload
+            .iter_mut()
+            .zip(&event.payload[..event.length as usize])
         {
-            stasis_jit_global_i32_array_store(out_fields_id, 0, index as i32, value);
-        }
-        for index in 0..event.length as usize {
-            stasis_jit_global_i32_array_store(
-                out_payload_id,
-                0,
-                index as i32,
-                i32::from(event.payload[index]),
-            );
+            *slot = i32::from(*byte);
         }
         result
     }
 }
+
+/// # Safety
+/// The payload array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_send(
+pub unsafe extern "C" fn stasis_jit_network_host_send(
     connection: i32,
-    payload_id: i32,
+    payload_data: *const u8,
+    payload_len: i32,
+    _payload_length: *const i32,
+    _payload_char_length: *const i32,
     payload_length: i32,
 ) -> i32 {
     if connection <= 0 || payload_length < 0 || payload_length as usize > 64 * 1024 {
@@ -6228,16 +6458,22 @@ pub extern "C" fn stasis_jit_network_host_send(
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = payload_id;
+        let _ = (payload_data, payload_len);
         return -4;
     }
     #[cfg(feature = "network")]
     {
-        let mut payload = Vec::with_capacity(payload_length as usize);
-        for index in 0..payload_length {
-            let value = stasis_jit_global_i32_array_load(payload_id, 0, index);
-            let Ok(value) = u8::try_from(value) else {
-                return -30 - index;
+        // SAFETY: forwarded from this function's contract.
+        let Some(values) = (unsafe { array_arg::<i32>(payload_data, payload_len) }) else {
+            return -1;
+        };
+        let Some(values) = values.get(..payload_length as usize) else {
+            return -1;
+        };
+        let mut payload = Vec::with_capacity(values.len());
+        for (index, value) in values.iter().enumerate() {
+            let Ok(value) = u8::try_from(*value) else {
+                return -30 - index as i32;
             };
             payload.push(value);
         }
@@ -6348,22 +6584,32 @@ pub extern "C" fn stasis_jit_realtime_stop() -> i32 {
     }
 }
 
+/// # Safety
+/// The payload array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_submit_payload(payload_id: i32, payload_length: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_realtime_submit_payload(
+    payload_data: *const u8,
+    payload_len: i32,
+    _payload_length: *const i32,
+    _payload_char_length: *const i32,
+    payload_length: i32,
+) -> i32 {
     if payload_length < 0 || payload_length as usize > stasis_network_payload_limit() {
         return -1;
     }
-    if jit_i32_array_capacity(payload_id, 0)
-        .is_none_or(|capacity| capacity < payload_length as usize)
-    {
+    if payload_len < payload_length {
         return -11;
     }
     #[cfg(feature = "network")]
     {
+        // SAFETY: forwarded from this function's contract.
+        let Some(values) = (unsafe { array_arg::<i32>(payload_data, payload_len) }) else {
+            return -11;
+        };
         let mut payload = Vec::with_capacity(payload_length as usize);
-        for index in 0..payload_length {
-            let value = stasis_jit_global_i32_array_load(payload_id, 0, index);
-            let Ok(value) = u8::try_from(value) else {
+        for value in &values[..payload_length as usize] {
+            let Ok(value) = u8::try_from(*value) else {
                 return -1;
             };
             payload.push(value);
@@ -6372,14 +6618,20 @@ pub extern "C" fn stasis_jit_realtime_submit_payload(payload_id: i32, payload_le
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = payload_id;
+        let _ = payload_data;
         -4
     }
 }
 
+/// # Safety
+/// The output array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_build_payload(
-    out_payload_id: i32,
+pub unsafe extern "C" fn stasis_jit_realtime_build_payload(
+    out_data: *mut u8,
+    out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
     capacity: i32,
     seat: i32,
     epoch: i32,
@@ -6407,9 +6659,7 @@ pub extern "C" fn stasis_jit_realtime_build_payload(
     }
     #[cfg(feature = "network")]
     {
-        if jit_i32_array_capacity(out_payload_id, 0)
-            .is_none_or(|registered| registered < capacity as usize)
-        {
+        if out_len < capacity {
             return -11;
         }
         let mut payload = vec![0_i32; capacity as usize];
@@ -6429,14 +6679,16 @@ pub extern "C" fn stasis_jit_realtime_build_payload(
         if length < 0 {
             return length;
         }
-        for (index, value) in payload.into_iter().take(length as usize).enumerate() {
-            stasis_jit_global_i32_array_store(out_payload_id, 0, index as i32, value);
-        }
+        // SAFETY: forwarded from this function's contract.
+        let Some(out) = (unsafe { array_arg_mut::<i32>(out_data, out_len) }) else {
+            return -11;
+        };
+        out[..length as usize].copy_from_slice(&payload[..length as usize]);
         return length;
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = out_payload_id;
+        let _ = (out_data, out_len);
         -4
     }
 }
@@ -6466,49 +6718,88 @@ pub extern "C" fn stasis_jit_realtime_record_hash(tick: i32, hash_low: i32, hash
     }
 }
 
+/// # Safety
+/// Every array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_apply_snapshot(
+pub unsafe extern "C" fn stasis_jit_realtime_apply_snapshot(
     revision: i32,
     tick: i32,
     seat_count: i32,
-    buttons_id: i32,
-    axis_x_id: i32,
-    axis_y_id: i32,
-    sequences_id: i32,
-    epochs_id: i32,
-    active_id: i32,
+    buttons_data: *const u8,
+    buttons_len: i32,
+    _buttons_length: *const i32,
+    _buttons_char_length: *const i32,
+    axis_x_data: *const u8,
+    axis_x_len: i32,
+    _axis_x_length: *const i32,
+    _axis_x_char_length: *const i32,
+    axis_y_data: *const u8,
+    axis_y_len: i32,
+    _axis_y_length: *const i32,
+    _axis_y_char_length: *const i32,
+    sequences_data: *const u8,
+    sequences_len: i32,
+    _sequences_length: *const i32,
+    _sequences_char_length: *const i32,
+    epochs_data: *const u8,
+    epochs_len: i32,
+    _epochs_length: *const i32,
+    _epochs_char_length: *const i32,
+    active_data: *const u8,
+    active_len: i32,
+    _active_length: *const i32,
+    _active_char_length: *const i32,
 ) -> i32 {
     if revision <= 0 || tick < 0 || seat_count <= 0 || seat_count > 8 {
         return -1;
     }
     let count = seat_count as usize;
-    for id in [
-        buttons_id,
-        axis_x_id,
-        axis_y_id,
-        sequences_id,
-        epochs_id,
-        active_id,
-    ] {
-        if jit_i32_array_capacity(id, 0).is_none_or(|capacity| capacity < count) {
-            return -11;
-        }
+    if [
+        buttons_len,
+        axis_x_len,
+        axis_y_len,
+        sequences_len,
+        epochs_len,
+        active_len,
+    ]
+    .into_iter()
+    .any(|len| len < seat_count)
+    {
+        return -11;
     }
     #[cfg(feature = "network")]
     {
+        // SAFETY: forwarded from this function's contract; each array has at
+        // least `count` elements (checked above) and is only read.
+        let arrays = unsafe {
+            [
+                array_arg::<i32>(buttons_data, buttons_len),
+                array_arg::<i32>(axis_x_data, axis_x_len),
+                array_arg::<i32>(axis_y_data, axis_y_len),
+                array_arg::<i32>(sequences_data, sequences_len),
+                array_arg::<i32>(epochs_data, epochs_len),
+                array_arg::<i32>(active_data, active_len),
+            ]
+        };
+        let [Some(buttons_in), Some(axis_x_in), Some(axis_y_in), Some(sequences_in), Some(epochs_in), Some(active_in)] =
+            arrays
+        else {
+            return -11;
+        };
         let mut buttons = Vec::<i32>::with_capacity(count);
         let mut axis_x = Vec::<i32>::with_capacity(count);
         let mut axis_y = Vec::<i32>::with_capacity(count);
         let mut sequences = Vec::<i32>::with_capacity(count);
         let mut epochs = Vec::<i32>::with_capacity(count);
         let mut active = Vec::<i32>::with_capacity(count);
-        for index in 0..seat_count {
-            let button = stasis_jit_global_i32_array_load(buttons_id, 0, index);
-            let x = stasis_jit_global_i32_array_load(axis_x_id, 0, index);
-            let y = stasis_jit_global_i32_array_load(axis_y_id, 0, index);
-            let sequence = stasis_jit_global_i32_array_load(sequences_id, 0, index);
-            let epoch = stasis_jit_global_i32_array_load(epochs_id, 0, index);
-            let is_active = stasis_jit_global_i32_array_load(active_id, 0, index);
+        for index in 0..count {
+            let button = buttons_in[index];
+            let x = axis_x_in[index];
+            let y = axis_y_in[index];
+            let sequence = sequences_in[index];
+            let epoch = epochs_in[index];
+            let is_active = active_in[index];
             if button < 0
                 || button > i32::from(u16::MAX)
                 || !(-128..=127).contains(&x)
@@ -6544,12 +6835,13 @@ pub extern "C" fn stasis_jit_realtime_apply_snapshot(
     #[cfg(not(feature = "network"))]
     {
         let _ = (
-            buttons_id,
-            axis_x_id,
-            axis_y_id,
-            sequences_id,
-            epochs_id,
-            active_id,
+            count,
+            buttons_data,
+            axis_x_data,
+            axis_y_data,
+            sequences_data,
+            epochs_data,
+            active_data,
         );
         -4
     }
@@ -6622,20 +6914,29 @@ pub extern "C" fn stasis_jit_realtime_advance() -> i32 {
     }
 }
 
+/// # Safety
+/// The three output arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_read_control(
+pub unsafe extern "C" fn stasis_jit_realtime_read_control(
     seat: i32,
-    out_buttons_id: i32,
-    out_axis_x_id: i32,
-    out_axis_y_id: i32,
+    buttons_data: *mut u8,
+    buttons_len: i32,
+    _buttons_length: *mut i32,
+    _buttons_char_length: *mut i32,
+    axis_x_data: *mut u8,
+    axis_x_len: i32,
+    _axis_x_length: *mut i32,
+    _axis_x_char_length: *mut i32,
+    axis_y_data: *mut u8,
+    axis_y_len: i32,
+    _axis_y_length: *mut i32,
+    _axis_y_char_length: *mut i32,
 ) -> i32 {
     if seat < 0 {
         return -1;
     }
-    if [out_buttons_id, out_axis_x_id, out_axis_y_id]
-        .into_iter()
-        .any(|id| jit_i32_array_capacity(id, 0).is_none_or(|capacity| capacity < 1))
-    {
+    if buttons_len < 1 || axis_x_len < 1 || axis_y_len < 1 {
         return -11;
     }
     #[cfg(feature = "network")]
@@ -6652,15 +6953,24 @@ pub extern "C" fn stasis_jit_realtime_read_control(
             )
         };
         if result == 0 {
-            stasis_jit_global_i32_array_store(out_buttons_id, 0, 0, buttons as i32);
-            stasis_jit_global_i32_array_store(out_axis_x_id, 0, 0, axis_x);
-            stasis_jit_global_i32_array_store(out_axis_y_id, 0, 0, axis_y);
+            // One slice is live at a time, so aliasing outputs stay sound.
+            for (data, len, value) in [
+                (buttons_data, buttons_len, buttons),
+                (axis_x_data, axis_x_len, axis_x),
+                (axis_y_data, axis_y_len, axis_y),
+            ] {
+                // SAFETY: forwarded from this function's contract.
+                let Some(out) = (unsafe { array_arg_mut::<i32>(data, len) }) else {
+                    return -11;
+                };
+                out[0] = value;
+            }
         }
         return result;
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = (out_buttons_id, out_axis_x_id, out_axis_y_id);
+        let _ = (buttons_data, axis_x_data, axis_y_data);
         -4
     }
 }
@@ -6735,18 +7045,6 @@ pub extern "C" fn stasis_jit_realtime_rematch() -> i32 {
     }
 }
 
-fn jit_text_arg_bytes(value_id: i32) -> Option<Vec<u8>> {
-    if let Some(bytes) = jit_global_text_bytes(value_id) {
-        return Some(bytes);
-    }
-
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard.get(&value_id).map(|text| text.as_bytes().to_vec())
-}
-
 // Check the guest length before allocating or copying any text.
 fn bounded_jit_text_arg_bytes(value_id: i32, limit: usize) -> Option<Vec<u8>> {
     if jit_text_buffer_is_registered(value_id) {
@@ -6802,9 +7100,18 @@ pub fn set_external_url_host(host: Option<fn(&[u8]) -> i32>) {
     EXTERNAL_URL_HOST.with(|slot| slot.set(host));
 }
 
+/// # Safety
+/// The URL words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_open_external_url(value_id: i32) -> i32 {
-    let Some(value) = bounded_jit_text_arg_bytes(value_id, 2048) else {
+pub unsafe extern "C" fn stasis_jit_open_external_url(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(value) = (unsafe { bounded_text_arg(data, len, length, 2048) }) else {
         return -1;
     };
     if unsafe { stasis_external_url_validate(value.as_ptr().cast(), value.len() as i32) } == 0 {
@@ -6814,7 +7121,7 @@ pub extern "C" fn stasis_jit_open_external_url(value_id: i32) -> i32 {
         return 0;
     }
     if let Some(host) = EXTERNAL_URL_HOST.with(|slot| slot.get()) {
-        return host(&value);
+        return host(value);
     }
     let Ok(api) = stasis_graphics_assets_api() else {
         return 0;
@@ -6856,39 +7163,6 @@ pub extern "C" fn stasis_jit_ad_release(_handle: i32) {}
 
 #[no_mangle]
 pub extern "C" fn stasis_jit_portal_lifecycle(_event: i32) {}
-
-fn validated_jit_text_arg_bytes(value_id: i32) -> Option<Vec<u8>> {
-    let bytes = jit_text_arg_bytes(value_id)?;
-    std::str::from_utf8(&bytes).ok()?;
-    Some(bytes)
-}
-
-thread_local! {
-    static JIT_TEXT_SCRATCH: std::cell::RefCell<Vec<u8>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn with_jit_text_arg_bytes<R>(value_id: i32, mut callback: impl FnMut(&[u8]) -> R) -> Option<R> {
-    if jit_text_buffer_is_registered(value_id) {
-        let byte_len = usize::try_from(stasis_jit_collection_i32_load(value_id, 1)).ok()?;
-        return JIT_TEXT_SCRATCH.with(|scratch| {
-            let mut bytes = scratch.borrow_mut();
-            bytes.clear();
-            bytes.try_reserve(byte_len).ok()?;
-            for index in 0..byte_len {
-                let byte = stasis_jit_global_i32_array_load(value_id, 0, index as i32);
-                bytes.push(u8::try_from(byte).ok()?);
-            }
-            Some(callback(&bytes))
-        });
-    }
-
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard.get(&value_id).map(|text| callback(text.as_bytes()))
-}
 
 #[derive(Clone, Copy)]
 pub struct EmbeddedGraphicsHost {
@@ -6963,27 +7237,35 @@ fn embedded_graphics_host() -> Option<EmbeddedGraphicsHost> {
     EMBEDDED_GRAPHICS_HOST.with(|slot| slot.get())
 }
 
-fn jit_text_arg_to_cstring(value_id: i32) -> Result<CString, String> {
-    let bytes = jit_text_arg_bytes(value_id).ok_or_else(|| {
-        format!("missing jit text handle for id={value_id} (neither literal nor utf8 buffer)")
-    })?;
-    CString::new(bytes)
-        .map_err(|_| "string contains interior NUL byte; cannot pass to C runtime".to_string())
+// JIT string->C bridge for startup/asset extern calls.
+// Compiled code passes `string` as its address words; the host reads the text in place and
+// copies it into a NUL-terminated `const char*` for the C runtime.
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn stasis_jit_gfx_load_sprite(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+    max_w: i32,
+    max_h: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        eprintln!("gfx_load_sprite failed: invalid path text");
+        return 0;
+    };
+    gfx_load_sprite_bytes(path, max_w, max_h)
 }
 
-// JIT string->C bridge for startup/asset extern calls.
-// The language-level `string` currently lowers to an i32 handle in the JIT path, so we must
-// translate that into a stable `const char*` when calling the C runtime.
-#[no_mangle]
-pub extern "C" fn stasis_jit_gfx_load_sprite(path_id: i32, max_w: i32, max_h: i32) -> i32 {
+fn gfx_load_sprite_bytes(path: &[u8], max_w: i32, max_h: i32) -> i32 {
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "load_sprite",
             &[
-                asset_extern_seam_text_hex(&path),
+                asset_extern_seam_text_hex(path),
                 max_w.to_string(),
                 max_h.to_string(),
                 "101".to_string(),
@@ -6995,22 +7277,20 @@ pub extern "C" fn stasis_jit_gfx_load_sprite(path_id: i32, max_w: i32, max_h: i3
             0
         };
     }
-    let atlas_policy = if let Some(path) = jit_text_arg_bytes(path_id) {
-        let path_text = String::from_utf8_lossy(&path);
+    let atlas_policy = {
+        let path_text = String::from_utf8_lossy(path);
         u32::try_from(max_w)
             .ok()
             .zip(u32::try_from(max_h).ok())
             .map_or_else(HotRenderAtlasPolicy::default, |(width, height)| {
                 hot_render_atlas_policy(&path_text, width, height)
             })
-    } else {
-        HotRenderAtlasPolicy::default()
     };
-    if let (Some(host), Some(path)) = (embedded_graphics_host(), jit_text_arg_bytes(path_id)) {
-        return (host.load_sprite)(&path, max_w, max_h);
+    if let Some(host) = embedded_graphics_host() {
+        return (host.load_sprite)(path, max_w, max_h);
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
-        eprintln!("gfx_load_sprite failed: unknown string handle {path_id}");
+    let Ok(path) = bytes_to_cstring(path) else {
+        eprintln!("gfx_load_sprite failed: path contains an interior NUL byte");
         return 0;
     };
     let api = match stasis_graphics_assets_api() {
@@ -7049,19 +7329,32 @@ pub extern "C" fn stasis_jit_gfx_load_sprite(path_id: i32, max_w: i32, max_h: i3
     handle
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_asset_request_sprite(path_id: i32, max_w: i32, max_h: i32) -> i32 {
-    let atlas_policy =
-        jit_text_arg_bytes(path_id).map_or_else(HotRenderAtlasPolicy::default, |path| {
-            let path_text = String::from_utf8_lossy(&path);
-            u32::try_from(max_w)
-                .ok()
-                .zip(u32::try_from(max_h).ok())
-                .map_or_else(HotRenderAtlasPolicy::default, |(width, height)| {
-                    hot_render_atlas_policy(&path_text, width, height)
-                })
-        });
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+pub unsafe extern "C" fn stasis_jit_asset_request_sprite(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+    max_w: i32,
+    max_h: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path_bytes) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
+    let atlas_policy = {
+        let path_text = String::from_utf8_lossy(path_bytes);
+        u32::try_from(max_w)
+            .ok()
+            .zip(u32::try_from(max_h).ok())
+            .map_or_else(HotRenderAtlasPolicy::default, |(width, height)| {
+                hot_render_atlas_policy(&path_text, width, height)
+            })
+    };
+    let Ok(path) = bytes_to_cstring(path_bytes) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7116,9 +7409,21 @@ pub extern "C" fn stasis_jit_asset_request_sprite(path_id: i32, max_w: i32, max_
     callback(path.as_ptr(), max_w, max_h)
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_asset_request_audio(path_id: i32) -> i32 {
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+pub unsafe extern "C" fn stasis_jit_asset_request_audio(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7373,31 +7678,48 @@ fn printable_ascii(bytes: &[u8]) -> bool {
     bytes.iter().all(|byte| (32..=126).contains(byte))
 }
 
-fn write_jit_ascii_buffer(out_id: i32, capacity: i32, bytes: &[u8]) -> i32 {
+/// Copies printable ASCII `bytes` into the output text buffer. The guest sets `.length`
+/// from the returned count, so only the bytes are written.
+///
+/// # Safety
+/// `data` points at `len` writable bytes.
+unsafe fn write_jit_ascii_buffer(data: *mut u8, len: i32, capacity: i32, bytes: &[u8]) -> i32 {
     let Ok(capacity) = usize::try_from(capacity) else {
         return -1;
     };
-    if bytes.len() > capacity || !printable_ascii(bytes) {
+    if bytes.len() > capacity
+        || capacity > len as usize
+        || !printable_ascii(bytes)
+        || (!bytes.is_empty() && data.is_null())
+    {
         return -1;
     }
-    for (index, byte) in bytes.iter().enumerate() {
-        stasis_jit_global_i32_array_store(out_id, 0, index as i32, i32::from(*byte));
+    if !bytes.is_empty() {
+        // SAFETY: `data` is non-null with `len >= bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
     }
     bytes.len() as i32
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_platform_service_submit(
+pub unsafe extern "C" fn stasis_jit_platform_service_submit(
     service: i32,
     action: i32,
     request_id: i32,
-    key_id: i32,
-    key_length: i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    explicit_length: i32,
 ) -> i32 {
-    let Some(key) = jit_text_arg_bytes(key_id) else {
+    // SAFETY: forwarded from this function's contract.
+    let Some(key) = (unsafe { text_arg(key_data, key_len, key_length) }) else {
         return -1;
     };
-    let Ok(key_length_usize) = usize::try_from(key_length) else {
+    let Ok(key_length_usize) = usize::try_from(explicit_length) else {
         return -1;
     };
     if key_length_usize == 0
@@ -7412,46 +7734,71 @@ pub extern "C" fn stasis_jit_platform_service_submit(
             action,
             request_id,
             key.as_ptr().cast::<c_char>(),
-            key_length,
+            explicit_length,
         )
     }
 }
 
+/// # Safety
+/// Both output arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_platform_service_poll(
-    out_fields_id: i32,
+pub unsafe extern "C" fn stasis_jit_platform_service_poll(
+    fields_data: *mut u8,
+    fields_len: i32,
+    _fields_length: *mut i32,
+    _fields_char_length: *mut i32,
     out_field_capacity: i32,
-    out_text_id: i32,
+    text_data: *mut u8,
+    text_len: i32,
+    text_length: *mut i32,
+    text_char_length: *mut i32,
     out_text_capacity: i32,
 ) -> i32 {
-    if out_field_capacity < 5 || out_text_capacity <= 0 {
+    if out_field_capacity < 5
+        || out_text_capacity <= 0
+        || fields_len < out_field_capacity
+        || text_len < out_text_capacity
+    {
         return -1;
     }
-    stasis_jit_collection_i32_store(out_text_id, 1, 0);
-    stasis_jit_collection_i32_store(out_text_id, 3, 0);
+    // SAFETY: forwarded from this function's contract.
+    if !unsafe { write_text_out(text_data, text_len, text_length, text_char_length, &[], 0) } {
+        return -1;
+    }
     let mut response: NativePlatformServiceResponse = unsafe { std::mem::zeroed() };
     let result = unsafe { stasis_platform_service_poll_native(&mut response, out_text_capacity) };
     if result != 1 {
         return result;
     }
-    for (index, value) in [
+    // SAFETY: forwarded from this function's contract.
+    let Some(fields) = (unsafe { array_arg_mut::<i32>(fields_data, fields_len) }) else {
+        return -1;
+    };
+    fields[..5].copy_from_slice(&[
         response.service,
         response.action,
         response.request_id,
         response.status,
         response.value,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        stasis_jit_global_i32_array_store(out_fields_id, 0, index as i32, value);
+    ]);
+    let text_bytes: Vec<u8> = response.text[..response.text_length.clamp(0, 512) as usize]
+        .iter()
+        .map(|byte| *byte as u8)
+        .collect();
+    // SAFETY: forwarded from this function's contract.
+    if !unsafe {
+        write_text_out(
+            text_data,
+            text_len,
+            text_length,
+            text_char_length,
+            &text_bytes,
+            response.text_char_length.max(0) as usize,
+        )
+    } {
+        return -1;
     }
-    for index in 0..response.text_length {
-        let byte = response.text[index as usize] as u8;
-        stasis_jit_global_i32_array_store(out_text_id, 0, index, i32::from(byte));
-    }
-    stasis_jit_collection_i32_store(out_text_id, 1, response.text_length);
-    stasis_jit_collection_i32_store(out_text_id, 3, response.text_char_length);
     1
 }
 
@@ -7493,11 +7840,23 @@ fn portable_storage_save_ascii(scope: &[u8], key: &[u8], value: &[u8]) -> bool {
     true
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_load_ascii(
-    scope_id: i32,
-    key_id: i32,
-    out_id: i32,
+pub unsafe extern "C" fn stasis_jit_storage_load_ascii(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    out_data: *mut u8,
+    out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
     capacity: i32,
 ) -> i32 {
     if capacity <= 0 {
@@ -7505,10 +7864,15 @@ pub extern "C" fn stasis_jit_storage_load_ascii(
     }
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (
-            jit_text_arg_to_cstring(scope_id),
-            jit_text_arg_to_cstring(key_id),
-        ) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(scope) = (unsafe { text_arg(scope_data, scope_len, scope_length) }) else {
+            return -1;
+        };
+        // SAFETY: forwarded from this function's contract.
+        let Some(key) = (unsafe { text_arg(key_data, key_len, key_length) }) else {
+            return -1;
+        };
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return -1;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7529,33 +7893,56 @@ pub extern "C" fn stasis_jit_storage_load_ascii(
         if loaded < 0 || loaded > capacity {
             return -1;
         }
-        return write_jit_ascii_buffer(out_id, capacity, &bytes[..loaded as usize]);
+        // SAFETY: forwarded from this function's contract.
+        return unsafe {
+            write_jit_ascii_buffer(out_data, out_len, capacity, &bytes[..loaded as usize])
+        };
     }
     #[cfg(not(windows))]
     {
-        let (Some(scope), Some(key)) = (jit_text_arg_bytes(scope_id), jit_text_arg_bytes(key_id))
-        else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(scope) = (unsafe { text_arg(scope_data, scope_len, scope_length) }) else {
             return -1;
         };
-        let Some(bytes) = portable_storage_load_ascii(&scope, &key, capacity) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(key) = (unsafe { text_arg(key_data, key_len, key_length) }) else {
             return -1;
         };
-        write_jit_ascii_buffer(out_id, capacity, &bytes)
+        let Some(bytes) = portable_storage_load_ascii(scope, key, capacity) else {
+            return -1;
+        };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { write_jit_ascii_buffer(out_data, out_len, capacity, &bytes) }
     }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_save_ascii(
-    scope_id: i32,
-    key_id: i32,
-    value_id: i32,
+pub unsafe extern "C" fn stasis_jit_storage_save_ascii(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    value_data: *const u8,
+    value_len: i32,
+    value_length: *const i32,
+    _value_char_length: *const i32,
     length: i32,
 ) -> i32 {
-    let (Some(scope), Some(key), Some(value)) = (
-        jit_text_arg_bytes(scope_id),
-        jit_text_arg_bytes(key_id),
-        jit_text_arg_bytes(value_id),
-    ) else {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(scope), Some(key), Some(value)) = (unsafe {
+        (
+            text_arg(scope_data, scope_len, scope_length),
+            text_arg(key_data, key_len, key_length),
+            text_arg(value_data, value_len, value_length),
+        )
+    }) else {
         return 0;
     };
     let Ok(length) = usize::try_from(length) else {
@@ -7566,7 +7953,7 @@ pub extern "C" fn stasis_jit_storage_save_ascii(
     }
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (CString::new(scope), CString::new(key)) else {
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return 0;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7586,12 +7973,21 @@ pub extern "C" fn stasis_jit_storage_save_ascii(
     }
     #[cfg(not(windows))]
     {
-        portable_storage_save_ascii(&scope, &key, &value[..length]) as i32
+        portable_storage_save_ascii(scope, key, &value[..length]) as i32
     }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_clipboard_load_ascii(out_id: i32, capacity: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_clipboard_load_ascii(
+    out_data: *mut u8,
+    out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
+    capacity: i32,
+) -> i32 {
     if capacity <= 0 {
         return -1;
     }
@@ -7611,12 +8007,23 @@ pub extern "C" fn stasis_jit_clipboard_load_ascii(out_id: i32, capacity: i32) ->
     if loaded < 0 || loaded > capacity {
         return -1;
     }
-    write_jit_ascii_buffer(out_id, capacity, &bytes[..loaded as usize])
+    // SAFETY: forwarded from this function's contract.
+    unsafe { write_jit_ascii_buffer(out_data, out_len, capacity, &bytes[..loaded as usize]) }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_clipboard_save_ascii(value_id: i32, length: i32) -> i32 {
-    let Some(value) = jit_text_arg_bytes(value_id) else {
+pub unsafe extern "C" fn stasis_jit_clipboard_save_ascii(
+    value_data: *const u8,
+    value_len: i32,
+    value_length: *const i32,
+    _value_char_length: *const i32,
+    length: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(value) = (unsafe { text_arg(value_data, value_len, value_length) }) else {
         return 0;
     };
     let Ok(length) = usize::try_from(length) else {
@@ -7640,14 +8047,33 @@ pub extern "C" fn stasis_jit_clipboard_save_ascii(value_id: i32, length: i32) ->
     callback(value.as_ptr().cast::<c_char>(), length as i32)
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_load_i32(scope_id: i32, key_id: i32, fallback: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_storage_load_i32(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    fallback: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(scope), Some(key)) = (unsafe {
+        (
+            text_arg(scope_data, scope_len, scope_length),
+            text_arg(key_data, key_len, key_length),
+        )
+    }) else {
+        return fallback;
+    };
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (
-            jit_text_arg_to_cstring(scope_id),
-            jit_text_arg_to_cstring(key_id),
-        ) else {
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return fallback;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7662,22 +8088,37 @@ pub extern "C" fn stasis_jit_storage_load_i32(scope_id: i32, key_id: i32, fallba
     }
     #[cfg(not(windows))]
     {
-        let (Some(scope), Some(key)) = (jit_text_arg_bytes(scope_id), jit_text_arg_bytes(key_id))
-        else {
-            return fallback;
-        };
-        portable_storage_load_i32(&scope, &key, fallback)
+        portable_storage_load_i32(scope, key, fallback)
     }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_save_i32(scope_id: i32, key_id: i32, value: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_storage_save_i32(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    value: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(scope), Some(key)) = (unsafe {
+        (
+            text_arg(scope_data, scope_len, scope_length),
+            text_arg(key_data, key_len, key_length),
+        )
+    }) else {
+        return 0;
+    };
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (
-            jit_text_arg_to_cstring(scope_id),
-            jit_text_arg_to_cstring(key_id),
-        ) else {
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return 0;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7692,23 +8133,28 @@ pub extern "C" fn stasis_jit_storage_save_i32(scope_id: i32, key_id: i32, value:
     }
     #[cfg(not(windows))]
     {
-        let (Some(scope), Some(key)) = (jit_text_arg_bytes(scope_id), jit_text_arg_bytes(key_id))
-        else {
-            return 0;
-        };
-        portable_storage_save_i32(&scope, &key, value) as i32
+        portable_storage_save_i32(scope, key, value) as i32
     }
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_gfx_dump_bmp(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_gfx_dump_bmp(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "dump_bmp",
-            &[asset_extern_seam_text_hex(&path), "11".to_string()],
+            &[asset_extern_seam_text_hex(path), "11".to_string()],
         ) == Some(true)
         {
             11
@@ -7716,7 +8162,7 @@ pub extern "C" fn stasis_jit_gfx_dump_bmp(path_id: i32) -> i32 {
             0
         };
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7731,15 +8177,24 @@ pub extern "C" fn stasis_jit_gfx_dump_bmp(path_id: i32) -> i32 {
     callback(path.as_ptr())
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_gfx_dump_png(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_gfx_dump_png(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "dump_png",
-            &[asset_extern_seam_text_hex(&path), "12".to_string()],
+            &[asset_extern_seam_text_hex(path), "12".to_string()],
         ) == Some(true)
         {
             12
@@ -7747,7 +8202,7 @@ pub extern "C" fn stasis_jit_gfx_dump_png(path_id: i32) -> i32 {
             0
         };
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7764,16 +8219,26 @@ pub extern "C" fn stasis_jit_gfx_dump_png(path_id: i32) -> i32 {
     callback(path.as_ptr())
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_load_font(path_id: i32, size: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_load_font(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+    size: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "load_font",
             &[
-                asset_extern_seam_text_hex(&path),
+                asset_extern_seam_text_hex(path),
                 size.to_string(),
                 "202".to_string(),
             ],
@@ -7784,10 +8249,10 @@ pub extern "C" fn stasis_jit_load_font(path_id: i32, size: i32) -> i32 {
             0
         };
     }
-    if let (Some(host), Some(path)) = (embedded_graphics_host(), jit_text_arg_bytes(path_id)) {
-        return (host.load_font)(&path, size);
+    if let Some(host) = embedded_graphics_host() {
+        return (host.load_font)(path, size);
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7802,17 +8267,27 @@ pub extern "C" fn stasis_jit_load_font(path_id: i32, size: i32) -> i32 {
     callback(path.as_ptr(), size)
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_measure_text(font: i32, text_id: i32) -> f32 {
+pub unsafe extern "C" fn stasis_jit_measure_text(
+    font: i32,
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> f32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { text_arg(data, len, length) }) else {
+        return 0.0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(text) = jit_text_arg_bytes(text_id) else {
-            return 0.0;
-        };
         return if record_asset_extern_seam_call(
             "measure_text",
             &[
                 font.to_string(),
-                asset_extern_seam_text_hex(&text),
+                asset_extern_seam_text_hex(text),
                 18.75_f32.to_bits().to_string(),
             ],
         ) == Some(true)
@@ -7823,13 +8298,9 @@ pub extern "C" fn stasis_jit_measure_text(font: i32, text_id: i32) -> f32 {
         };
     }
     if let Some(host) = embedded_graphics_host() {
-        if let Some(width) =
-            with_jit_text_arg_bytes(text_id, |text| (host.measure_text)(font, text))
-        {
-            return width;
-        }
+        return (host.measure_text)(font, text);
     }
-    let Ok(text) = jit_text_arg_to_cstring(text_id) else {
+    let Ok(text) = bytes_to_cstring(text) else {
         return 0.0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7844,17 +8315,31 @@ pub extern "C" fn stasis_jit_measure_text(font: i32, text_id: i32) -> f32 {
     callback(font, text.as_ptr())
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_gfx_cache_text(font: i32, text_id: i32) -> i32 {
-    let Some(text) = validated_jit_text_arg_bytes(text_id) else {
+pub unsafe extern "C" fn stasis_jit_gfx_cache_text(
+    font: i32,
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { utf8_text_arg(data, len, length) }) else {
         return 0;
     };
+    cache_text_bytes(font, text)
+}
+
+fn cache_text_bytes(font: i32, text: &[u8]) -> i32 {
     if asset_extern_seam_evidence_path().is_some() {
         return if record_asset_extern_seam_call(
             "cache_text",
             &[
                 font.to_string(),
-                asset_extern_seam_text_hex(&text),
+                asset_extern_seam_text_hex(text),
                 "303".to_string(),
             ],
         ) == Some(true)
@@ -7865,9 +8350,9 @@ pub extern "C" fn stasis_jit_gfx_cache_text(font: i32, text_id: i32) -> i32 {
         };
     }
     if let Some(host) = embedded_graphics_host() {
-        return (host.cache_text)(font, &text);
+        return (host.cache_text)(font, text);
     }
-    let Ok(text) = CString::new(text) else {
+    let Ok(text) = bytes_to_cstring(text) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7882,12 +8367,9 @@ pub extern "C" fn stasis_jit_gfx_cache_text(font: i32, text_id: i32) -> i32 {
     callback(font, text.as_ptr())
 }
 
-fn replace_cached_text(run_handle: i32, font: i32, text_id: i32) -> i32 {
-    let Some(text) = jit_text_arg_bytes(text_id) else {
-        return 0;
-    };
+fn replace_cached_text(run_handle: i32, font: i32, text: &[u8]) -> i32 {
     if asset_extern_seam_evidence_path().is_some() {
-        let result = if std::str::from_utf8(&text).is_ok() {
+        let result = if std::str::from_utf8(text).is_ok() {
             404
         } else {
             0
@@ -7897,7 +8379,7 @@ fn replace_cached_text(run_handle: i32, font: i32, text_id: i32) -> i32 {
             &[
                 run_handle.to_string(),
                 font.to_string(),
-                asset_extern_seam_text_hex(&text),
+                asset_extern_seam_text_hex(text),
                 result.to_string(),
             ],
         ) == Some(true)
@@ -7908,9 +8390,9 @@ fn replace_cached_text(run_handle: i32, font: i32, text_id: i32) -> i32 {
         };
     }
     if let Some(host) = embedded_graphics_host() {
-        return (host.replace_text)(run_handle, font, &text);
+        return (host.replace_text)(run_handle, font, text);
     }
-    let Ok(text) = CString::new(text) else {
+    let Ok(text) = bytes_to_cstring(text) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -8048,19 +8530,29 @@ fn struct_view_f32_store(base: i32, index: i32, len: i32, suffix: &str, value: f
     }
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sprite_load_from(
+pub unsafe extern "C" fn stasis_jit_sprite_load_from(
     base: i32,
     index: i32,
     len: i32,
-    path_id: i32,
+    path_data: *const u8,
+    path_len: i32,
+    path_length: *const i32,
+    _path_char_length: *const i32,
     width: i32,
     height: i32,
 ) -> i32 {
     if width <= 0 || height <= 0 || (index >= 0 && index >= len) {
         return 0;
     }
-    let loaded_handle = stasis_jit_gfx_load_sprite(path_id, width, height);
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(path_data, path_len, path_length) }) else {
+        return 0;
+    };
+    let loaded_handle = gfx_load_sprite_bytes(path, width, height);
     if loaded_handle == 0 {
         return 0;
     }
@@ -8077,30 +8569,6 @@ pub extern "C" fn stasis_jit_sprite_load_from(
 // ============================================================
 // Sprites published from guest-painted pixels
 // ============================================================
-
-/// Copies `count` elements starting at `at` from a registered global array.
-/// None when `handle` is not global storage of that lane or the range does
-/// not fit inside it.
-fn global_array_range<T: Copy>(
-    table: &Mutex<HashMap<ArrayKey, (usize, usize)>>,
-    handle: i32,
-    at: i32,
-    count: usize,
-) -> Option<Vec<T>> {
-    let (ptr, len) = table
-        .lock()
-        .expect("registered array table mutex poisoned")
-        .get(&(handle, 0))
-        .copied()?;
-    let start = usize::try_from(at).ok()?;
-    if start.checked_add(count)? > len {
-        return None;
-    }
-    // Safety: the registration owns `len` elements of `T` for the life of the
-    // program and the range was checked above. Guest code is single threaded.
-    let elements = unsafe { std::slice::from_raw_parts((ptr as *const T).add(start), count) };
-    Some(elements.to_vec())
-}
 
 /// Pixel count of a publishable image, or None for an empty or oversized one.
 fn published_pixel_count(width: i32, height: i32) -> Option<usize> {
@@ -8121,46 +8589,48 @@ fn push_packed_rgba(out: &mut Vec<u8>, color: i32) {
 /// `palette` (packed 0xRRGGBBAA). Any index outside the palette fails the
 /// whole image rather than guessing a color.
 fn indexed_pixels_to_rgba(
-    indices: i32,
+    indices: &[u8],
     at: i32,
     width: i32,
     height: i32,
-    palette: i32,
+    palette: &[i32],
 ) -> Result<Vec<u8>, String> {
     let count = published_pixel_count(width, height)
         .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
-    let indices =
-        global_array_range::<u8>(registered_u8_arrays(), indices, at, count).ok_or_else(|| {
-            format!("indices need {count} bytes from index {at} inside a global u8 array")
-        })?;
-    let palette_len = registered_i32_arrays()
-        .lock()
-        .expect("registered i32 array table mutex poisoned")
-        .get(&(palette, 0))
-        .map(|&(_, len)| len)
-        .ok_or_else(|| "palette must be a global i32 array".to_string())?;
-    let palette = global_array_range::<i32>(registered_i32_arrays(), palette, 0, palette_len)
-        .ok_or_else(|| "palette must be a global i32 array".to_string())?;
+    let indices = usize::try_from(at)
+        .ok()
+        .and_then(|start| indices.get(start..start.checked_add(count)?))
+        .ok_or_else(|| format!("indices need {count} bytes from index {at} inside the u8 array"))?;
     let mut rgba = Vec::with_capacity(count * 4);
-    for &index in &indices {
+    for &index in indices {
         let color = palette.get(usize::from(index)).ok_or_else(|| {
-            format!("palette index {index} is outside the {palette_len}-entry palette")
+            format!(
+                "palette index {index} is outside the {}-entry palette",
+                palette.len()
+            )
         })?;
         push_packed_rgba(&mut rgba, *color);
     }
     Ok(rgba)
 }
 
-fn packed_pixels_to_rgba(pixels: i32, at: i32, width: i32, height: i32) -> Result<Vec<u8>, String> {
+fn packed_pixels_to_rgba(
+    pixels: &[i32],
+    at: i32,
+    width: i32,
+    height: i32,
+) -> Result<Vec<u8>, String> {
     let count = published_pixel_count(width, height)
         .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
-    let pixels =
-        global_array_range::<i32>(registered_i32_arrays(), pixels, at, count).ok_or_else(|| {
-            format!("pixels need {count} values from index {at} inside a global i32 array")
+    let pixels = usize::try_from(at)
+        .ok()
+        .and_then(|start| pixels.get(start..start.checked_add(count)?))
+        .ok_or_else(|| {
+            format!("pixels need {count} values from index {at} inside the i32 array")
         })?;
     let mut rgba = Vec::with_capacity(count * 4);
     for color in pixels {
-        push_packed_rgba(&mut rgba, color);
+        push_packed_rgba(&mut rgba, *color);
     }
     Ok(rgba)
 }
@@ -8244,47 +8714,85 @@ pub extern "C" fn stasis_jit_gfx_published_generation() -> i32 {
     generation()
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sprite_publish_indexed(
+pub unsafe extern "C" fn stasis_jit_sprite_publish_indexed(
     base: i32,
     index: i32,
     len: i32,
-    indices: i32,
+    indices_data: *const u8,
+    indices_len: i32,
+    _indices_length: *const i32,
+    _indices_char_length: *const i32,
     at: i32,
     width: i32,
     height: i32,
-    palette: i32,
+    palette_data: *const u8,
+    palette_len: i32,
+    _palette_length: *const i32,
+    _palette_char_length: *const i32,
 ) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(indices), Some(palette)) = (unsafe {
+        (
+            array_arg::<u8>(indices_data, indices_len),
+            array_arg::<i32>(palette_data, palette_len),
+        )
+    }) else {
+        return 0;
+    };
     let rgba = indexed_pixels_to_rgba(indices, at, width, height, palette);
     publish_sprite_rgba(base, index, len, rgba, width, height)
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sprite_publish_rgba(
+pub unsafe extern "C" fn stasis_jit_sprite_publish_rgba(
     base: i32,
     index: i32,
     len: i32,
-    pixels: i32,
+    pixels_data: *const u8,
+    pixels_len: i32,
+    _pixels_length: *const i32,
+    _pixels_char_length: *const i32,
     at: i32,
     width: i32,
     height: i32,
 ) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(pixels) = (unsafe { array_arg::<i32>(pixels_data, pixels_len) }) else {
+        return 0;
+    };
     let rgba = packed_pixels_to_rgba(pixels, at, width, height);
     publish_sprite_rgba(base, index, len, rgba, width, height)
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_text_run_load_from(
+pub unsafe extern "C" fn stasis_jit_text_run_load_from(
     base: i32,
     index: i32,
     len: i32,
     font: i32,
-    text_id: i32,
+    text_data: *const u8,
+    text_len: i32,
+    text_length: *const i32,
+    _text_char_length: *const i32,
 ) -> i32 {
     if font <= 0 || (index >= 0 && index >= len) {
         return 0;
     }
-    let loaded_handle = stasis_jit_gfx_cache_text(font, text_id);
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { utf8_text_arg(text_data, text_len, text_length) }) else {
+        return 0;
+    };
+    let loaded_handle = cache_text_bytes(font, text);
     if loaded_handle <= 0 {
         return 0;
     }
@@ -8307,19 +8815,29 @@ pub extern "C" fn stasis_jit_text_run_load_from(
     1
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_text_run_replace_from(
+pub unsafe extern "C" fn stasis_jit_text_run_replace_from(
     base: i32,
     index: i32,
     len: i32,
     font: i32,
-    text_id: i32,
+    text_data: *const u8,
+    text_len: i32,
+    text_length: *const i32,
+    _text_char_length: *const i32,
 ) -> i32 {
     if font <= 0 || (index >= 0 && index >= len) {
         return 0;
     }
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { text_arg(text_data, text_len, text_length) }) else {
+        return 0;
+    };
     let old_handle = struct_view_i32_load(base, index, "handle");
-    let loaded_handle = replace_cached_text(old_handle, font, text_id);
+    let loaded_handle = replace_cached_text(old_handle, font, text);
     if loaded_handle <= 0 {
         return 0;
     }
@@ -8375,9 +8893,19 @@ pub extern "C" fn stasis_get_time_us() -> i32 {
 
 // Some stdlib externs use explicit `stasis_gfx_*` symbol names. Provide aliases so AOT bundles can
 // link against the same shim layer used by the JIT runner.
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_gfx_cache_text(font: i32, text_id: i32) -> i32 {
-    stasis_jit_gfx_cache_text(font, text_id)
+pub unsafe extern "C" fn stasis_gfx_cache_text(
+    font: i32,
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { stasis_jit_gfx_cache_text(font, data, len, length, _char_length) }
 }
 
 #[no_mangle]
@@ -8936,166 +9464,278 @@ pub fn clear_jit_f64_array_global_table() {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_sys_memcpy_u8(
-    dst: i32,
+/// Copies `count` elements of `src[src_index..]` to `dst[dst_index..]`. Reads past the source
+/// yield zero and writes past the destination are dropped; the copy is overlap-safe.
+///
+/// # Safety
+/// `src` points at `src_len` readable and `dst` at `dst_len` writable elements of `T`.
+unsafe fn copy_array_elements<T: Copy + Default>(
+    dst_data: *mut u8,
+    dst_len: i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
     src_index: i32,
     count: i32,
 ) {
-    if count <= 0 {
+    if count <= 0 || dst_len <= 0 {
         return;
     }
-    let literal_bytes = if jit_text_buffer_is_registered(src) {
-        None
+    let dst = dst_data.cast::<T>();
+    let src = src_data.cast::<T>();
+    if dst.is_null() || !dst.is_aligned() {
+        return;
+    }
+    let (count, dst_index, src_index) =
+        (i64::from(count), i64::from(dst_index), i64::from(src_index));
+    // Offsets `k` in `0..count` whose destination exists, and of those, whose source exists.
+    let write_low = (-dst_index).max(0);
+    let write_high = count.min(i64::from(dst_len) - dst_index);
+    if write_low >= write_high {
+        return;
+    }
+    let source_ok = src_len > 0 && !src.is_null() && src.is_aligned();
+    let (read_low, read_high) = if source_ok {
+        (
+            write_low.max(-src_index),
+            write_high.min(i64::from(src_len) - src_index),
+        )
     } else {
-        jit_string_literal_table()
-            .lock()
-            .expect("jit string literal table mutex poisoned")
-            .get(&src)
-            .map(|text| text.as_bytes().to_vec())
+        (0, 0)
     };
-    if let Some(bytes) = literal_bytes {
-        for offset in 0..count {
-            let source_index = src_index.saturating_add(offset);
-            let value = usize::try_from(source_index)
-                .ok()
-                .and_then(|index| bytes.get(index))
-                .copied()
-                .unwrap_or_default();
-            let index = dst_index.saturating_add(offset);
-            stasis_jit_global_i32_array_store(dst, 0, index, i32::from(value));
+    // The bounds above keep every index inside its array, so these casts cannot wrap.
+    let at = |base: i64, offset: i64| (base + offset) as usize;
+    if read_low < read_high {
+        // SAFETY: both ranges lie inside the arrays the caller guarantees; `copy` allows overlap.
+        unsafe {
+            std::ptr::copy(
+                src.add(at(src_index, read_low)),
+                dst.add(at(dst_index, read_low)),
+                (read_high - read_low) as usize,
+            );
         }
-        return;
     }
-    let mut values: Vec<i32> = Vec::with_capacity(count as usize);
-    for offset in 0..count {
-        let index = src_index.saturating_add(offset);
-        values.push(stasis_jit_global_i32_array_load(src, 0, index));
-    }
-    for (offset, value) in values.into_iter().enumerate() {
-        let index = dst_index.saturating_add(offset as i32);
-        stasis_jit_global_i32_array_store(dst, 0, index, value);
+    for offset in
+        (write_low..write_high).filter(|offset| *offset < read_low || *offset >= read_high)
+    {
+        // SAFETY: `offset` is inside the destination range computed above.
+        unsafe { dst.add(at(dst_index, offset)).write(T::default()) };
     }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memcpy_i32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memcpy_u8(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    if count <= 0 {
-        return;
-    }
-    let mut values: Vec<i32> = Vec::with_capacity(count as usize);
-    for offset in 0..count {
-        let index = src_index.saturating_add(offset);
-        values.push(stasis_jit_global_i32_array_load(src, 0, index));
-    }
-    for (offset, value) in values.into_iter().enumerate() {
-        let index = dst_index.saturating_add(offset as i32);
-        stasis_jit_global_i32_array_store(dst, 0, index, value);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        copy_array_elements::<u8>(
+            dst_data, dst_len, dst_index, src_data, src_len, src_index, count,
+        )
     }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memcpy_f32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memcpy_i32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    if count <= 0 {
-        return;
-    }
-    let mut values: Vec<f32> = Vec::with_capacity(count as usize);
-    for offset in 0..count {
-        let index = src_index.saturating_add(offset);
-        values.push(stasis_jit_global_f32_array_load(src, 0, index));
-    }
-    for (offset, value) in values.into_iter().enumerate() {
-        let index = dst_index.saturating_add(offset as i32);
-        stasis_jit_global_f32_array_store(dst, 0, index, value);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        copy_array_elements::<i32>(
+            dst_data, dst_len, dst_index, src_data, src_len, src_index, count,
+        )
     }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memmove_u8(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memcpy_f32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    stasis_jit_sys_memcpy_u8(dst, dst_index, src, src_index, count);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        copy_array_elements::<f32>(
+            dst_data, dst_len, dst_index, src_data, src_len, src_index, count,
+        )
+    }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memmove_i32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memmove_u8(
+    dst_data: *mut u8,
+    dst_len: i32,
+    dst_length: *mut i32,
+    dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    src_length: *const i32,
+    src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    stasis_jit_sys_memcpy_i32(dst, dst_index, src, src_index, count);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_sys_memcpy_u8(
+            dst_data,
+            dst_len,
+            dst_length,
+            dst_char_length,
+            dst_index,
+            src_data,
+            src_len,
+            src_length,
+            src_char_length,
+            src_index,
+            count,
+        )
+    }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memmove_f32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memmove_i32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    dst_length: *mut i32,
+    dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    src_length: *const i32,
+    src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    stasis_jit_sys_memcpy_f32(dst, dst_index, src, src_index, count);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_sys_memcpy_i32(
+            dst_data,
+            dst_len,
+            dst_length,
+            dst_char_length,
+            dst_index,
+            src_data,
+            src_len,
+            src_length,
+            src_char_length,
+            src_index,
+            count,
+        )
+    }
+}
+
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn stasis_jit_sys_memmove_f32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    dst_length: *mut i32,
+    dst_char_length: *mut i32,
+    dst_index: i32,
+    src_data: *const u8,
+    src_len: i32,
+    src_length: *const i32,
+    src_char_length: *const i32,
+    src_index: i32,
+    count: i32,
+) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_sys_memcpy_f32(
+            dst_data,
+            dst_len,
+            dst_length,
+            dst_char_length,
+            dst_index,
+            src_data,
+            src_len,
+            src_length,
+            src_char_length,
+            src_index,
+            count,
+        )
+    }
 }
 
 // ============================================================
-// Bulk byte operations over global `u8` storage
+// Bulk byte operations over `u8` arrays
 // ============================================================
 
-/// The address of `data[at..at + count]` in the registered global byte array
-/// `handle`, and its length. A range outside the array, or an array that is not
-/// global byte storage, is fatal before any byte is touched.
-fn global_byte_range(handle: i32, at: i32, count: i32) -> (*mut u8, usize) {
-    let registered = registered_u8_arrays()
-        .lock()
-        .expect("registered u8 array table mutex poisoned")
-        .get(&(handle, 0))
-        .copied();
-    let range = registered.and_then(|(ptr, len)| {
+/// The address of `data[at..at + count]` inside a `len`-byte array. A range outside the array
+/// is fatal before any byte is touched.
+fn byte_range(data: *mut u8, len: i32, at: i32, count: i32) -> (*mut u8, usize) {
+    let range = (|| {
         let start = usize::try_from(at).ok()?;
         let count = usize::try_from(count).ok()?;
-        (start.checked_add(count)? <= len).then_some((ptr, start, count))
-    });
-    let Some((ptr, start, count)) = range else {
+        let fits = start.checked_add(count)? <= usize::try_from(len).ok()?;
+        (fits && (count == 0 || !data.is_null())).then_some((start, count))
+    })();
+    let Some((start, count)) = range else {
         eprintln!(
-            "stasis: fatal: bulk byte operation needs a range inside a global byte array (index {at}, count {count})"
+            "stasis: fatal: bulk byte operation needs a range inside a byte array (index {at}, count {count})"
         );
         std::process::abort();
     };
-    // Safety: the registration owns `len` bytes, and `start <= len` was
-    // checked above.
-    (unsafe { (ptr as *mut u8).add(start) }, count)
+    // SAFETY: `start <= len` was checked, so the offset stays inside (or one past) the array.
+    (unsafe { data.add(start) }, count)
 }
 
-fn with_global_byte_range<R>(
-    handle: i32,
+fn with_byte_range<R>(
+    data: *mut u8,
+    len: i32,
     at: i32,
     count: i32,
     operation: impl FnOnce(&mut [u8]) -> R,
 ) -> R {
-    let (start, count) = global_byte_range(handle, at, count);
-    // Safety: the registration owns these bytes for the life of the program and
-    // the range was checked. Guest code is single threaded, so no other
-    // reference to them is live during the call.
+    let (start, count) = byte_range(data, len, at, count);
+    // SAFETY: the range was checked against the array and the caller guarantees the array is
+    // live and unaliased for the call.
     let bytes = unsafe { std::slice::from_raw_parts_mut(start, count) };
     operation(bytes)
 }
@@ -9105,9 +9745,20 @@ fn global_byte_index(at: i32, position: Option<usize>) -> i32 {
     position.map_or(-1, |offset| at + offset as i32)
 }
 
+/// # Safety
+/// The array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_index_of_u8(data: i32, at: i32, count: i32, value: i32) -> i32 {
-    with_global_byte_range(data, at, count, |bytes| {
+pub unsafe extern "C" fn stasis_jit_sys_index_of_u8(
+    data: *mut u8,
+    len: i32,
+    _length: *mut i32,
+    _char_length: *mut i32,
+    at: i32,
+    count: i32,
+    value: i32,
+) -> i32 {
+    with_byte_range(data, len, at, count, |bytes| {
         // A plain `position` stops at the first match one byte at a time, so
         // skip whole blocks that hold no match first.
         let needle = value as u8;
@@ -9121,9 +9772,19 @@ pub extern "C" fn stasis_jit_sys_index_of_u8(data: i32, at: i32, count: i32, val
     })
 }
 
+/// # Safety
+/// The array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(data: i32, at: i32, count: i32) -> i32 {
-    with_global_byte_range(data, at, count, |bytes| {
+pub unsafe extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(
+    data: *mut u8,
+    len: i32,
+    _length: *mut i32,
+    _char_length: *mut i32,
+    at: i32,
+    count: i32,
+) -> i32 {
+    with_byte_range(data, len, at, count, |bytes| {
         let skipped = bytes
             .chunks_exact(32)
             .take_while(|block| block.iter().fold(0, |all, &b| all | b) < 128)
@@ -9134,18 +9795,44 @@ pub extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(data: i32, at: i32, count
     })
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_copy_u8(dst: i32, at: i32, src: i32, src_at: i32, count: i32) {
+pub unsafe extern "C" fn stasis_jit_sys_copy_u8(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
+    at: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
+    src_at: i32,
+    count: i32,
+) {
     // Both ranges are checked before anything is written.
-    let (to, length) = global_byte_range(dst, at, count);
-    let (from, _) = global_byte_range(src, src_at, count);
-    // Safety: both ranges were checked; `ptr::copy` allows them to overlap.
+    let (to, length) = byte_range(dst_data, dst_len, at, count);
+    let (from, _) = byte_range(src_data.cast_mut(), src_len, src_at, count);
+    // SAFETY: both ranges were checked; `ptr::copy` allows them to overlap.
     unsafe { std::ptr::copy(from, to, length) };
 }
 
+/// # Safety
+/// The array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_fill_u8(data: i32, at: i32, count: i32, value: i32) {
-    with_global_byte_range(data, at, count, |bytes| bytes.fill(value as u8));
+pub unsafe extern "C" fn stasis_jit_sys_fill_u8(
+    data: *mut u8,
+    len: i32,
+    _length: *mut i32,
+    _char_length: *mut i32,
+    at: i32,
+    count: i32,
+    value: i32,
+) {
+    with_byte_range(data, len, at, count, |bytes| bytes.fill(value as u8));
 }
 
 // ============================================================
@@ -9196,11 +9883,11 @@ pub fn install_audio_host_api(api: Option<StasisAudioHostApi>) {
 }
 
 fn invoke_audio_host_path(
-    path_id: i32,
+    path: &[u8],
     callback: Option<extern "C" fn(*const c_char) -> i32>,
 ) -> Option<i32> {
     let callback = callback?;
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return Some(0);
     };
     Some(callback(path.as_ptr()))
@@ -9339,7 +10026,7 @@ pub extern "C" fn stasis_jit_audio_get_underruns() -> i32 {
 }
 
 fn with_jit_audio_f32_interleaved(
-    samples: i32,
+    samples: &[f32],
     frame_count: i32,
     channels: i32,
     push: impl FnOnce(*const f32, i32) -> i32,
@@ -9350,15 +10037,27 @@ fn with_jit_audio_f32_interleaved(
     let Some(sample_count) = frame_count.checked_mul(channels) else {
         return 0;
     };
-    let values = stasis_jit_global_f32_array_ptr(samples, 0, sample_count);
-    if values.is_null() {
+    if samples.len() < sample_count as usize {
         return 0;
     }
-    push(values.cast_const(), frame_count)
+    push(samples.as_ptr(), frame_count)
 }
 
+/// # Safety
+/// The sample array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_push_f32_interleaved(samples: i32, frame_count: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_audio_push_f32_interleaved(
+    samples_data: *const u8,
+    samples_len: i32,
+    _samples_length: *const i32,
+    _samples_char_length: *const i32,
+    frame_count: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(samples) = (unsafe { array_arg::<f32>(samples_data, samples_len) }) else {
+        return 0;
+    };
     if let Some(host) = current_audio_host_api() {
         let Some(push) = host.push_f32_interleaved else {
             return 0;
@@ -9385,15 +10084,26 @@ pub extern "C" fn stasis_jit_audio_push_f32_interleaved(samples: i32, frame_coun
     })
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_load_wav(path_id: i32) -> i32 {
-    if let Some(result) = invoke_audio_host_path(
-        path_id,
-        current_audio_host_api().and_then(|api| api.load_wav),
-    ) {
+pub unsafe extern "C" fn stasis_jit_audio_load_wav(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
+    if let Some(result) =
+        invoke_audio_host_path(path, current_audio_host_api().and_then(|api| api.load_wav))
+    {
         return result;
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -9530,15 +10240,27 @@ pub extern "C" fn stasis_jit_audio_voice_set_volume_pan(voice_handle: i32, volum
     callback(voice_handle, volume, pan);
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_load_music(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_audio_load_music(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if let Some(result) = invoke_audio_host_path(
-        path_id,
+        path,
         current_audio_host_api().and_then(|api| api.load_music),
     ) {
         return result;
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -9555,15 +10277,27 @@ pub extern "C" fn stasis_jit_audio_load_music(path_id: i32) -> i32 {
     callback(path.as_ptr())
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_load_effect(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_audio_load_effect(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if let Some(result) = invoke_audio_host_path(
-        path_id,
+        path,
         current_audio_host_api().and_then(|api| api.load_effect),
     ) {
         return result;
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -9740,6 +10474,128 @@ mod tests {
 
     use super::*;
     use std::sync::MutexGuard;
+
+    /// Text as compiled code passes it: the bytes, their capacity, and the `.length` and
+    /// `.char_length` cells.
+    struct TextWords {
+        bytes: Vec<u8>,
+        length: i32,
+        char_length: i32,
+    }
+
+    impl TextWords {
+        fn new(text: &str) -> Self {
+            Self {
+                bytes: text.as_bytes().to_vec(),
+                length: text.len() as i32,
+                char_length: text.chars().count() as i32,
+            }
+        }
+
+        fn empty(capacity: usize) -> Self {
+            Self {
+                bytes: vec![0; capacity],
+                length: 0,
+                char_length: 0,
+            }
+        }
+
+        /// `(data, len, length, char_length)` for one extern argument.
+        fn words(&mut self) -> (*mut u8, i32, *mut i32, *mut i32) {
+            (
+                self.bytes.as_mut_ptr(),
+                self.bytes.len() as i32,
+                &mut self.length,
+                &mut self.char_length,
+            )
+        }
+
+        fn text(&self) -> &[u8] {
+            &self.bytes[..self.length as usize]
+        }
+    }
+
+    /// A numeric array as compiled code passes it: no length cells.
+    fn array_words<T>(values: &mut [T]) -> (*mut u8, i32, *mut i32, *mut i32) {
+        (
+            values.as_mut_ptr().cast(),
+            values.len() as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+
+    #[test]
+    fn text_arg_reads_only_valid_text_words() {
+        let mut path = TextWords::new("hello");
+        path.bytes.extend_from_slice(b"....");
+        let (data, len, length, _) = path.words();
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert_eq!(text_arg(data, len, length), Some(&b"hello"[..]));
+            assert_eq!(bounded_text_arg(data, len, length, 5), Some(&b"hello"[..]));
+            assert_eq!(bounded_text_arg(data, len, length, 4), None);
+            assert_eq!(text_arg(data, len, std::ptr::null()), None);
+        }
+        for bad_length in [-1, 10] {
+            let mut cell = bad_length;
+            // SAFETY: `cell` is a live i32; the data words are the live buffer above.
+            assert_eq!(unsafe { text_arg(data, len, &mut cell) }, None);
+        }
+        let mut zero = 0;
+        // SAFETY: an empty text never reads `data`.
+        assert_eq!(
+            unsafe { text_arg(std::ptr::null(), 0, &mut zero) },
+            Some(&b""[..])
+        );
+        let mut one = 1;
+        // SAFETY: a non-empty text with null data must be rejected without a read.
+        assert_eq!(unsafe { text_arg(std::ptr::null(), 4, &mut one) }, None);
+    }
+
+    #[test]
+    fn utf8_text_arg_accepts_localized_price_and_rejects_malformed_text() {
+        let mut price = TextWords::new("\u{20ac}2.99");
+        let (data, len, length, _) = price.words();
+        // SAFETY: the words describe the live buffer above.
+        assert_eq!(
+            unsafe { utf8_text_arg(data, len, length) },
+            Some("\u{20ac}2.99".as_bytes())
+        );
+        let mut malformed = TextWords::new("ab");
+        malformed.bytes = vec![0xc3, 0x28];
+        let (data, len, length, _) = malformed.words();
+        // SAFETY: the words describe the live buffer above.
+        assert_eq!(unsafe { utf8_text_arg(data, len, length) }, None);
+    }
+
+    #[test]
+    fn write_text_out_sets_length_and_char_length_only_when_it_fits() {
+        let mut out = TextWords::empty(4);
+        let (data, len, length, chars) = out.words();
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert!(write_text_out(
+                data,
+                len,
+                length,
+                chars,
+                "\u{e9}a".as_bytes(),
+                2
+            ));
+            assert!(!write_text_out(data, len, length, chars, b"too long", 8));
+            assert!(!write_text_out(
+                data,
+                len,
+                std::ptr::null_mut(),
+                chars,
+                b"a",
+                1
+            ));
+        }
+        assert_eq!(out.text(), "\u{e9}a".as_bytes());
+        assert_eq!((out.length, out.char_length), (3, 2));
+    }
 
     #[test]
     fn native_ad_bridges_report_unavailable() {
@@ -10155,9 +11011,6 @@ mod tests {
         let _host_reset = AudioHostReset;
         TEST_AUDIO_CALLBACKS.store(0, Ordering::SeqCst);
         TEST_AUDIO_PATH_CALLS.store(0, Ordering::SeqCst);
-        clear_jit_string_literal_table();
-        upsert_jit_string_literal(900, "assets/music.mp3");
-        upsert_jit_string_literal(901, "assets/effect.wav");
 
         install_audio_host_api(Some(StasisAudioHostApi {
             init: None,
@@ -10184,9 +11037,16 @@ mod tests {
             play_effect: Some(test_audio_play_effect),
         }));
 
-        assert_eq!(stasis_jit_audio_load_wav(901), 101);
-        assert_eq!(stasis_jit_audio_load_music(900), 101);
-        assert_eq!(stasis_jit_audio_load_effect(901), 101);
+        let mut music = TextWords::new("assets/music.mp3");
+        let mut effect = TextWords::new("assets/effect.wav");
+        let (md, ml, mn, mc) = music.words();
+        let (ed, el, en, ec) = effect.words();
+        // SAFETY: the words describe the live buffers above.
+        unsafe {
+            assert_eq!(stasis_jit_audio_load_wav(ed, el, en, ec), 101);
+            assert_eq!(stasis_jit_audio_load_music(md, ml, mn, mc), 101);
+            assert_eq!(stasis_jit_audio_load_effect(ed, el, en, ec), 101);
+        }
         stasis_jit_audio_release(101);
         assert_eq!(stasis_jit_audio_play(101, 1, 0.5, -0.25), 202);
         stasis_jit_audio_stop(202);
@@ -10207,29 +11067,37 @@ mod tests {
         assert_eq!(stasis_jit_offline_web_network_supported(), 0);
         assert_eq!(stasis_jit_offline_web_network_connect(), -4);
         assert_eq!(stasis_jit_offline_web_network_status(), -4);
-        assert_eq!(stasis_jit_offline_web_network_poll(123, 0), -4);
-        assert_eq!(stasis_jit_offline_web_network_send(456, 0), -4);
+        let null_out = (
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let poll = |capacity| {
+            stasis_jit_offline_web_network_poll(
+                null_out.0, null_out.1, null_out.2, null_out.3, capacity,
+            )
+        };
+        let send = |length| {
+            stasis_jit_offline_web_network_send(
+                null_out.0, null_out.1, null_out.2, null_out.3, length,
+            )
+        };
+        assert_eq!(poll(0), -4);
+        assert_eq!(send(0), -4);
         assert_eq!(stasis_jit_offline_web_network_resume_seat(), -1);
         assert_eq!(stasis_jit_offline_web_network_last_sequence(), 0);
         assert_eq!(stasis_jit_offline_web_network_checkpoint(-1, 0), -4);
 
+        assert_eq!(poll(-1), -1, "poll rejects negative capacity");
         assert_eq!(
-            stasis_jit_offline_web_network_poll(123, -1),
-            -1,
-            "poll rejects negative capacity"
-        );
-        assert_eq!(
-            stasis_jit_offline_web_network_poll(123, OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
+            poll(OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
             -1,
             "poll rejects oversized capacity"
         );
+        assert_eq!(send(-1), -1, "send rejects negative length");
         assert_eq!(
-            stasis_jit_offline_web_network_send(456, -1),
-            -1,
-            "send rejects negative length"
-        );
-        assert_eq!(
-            stasis_jit_offline_web_network_send(456, OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
+            send(OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
             -1,
             "send rejects oversized length"
         );
@@ -10340,9 +11208,19 @@ mod tests {
         );
         register_global_i32_array(100, global_path_hash("width"), widths.as_mut_ptr(), 1);
         register_global_i32_array(100, global_path_hash("height"), heights.as_mut_ptr(), 1);
-        upsert_jit_string_literal(55, "assets/sprite.svg");
-        assert_eq!(stasis_jit_sprite_load_from(100, 0, 1, 55, 32, 24), 1);
-        assert_eq!(stasis_jit_sprite_load_from(100, 0, 1, 55, 32, 24), 1);
+        let mut path = TextWords::new("assets/sprite.svg");
+        let (pd, pl, pn, pc) = path.words();
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert_eq!(
+                stasis_jit_sprite_load_from(100, 0, 1, pd, pl, pn, pc, 32, 24),
+                1
+            );
+            assert_eq!(
+                stasis_jit_sprite_load_from(100, 0, 1, pd, pl, pn, pc, 32, 24),
+                1
+            );
+        }
         assert_eq!(sprite_refs[0], 77);
         assert_eq!(TEST_SPRITE_RELEASES.load(Ordering::SeqCst), 1);
         clear_registered_global_memory();
@@ -10380,17 +11258,20 @@ mod tests {
         register_global_i32_array(200, global_path_hash("handle"), handles.as_mut_ptr(), 1);
         register_global_f32_array(200, global_path_hash("width"), widths.as_mut_ptr(), 1);
         register_global_f32_array(200, global_path_hash("height"), heights.as_mut_ptr(), 1);
-        upsert_jit_string_literal(88, "score 1");
-        assert_eq!(stasis_jit_text_run_replace_from(200, 0, 1, 1, 88), 1);
+        let mut text = TextWords::new("score 1");
+        let (td, tl, tn, tc) = text.words();
+        // SAFETY: the words describe the live buffer above (`text` outlives every call).
+        let replace =
+            |font| unsafe { stasis_jit_text_run_replace_from(200, 0, 1, font, td, tl, tn, tc) };
+        assert_eq!(replace(1), 1);
         assert_eq!(
             (fonts[0], handles[0], widths[0], heights[0]),
             (1, 2, 1.0, 1.0)
         );
-        upsert_jit_string_literal(88, "score 2");
-        assert_eq!(stasis_jit_text_run_replace_from(200, 0, 1, 1, 88), 1);
+        assert_eq!(replace(1), 1);
         assert_eq!(handles[0], 2);
         let before = (fonts[0], handles[0], widths[0], heights[0]);
-        assert_eq!(stasis_jit_text_run_replace_from(200, 0, 1, 0, 88), 0);
+        assert_eq!(replace(0), 0);
         assert_eq!((fonts[0], handles[0], widths[0], heights[0]), before);
         clear_registered_global_memory();
         clear_jit_string_literal_table();
@@ -10441,15 +11322,24 @@ mod tests {
         assert!(portable_storage_save_i32(b"game", b"tier", 4));
         assert_eq!(portable_storage_load_i32(b"game", b"tier", 1), 4);
         assert!(!portable_storage_save_i32(b"../game", b"tier", 5));
-        clear_jit_string_literal_table();
-        upsert_jit_string_literal(700, "game");
-        upsert_jit_string_literal(701, "tier");
-        assert_eq!(stasis_jit_storage_save_i32(700, 701, 6), 1);
-        assert_eq!(stasis_jit_storage_load_i32(700, 701, 1), 6);
+        let mut scope = TextWords::new("game");
+        let mut key = TextWords::new("tier");
+        let (sd, sl, sn, sc) = scope.words();
+        let (kd, kl, kn, kc) = key.words();
+        // SAFETY: the words describe the live buffers above.
+        unsafe {
+            assert_eq!(
+                stasis_jit_storage_save_i32(sd, sl, sn, sc, kd, kl, kn, kc, 6),
+                1
+            );
+            assert_eq!(
+                stasis_jit_storage_load_i32(sd, sl, sn, sc, kd, kl, kn, kc, 1),
+                6
+            );
+        }
         std::fs::write(root.join("game/tier.i32"), "surprise\n").expect("write corrupt value");
         assert_eq!(portable_storage_load_i32(b"game", b"tier", 2), 2);
 
-        clear_jit_string_literal_table();
         set_preference_storage_root(None);
         std::fs::remove_dir_all(root).expect("remove preference fixture");
     }
@@ -10615,36 +11505,51 @@ mod tests {
         clear_registered_global_memory();
     }
 
-    #[test]
-    fn render_trace_rejects_non_contract_lengths_before_allocating() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
+    /// Calls `stasis_jit_render_trace` with the three canonical arrays and the given declared
+    /// lengths.
+    fn render_trace_words(
+        i32s: &mut [i32],
+        i32_len: i32,
+        f32s: &mut [f32],
+        f32_len: i32,
+        u8s: &mut [u8],
+        u8_len: i32,
+    ) -> i32 {
+        let (i32_data, i32_cap, i32_length, i32_chars) = array_words(i32s);
+        let (f32_data, f32_cap, f32_length, f32_chars) = array_words(f32s);
+        let (u8_data, u8_cap, u8_length, u8_chars) = array_words(u8s);
+        // SAFETY: the words describe live arrays owned by the caller.
+        unsafe {
+            stasis_jit_render_trace(
+                i32_data, i32_cap, i32_length, i32_chars, i32_len, f32_data, f32_cap, f32_length,
+                f32_chars, f32_len, u8_data, u8_cap, u8_length, u8_chars, u8_len,
+            )
+        }
+    }
 
-        // Safety: invalid lengths must be rejected before any pointer is resolved.
+    #[test]
+    fn render_trace_rejects_non_contract_lengths_before_reading_any_array() {
+        // SAFETY: invalid lengths must be rejected before any pointer is read, so null is fine.
         let trace = unsafe {
             stasis_jit_render_trace(
-                101,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
                 i32::MAX,
-                102,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
                 STASIS_RENDER_F32_COUNT as i32,
-                103,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
                 STASIS_RENDER_U8_COUNT as i32,
             )
         };
-
         assert_eq!(trace, 0);
-        assert!(registered_i32_arrays()
-            .lock()
-            .expect("registered i32 array table mutex poisoned")
-            .is_empty());
-        assert!(registered_f32_arrays()
-            .lock()
-            .expect("registered f32 array table mutex poisoned")
-            .is_empty());
-        assert!(registered_u8_arrays()
-            .lock()
-            .expect("registered u8 array table mutex poisoned")
-            .is_empty());
     }
 
     #[test]
@@ -10719,9 +11624,6 @@ mod tests {
 
     #[test]
     fn render_trace_rejects_legacy_versions_and_non_current_lengths() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-
         let mut i32s = vec![0i32; STASIS_RENDER_I32_COUNT];
         let mut f32s = vec![0.0f32; STASIS_RENDER_F32_COUNT];
         let mut u8s = vec![0u8; STASIS_RENDER_U8_COUNT];
@@ -10730,71 +11632,44 @@ mod tests {
         i32s[3] = 1;
         f32s[4..12].copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 0.5, 0.6, 0.7, 0.8]);
 
-        let i32_id = global_path_hash("gfx_cmd_i32");
-        let f32_id = global_path_hash("gfx_cmd_f32");
-        let u8_id = global_path_hash("gfx_cmd_u8");
-        register_global_i32_array(i32_id, 0, i32s.as_mut_ptr(), i32s.len());
-        register_global_f32_array(f32_id, 0, f32s.as_mut_ptr(), f32s.len());
-        register_global_u8_array(u8_id, 0, u8s.as_mut_ptr(), u8s.len());
-
         let expected =
             unsafe { stasis_render_trace_native(i32s.as_ptr(), f32s.as_ptr(), u8s.as_ptr()) }
                 as i32;
         assert_ne!(expected, 0);
-        let current = unsafe {
-            stasis_jit_render_trace(
-                i32_id,
-                STASIS_RENDER_I32_COUNT as i32,
-                f32_id,
-                STASIS_RENDER_F32_COUNT as i32,
-                u8_id,
-                STASIS_RENDER_U8_COUNT as i32,
-            )
-        };
+        let (i32_n, f32_n, u8_n) = (
+            STASIS_RENDER_I32_COUNT as i32,
+            STASIS_RENDER_F32_COUNT as i32,
+            STASIS_RENDER_U8_COUNT as i32,
+        );
+        let current = render_trace_words(&mut i32s, i32_n, &mut f32s, f32_n, &mut u8s, u8_n);
         assert_eq!(current, expected);
         for legacy_version in 2..=5 {
             i32s[1] = legacy_version;
-            let rejected = unsafe {
-                stasis_jit_render_trace(
-                    i32_id,
-                    STASIS_RENDER_I32_COUNT as i32,
-                    f32_id,
-                    STASIS_RENDER_F32_COUNT as i32,
-                    u8_id,
-                    STASIS_RENDER_U8_COUNT as i32,
-                )
-            };
+            let rejected = render_trace_words(&mut i32s, i32_n, &mut f32s, f32_n, &mut u8s, u8_n);
             assert_eq!(
                 rejected, 0,
                 "legacy render version {legacy_version} must be rejected"
             );
         }
         i32s[1] = STASIS_RENDER_VERSION;
-        let wrong_i32_length = unsafe {
-            stasis_jit_render_trace(
-                i32_id,
-                (STASIS_RENDER_I32_COUNT - 1) as i32,
-                f32_id,
-                STASIS_RENDER_F32_COUNT as i32,
-                u8_id,
-                STASIS_RENDER_U8_COUNT as i32,
-            )
-        };
+        let wrong_i32_length =
+            render_trace_words(&mut i32s, i32_n - 1, &mut f32s, f32_n, &mut u8s, u8_n);
         assert_eq!(wrong_i32_length, 0);
-        let wrong_f32_length = unsafe {
-            stasis_jit_render_trace(
-                i32_id,
-                STASIS_RENDER_I32_COUNT as i32,
-                f32_id,
-                (STASIS_RENDER_F32_COUNT - 1) as i32,
-                u8_id,
-                STASIS_RENDER_U8_COUNT as i32,
-            )
-        };
+        let wrong_f32_length =
+            render_trace_words(&mut i32s, i32_n, &mut f32s, f32_n - 1, &mut u8s, u8_n);
         assert_eq!(wrong_f32_length, 0);
-
-        clear_registered_global_memory();
+        // A declared length larger than the array's capacity is rejected, never read.
+        let short_capacity = render_trace_words(
+            &mut i32s[..STASIS_RENDER_I32_COUNT - 1],
+            i32_n,
+            &mut f32s,
+            f32_n,
+            &mut u8s,
+            u8_n,
+        );
+        assert_eq!(short_capacity, 0);
     }
+
     #[test]
     fn active_render_copy_preserves_reverse_rectangles() {
         let _lock = test_lock();
@@ -10898,28 +11773,24 @@ mod tests {
     }
 
     #[test]
-    fn audio_push_bridge_forwards_registered_interleaved_samples() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
+    fn audio_push_bridge_forwards_interleaved_samples_in_place() {
+        let samples = vec![0.25f32, -0.25, 0.5, -0.5];
+        let expected = samples.clone();
 
-        let samples_id = global_path_hash("audio_samples");
-        let mut samples = vec![0.25f32, -0.25, 0.5, -0.5];
-        register_global_f32_array(samples_id, 0, samples.as_mut_ptr(), samples.len());
-
-        let accepted = with_jit_audio_f32_interleaved(samples_id, 2, 2, |values, frames| {
+        let accepted = with_jit_audio_f32_interleaved(&samples, 2, 2, |values, frames| {
             assert_eq!(frames, 2);
-            assert_eq!(unsafe { std::slice::from_raw_parts(values, 4) }, samples);
+            assert_eq!(unsafe { std::slice::from_raw_parts(values, 4) }, expected);
             frames
         });
         assert_eq!(accepted, 2);
-        assert_eq!(
-            with_jit_audio_f32_interleaved(samples_id, i32::MAX, 2, |_, _| {
-                panic!("overflowing sample count must not reach the runtime")
-            }),
-            0
-        );
-
-        clear_registered_global_memory();
+        for (frames, channels) in [(i32::MAX, 2), (3, 2)] {
+            assert_eq!(
+                with_jit_audio_f32_interleaved(&samples, frames, channels, |_, _| {
+                    panic!("an overflowing or oversized sample count must not reach the runtime")
+                }),
+                0
+            );
+        }
     }
 
     #[test]
@@ -11236,7 +12107,7 @@ mod tests {
     }
 
     #[test]
-    fn jit_text_arg_bytes_reads_string_literals() {
+    fn jit_collection_meta_load_reads_string_literal_lengths() {
         let _lock = test_lock();
         clear_registered_global_memory();
         clear_jit_i32_global_table();
@@ -11245,7 +12116,6 @@ mod tests {
 
         upsert_jit_string_literal(1234, "hello");
 
-        assert_eq!(jit_text_arg_bytes(1234), Some(b"hello".to_vec()));
         assert_eq!(stasis_jit_collection_i32_load(1234, 1), 5);
         assert_eq!(stasis_jit_collection_i32_load(1234, 2), 5);
         assert_eq!(stasis_jit_collection_i32_load(1234, 3), 5);
@@ -11254,33 +12124,50 @@ mod tests {
     #[test]
     fn external_url_validates_before_host_dispatch_and_bounds_guest_copy() {
         let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
         // A deterministic embedded host never launches a browser.
         set_external_url_host(Some(|url| {
             assert_eq!(url, b"https://www.maddoxlabs.com/");
             0
         }));
-        upsert_jit_string_literal(1234, "https://www.maddoxlabs.com/");
-        assert_eq!(stasis_jit_open_external_url(1234), 0);
+        let open = |url: &str| {
+            let mut text = TextWords::new(url);
+            let (data, len, length, chars) = text.words();
+            // SAFETY: the words describe the live buffer above.
+            unsafe { stasis_jit_open_external_url(data, len, length, chars) }
+        };
+        assert_eq!(open("https://www.maddoxlabs.com/"), 0);
         for invalid in [
             "javascript:alert(1)",
             "https://example.com/\n",
             "https://",
             "https://user@example.com/",
         ] {
-            upsert_jit_string_literal(1234, invalid);
-            assert_eq!(stasis_jit_open_external_url(1234), -1, "{invalid:?}");
+            assert_eq!(open(invalid), -1, "{invalid:?}");
         }
-        upsert_jit_string_literal(1234, &format!("https://example.com/{}", "a".repeat(2048)));
-        assert!(bounded_jit_text_arg_bytes(1234, 2048).is_none());
-        assert_eq!(stasis_jit_open_external_url(1234), -1);
-        assert_eq!(stasis_jit_open_external_url(1235), -1);
-        stasis_jit_collection_i32_store(1236, 1, i32::MAX);
-        assert!(bounded_jit_text_arg_bytes(1236, 2048).is_none());
-        assert_eq!(stasis_jit_open_external_url(1236), -1);
+        assert_eq!(
+            open(&format!("https://example.com/{}", "a".repeat(2048))),
+            -1
+        );
+        // A length cell beyond the capacity is rejected, never read.
+        let mut text = TextWords::new("https://www.maddoxlabs.com/");
+        text.length = i32::MAX;
+        let (data, len, length, chars) = text.words();
+        // SAFETY: the words describe the live buffer; the oversized length is rejected.
+        assert_eq!(
+            unsafe { stasis_jit_open_external_url(data, len, length, chars) },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                stasis_jit_open_external_url(
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            -1
+        );
         set_external_url_host(None);
     }
 
@@ -11340,78 +12227,81 @@ mod tests {
     }
 
     #[test]
-    fn jit_memcpy_u8_copies_string_literal_bytes() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-
-        let source = 0x1234_5678i32;
-        let destination = 0x2345_6789i32;
+    fn jit_memcpy_u8_copies_text_bytes_and_clamps_to_both_arrays() {
+        let mut source = TextWords::new("field");
         let mut bytes = [0u8; 8];
-        upsert_jit_string_literal(source, "field");
-        register_global_u8_array(destination, 0, bytes.as_mut_ptr(), bytes.len());
-
-        stasis_jit_sys_memcpy_u8(destination, 1, source, 1, 3);
-
+        let (sd, sl, sn, sc) = source.words();
+        let (dd, dl, dn, dc) = array_words(&mut bytes);
+        // SAFETY: the words describe the live buffers above.
+        unsafe { stasis_jit_sys_memcpy_u8(dd, dl, dn, dc, 1, sd, sl, sn, sc, 1, 3) };
         assert_eq!(&bytes, b"\0iel\0\0\0\0");
-        clear_registered_global_memory();
-        clear_jit_string_literal_table();
+        // Reads past the source yield zero; writes past the destination are dropped.
+        // SAFETY: as above.
+        unsafe { stasis_jit_sys_memcpy_u8(dd, dl, dn, dc, 6, sd, sl, sn, sc, 3, 5) };
+        assert_eq!(&bytes, b"\0iel\0\0ld");
+    }
+
+    #[test]
+    fn jit_memmove_i32_and_f32_copy_overlapping_ranges() {
+        let mut ints = [1, 2, 3, 4, 5];
+        let (d, l, n, c) = array_words(&mut ints);
+        // SAFETY: the words describe the live array; source and destination are the same array.
+        unsafe { stasis_jit_sys_memmove_i32(d, l, n, c, 1, d, l, n, c, 0, 4) };
+        assert_eq!(ints, [1, 1, 2, 3, 4]);
+        let mut floats = [1.0f32, 2.0, 3.0];
+        let (d, l, n, c) = array_words(&mut floats);
+        // SAFETY: as above.
+        unsafe { stasis_jit_sys_memcpy_f32(d, l, n, c, 0, d, l, n, c, 1, 2) };
+        assert_eq!(floats, [2.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn byte_operations_use_the_array_in_place() {
+        let mut text = TextWords::new("ab\u{e9}d");
+        let (d, l, n, c) = text.words();
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert_eq!(
+                stasis_jit_sys_index_of_u8(d, l, n, c, 0, 5, i32::from(b'd')),
+                4
+            );
+            assert_eq!(
+                stasis_jit_sys_index_of_u8(d, l, n, c, 0, 5, i32::from(b'z')),
+                -1
+            );
+            assert_eq!(stasis_jit_sys_index_of_non_ascii_u8(d, l, n, c, 0, 5), 2);
+            assert_eq!(stasis_jit_sys_index_of_non_ascii_u8(d, l, n, c, 0, 2), -1);
+        }
+        let mut bytes = [9u8; 6];
+        let mut source = *b"xyz";
+        let (bd, bl, bn, bc) = array_words(&mut bytes);
+        let (sd, sl, sn, sc) = array_words(&mut source);
+        // SAFETY: the words describe the live arrays above.
+        unsafe {
+            stasis_jit_sys_fill_u8(bd, bl, bn, bc, 1, 2, 0);
+            stasis_jit_sys_copy_u8(bd, bl, bn, bc, 3, sd, sl, sn, sc, 0, 3);
+        }
+        assert_eq!(&bytes, b"\x09\0\0xyz");
     }
 
     #[test]
     fn published_indexed_pixels_expand_through_the_palette() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        let indices_id = 0x5a5a_0001i32;
-        let palette_id = 0x5a5a_0002i32;
-        let local_id = 0x5a5a_0003i32;
-        let mut indices = [9u8, 0, 1, 2, 1];
-        let mut palette = [0x0b0a_12ffu32 as i32, 0xf5b0_43ffu32 as i32, 0];
-        register_global_u8_array(indices_id, 0, indices.as_mut_ptr(), indices.len());
-        register_global_i32_array(palette_id, 0, palette.as_mut_ptr(), palette.len());
+        let indices = [9u8, 0, 1, 2, 1];
+        let palette = [0x0b0a_12ffu32 as i32, 0xf5b0_43ffu32 as i32, 0];
 
-        let rgba = indexed_pixels_to_rgba(indices_id, 1, 2, 2, palette_id).expect("valid image");
+        let rgba = indexed_pixels_to_rgba(&indices, 1, 2, 2, &palette).expect("valid image");
         assert_eq!(
             rgba,
             [0x0b, 0x0a, 0x12, 0xff, 0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0, 0xf5, 0xb0, 0x43, 0xff,]
         );
         // Index 9 is outside the palette.
-        assert!(indexed_pixels_to_rgba(indices_id, 0, 2, 2, palette_id).is_err());
-        // The range runs past the end of the indices.
-        assert!(indexed_pixels_to_rgba(indices_id, 2, 2, 2, palette_id).is_err());
-        // Not a registered global array, and an empty image.
-        assert!(indexed_pixels_to_rgba(local_id, 0, 1, 1, palette_id).is_err());
-        assert!(indexed_pixels_to_rgba(indices_id, 0, 0, 1, palette_id).is_err());
-        let packed = packed_pixels_to_rgba(palette_id, 1, 2, 1).expect("valid pixels");
+        assert!(indexed_pixels_to_rgba(&indices, 0, 2, 2, &palette).is_err());
+        // The range runs past the end of the indices, and an empty image is rejected.
+        assert!(indexed_pixels_to_rgba(&indices, 2, 2, 2, &palette).is_err());
+        assert!(indexed_pixels_to_rgba(&indices, 0, 0, 1, &palette).is_err());
+        let packed = packed_pixels_to_rgba(&palette, 1, 2, 1).expect("valid pixels");
         assert_eq!(packed, [0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0]);
-        assert!(packed_pixels_to_rgba(palette_id, 2, 2, 1).is_err());
-        clear_registered_global_memory();
-    }
-
-    #[test]
-    fn jit_memcpy_u8_preserves_raw_array_copying() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_string_literal_table();
-
-        let source = 0x3456_789ai32;
-        let destination = 0x4567_89abi32;
-        let mut source_bytes = *b"raw-data";
-        let mut destination_bytes = [0u8; 8];
-        register_global_u8_array(source, 0, source_bytes.as_mut_ptr(), source_bytes.len());
-        register_global_u8_array(
-            destination,
-            0,
-            destination_bytes.as_mut_ptr(),
-            destination_bytes.len(),
-        );
-
-        stasis_jit_sys_memcpy_u8(destination, 0, source, 0, 8);
-
-        assert_eq!(&destination_bytes, b"raw-data");
-        clear_registered_global_memory();
+        assert!(packed_pixels_to_rgba(&palette, 2, 2, 1).is_err());
     }
 
     #[test]
@@ -11466,123 +12356,37 @@ mod tests {
     }
 
     #[test]
-    fn jit_text_arg_bytes_reads_utf8_global_buffers() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let collection_hash = 0x4455_6677i32;
-        stasis_jit_collection_i32_store(collection_hash, 1, 4);
-        stasis_jit_collection_i32_store(collection_hash, 2, 8);
-        stasis_jit_collection_i32_store(collection_hash, 3, 4);
-        stasis_jit_global_i32_array_store(collection_hash, 0, 0, i32::from(b'p'));
-        stasis_jit_global_i32_array_store(collection_hash, 0, 1, i32::from(b'a'));
-        stasis_jit_global_i32_array_store(collection_hash, 0, 2, i32::from(b't'));
-        stasis_jit_global_i32_array_store(collection_hash, 0, 3, i32::from(b'h'));
-
-        assert_eq!(jit_text_arg_bytes(collection_hash), Some(b"path".to_vec()));
-    }
-
-    #[test]
-    fn validated_jit_text_arg_bytes_accepts_localized_price_utf8() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let collection_hash = 0x5566_7788i32;
-        let price = "€2.99".as_bytes();
-        stasis_jit_collection_i32_store(collection_hash, 1, price.len() as i32);
-        stasis_jit_collection_i32_store(collection_hash, 2, 16);
-        stasis_jit_collection_i32_store(collection_hash, 3, 5);
-        for (index, byte) in price.iter().copied().enumerate() {
-            stasis_jit_global_i32_array_store(collection_hash, 0, index as i32, i32::from(byte));
-        }
-
-        assert_eq!(
-            validated_jit_text_arg_bytes(collection_hash),
-            Some(price.to_vec())
-        );
-    }
-
-    #[test]
-    fn validated_jit_text_arg_bytes_rejects_malformed_utf8() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let collection_hash = 0x6677_8899i32;
-        stasis_jit_collection_i32_store(collection_hash, 1, 2);
-        stasis_jit_collection_i32_store(collection_hash, 2, 2);
-        stasis_jit_collection_i32_store(collection_hash, 3, 1);
-        stasis_jit_global_i32_array_store(collection_hash, 0, 0, 0xc3);
-        stasis_jit_global_i32_array_store(collection_hash, 0, 1, 0x28);
-
-        assert_eq!(validated_jit_text_arg_bytes(collection_hash), None);
-    }
-
-    #[test]
-    fn jit_text_arg_bytes_prefers_runtime_buffer_over_literal_hash_collision() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-
-        let shared_id = 0x2244_6688i32;
-        upsert_jit_string_literal(shared_id, "literal");
-        stasis_jit_collection_i32_store(shared_id, 1, 6);
-        stasis_jit_collection_i32_store(shared_id, 2, 8);
-        stasis_jit_collection_i32_store(shared_id, 3, 6);
-        stasis_jit_global_i32_array_store(shared_id, 0, 0, i32::from(b'b'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 1, i32::from(b'u'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 2, i32::from(b'f'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 3, i32::from(b'f'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 4, i32::from(b'e'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 5, i32::from(b'r'));
-
-        assert_eq!(jit_text_arg_bytes(shared_id), Some(b"buffer".to_vec()));
-        assert_eq!(stasis_jit_collection_i32_load(shared_id, 1), 6);
-        assert_eq!(stasis_jit_collection_i32_load(shared_id, 2), 8);
-        assert_eq!(stasis_jit_collection_i32_load(shared_id, 3), 6);
-    }
-
-    #[test]
     fn platform_service_jit_bridge_reports_unsupported_without_an_adapter() {
         let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let key_id = 0x1020_3040i32;
-        let fields_id = 0x2030_4050i32;
-        let text_id = 0x3040_5060i32;
-        let mut key = *b"power_up";
+        let mut key = TextWords::new("power_up");
         let mut fields = [0i32; 5];
-        let mut text = [0u8; 32];
-        register_global_u8_array(key_id, 0, key.as_mut_ptr(), key.len());
-        register_global_i32_array(fields_id, 0, fields.as_mut_ptr(), fields.len());
-        register_global_u8_array(text_id, 0, text.as_mut_ptr(), text.len());
-        stasis_jit_collection_i32_store(key_id, 1, key.len() as i32);
-        stasis_jit_collection_i32_store(key_id, 2, key.len() as i32);
-        stasis_jit_collection_i32_store(key_id, 3, key.len() as i32);
+        let mut text = TextWords::empty(32);
+        text.length = 7;
+        text.char_length = 7;
+        let (kd, kl, kn, kc) = key.words();
+        let (fd, fl, fnn, fc) = array_words(&mut fields);
+        let (td, tl, tn, tc) = text.words();
 
-        assert_eq!(stasis_jit_platform_service_submit(1, 2, 77, key_id, 8), 1);
-        assert_eq!(
-            stasis_jit_platform_service_poll(fields_id, 5, text_id, 32),
-            1
-        );
+        // SAFETY: the words describe the live buffers above.
+        unsafe {
+            assert_eq!(
+                stasis_jit_platform_service_submit(1, 2, 77, kd, kl, kn, kc, 8),
+                1
+            );
+            assert_eq!(
+                stasis_jit_platform_service_poll(fd, fl, fnn, fc, 5, td, tl, tn, tc, 32),
+                1
+            );
+        }
         assert_eq!(fields, [1, 2, 77, 4, 0]);
-        assert_eq!(stasis_jit_collection_i32_load(text_id, 1), 0);
-        assert_eq!(stasis_jit_collection_i32_load(text_id, 3), 0);
+        assert_eq!((text.length, text.char_length), (0, 0));
+        let (fd, fl, fnn, fc) = array_words(&mut fields);
+        let (td, tl, tn, tc) = text.words();
+        // SAFETY: as above.
         assert_eq!(
-            stasis_jit_platform_service_poll(fields_id, 5, text_id, 32),
+            unsafe { stasis_jit_platform_service_poll(fd, fl, fnn, fc, 5, td, tl, tn, tc, 32) },
             0
         );
-
-        clear_registered_global_memory();
     }
 
     #[test]
@@ -12001,17 +12805,28 @@ mod tests {
     }
 
     #[cfg(feature = "network")]
-    fn poll_supervised_network_host_message(fields_id: i32, payload_id: i32) -> (i32, Vec<u8>) {
+    fn poll_network_host(fields: &mut [i32; 3], payload: &mut [i32]) -> i32 {
+        let (fd, fl, fnn, fc) = array_words(fields);
+        let (pd, pl, pn, pc) = array_words(payload);
+        let capacity = payload.len() as i32;
+        // SAFETY: the words describe the live arrays above.
+        unsafe { stasis_jit_network_host_poll(fd, fl, fnn, fc, 3, pd, pl, pn, pc, capacity) }
+    }
+
+    #[cfg(feature = "network")]
+    fn poll_supervised_network_host_message(
+        fields: &mut [i32; 3],
+        payload: &mut [i32],
+    ) -> (i32, Vec<u8>) {
         for _ in 0..500 {
-            if stasis_jit_network_host_poll(fields_id, 3, payload_id, 1024) > 0 {
-                let kind = stasis_jit_global_i32_array_load(fields_id, 0, 0);
-                let connection = stasis_jit_global_i32_array_load(fields_id, 0, 1);
-                let length = stasis_jit_global_i32_array_load(fields_id, 0, 2);
+            if poll_network_host(fields, payload) > 0 {
+                let [kind, connection, length] = *fields;
                 if kind == stasis_network::EventKind::Message as i32 {
-                    let payload = (0..length)
-                        .map(|index| stasis_jit_global_i32_array_load(payload_id, 0, index) as u8)
+                    let bytes = payload[..length as usize]
+                        .iter()
+                        .map(|value| *value as u8)
                         .collect();
-                    return (connection, payload);
+                    return (connection, bytes);
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -12051,8 +12866,11 @@ mod tests {
         assert!(port > 0);
         assert_eq!(stasis_jit_network_host_status(), 1);
 
+        let mut busy = TextWords::new("x");
+        let (bd, bl, bn, bc) = busy.words();
         assert_eq!(
-            stasis_jit_network_host_start_bind(123, 1, 0x7f000001),
+            // SAFETY: the words describe the live buffer above.
+            unsafe { stasis_jit_network_host_start_bind(bd, bl, bn, bc, 1, 0x7f000001) },
             -2,
             "guest start is busy while the guard owns the slot"
         );
@@ -12064,17 +12882,16 @@ mod tests {
         let client = stasis_network::client::NetworkClient::new(&join_url)
             .expect("create test peer from the live host invite");
         assert_eq!(client.connect(), 0);
-        let fields_id = 0x6380_0101;
-        let payload_id = 0x6380_0102;
+        let mut fields = [0i32; 3];
+        let mut payload = vec![0i32; 1024];
         let mut joined_connection = None;
         for _ in 0..500 {
             // The host advances only when the JIT poll path is called, which
             // services the peer handshake as well as queued message events.
-            if stasis_jit_network_host_poll(fields_id, 3, payload_id, 1024) > 0
-                && stasis_jit_global_i32_array_load(fields_id, 0, 0)
-                    == stasis_network::EventKind::Connected as i32
+            if poll_network_host(&mut fields, &mut payload) > 0
+                && fields[0] == stasis_network::EventKind::Connected as i32
             {
-                joined_connection = Some(stasis_jit_global_i32_array_load(fields_id, 0, 1));
+                joined_connection = Some(fields[1]);
             }
             if client.status() == stasis_network::client::STATUS_CONNECTED
                 && joined_connection.is_some()
@@ -12087,18 +12904,18 @@ mod tests {
         let joined_connection = joined_connection.expect("preserve the JIT Connected event");
         assert_eq!(client.send(b"jit-to-host"), 0);
 
-        let (connection, received) = poll_supervised_network_host_message(fields_id, payload_id);
+        let (connection, received) =
+            poll_supervised_network_host_message(&mut fields, &mut payload);
         assert!(connection > 0);
         assert_eq!(connection, joined_connection);
         assert_eq!(received.as_slice(), b"jit-to-host");
 
-        let reply_id = 0x6380_0103;
         let reply = b"host-to-jit";
-        for (index, byte) in reply.iter().copied().enumerate() {
-            stasis_jit_global_i32_array_store(reply_id, 0, index as i32, i32::from(byte));
-        }
+        let mut reply_values: Vec<i32> = reply.iter().map(|byte| i32::from(*byte)).collect();
+        let (rd, rl, rn, rc) = array_words(&mut reply_values);
         assert_eq!(
-            stasis_jit_network_host_send(connection, reply_id, reply.len() as i32),
+            // SAFETY: the words describe the live array above.
+            unsafe { stasis_jit_network_host_send(connection, rd, rl, rn, rc, reply.len() as i32) },
             0
         );
         let mut peer_payload = [0; 64];
@@ -12128,17 +12945,14 @@ mod tests {
     fn supervised_network_host_guard_leaves_an_existing_guest_host_running() {
         let _guard = test_lock();
         let bundle = supervised_network_test_bundle();
-        let content_id = 0x6380_0201;
-        clear_registered_global_memory();
         let mut bundle_bytes = bundle.clone();
-        register_global_u8_array(content_id, 0, bundle_bytes.as_mut_ptr(), bundle_bytes.len());
-        stasis_jit_collection_i32_store(content_id, 1, bundle_bytes.len() as i32);
-        let memory_cleanup = NetworkTestRegisteredMemoryCleanup;
+        let (cd, cl, cn, cc) = array_words(&mut bundle_bytes);
         let cleanup = GuestNetworkHostCleanup;
-        let guest_port =
-            stasis_jit_network_host_start_bind(content_id, bundle.len() as i32, 0x7f000001);
+        // SAFETY: the words describe the live array above (a plain `u8[]`: no length cells).
+        let guest_port = unsafe {
+            stasis_jit_network_host_start_bind(cd, cl, cn, cc, bundle.len() as i32, 0x7f000001)
+        };
         assert!(guest_port > 0);
-        clear_registered_global_memory();
 
         assert_eq!(
             SupervisedNetworkHostGuard::start(&bundle)
@@ -12156,7 +12970,6 @@ mod tests {
         stasis_jit_network_host_stop();
         assert_eq!(stasis_jit_network_host_status(), 0);
         drop(cleanup);
-        drop(memory_cleanup);
     }
 
     #[cfg(feature = "network")]
@@ -12166,16 +12979,6 @@ mod tests {
     impl Drop for GuestNetworkHostCleanup {
         fn drop(&mut self) {
             stasis_jit_network_host_stop();
-        }
-    }
-
-    #[cfg(feature = "network")]
-    struct NetworkTestRegisteredMemoryCleanup;
-
-    #[cfg(feature = "network")]
-    impl Drop for NetworkTestRegisteredMemoryCleanup {
-        fn drop(&mut self) {
-            clear_registered_global_memory();
         }
     }
 
@@ -12330,7 +13133,9 @@ mod tests {
                 while running.load(Ordering::Acquire) {
                     let status = stasis_jit_network_host_status();
                     assert!(matches!(status, 0 | 1));
-                    let poll = stasis_jit_network_host_poll(0, 3, 0, 16);
+                    let mut fields = [0i32; 3];
+                    let mut payload = [0i32; 16];
+                    let poll = poll_network_host(&mut fields, &mut payload);
                     assert!(matches!(poll, 0 | -3));
                     stasis_jit_network_host_stop();
                     std::thread::yield_now();
