@@ -647,8 +647,8 @@ function @inline finished(self: AnimationClip, elapsed_ticks: i32): bool {
     return animation_finished(self.frame_count, self.ticks_per_frame, self.playback_mode, elapsed_ticks);
 }
 
-function @effects(graphics)@extern("stasis_jit_text_run_load_from") load_text_from(self: TextRun, font: i32, text: string): bool;
-function @effects(graphics)@extern("stasis_jit_text_run_replace_from") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
+function @effects(graphics)@extern("stasis_jit_text_run_load") load_text_from(self: TextRun, font: i32, text: string): bool;
+function @effects(graphics)@extern("stasis_jit_text_run_replace") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
 
 // Runtime-owned display text, such as a localized store price, uses the same cached
 // UTF-8 path as string literals. The named wrapper makes the bounded-buffer contract

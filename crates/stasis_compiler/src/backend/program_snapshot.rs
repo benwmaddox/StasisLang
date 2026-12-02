@@ -1351,7 +1351,7 @@ function main(): i32 {
         let seam = r#"
 struct TextRun { handle: i32; }
 extern function load_font(path: string, size: i32): i32;
-function @extern("stasis_jit_text_run_replace_from") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
+function @extern("stasis_jit_text_run_replace") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
 "#;
         let stdlib = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1386,7 +1386,7 @@ function @extern("stasis_jit_text_run_replace_from") replace_text_from(self: Tex
         let seam = r#"
 struct TextRun { handle: i32; }
 extern function load_font(path: string, size: i32): i32;
-function @extern("stasis_jit_text_run_replace_from") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
+function @extern("stasis_jit_text_run_replace") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
 "#;
         let stdlib = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1469,7 +1469,7 @@ function main(): i32 {
         let seam = r#"
 struct TextRun { handle: i32; }
 extern function load_font(path: string, size: i32): i32;
-function @extern("stasis_jit_text_run_replace_from") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
+function @extern("stasis_jit_text_run_replace") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
 "#;
         let mut aot = AotProcess::new();
         aot.upsert_file(
@@ -1576,7 +1576,7 @@ function main(): i32 {
         let seam = r#"
 struct TextRun { handle: i32; }
 extern function load_font(path: string, size: i32): i32;
-function @extern("stasis_jit_text_run_replace_from") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
+function @extern("stasis_jit_text_run_replace") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;
 "#;
         let stdlib = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),

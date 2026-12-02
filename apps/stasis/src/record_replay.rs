@@ -352,8 +352,8 @@ fn compact_import_is_safe(import: &ProgramExternImport, capability: &str) -> boo
             | "stasis_jit_gfx_published_generation"
             | "stasis_jit_sprite_from_indexed"
             | "stasis_jit_sprite_from_rgba"
-            | "stasis_jit_text_run_load_from"
-            | "stasis_jit_text_run_replace_from" => true,
+            | "stasis_jit_text_run_load"
+            | "stasis_jit_text_run_replace" => true,
             "gfx_release_font"
             | "stasis_gfx_release_font"
             | "stasis_jit_gfx_release_font"

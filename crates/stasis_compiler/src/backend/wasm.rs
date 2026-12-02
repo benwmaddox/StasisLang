@@ -75,7 +75,6 @@ pub struct WasmProcess {
     string_literals: BTreeMap<i32, String>,
     string_literal_metadata: BTreeMap<i32, WasmStringLiteralMetadata>,
     memory_layout: BTreeMap<String, WasmMemoryLayout>,
-    struct_views: BTreeMap<i32, BTreeMap<String, String>>,
     debug_symbols: bool,
     global_types: BTreeMap<String, TypeId>,
     imported_symbols: BTreeSet<String>,
@@ -136,10 +135,6 @@ impl WasmProcess {
 
     pub fn memory_layout(&self) -> &BTreeMap<String, WasmMemoryLayout> {
         &self.memory_layout
-    }
-
-    pub fn struct_views(&self) -> &BTreeMap<i32, BTreeMap<String, String>> {
-        &self.struct_views
     }
 
     pub fn global_types(&self) -> &BTreeMap<String, TypeId> {
@@ -225,7 +220,6 @@ impl WasmProcess {
             .map_err(CompileError::Backend)?;
         let MemoryLayout {
             bindings: memory_bindings,
-            block_offsets,
             ..
         } = build_memory_bindings(&analysis, &types, &self.string_literals)
             .map_err(CompileError::Backend)?;
@@ -247,31 +241,7 @@ impl WasmProcess {
                 )
             })
             .collect();
-        self.struct_views.clear();
         self.global_types = analysis.global_path_types.clone();
-        for (path, collection) in &analysis.collection_infos {
-            if !collection.field_types.is_empty() {
-                self.struct_views.insert(
-                    struct_view_base(path, &block_offsets, &analysis, &types),
-                    collection
-                        .field_types
-                        .keys()
-                        .map(|suffix| (suffix.clone(), format!("{path}.{suffix}")))
-                        .collect(),
-                );
-            }
-        }
-        for (path, type_id) in &analysis.global_path_types {
-            if let Some(fields) = analysis.named_struct_field_types.get(type_id) {
-                self.struct_views.insert(
-                    struct_view_base(path, &block_offsets, &analysis, &types),
-                    fields
-                        .keys()
-                        .map(|suffix| (suffix.clone(), format!("{path}.{suffix}")))
-                        .collect(),
-                );
-            }
-        }
         (
             self.module,
             self.imported_symbols,
@@ -342,7 +312,16 @@ fn lower_wasm_signature(
         named_structs,
     ));
     for type_id in &signature.params {
-        if is_wasm_struct_view_type(*type_id, types, named_structs) {
+        if let Some(fields) = signature
+            .import
+            .then(|| {
+                crate::backend::compile_analysis::host_struct_param_fields(*type_id, named_structs)
+            })
+            .flatten()
+        {
+            // One memory offset per field (`docs/host_extern_arrays.md`).
+            params.extend(fields.map(|_| I32));
+        } else if is_wasm_struct_view_type(*type_id, types, named_structs) {
             params.extend([I32, I32, I32]);
         } else if is_wasm_array_type(*type_id, types, named_structs) {
             params.extend([I32; ARRAY_WORDS as usize]);
@@ -6635,6 +6614,10 @@ fn encode_call_arguments(
                     "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
                 ));
             }
+        } else if signature.import && is_struct_view_type(*param_type, context.named_structs) {
+            let actual = encode_struct_view_expr(arg, context, &mut encoded)?;
+            require_same_struct_type(*param_type, actual, "call argument")?;
+            encode_host_struct_field_addresses(*param_type, context, &mut encoded)?;
         } else if is_struct_view_type(*param_type, context.named_structs) {
             let actual = encode_struct_view_expr(arg, context, &mut encoded)?;
             require_same_struct_type(*param_type, actual, "call argument")?;
@@ -6665,6 +6648,41 @@ fn encode_call_arguments(
         }
     }
     Ok(encoded)
+}
+
+/// Replaces the struct view words `{base, index, len}` on the stack with the
+/// memory offset of each field, in the host ABI's field order.
+fn encode_host_struct_field_addresses(
+    type_id: TypeId,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (base, index, len) = (
+        context.scratch_i32,
+        context.scratch_i32_b,
+        context.scratch_i32_c,
+    );
+    for local in [len, index, base] {
+        out.push(0x21);
+        uleb(local, out);
+    }
+    // Trap on an index outside `0..len`, as a field access through the view does.
+    out.push(0x20);
+    uleb(index, out);
+    out.extend([0x41, 0, 0x48, 0x04, 0x40, 0x00, 0x0b]);
+    out.push(0x20);
+    uleb(index, out);
+    out.push(0x20);
+    uleb(len, out);
+    out.extend([0x4e, 0x04, 0x40, 0x00, 0x0b]);
+    let fields =
+        crate::backend::compile_analysis::host_struct_param_fields(type_id, context.named_structs)
+            .ok_or_else(|| "web host struct argument has no fields".to_string())?;
+    for (suffix, _) in fields {
+        let place = context.struct_blocks.place(type_id, suffix)?;
+        emit_view_field_address(base, len, &[index], place, out);
+    }
+    Ok(())
 }
 
 fn is_ascii_utf8_buffer_mismatch(argument: TypeId, parameter: TypeId, types: &TypeTable) -> bool {

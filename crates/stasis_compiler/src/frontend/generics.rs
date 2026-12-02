@@ -6380,7 +6380,6 @@ mod tests {
         let wasm_module = wasm.module_bytes().to_vec();
         let wasm_literals = wasm.string_literals().clone();
         let wasm_memory = wasm.memory_layout().clone();
-        let wasm_views = wasm.struct_views().clone();
         let wasm_globals = wasm.global_types().clone();
         let wasm_imports = wasm.imported_symbols().clone();
         let wasm_snapshot = format!("{:?}", wasm.program_snapshot());
@@ -6436,7 +6435,6 @@ mod tests {
         assert_eq!(wasm.module_bytes(), wasm_module);
         assert_eq!(wasm.string_literals(), &wasm_literals);
         assert_eq!(wasm.memory_layout(), &wasm_memory);
-        assert_eq!(wasm.struct_views(), &wasm_views);
         assert_eq!(wasm.global_types(), &wasm_globals);
         assert_eq!(wasm.imported_symbols(), &wasm_imports);
         assert_eq!(format!("{:?}", wasm.program_snapshot()), wasm_snapshot);

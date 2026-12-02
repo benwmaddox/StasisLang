@@ -764,7 +764,7 @@ impl Analyzer<'_> {
                 "measure_text" | "stasis_measure_text" | "stasis_jit_measure_text" => {
                     Some(("stasis_jit_measure_text".to_string(), 0, 1))
                 }
-                "stasis_jit_text_run_load_from" | "stasis_jit_text_run_replace_from" => {
+                "stasis_jit_text_run_load" | "stasis_jit_text_run_replace" => {
                     Some((symbol.to_string(), 1, 2))
                 }
                 _ => None,

@@ -1,6 +1,6 @@
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, enum_member_ranges, fixed_array_lane_type_and_len,
-    is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type,
+    host_struct_param_fields, is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type,
     is_i32_scalar_lane_type, is_struct_view_type, resolve_call_signature, unambiguous_call_params,
     validate_owned_local_fixed_array_contract, CallSignature, CallSignatureMap, CollectionInfoMap,
     ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
@@ -546,13 +546,6 @@ pub(crate) fn emit_view_descriptor_len(builder: &mut FunctionBuilder<'_>, desc: 
         -2 * 8,
     );
     builder.ins().ireduce(types::I32, len)
-}
-
-/// The path hash a descriptor records (`desc[-1]`), for host-bound externs.
-pub(crate) fn emit_view_descriptor_hash(builder: &mut FunctionBuilder<'_>, desc: Value) -> Value {
-    builder
-        .ins()
-        .load(types::I32, MemFlags::trusted().with_readonly(), desc, -8)
 }
 
 /// Interns every plan in the JIT runtime. Entries hold data addresses when every
@@ -2546,9 +2539,6 @@ pub(crate) fn declare_new_variable(
 }
 
 pub(crate) const STRUCT_VIEW_ABI_WORDS: usize = 3;
-/// Host-bound externs still receive a whole struct as index -1, length 0.
-pub(crate) const STRUCT_VIEW_AOS_INDEX_SENTINEL: i32 = -1;
-pub(crate) const STRUCT_VIEW_AOS_LEN_SENTINEL: i32 = 0;
 
 /// Guest ABI: a struct view is `{descriptor: i64, index: i32, len: i32}`.
 pub(crate) fn append_abi_params_for_type_id(
@@ -2652,17 +2642,16 @@ pub(crate) fn struct_collection_element(
         .filter(|element| named_struct_field_types.contains_key(element))
 }
 
-/// Host-bound extern ABI: a struct view is `{path hash, index, len}`, all i32.
+/// Host-bound extern ABI. Struct parameters are refused during analysis.
 pub(crate) fn append_host_abi_params_for_type_id(
     params: &mut Vec<AbiParam>,
     type_id: TypeId,
     type_table: &TypeTable,
     named_struct_field_types: &NamedStructFieldTypeMap,
 ) -> Result<(), String> {
-    if is_struct_view_type(type_id, named_struct_field_types) {
-        for _ in 0..STRUCT_VIEW_ABI_WORDS {
-            params.push(AbiParam::new(types::I32));
-        }
+    if let Some(fields) = host_struct_param_fields(type_id, named_struct_field_types) {
+        // One address per field (`docs/host_extern_arrays.md`).
+        params.extend(fields.map(|_| AbiParam::new(types::I64)));
         Ok(())
     } else if is_address_array_type(type_id, type_table) {
         // `{data, len, length, char_length}`: the array's words without its hash.
@@ -2815,6 +2804,7 @@ pub(crate) fn emit_extern_call_for_signature(
     };
     let host_args = host_extern_arguments(
         builder,
+        runtime_call_refs,
         signature,
         arg_values,
         type_table,
@@ -2846,10 +2836,11 @@ pub(crate) fn emit_extern_call_for_signature(
     }
 }
 
-/// Host-bound externs keep the `(path hash, index, len)` view ABI: the hash comes
-/// from the descriptor header, and a whole struct is index -1, length 0.
+/// Host-bound extern arguments: arrays pass their address words without the
+/// leading hash; a struct passes the address of each of its fields.
 fn host_extern_arguments(
     builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
     signature: &CallSignature,
     arg_values: &[Value],
     type_table: &TypeTable,
@@ -2858,13 +2849,14 @@ fn host_extern_arguments(
     let mut out = Vec::with_capacity(arg_values.len());
     let mut cursor = 0usize;
     for param in &signature.params {
-        if is_struct_view_type(*param, named_struct_field_types) {
+        if let Some(fields) = host_struct_param_fields(*param, named_struct_field_types) {
             let [desc, index, len] = arg_values
                 .get(cursor..cursor + STRUCT_VIEW_ABI_WORDS)
                 .and_then(|words| <[Value; 3]>::try_from(words).ok())
-                .ok_or_else(|| "struct view extern argument is missing ABI words".to_string())?;
+                .ok_or_else(|| "struct extern argument is missing view words".to_string())?;
             cursor += STRUCT_VIEW_ABI_WORDS;
-            let hash = emit_view_descriptor_hash(builder, desc);
+            // A whole struct (descriptor kind 0) is element 0 of one; an
+            // element view indexes each field's lane.
             let kind = builder.ins().load(
                 types::I64,
                 MemFlags::trusted().with_readonly(),
@@ -2872,15 +2864,19 @@ fn host_extern_arguments(
                 -3 * 8,
             );
             let whole = builder.ins().icmp_imm(IntCC::Equal, kind, 0);
-            let host_index = builder
-                .ins()
-                .iconst(types::I32, i64::from(STRUCT_VIEW_AOS_INDEX_SENTINEL));
-            let host_len = builder
-                .ins()
-                .iconst(types::I32, i64::from(STRUCT_VIEW_AOS_LEN_SENTINEL));
-            let index = builder.ins().select(whole, host_index, index);
-            let len = builder.ins().select(whole, host_len, len);
-            out.extend([hash, index, len]);
+            let zero = builder.ins().iconst(types::I32, 0);
+            let one = builder.ins().iconst(types::I32, 1);
+            let index = builder.ins().select(whole, zero, index);
+            let len = builder.ins().select(whole, one, len);
+            emit_array_bounds_trap(builder, index, len, false);
+            let element = builder.ins().sextend(types::I64, index);
+            for (entry, (_, field_type)) in fields.enumerate() {
+                let data = emit_view_field_data(builder, runtime_call_refs, desc, entry)?;
+                let offset = builder
+                    .ins()
+                    .imul_imm(element, view_field_width(field_type, type_table)?);
+                out.push(builder.ins().iadd(data, offset));
+            }
         } else if is_address_array_type(*param, type_table) {
             // The host reads and writes the array at its address: every word
             // but the leading hash.

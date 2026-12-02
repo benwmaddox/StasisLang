@@ -141,5 +141,7 @@ is no hashed fallback.
    web hosts read and write the array in place; their name-hash and literal-id resolvers are
    deleted. A string literal is a constant copy that any array operation may read, including the
    bulk byte operations, which check the range against `len`. Native array words still carry the
-   hash for the remaining runtime helpers; struct views passed to host externs still carry their
-   path hash.
+   hash for the remaining runtime helpers.
+8. Done: host externs cannot take a named struct. No host read one, and the native lowering
+   passed its path hash. Analysis now refuses the declaration on every backend: "host extern
+   'name' cannot take struct type 'T'; pass its fields instead".

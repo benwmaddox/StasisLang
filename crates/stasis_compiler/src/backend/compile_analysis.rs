@@ -513,6 +513,12 @@ pub(crate) fn build_compile_analysis_cache_from_resolved_externs_with_index(
         &named_struct_field_types,
         type_table,
     )?;
+    reject_non_scalar_struct_extern_params(
+        &resolved_extern_signatures,
+        &struct_definitions(&normalized_layouts)?,
+        &named_struct_field_types,
+        type_table,
+    )?;
     let struct_block_layouts = crate::backend::state_blocks::plan_struct_blocks(
         &struct_definitions(&normalized_layouts)?,
         type_table,
@@ -584,6 +590,61 @@ fn reject_i64_storage(
             return Err(format!(
                 "struct field '{field}' has type i64: {I64_STORAGE_NOTE}"
             ));
+        }
+    }
+    Ok(())
+}
+
+/// A host extern's struct parameter is passed as one address per field, in
+/// field-name order (`docs/host_extern_arrays.md`). Native and Wasm lowering
+/// both take the order from here.
+pub(crate) fn host_struct_param_fields(
+    type_id: TypeId,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Option<impl Iterator<Item = (&str, TypeId)>> {
+    named_struct_field_types
+        .get(&type_id)
+        .map(|fields| fields.iter().map(|(name, ty)| (name.as_str(), *ty)))
+}
+
+/// Field addresses only make sense for scalar fields; a struct with an array
+/// or nested struct field has no host ABI and is refused on every backend.
+/// The leaf map types an array field by its element, so the declared field
+/// types decide: no arrays, no nested structs.
+fn reject_non_scalar_struct_extern_params(
+    signatures: &[ResolvedExternCallSignature],
+    declared_fields: &BTreeMap<String, Vec<ParsedField>>,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    types: &TypeTable,
+) -> Result<(), String> {
+    for signature in signatures {
+        for param in &signature.params {
+            let Some(leaves) = named_struct_field_types.get(param) else {
+                continue;
+            };
+            let type_name = types
+                .type_info(*param)
+                .map_or_else(|| param.to_string(), |info| info.name.clone());
+            let non_scalar = declared_fields
+                .get(&type_name)
+                .into_iter()
+                .flatten()
+                .find(|field| {
+                    field.type_name.contains('[')
+                        || declared_fields.contains_key(&field.type_name)
+                        || !leaves.get(&field.name).is_some_and(|ty| {
+                            *ty == TYPE_ID_F32
+                                || *ty == TYPE_ID_F64
+                                || is_i32_abi_compatible_type(*ty, types)
+                        })
+                })
+                .map(|field| field.name.as_str());
+            if let Some(field) = non_scalar {
+                return Err(format!(
+                    "host extern '{}' cannot take struct type '{type_name}': field '{field}' is not a scalar",
+                    signature.name
+                ));
+            }
         }
     }
     Ok(())

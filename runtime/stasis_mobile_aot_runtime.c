@@ -938,43 +938,6 @@ float stasis_jit_gfx_measure_text_cached_height(int32_t handle) {
     return stasis_gfx_measure_text_cached_height(handle);
 }
 
-static int32_t stasis_struct_field_hash(int32_t base, const char *suffix) {
-    uint32_t hash = (uint32_t)base;
-    const unsigned char *cursor = (const unsigned char *)suffix;
-    hash ^= (uint32_t)'.';
-    hash *= 16777619u;
-    while (*cursor != 0) {
-        hash ^= (uint32_t)*cursor++;
-        hash *= 16777619u;
-    }
-    return (int32_t)hash;
-}
-
-static int32_t stasis_suffix_hash(const char *suffix) {
-    uint32_t hash = 2166136261u;
-    const unsigned char *cursor = (const unsigned char *)suffix;
-    while (*cursor != 0) {
-        hash ^= (uint32_t)*cursor++;
-        hash *= 16777619u;
-    }
-    return (int32_t)hash;
-}
-
-static int32_t stasis_struct_i32_load(int32_t base, int32_t index, const char *suffix) {
-    if (index < 0) return stasis_jit_global_i32_load(stasis_struct_field_hash(base, suffix));
-    return stasis_jit_global_i32_array_load(base, stasis_suffix_hash(suffix), index);
-}
-
-static void stasis_struct_i32_store(int32_t base, int32_t index, int32_t len, const char *suffix, int32_t value) {
-    if (index < 0) stasis_jit_global_i32_store(stasis_struct_field_hash(base, suffix), value);
-    else if (index < len) stasis_jit_global_i32_array_store(base, stasis_suffix_hash(suffix), index, value);
-}
-
-static void stasis_struct_f32_store(int32_t base, int32_t index, int32_t len, const char *suffix, float value) {
-    if (index < 0) stasis_jit_global_f32_store(stasis_struct_field_hash(base, suffix), value);
-    else if (index < len) stasis_jit_global_f32_array_store(base, stasis_suffix_hash(suffix), index, value);
-}
-
 /* Sprite loads and publishes return the new sprite handle, or 0; the guest
  * stores it and releases the sprite it replaces. */
 int32_t stasis_jit_sprite_load_path(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t width, int32_t height) {
@@ -1058,33 +1021,33 @@ int32_t stasis_jit_sprite_from_rgba(
     return publish_sprite_rgba(rgba, width, height);
 }
 
-int stasis_jit_text_run_load_from(int32_t base, int32_t index, int32_t len, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
+/* A TextRun arrives as its field cells in field-name order: font, handle,
+ * height, width (docs/host_extern_arrays.md). */
+static void stasis_store_text_run(int32_t *font_cell, int32_t *handle_cell, float *height_cell, float *width_cell, int32_t font, int32_t handle) {
+    *font_cell = font;
+    *handle_cell = handle;
+    *width_cell = stasis_jit_gfx_measure_text_cached(handle);
+    *height_cell = stasis_jit_gfx_measure_text_cached_height(handle);
+}
+int stasis_jit_text_run_load(int32_t *font_cell, int32_t *handle_cell, float *height_cell, float *width_cell, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
     int32_t loaded_handle;
-    if (font <= 0 || (index >= 0 && index >= len)) return 0;
+    if (font <= 0 || font_cell == NULL || handle_cell == NULL || height_cell == NULL || width_cell == NULL) return 0;
     loaded_handle = stasis_jit_gfx_cache_text(font, text, text_len, text_length, text_chars);
     if (loaded_handle <= 0) return 0;
-    stasis_struct_i32_store(base, index, len, "font", font);
-    stasis_struct_i32_store(base, index, len, "handle", loaded_handle);
-    stasis_struct_f32_store(base, index, len, "width", stasis_jit_gfx_measure_text_cached(loaded_handle));
-    stasis_struct_f32_store(base, index, len, "height", stasis_jit_gfx_measure_text_cached_height(loaded_handle));
+    stasis_store_text_run(font_cell, handle_cell, height_cell, width_cell, font, loaded_handle);
     return 1;
 }
-int stasis_jit_text_run_replace_from(int32_t base, int32_t index, int32_t len, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
-    int32_t old_handle;
+int stasis_jit_text_run_replace(int32_t *font_cell, int32_t *handle_cell, float *height_cell, float *width_cell, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars) {
     int32_t loaded_handle;
     char *value;
-    if (font <= 0 || (index >= 0 && index >= len)) return 0;
+    if (font <= 0 || font_cell == NULL || handle_cell == NULL || height_cell == NULL || width_cell == NULL) return 0;
     (void)text_chars;
     value = stasis_text_copy(text, text_len, text_length);
     if (value == NULL) return 0;
-    old_handle = stasis_struct_i32_load(base, index, "handle");
-    loaded_handle = stasis_gfx_replace_text(old_handle, font, value);
+    loaded_handle = stasis_gfx_replace_text(*handle_cell, font, value);
     free(value);
     if (loaded_handle <= 0) return 0;
-    stasis_struct_i32_store(base, index, len, "font", font);
-    stasis_struct_i32_store(base, index, len, "handle", loaded_handle);
-    stasis_struct_f32_store(base, index, len, "width", stasis_jit_gfx_measure_text_cached(loaded_handle));
-    stasis_struct_f32_store(base, index, len, "height", stasis_jit_gfx_measure_text_cached_height(loaded_handle));
+    stasis_store_text_run(font_cell, handle_cell, height_cell, width_cell, font, loaded_handle);
     return 1;
 }
 int stasis_jit_load_font(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t size) {

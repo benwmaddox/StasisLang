@@ -15,8 +15,8 @@ or a string-literal id.
 | `char_length` | `*mut i32` (i64): the `.char_length` cell, or null | `i32` offset, or 0 |
 
 The four words replace the single `i32` id the parameter used to take, in the
-same position. Other parameters are unchanged. Struct-view parameters
-(`{hash, index, len}`) are unchanged for now.
+same position. Other parameters are unchanged. A host extern cannot take a
+named struct; the compiler refuses the declaration on every backend.
 
 - Text (`string`, `ascii[]`, `utf8[]`): the current text is
   `data[0 .. *length]`. A host rejects the call (returns its failure value)

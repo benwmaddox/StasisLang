@@ -18,21 +18,13 @@
 #define STRESS_SCALAR_COUNT 2100
 
 /* Host extern array words: data, len, length cell, char_length cell. */
+/* A TextRun's field cells in the host ABI's field-name order. */
+#define TEXT_RUN_CELLS text_font, text_handle, text_height, text_width
 #define TXT(buf) (uint8_t *)(buf), (int32_t)sizeof(buf), &buf##_n, NULL
 #define BYTES(buf, count) (uint8_t *)(buf), (int32_t)(count), NULL, NULL
 
 static int32_t add_two(int32_t left, int32_t right) {
     return left + right;
-}
-
-static int32_t hash_text(const char *text) {
-    uint32_t hash = 2166136261u;
-    const unsigned char *cursor = (const unsigned char *)text;
-    while (*cursor != 0) {
-        hash ^= (uint32_t)*cursor++;
-        hash *= 16777619u;
-    }
-    return (int32_t)hash;
 }
 
 static char last_sprite_path[64];
@@ -511,24 +503,20 @@ int main(void) {
         CHECK(stasis_jit_gfx_published_generation() == 3);
     }
 
-    stasis_jit_register_global_i32_array(101, hash_text("font"), text_font, 1);
-    stasis_jit_register_global_i32_array(101, hash_text("handle"), text_handle, 1);
-    stasis_jit_register_global_f32_array(101, hash_text("width"), text_width, 1);
-    stasis_jit_register_global_f32_array(101, hash_text("height"), text_height, 1);
-    CHECK(stasis_jit_text_run_load_from(101, 0, 1, 7, TXT(dynamic_path)) == 1);
+    CHECK(stasis_jit_text_run_load(TEXT_RUN_CELLS, 7, TXT(dynamic_path)) == 1);
     CHECK(text_font[0] == 7 && text_handle[0] == 8);
     CHECK(text_width[0] == 8.0f && text_height[0] == 9.0f);
-    CHECK(stasis_jit_text_run_replace_from(101, 0, 1, 9, TXT(dynamic_path)) == 1);
+    CHECK(stasis_jit_text_run_replace(TEXT_RUN_CELLS, 9, TXT(dynamic_path)) == 1);
     CHECK(text_font[0] == 9 && text_handle[0] == 8);
     CHECK(text_width[0] == 8.0f && text_height[0] == 9.0f);
-    CHECK(stasis_jit_text_run_replace_from(101, 0, 1, 0, TXT(dynamic_path)) == 0);
+    CHECK(stasis_jit_text_run_replace(TEXT_RUN_CELLS, 0, TXT(dynamic_path)) == 0);
     CHECK(text_font[0] == 9 && text_handle[0] == 8);
 
-    CHECK(stasis_jit_text_run_load_from(101, 0, 1, 7, TXT(dynamic_price)) == 1);
+    CHECK(stasis_jit_text_run_load(TEXT_RUN_CELLS, 7, TXT(dynamic_price)) == 1);
     CHECK(memcmp(last_cached_text, dynamic_price, sizeof(dynamic_price)) == 0);
     CHECK(last_cached_text[sizeof(dynamic_price)] == '\0');
 
-    CHECK(stasis_jit_text_run_load_from(101, 0, 1, 7, TXT(malformed_utf8)) == 0);
+    CHECK(stasis_jit_text_run_load(TEXT_RUN_CELLS, 7, TXT(malformed_utf8)) == 0);
     CHECK(stasis_jit_measure_text(5, TXT(dynamic_path)) == 5.0f);
     dynamic_path_n = 99;
     CHECK(stasis_jit_measure_text(5, TXT(dynamic_path)) == 0.0f);
