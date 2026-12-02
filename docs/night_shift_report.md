@@ -2435,3 +2435,35 @@ and module-size tests failed before the fix and pass after. A `stasis new`
 project with the array packages to a 9,349-byte `game.wasm` that Node loads.
 
 Visual evidence: not applicable.
+
+## 2026-12-02 - Struct literal, web print, enum_to_i32 and snapshot-size fixes
+
+Five issues found while building a game against a toolchain from main (56a9edf7):
+
+- Struct literals failed with "unknown struct" when no struct field in the
+  program had a default: the literal catalog read struct declarations from the
+  scalar-default catalog, which is empty in that case. It now reads the
+  normalized layouts. `global = Name { ... }`, struct fields and struct array
+  elements all work, as spec 4.2.4 says.
+- Any generic struct in the program (stdlib `rig2d` declares one) broke every
+  literal: generic expansion renames ordinary struct declarations to generated
+  names but skipped the name in `= Name { ... }`. The rename now covers literal
+  heads, and body-parse errors show the declared name.
+- The web backend typed the host `print_string` import as a plain i32 and
+  rejected the text handle the stdlib `print(value: string)` /
+  `print(value: ascii[])` overloads forward to it. It now accepts any i32-ABI
+  value, as the native backends do.
+- `enum_to_i32` (spec section 8) was documented but never implemented. It is
+  now a typed intrinsic on JIT, AOT and web.
+- The pre-swap runtime-state capture stored each array element as a 16-byte
+  tagged scalar (a `u8[32768]` field cost 524 KB). Lanes are captured and
+  counted at their element width. The 8 MiB live limit is unchanged.
+
+Not changed, found on the way: `let value: i32 = enum_local;` compiles, although
+spec section 8 says there is no implicit enum to `i32` conversion.
+
+Verification: `struct_literals_jit_aot_wasm`, `web_print_overloads_wasm`,
+`enum_to_i32_jit_aot_wasm` and the `state_migration` unit tests; each new test
+failed before its fix.
+
+Visual evidence: not applicable.
