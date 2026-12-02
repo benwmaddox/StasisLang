@@ -935,7 +935,10 @@ fn build_memory_bindings(
         if is_nested_fixed_array_collection_path(path, &analysis.collection_infos, types) {
             continue;
         }
-        if let Some(type_id) = collection.element_type.filter(|_| !bindings.contains_key(path)) {
+        if let Some(type_id) = collection
+            .element_type
+            .filter(|_| !bindings.contains_key(path))
+        {
             let width = storage_width(type_id, types, &analysis.named_struct_field_types).map_err(
                 |error| format!("web collection '{path}' has unsupported element storage: {error}"),
             )?;
@@ -1132,7 +1135,10 @@ fn struct_block_place(
         base += count * member.start;
         match member.kind {
             MemberKind::Struct(inner) => element = inner,
-            MemberKind::StructArray { element: inner, len } if count == 1 => {
+            MemberKind::StructArray {
+                element: inner,
+                len,
+            } if count == 1 => {
                 element = inner;
                 count = len;
             }
@@ -3430,8 +3436,7 @@ fn encode_statements(
                             continue;
                         }
                         if suffix.is_empty()
-                            && receiver_struct_array(collection_path, context)?
-                                .is_some()
+                            && receiver_struct_array(collection_path, context)?.is_some()
                         {
                             encode_receiver_struct_collection_copy(
                                 collection_path,
@@ -4585,7 +4590,9 @@ fn encode_receiver_array_address(
         .ok_or_else(|| "web receiver array has no view metadata".to_string())?;
     let struct_type = binding.receiver.type_id;
     if binding.suffix.is_empty() {
-        let place = context.struct_blocks.place(struct_type, &binding.field_name)?;
+        let place = context
+            .struct_blocks
+            .place(struct_type, &binding.field_name)?;
         let len = place.array_len.ok_or_else(|| {
             format!(
                 "web receiver field '{struct_type}.{}' is not an array",
@@ -5209,9 +5216,7 @@ fn encode_struct_view_expr(
                     out.push(0x6a);
                     return Ok(collection.element_type);
                 }
-                if receiver_struct_array(&binding.collection_path, context)?
-                    .is_some()
-                {
+                if receiver_struct_array(&binding.collection_path, context)?.is_some() {
                     let collection_type = encode_named_struct_array_view_expr(
                         &SimpleExpr::Identifier(binding.collection_path.clone()),
                         context,
@@ -5702,7 +5707,6 @@ fn encode_struct_field_load_with_prevalidated_index(
     encode_memory_load(field.type_id, out)?;
     Ok(field_type)
 }
-
 
 fn encode_struct_field_store_from_local(
     binding: &LocalBinding,
