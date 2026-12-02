@@ -9478,36 +9478,48 @@ unsafe fn copy_array_elements<T: Copy + Default>(
     src_index: i32,
     count: i32,
 ) {
-    if count <= 0 {
+    if count <= 0 || dst_len <= 0 {
         return;
     }
-    let values: Vec<T> = {
-        // SAFETY: forwarded from this function's contract; the slice ends with this block.
-        let Some(source) = (unsafe { array_arg::<T>(src_data, src_len) }) else {
-            return;
-        };
-        (0..count)
-            .map(|offset| {
-                usize::try_from(src_index.saturating_add(offset))
-                    .ok()
-                    .and_then(|index| source.get(index))
-                    .copied()
-                    .unwrap_or_default()
-            })
-            .collect()
-    };
-    // SAFETY: forwarded from this function's contract; no source slice is live.
-    let Some(destination) = (unsafe { array_arg_mut::<T>(dst_data, dst_len) }) else {
+    let dst = dst_data.cast::<T>();
+    let src = src_data.cast::<T>();
+    if dst.is_null() || !dst.is_aligned() {
         return;
+    }
+    let (count, dst_index, src_index) =
+        (i64::from(count), i64::from(dst_index), i64::from(src_index));
+    // Offsets `k` in `0..count` whose destination exists, and of those, whose source exists.
+    let write_low = (-dst_index).max(0);
+    let write_high = count.min(i64::from(dst_len) - dst_index);
+    if write_low >= write_high {
+        return;
+    }
+    let source_ok = src_len > 0 && !src.is_null() && src.is_aligned();
+    let (read_low, read_high) = if source_ok {
+        (
+            write_low.max(-src_index),
+            write_high.min(i64::from(src_len) - src_index),
+        )
+    } else {
+        (0, 0)
     };
-    for (offset, value) in values.into_iter().enumerate() {
-        let index = dst_index.saturating_add(offset as i32);
-        if let Some(slot) = usize::try_from(index)
-            .ok()
-            .and_then(|index| destination.get_mut(index))
-        {
-            *slot = value;
+    // The bounds above keep every index inside its array, so these casts cannot wrap.
+    let at = |base: i64, offset: i64| (base + offset) as usize;
+    if read_low < read_high {
+        // SAFETY: both ranges lie inside the arrays the caller guarantees; `copy` allows overlap.
+        unsafe {
+            std::ptr::copy(
+                src.add(at(src_index, read_low)),
+                dst.add(at(dst_index, read_low)),
+                (read_high - read_low) as usize,
+            );
         }
+    }
+    for offset in
+        (write_low..write_high).filter(|offset| *offset < read_low || *offset >= read_high)
+    {
+        // SAFETY: `offset` is inside the destination range computed above.
+        unsafe { dst.add(at(dst_index, offset)).write(T::default()) };
     }
 }
 

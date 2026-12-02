@@ -1573,6 +1573,7 @@ fn build_struct_collections(
 fn collect_imports(
     functions: &[(FunctionMeta, FunctionHIR)],
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>, Vec<WasmImport>), String> {
     let mut called = BTreeSet::new();
     let mut resolved_call_names = BTreeSet::new();
@@ -1620,11 +1621,19 @@ fn collect_imports(
     }
     for name in HOST_PRINT_IMPORTS {
         if called.contains(name) {
+            // `print_string` takes its text's address words.
+            let param = if name == "print_string" {
+                types
+                    .string_literal_type_id()
+                    .ok_or_else(|| "web print_string needs the string type".to_string())?
+            } else {
+                TYPE_ID_I32
+            };
             imports.push((
                 name.to_string(),
                 name.to_string(),
                 Signature {
-                    params: vec![TYPE_ID_I32],
+                    params: vec![param],
                     result: TYPE_ID_VOID,
                     extern_identity: None,
                     import: true,
@@ -1665,7 +1674,7 @@ fn encode_module(
             .push(index);
     }
 
-    let (called, resolved_call_names, imports) = collect_imports(functions, analysis)?;
+    let (called, resolved_call_names, imports) = collect_imports(functions, analysis, types)?;
 
     for (name, _, signature) in &imports {
         if signature.params.iter().any(|type_id| {
@@ -6356,15 +6365,7 @@ fn encode_array_words(
             value: ResolvedConstantValue::String(text),
             ..
         } => {
-            let handle = hash_string_literal(text);
-            let literal = context
-                .string_literal_memory
-                .get(&handle)
-                .ok_or_else(|| format!("web string literal {handle} has no storage"))?;
-            let header = literal.offset as i32 - STRING_LITERAL_HEADER as i32;
-            for word in [literal.offset as i32, literal.byte_len, header, header + 4] {
-                push_i32(word, out);
-            }
+            encode_literal_words(text, context, out)?;
             Ok(expected)
         }
         SimpleExpr::Call {
@@ -6393,6 +6394,12 @@ fn encode_array_words(
                     return Err(format!(
                         "web local fixed array '{name}' cannot be passed as an array; copy it into state storage"
                     ));
+                }
+            }
+            if !context.locals.contains_key(name) {
+                if let Some(ConstantValue::String { value, .. }) = context.constants.get(name) {
+                    encode_literal_words(value, context, out)?;
+                    return Ok(expected);
                 }
             }
             if let Some(binding) = receiver_array_binding(context, name, "")? {
@@ -6424,6 +6431,24 @@ fn encode_array_words(
             "web array argument must be a variable, a string literal or a call, found {value:?}"
         )),
     }
+}
+
+/// Pushes a string literal's words: its bytes, length, and header cells.
+fn encode_literal_words(
+    text: &str,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let handle = hash_string_literal(text);
+    let literal = context
+        .string_literal_memory
+        .get(&handle)
+        .ok_or_else(|| format!("web string literal {handle} has no storage"))?;
+    let header = literal.offset as i32 - STRING_LITERAL_HEADER as i32;
+    for word in [literal.offset as i32, literal.byte_len, header, header + 4] {
+        push_i32(word, out);
+    }
+    Ok(())
 }
 
 /// Pushes a receiver's array member (`self.keys`) as array words.
@@ -6709,6 +6734,14 @@ fn encode_host_print_argument(
         ));
     };
     let mut encoded = Vec::new();
+    if target == "print_string" {
+        let text = context
+            .types
+            .string_literal_type_id()
+            .ok_or_else(|| "web print_string needs the string type".to_string())?;
+        encode_array_words(argument, text, context, &mut encoded)?;
+        return Ok(encoded);
+    }
     let actual = encode_expr_as(argument, None, context, &mut encoded)?;
     if !context.types.is_i32_abi_compatible(actual) {
         return Err(format!(
