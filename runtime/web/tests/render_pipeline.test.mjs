@@ -14,15 +14,12 @@ const ORDER_BASE = 51232;
 const RUN_BASE = 18464;
 const CLIP_BASE = 145540;
 
-test("sprite loader publishes the opaque reference field", () => {
+test("sprite loader returns the opaque reference for the guest to store", () => {
   assert.match(
     source,
-    /stasis_jit_sprite_load_from:[\s\S]*?setViewField\(base, index, "sprite_ref", handle\)/,
+    /stasis_jit_sprite_load_path:[\s\S]*?return path \? loadSprite\(path, width, height\) : 0;/,
   );
-  assert.doesNotMatch(
-    source,
-    /return setViewField\(base, index, "handle", handle\)/,
-  );
+  assert.doesNotMatch(source, /setViewField\(base, index, "sprite_ref"/);
 });
 
 function fakeGl(stats, available = true, throwing = false, textureThrow = false,

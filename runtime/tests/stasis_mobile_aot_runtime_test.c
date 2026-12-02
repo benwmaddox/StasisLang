@@ -327,9 +327,6 @@ int main(void) {
     uint8_t client_payload[4] = {9, 8, 7, 6};
     uint8_t client_out[4] = {0};
 #endif
-    int32_t sprite_handle[1] = {0};
-    int32_t sprite_width[1] = {0};
-    int32_t sprite_height[1] = {0};
     int32_t text_font[1] = {0};
     int32_t text_handle[1] = {0};
     float text_width[1] = {0};
@@ -481,19 +478,13 @@ int main(void) {
     CHECK(strcmp(last_sprite_path, "sprite.bmp") == 0);
     CHECK(stasis_jit_gfx_dump_png(TXT(dynamic_path)) == 1);
 
-    stasis_jit_register_global_i32_array(100, hash_text("sprite_ref"), sprite_handle, 1);
-    stasis_jit_register_global_i32_array(100, hash_text("width"), sprite_width, 1);
-    stasis_jit_register_global_i32_array(100, hash_text("height"), sprite_height, 1);
-    CHECK(stasis_jit_sprite_load_from(100, 0, 1, TXT(dynamic_path), 48, 24) == 1);
-    CHECK(sprite_handle[0] == 1 && sprite_width[0] == 48 && sprite_height[0] == 24);
-    sprite_handle_to_load = 1;
-    CHECK(stasis_jit_sprite_load_from(100, 0, 1, TXT(dynamic_path), 56, 28) == 1);
-    CHECK(sprite_handle[0] == 1 && sprite_width[0] == 56 && sprite_height[0] == 28);
-    CHECK(released_sprite_count == 1 && released_sprite_handle == 1);
+    /* Loads and publishes return the new handle; the guest stores it and
+     * releases the sprite it replaces, so the host releases nothing. */
+    CHECK(stasis_jit_sprite_load_path(TXT(dynamic_path), 48, 24) == 1);
     sprite_handle_to_load = -1520461853;
-    CHECK(stasis_jit_sprite_load_from(100, 0, 1, TXT(dynamic_path), 64, 32) == 1);
-    CHECK(sprite_handle[0] == -1520461853 && sprite_width[0] == 64 && sprite_height[0] == 32);
-    CHECK(released_sprite_count == 2 && released_sprite_handle == 1);
+    CHECK(stasis_jit_sprite_load_path(TXT(dynamic_path), 64, 32) == -1520461853);
+    CHECK(stasis_jit_sprite_load_path(TXT(dynamic_path), 0, 32) == 0);
+    CHECK(released_sprite_count == 0);
 
     {
         uint8_t indices[5] = {9, 0, 1, 2, 1};
@@ -506,20 +497,17 @@ int main(void) {
         const unsigned char expected_packed[8] = {
             0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD,
         };
-        CHECK(stasis_jit_sprite_publish_indexed(100, 0, 1, BYTES(indices, 5), 1, 2, 2, BYTES(palette, 3)) == 1);
+        CHECK(stasis_jit_sprite_from_indexed(BYTES(indices, 5), 1, 2, 2, BYTES(palette, 3)) == 77);
         CHECK(memcmp(last_published_rgba, expected, sizeof(expected)) == 0);
         CHECK(last_published_width == 2 && last_published_height == 2);
-        CHECK(sprite_handle[0] == 77 && sprite_width[0] == 2 && sprite_height[0] == 2);
-        CHECK(released_sprite_count == 3 && released_sprite_handle == -1520461853);
         /* Index 9 is outside the palette; a range past the array end fails too. */
-        CHECK(stasis_jit_sprite_publish_indexed(100, 0, 1, BYTES(indices, 5), 0, 2, 2, BYTES(palette, 3)) == 0);
-        CHECK(stasis_jit_sprite_publish_indexed(100, 0, 1, BYTES(indices, 5), 2, 2, 2, BYTES(palette, 3)) == 0);
-        CHECK(stasis_jit_sprite_publish_indexed(100, 0, 1, NULL, 0, NULL, NULL, 0, 1, 1, BYTES(palette, 3)) == 0);
-        CHECK(sprite_handle[0] == 77 && released_sprite_count == 3);
-        CHECK(stasis_jit_sprite_publish_rgba(100, 0, 1, BYTES(packed, 2), 0, 2, 1) == 1);
+        CHECK(stasis_jit_sprite_from_indexed(BYTES(indices, 5), 0, 2, 2, BYTES(palette, 3)) == 0);
+        CHECK(stasis_jit_sprite_from_indexed(BYTES(indices, 5), 2, 2, 2, BYTES(palette, 3)) == 0);
+        CHECK(stasis_jit_sprite_from_indexed(NULL, 0, NULL, NULL, 0, 1, 1, BYTES(palette, 3)) == 0);
+        CHECK(stasis_jit_sprite_from_rgba(BYTES(packed, 2), 0, 2, 1) == 77);
         CHECK(memcmp(last_published_rgba, expected_packed, sizeof(expected_packed)) == 0);
-        CHECK(released_sprite_count == 4 && released_sprite_handle == 77);
-        CHECK(stasis_jit_sprite_publish_rgba(100, 0, 1, BYTES(packed, 2), 1, 2, 1) == 0);
+        CHECK(stasis_jit_sprite_from_rgba(BYTES(packed, 2), 1, 2, 1) == 0);
+        CHECK(released_sprite_count == 0);
         CHECK(stasis_jit_gfx_published_generation() == 3);
     }
 
