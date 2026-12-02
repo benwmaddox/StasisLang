@@ -351,7 +351,12 @@ static int32_t game_main(void) {
     assert(network_host.active == 1);
 #endif
     main_calls += 1;
-    assert(stasis_jit_load_font(1639, 19) == 19);
+    {
+        uint8_t font_path[] = "asset/path/639.ttf";
+        int32_t font_path_length = (int32_t)sizeof(font_path) - 1;
+        assert(stasis_jit_load_font(
+            font_path, font_path_length, &font_path_length, &font_path_length, 19) == 19);
+    }
     assert(stasis_jit_font_status(19) == 3);
     assert(stasis_jit_font_status(0) == 0);
     game_host_req_seq = 1;
