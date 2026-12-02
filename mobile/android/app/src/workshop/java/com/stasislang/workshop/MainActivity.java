@@ -258,6 +258,7 @@ public final class MainActivity extends Activity {
     private static native String nativeSetRuntimeI32(String projectRoot, String path, int value);
     private static native String nativeGetRuntimeI32(String projectRoot, String path);
     static native String nativeResolveSpriteAsset(String projectRoot, int handle);
+    static native int[] nativeTakePublishedSprite(int handle);
     static native String nativeResolveCachedText(String projectRoot, int handle);
     static native String nativeResolveFont(String projectRoot, int handle);
     static native long nativeResourceCatalogGeneration();
