@@ -5424,6 +5424,10 @@ fn ordinary_struct_generated_name(definition: &OrdinaryStructDefinition) -> Stri
     )
 }
 
+fn is_other(source: &str, token: crate::frontend::lexer::Token, text: &str) -> bool {
+    token.kind == TokenKind::Other && &source[token.start..token.end] == text
+}
+
 fn type_identifier_ranges(source: &str) -> Result<Vec<(usize, usize)>, String> {
     let tokens = lex(source)?;
     let mut ranges = Vec::new();
@@ -5440,6 +5444,25 @@ fn type_identifier_ranges(source: &str) -> Result<Vec<(usize, usize)>, String> {
                 .filter(|candidate| candidate.kind == TokenKind::Identifier)
             {
                 ranges.push((name.start, name.end));
+            }
+        }
+        // `= Name {` and `= module.Name {` name a struct literal's type.
+        if token.kind == TokenKind::Identifier
+            && index > 0
+            && is_other(source, tokens[index - 1], "=")
+        {
+            let qualified = tokens
+                .get(index + 1)
+                .is_some_and(|dot| is_other(source, *dot, "."))
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|name| name.kind == TokenKind::Identifier);
+            let last = if qualified { index + 2 } else { index };
+            if tokens
+                .get(last + 1)
+                .is_some_and(|brace| brace.kind == TokenKind::LBrace)
+            {
+                ranges.push((token.start, tokens[last].end));
             }
         }
         if token.kind == TokenKind::Colon {

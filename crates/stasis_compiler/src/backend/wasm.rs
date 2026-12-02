@@ -6,8 +6,9 @@
 
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, build_compile_analysis_cache,
-    compute_files_fingerprint, fixed_array_lane_type_and_len, is_i32_numeric_type,
-    is_nested_fixed_array_collection_path, resolve_extern_call_signatures_with, ConstantValue,
+    compute_files_fingerprint, enum_member_ranges, fixed_array_lane_type_and_len, is_enum_type,
+    is_i32_numeric_type, is_nested_fixed_array_collection_path,
+    resolve_extern_call_signatures_with, ConstantValue,
 };
 use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
@@ -380,6 +381,8 @@ fn is_web_index_type(type_id: TypeId, context: &EncodeContext<'_>) -> bool {
         && !is_struct_view_type(type_id, context.named_structs)
         && context.types.indexed_element_type_id(type_id).is_none()
 }
+
+const HOST_PRINT_IMPORTS: [&str; 4] = ["print_i32", "print_int", "print_char", "print_string"];
 
 fn wasm_value_type(type_id: TypeId) -> Result<u8, String> {
     if is_i32_lane(type_id) {
@@ -1288,7 +1291,7 @@ fn collect_imports(
             ));
         }
     }
-    for name in ["print_i32", "print_int", "print_char", "print_string"] {
+    for name in HOST_PRINT_IMPORTS {
         if called.contains(name) {
             imports.push((
                 name.to_string(),
@@ -2776,11 +2779,14 @@ struct ScratchLocals {
     nested_value_i32: u32,
     nested_value_f32: u32,
     nested_value_f64: u32,
+    /// Held only between the last argument and the result of an enum intrinsic.
+    enum_value: u32,
+    enum_fallback: u32,
 }
 
 impl ScratchLocals {
-    const TYPES: [u8; 16] = [
-        I32, I32, I32, I32, I32, F32, F64, I32, I32, I32, I32, I32, I32, I32, F32, F64,
+    const TYPES: [u8; 18] = [
+        I32, I32, I32, I32, I32, F32, F64, I32, I32, I32, I32, I32, I32, I32, F32, F64, I32, I32,
     ];
 
     fn starting_at(first: u32) -> Self {
@@ -2801,6 +2807,8 @@ impl ScratchLocals {
             nested_value_i32: first + 13,
             nested_value_f32: first + 14,
             nested_value_f64: first + 15,
+            enum_value: first + 16,
+            enum_fallback: first + 17,
         }
     }
 }
@@ -6515,7 +6523,7 @@ fn encode_call_arguments(
             if let Some(actual) = infer_web_call_argument_type(arg, context) {
                 if is_ascii_utf8_buffer_mismatch(actual, *param_type, context.types) {
                     return Err(format!(
-                        "web call argument type mismatch: expected {param_type}, found {actual}"
+                        "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
                     ));
                 }
             }
@@ -6527,7 +6535,7 @@ fn encode_call_arguments(
                 .is_argument_compatible_with_param(actual, *param_type)
             {
                 return Err(format!(
-                    "web call argument type mismatch: expected {param_type}, found {actual}"
+                    "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
                 ));
             }
         } else if is_struct_view_type(*param_type, context.named_structs) {
@@ -6542,7 +6550,7 @@ fn encode_call_arguments(
                 context.named_structs,
             ) {
                 return Err(format!(
-                    "web call argument type mismatch: expected {param_type}, found {actual}"
+                    "web call '{target}' argument type mismatch: expected {param_type}, found {actual}"
                 ));
             }
         }
@@ -6600,6 +6608,30 @@ fn infer_web_call_argument_type(value: &SimpleExpr, context: &EncodeContext<'_>)
         SimpleExpr::Unary { operand, .. } => infer_web_call_argument_type(operand, context),
         SimpleExpr::Call { .. } | SimpleExpr::Binary { .. } => None,
     }
+}
+
+/// The host print imports take one i32 lane. Like the native backends, they
+/// accept any i32-ABI value: integers, and text handles such as a `string`
+/// parameter, which the host resolves to its bytes.
+fn encode_host_print_argument(
+    target: &str,
+    args: &[SimpleExpr],
+    context: &EncodeContext<'_>,
+) -> Result<Vec<u8>, String> {
+    let [argument] = args else {
+        return Err(format!(
+            "host extern '{target}' expects exactly one argument, found {}",
+            args.len()
+        ));
+    };
+    let mut encoded = Vec::new();
+    let actual = encode_expr_as(argument, None, context, &mut encoded)?;
+    if !context.types.is_i32_abi_compatible(actual) {
+        return Err(format!(
+            "host extern '{target}' requires i32-abi-compatible argument, found type {actual}"
+        ));
+    }
+    Ok(encoded)
 }
 
 fn resolve_call(
@@ -6678,6 +6710,12 @@ fn resolve_call(
             .signatures
             .get(index as usize)
             .ok_or_else(|| format!("missing web signature for '{target}'"))?;
+        if HOST_PRINT_IMPORTS.contains(&target)
+            && context.imports.contains_key(target)
+            && signature.extern_identity.is_none()
+        {
+            return Ok((index, encode_host_print_argument(target, args, context)?));
+        }
         return Ok((
             index,
             encode_call_arguments(target, args, signature, context)?,
@@ -7664,7 +7702,10 @@ fn encode_inlined_call(
 fn is_inline_intrinsic(target: &str) -> bool {
     matches!(
         target,
-        "i32_to_f32"
+        "enum_to_i32"
+            | "enum_from_i32"
+            | "enum_has_i32"
+            | "i32_to_f32"
             | "f32_to_i32"
             | "f32_sqrt"
             | "f32_abs"
@@ -7766,6 +7807,35 @@ fn encode_asset_path_select(
         .ok_or_else(|| "web string type is unavailable".to_string())
 }
 
+fn require_enum_intrinsic_type(
+    target: &str,
+    type_id: TypeId,
+    context: &EncodeContext<'_>,
+) -> Result<(), String> {
+    if is_enum_type(type_id, context.types, context.constants) {
+        Ok(())
+    } else {
+        Err(format!(
+            "compiler intrinsic '{target}' requires an enum, found type {type_id}"
+        ))
+    }
+}
+
+/// Pushes 1 when the i32 in the `enum_value` local is a member of `enum_type`, else 0.
+fn encode_enum_membership(enum_type: TypeId, context: &EncodeContext<'_>, out: &mut Vec<u8>) {
+    out.extend([0x41, 0]);
+    for (low, high) in enum_member_ranges(enum_type, context.constants) {
+        out.push(0x20);
+        uleb(context.enum_value, out);
+        out.push(0x41);
+        sleb(low, out);
+        out.push(0x6b);
+        out.push(0x41);
+        sleb(high.wrapping_sub(low), out);
+        out.extend([0x4d, 0x72]);
+    }
+}
+
 fn encode_inline_intrinsic(
     target: &str,
     args: &[SimpleExpr],
@@ -7774,7 +7844,9 @@ fn encode_inline_intrinsic(
 ) -> Result<TypeId, String> {
     let expected = if matches!(
         target,
-        "fixed32_mul"
+        "enum_from_i32"
+            | "enum_has_i32"
+            | "fixed32_mul"
             | "fixed32_div"
             | "fixed32_from_ratio"
             | "f32_min"
@@ -7788,11 +7860,47 @@ fn encode_inline_intrinsic(
     };
     if args.len() != expected {
         return Err(format!(
-            "web intrinsic '{target}' expects {expected} argument(s), found {}",
+            "compiler intrinsic '{target}' expects {expected} argument(s), found {}",
             args.len()
         ));
     }
     match target {
+        "enum_to_i32" => {
+            // An enum value already is its i32 member value.
+            let actual = encode_expr_as(&args[0], None, context, out)?;
+            if !is_enum_type(actual, context.types, context.constants) {
+                return Err(format!(
+                    "compiler intrinsic 'enum_to_i32' requires an enum argument, found type {actual}"
+                ));
+            }
+            Ok(TYPE_ID_I32)
+        }
+        "enum_from_i32" => {
+            // enum_from_i32(value, fallback): select(value, fallback, is_member).
+            encode_exact_i32_arg(&args[0], context, out)?;
+            let enum_type = encode_expr_as(&args[1], None, context, out)?;
+            require_enum_intrinsic_type(target, enum_type, context)?;
+            out.push(0x21);
+            uleb(context.enum_fallback, out);
+            out.push(0x22);
+            uleb(context.enum_value, out);
+            out.push(0x20);
+            uleb(context.enum_fallback, out);
+            encode_enum_membership(enum_type, context, out);
+            out.push(0x1b);
+            Ok(enum_type)
+        }
+        "enum_has_i32" => {
+            // enum_has_i32(example, value): the example only names the enum.
+            let enum_type = encode_expr_as(&args[0], None, context, out)?;
+            require_enum_intrinsic_type(target, enum_type, context)?;
+            out.push(0x1a);
+            encode_exact_i32_arg(&args[1], context, out)?;
+            out.push(0x21);
+            uleb(context.enum_value, out);
+            encode_enum_membership(enum_type, context, out);
+            Ok(TYPE_ID_BOOL)
+        }
         "i32_to_f32" => {
             let actual = encode_expr_as(&args[0], Some(TYPE_ID_I32), context, out)?;
             require_same_type(TYPE_ID_I32, actual, "intrinsic argument")?;

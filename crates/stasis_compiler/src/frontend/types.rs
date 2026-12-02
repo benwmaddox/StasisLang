@@ -507,6 +507,17 @@ impl TypeTable {
         self.source_type_origins = source_type_origins;
     }
 
+    /// `message` with generated type names replaced by their declared names.
+    pub(crate) fn with_declared_type_names(&self, message: &str) -> String {
+        let mut text = message.to_string();
+        for (generated, origin) in &self.source_type_origins {
+            if generated != &origin.name && text.contains(generated.as_str()) {
+                text = text.replace(generated.as_str(), &origin.name);
+            }
+        }
+        text
+    }
+
     pub(crate) fn source_type_origin(&self, type_id: TypeId) -> Option<&SourceTypeOrigin> {
         let type_name = &self.type_info(type_id)?.name;
         self.source_type_origins.get(type_name)
