@@ -6362,7 +6362,16 @@ fn encode_array_words(
             for word in [handle, literal.offset as i32, literal.byte_len, header, header + 4] {
                 push_i32(word, out);
             }
-            Ok(context.types.string_literal_type_id().unwrap_or(expected))
+            Ok(expected)
+        }
+        SimpleExpr::Call {
+            target,
+            args,
+            resolved_target: None,
+            ..
+        } if asset_path_call(target, args).is_some() => {
+            let (paths, index) = asset_path_call(target, args).expect("asset path call");
+            encode_asset_path_words(paths, index, expected, context, out)
         }
         SimpleExpr::Call { .. } => {
             let actual = encode_array_call(value, expected, context, out)?;
@@ -6384,7 +6393,7 @@ fn encode_array_words(
                 }
             }
             if let Some(binding) = receiver_array_binding(context, name, "")? {
-                return encode_receiver_array_words(&binding, name, width, context, out);
+                return encode_receiver_array_words(&binding, name, expected, width, context, out);
             }
             if let Some(binding) = context.memory.get(name).filter(|binding| !binding.scalar) {
                 if binding.width != width {
@@ -6404,7 +6413,8 @@ fn encode_array_words(
                 {
                     push_i32(word, out);
                 }
-                return Ok(actual);
+                // The checker has matched the argument to the parameter.
+                return Ok(expected);
             }
             Err(format!("unknown web array '{name}'"))
         }
@@ -6418,6 +6428,7 @@ fn encode_array_words(
 fn encode_receiver_array_words(
     binding: &ReceiverArrayBinding<'_>,
     name: &str,
+    expected: TypeId,
     width: u32,
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
@@ -6456,7 +6467,7 @@ fn encode_receiver_array_words(
     push_i32(len as i32, out);
     push_i32(0, out);
     push_i32(0, out);
-    Ok(binding.element_type)
+    Ok(expected)
 }
 
 /// Encodes a call that returns an array, leaving all its words.
@@ -7871,6 +7882,18 @@ fn encode_byte_op_call(
             args.len()
         ));
     }
+    // A literal has no writable byte storage; JIT and AOT reject it at run
+    // time, so the call traps here too.
+    if args.iter().enumerate().any(|(position, argument)| {
+        op.argument_type(position).is_none() && matches!(argument, SimpleExpr::StringLiteral(_))
+    }) {
+        out.push(0x00);
+        return Ok(if op.returns_index() {
+            TYPE_ID_I32
+        } else {
+            TYPE_ID_VOID
+        });
+    }
     for (position, argument) in args.iter().enumerate() {
         match op.argument_type(position) {
             Some(type_id) => {
@@ -7903,6 +7926,23 @@ fn encode_asset_path_select(
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<TypeId, String> {
+    let mut index_code = Vec::new();
+    encode_expr_as(index, Some(TYPE_ID_I32), context, &mut index_code)?;
+    emit_path_select(paths, &index_code, |path| Ok(hash_string_literal(path)), out)?;
+    context
+        .types
+        .string_literal_type_id()
+        .ok_or_else(|| "web string type is unavailable".to_string())
+}
+
+/// `br_table` over `paths` on the index `index_code` pushes, yielding
+/// `value(path)`. Any other index, including a negative one, traps.
+fn emit_path_select(
+    paths: &[String],
+    index_code: &[u8],
+    value: impl Fn(&str) -> Result<i32, String>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     const BLOCK: u8 = 0x02;
     const VOID: u8 = 0x40;
     const I32_RESULT: u8 = 0x7f;
@@ -7913,7 +7953,7 @@ fn encode_asset_path_select(
     for _ in 0..count {
         out.extend([BLOCK, VOID]);
     }
-    encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
+    out.extend_from_slice(index_code);
     out.push(0x0e);
     uleb(count, out);
     for label in 0..=count {
@@ -7922,16 +7962,57 @@ fn encode_asset_path_select(
     for (position, path) in (0..count).zip(paths) {
         out.push(END);
         out.push(0x41);
-        sleb(hash_string_literal(path), out);
+        sleb(value(path)?, out);
         // Skip the remaining path blocks and the trap block.
         out.push(0x0c);
         uleb(count - position, out);
     }
     out.extend([END, 0x00, END]);
-    context
-        .types
-        .string_literal_type_id()
-        .ok_or_else(|| "web string type is unavailable".to_string())
+    Ok(())
+}
+
+/// `PATHS.path(index)` as array words: the selected literal's handle, then its
+/// bytes, length and the header cells, all from its header address.
+fn encode_asset_path_words(
+    paths: &[String],
+    index: &SimpleExpr,
+    expected: TypeId,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<TypeId, String> {
+    let index_local = context.inline.add_locals(&[I32, I32])?;
+    let header_local = index_local + 1;
+    encode_expr_as(index, Some(TYPE_ID_I32), context, out)?;
+    out.push(0x21);
+    uleb(index_local, out);
+    let mut index_code = vec![0x20];
+    uleb(index_local, &mut index_code);
+    let header = |path: &str| {
+        context
+            .string_literal_memory
+            .get(&hash_string_literal(path))
+            .map(|literal| literal.offset as i32 - STRING_LITERAL_HEADER as i32)
+            .ok_or_else(|| format!("web asset path '{path}' has no literal storage"))
+    };
+    emit_path_select(paths, &index_code, header, out)?;
+    out.push(0x21);
+    uleb(header_local, out);
+    emit_path_select(paths, &index_code, |path| Ok(hash_string_literal(path)), out)?;
+    let get_header = |out: &mut Vec<u8>| {
+        out.push(0x20);
+        uleb(header_local, out);
+    };
+    // data = header + 8; len = the literal's length; then the two cells.
+    get_header(out);
+    push_i32(STRING_LITERAL_HEADER as i32, out);
+    out.push(0x6a);
+    get_header(out);
+    encode_memory_load(TYPE_ID_I32, out)?;
+    get_header(out);
+    get_header(out);
+    push_i32(4, out);
+    out.push(0x6a);
+    Ok(expected)
 }
 
 fn require_enum_intrinsic_type(
@@ -9286,16 +9367,18 @@ function render(): i32 { return consume(""); }
         process.upsert_file("literal_table.stasis", source);
         process.compile().expect("compile literal table module");
 
-        // State starts at 8: offset 0 is never a state address.
-        let mut expected_offset = 8;
+        // State starts at 8: offset 0 is never a state address. Each literal
+        // is a 4-byte aligned `{byte_len, char_len}` header, then its bytes.
+        let mut next = 8;
         for (handle, value) in process.string_literals() {
             let metadata = process
                 .string_literal_metadata()
                 .get(handle)
                 .expect("metadata for every literal handle");
-            assert_eq!(metadata.offset, expected_offset);
+            let header = (next + 3) & !3;
+            assert_eq!(metadata.offset, header + 8);
             assert_eq!(metadata.byte_length, value.len() as u32);
-            expected_offset += metadata.byte_length;
+            next = metadata.offset + metadata.byte_length;
         }
         assert_eq!(
             section_entry_count(process.module_bytes(), 11),

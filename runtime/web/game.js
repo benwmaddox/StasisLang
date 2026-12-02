@@ -1288,17 +1288,10 @@
   const runtimeCollectionLength = memory => {
     const path = memory?.path;
     if (!path) return null;
-    const lengthPath = `${path}.length`;
-    const exported = instance?.exports?.[lengthPath];
-    let length;
-    if (exported instanceof WebAssembly.Global) {
-      length = Number(exported.value);
-    } else {
-      const metadata = game.globals?.[lengthPath];
-      const getter = instance?.exports?.__stasis_global_get_i32;
-      if (!metadata || typeof getter !== "function") return null;
-      length = Number(getter(metadata.hash));
-    }
+    // Text `.length` cells live in linear memory at their layout offset.
+    const cell = game.memory?.[`${path}.length`];
+    if (!cell || !instance?.exports?.memory) return null;
+    const length = new DataView(instance.exports.memory.buffer).getInt32(cell.offset, true);
     return Number.isInteger(length) && length >= 0 && length <= memory.length ? length : null;
   };
   const runtimeTextValue = (reference, maxBytes = Number.POSITIVE_INFINITY) => {
