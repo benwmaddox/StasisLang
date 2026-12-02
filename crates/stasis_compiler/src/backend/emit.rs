@@ -232,9 +232,6 @@ pub(crate) fn are_assignment_types_compatible(
 }
 
 pub(crate) struct RuntimeCallImportIds {
-    /// False when the collection helpers alias the function itself (AOT code
-    /// that touches no runtime collection).
-    pub(crate) collection_runtime: bool,
     pub(crate) print_i32: FuncId,
     pub(crate) print_string: FuncId,
     pub(crate) sin_fast: FuncId,
@@ -254,9 +251,7 @@ pub(crate) struct RuntimeCallImportIds {
     pub(crate) global_f64_array_load: FuncId,
     pub(crate) global_f64_array_store: FuncId,
     pub(crate) global_f64_array_ptr: FuncId,
-    pub(crate) text_bytes_ptr: FuncId,
     pub(crate) collection_i32_load: FuncId,
-    pub(crate) collection_i32_store: FuncId,
     pub(crate) debug_frame_enter: Option<FuncId>,
     pub(crate) debug_frame_leave: Option<FuncId>,
     pub(crate) debug_statement: Option<FuncId>,
@@ -269,7 +264,6 @@ pub(crate) struct RuntimeCallImportIds {
 }
 
 pub(crate) struct RuntimeCallRefs {
-    pub(crate) collection_runtime: bool,
     pub(crate) print_i32: FuncRef,
     pub(crate) print_string: FuncRef,
     pub(crate) sin_fast: FuncRef,
@@ -289,9 +283,7 @@ pub(crate) struct RuntimeCallRefs {
     pub(crate) global_f64_array_load: FuncRef,
     pub(crate) global_f64_array_store: FuncRef,
     pub(crate) global_f64_array_ptr: FuncRef,
-    pub(crate) text_bytes_ptr: FuncRef,
     pub(crate) collection_i32_load: FuncRef,
-    pub(crate) collection_i32_store: FuncRef,
     pub(crate) debug: Option<DebugRuntimeRefs>,
     pub(crate) profile: Option<ProfileRuntimeRefs>,
     pub(crate) extern_calls: BTreeMap<ExternImportKey, FuncRef>,
@@ -689,6 +681,10 @@ pub(crate) struct DirectCallMode<'a> {
     aot_view_descriptor_data: HashMap<String, cranelift_module::DataId>,
     /// AOT: this function's writable copies of string literal bytes, by literal id.
     aot_literal_bytes: HashMap<i32, cranelift_codegen::ir::GlobalValue>,
+    /// The address words a call returned with each array value it returned.
+    returned_array_words: HashMap<Value, ArrayViewWords>,
+    /// The caller's `ArrayReturnRecord` when this function returns an array.
+    array_return_record: Option<Value>,
     backend_mode: SharedCompileBackendMode,
     /// Integer ranges proven over this function's HIR and over every body
     /// inlined into it, keyed by node identity.
@@ -830,9 +826,17 @@ impl InternalCallMode<'_> {
                     .module
                     .declare_data(&name, Linkage::Local, true, false)
                     .map_err(|error| format!("failed to declare literal bytes: {error}"))?;
-                let mut bytes = value.as_bytes().to_vec();
+                let len = i32::try_from(value.len())
+                    .map_err(|_| "string literal is too long to pass by address".to_string())?;
+                let char_len = i32::try_from(value.chars().count())
+                    .map_err(|_| "string literal is too long to pass by address".to_string())?;
+                let mut bytes = Vec::with_capacity(value.len() + 9);
+                bytes.extend(len.to_le_bytes());
+                bytes.extend(char_len.to_le_bytes());
+                bytes.extend(value.as_bytes());
                 bytes.push(0);
                 let mut description = cranelift_module::DataDescription::new();
+                description.set_align(4);
                 description.define(bytes.into_boxed_slice());
                 mode.module
                     .define_data(data_id, &description)
@@ -843,6 +847,21 @@ impl InternalCallMode<'_> {
             }
         };
         Ok(builder.ins().global_value(types::I64, global))
+    }
+
+    fn array_return_record(&self) -> Option<Value> {
+        let Self::Direct(mode) = self;
+        mode.array_return_record
+    }
+
+    fn record_array_words(&mut self, value: Value, words: ArrayViewWords) {
+        let Self::Direct(mode) = self;
+        mode.returned_array_words.insert(value, words);
+    }
+
+    fn returned_array_words(&self, value: Value) -> Option<ArrayViewWords> {
+        let Self::Direct(mode) = self;
+        mode.returned_array_words.get(&value).copied()
     }
 
     fn range_facts(&self) -> &RangeFacts {
@@ -1006,14 +1025,7 @@ fn emit_direct_call_for_signature(
                 named_struct_field_types,
             )?;
         }
-        if signature.return_type != TYPE_ID_VOID {
-            import_signature
-                .returns
-                .push(AbiParam::new(clif_type_for_type_id(
-                    signature.return_type,
-                    type_table,
-                )?));
-        }
+        append_abi_returns_for_type_id(&mut import_signature, signature.return_type, type_table)?;
         let func_id = mode
             .module
             .declare_function(&symbol, Linkage::Import, &import_signature)
@@ -1028,7 +1040,22 @@ fn emit_direct_call_for_signature(
     if mode.force_far_nonself_calls && function_id != mode.self_function_id {
         builder.func.dfg.ext_funcs[func_ref].colocated = false;
     }
-    let call = builder.ins().call(func_ref, arg_values);
+    let record = is_address_array_type(signature.return_type, type_table).then(|| {
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            ArrayReturnRecord::BYTES,
+            3,
+        ));
+        builder.ins().stack_addr(types::I64, slot, 0)
+    });
+    let call = match record {
+        Some(record) => {
+            let mut args = arg_values.to_vec();
+            args.push(record);
+            builder.ins().call(func_ref, &args)
+        }
+        None => builder.ins().call(func_ref, arg_values),
+    };
     if signature.return_type == TYPE_ID_VOID {
         Ok(None)
     } else {
@@ -1037,6 +1064,10 @@ fn emit_direct_call_for_signature(
             .first()
             .copied()
             .ok_or_else(|| "direct call expected value result but produced none".to_string())?;
+        if let Some(record) = record {
+            let words = ArrayReturnRecord::load(builder, record);
+            mode.returned_array_words.insert(value, words);
+        }
         Ok(Some(value))
     }
 }
@@ -1077,17 +1108,91 @@ pub(crate) struct LocalBinding {
     pub(crate) proven_index_upper: Option<usize>,
 }
 
-/// The address and element count of an array held in a local.
+/// The address and element count of an array held in a local, and the
+/// addresses of its `.length` and `.char_length` cells.
 #[derive(Clone, Copy)]
 pub(crate) struct ArrayViewBinding {
     pub(crate) data_var: Variable,
     pub(crate) len_var: Variable,
+    pub(crate) length_var: Variable,
+    pub(crate) char_length_var: Variable,
 }
 
-/// Guest ABI words of an address array: `{hash: i32, data: i64, len: i32}`.
-/// `len` is the array's `max_length`; text keeps `.length` and `.char_length`
-/// in the runtime, reached by `hash`.
-pub(crate) const ARRAY_VIEW_ABI_WORDS: usize = 3;
+/// The words a caller passes for an address array after its hash.
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayViewWords {
+    pub(crate) data: Value,
+    pub(crate) len: Value,
+    pub(crate) length: Value,
+    pub(crate) char_length: Value,
+}
+
+impl ArrayViewWords {
+    fn values(self) -> [Value; 4] {
+        [self.data, self.len, self.length, self.char_length]
+    }
+}
+
+/// Guest ABI words of an address array:
+/// `{hash: i32, data: i64, len: i32, length: i64, char_length: i64}`.
+/// `len` is the array's `max_length`. `length` and `char_length` are the
+/// addresses of the array's `.length` and `.char_length` cells, so reading or
+/// setting them is one load or store.
+pub(crate) const ARRAY_VIEW_ABI_WORDS: usize = 5;
+
+/// A string literal's copy holds `.length` and `.char_length` (two `i32`)
+/// before its bytes.
+pub(crate) const LITERAL_HEADER_BYTES: i64 = 8;
+
+fn declare_array_view_binding(
+    builder: &mut FunctionBuilder<'_>,
+    next_variable: &Cell<u32>,
+    words: ArrayViewWords,
+    type_table: &TypeTable,
+) -> Result<ArrayViewBinding, String> {
+    Ok(ArrayViewBinding {
+        data_var: declare_new_pointer_variable(builder, next_variable, words.data)?,
+        len_var: declare_new_variable(builder, next_variable, words.len, TYPE_ID_I32, type_table)?,
+        length_var: declare_new_pointer_variable(builder, next_variable, words.length)?,
+        char_length_var: declare_new_pointer_variable(builder, next_variable, words.char_length)?,
+    })
+}
+
+fn define_array_view_binding(
+    builder: &mut FunctionBuilder<'_>,
+    view: ArrayViewBinding,
+    words: ArrayViewWords,
+) {
+    builder.def_var(view.data_var, words.data);
+    builder.def_var(view.len_var, words.len);
+    builder.def_var(view.length_var, words.length);
+    builder.def_var(view.char_length_var, words.char_length);
+}
+
+fn use_array_view_words(
+    builder: &mut FunctionBuilder<'_>,
+    view: ArrayViewBinding,
+) -> ArrayViewWords {
+    ArrayViewWords {
+        data: builder.use_var(view.data_var),
+        len: builder.use_var(view.len_var),
+        length: builder.use_var(view.length_var),
+        char_length: builder.use_var(view.char_length_var),
+    }
+}
+
+/// The address of an array view's `.length` or `.char_length` cell.
+fn array_view_meta_cell(
+    builder: &mut FunctionBuilder<'_>,
+    view: ArrayViewBinding,
+    kind: CollectionMetaKind,
+) -> Option<Value> {
+    match kind {
+        CollectionMetaKind::Length => Some(builder.use_var(view.length_var)),
+        CollectionMetaKind::CharLength => Some(builder.use_var(view.char_length_var)),
+        CollectionMetaKind::MaxLength => None,
+    }
+}
 
 /// Arrays compiled code reaches by address: `T[]` and `T[N]` of bytes or of
 /// 4- or 8-byte numbers, and `ascii`/`utf8` text, which shares the `u8[]` ABI
@@ -1104,7 +1209,10 @@ pub(crate) fn is_address_array_type(type_id: TypeId, type_table: &TypeTable) -> 
         TypeCategory::ArrayView | TypeCategory::ArrayFixed => {
             match type_table.indexed_element_type_id(type_id) {
                 Some(TYPE_ID_I32 | TYPE_ID_BOOL | TYPE_ID_U32 | TYPE_ID_F32 | TYPE_ID_F64) => true,
-                Some(element) => type_table.unsigned_integer_bits(element) == Some(8),
+                Some(element) => {
+                    matches!(type_table.unsigned_integer_bits(element), Some(8 | 16))
+                        || type_table.is_enum(element)
+                }
                 None => false,
             }
         }
@@ -1130,14 +1238,36 @@ fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
     match type_table.indexed_element_type_id(type_id) {
         Some(TYPE_ID_F64) => 8,
         Some(element) if type_table.unsigned_integer_bits(element) == Some(8) => 1,
+        Some(element) if type_table.unsigned_integer_bits(element) == Some(16) => 2,
         _ => 4,
     }
 }
 
-/// The data address and length of the array a call argument or initializer
-/// names, whose name hash is `handle`. A local array and a global with direct
-/// storage give them without a lookup. Any other array expression (a call
-/// result, for example) resolves its hash once here, not once per element.
+/// Adds an array argument's address words. A host extern takes only the hash,
+/// so an argument with no address is an error only for a guest callee: the
+/// caller checks `unaddressable` once it knows the callee.
+fn push_array_argument_words(
+    builder: &mut FunctionBuilder<'_>,
+    words: Result<ArrayViewWords, String>,
+    arg_values: &mut Vec<Value>,
+    unaddressable: &mut Option<String>,
+) {
+    let words = words.unwrap_or_else(|error| {
+        unaddressable.get_or_insert(error);
+        let null = builder.ins().iconst(types::I64, 0);
+        ArrayViewWords {
+            data: null,
+            len: builder.ins().iconst(types::I32, 0),
+            length: null,
+            char_length: null,
+        }
+    });
+    arg_values.extend(words.values());
+}
+
+/// The words of the array a call argument or initializer names. A string
+/// literal, a local array and a global with direct storage give them without a
+/// lookup; any other array expression is a compile error.
 #[allow(clippy::too_many_arguments)]
 fn emit_array_view_words(
     builder: &mut FunctionBuilder<'_>,
@@ -1149,7 +1279,7 @@ fn emit_array_view_words(
     internal_calls: &mut InternalCallMode<'_>,
     constant_values: &ConstantValueMap,
     type_table: &TypeTable,
-) -> Result<(Value, Value), String> {
+) -> Result<ArrayViewWords, String> {
     let literal = match expression {
         SimpleExpr::StringLiteral(value)
         | SimpleExpr::ResolvedConstant {
@@ -1165,87 +1295,80 @@ fn emit_array_view_words(
         _ => None,
     };
     if let Some(value) = literal {
-        let data = internal_calls.literal_bytes_address(builder, value)?;
+        // The literal's copy starts with its `.length` and `.char_length`.
+        let header = internal_calls.literal_bytes_address(builder, value)?;
         let len = i32::try_from(value.len())
             .map_err(|_| "string literal is too long to pass by address".to_string())?;
-        return Ok((data, builder.ins().iconst(types::I32, i64::from(len))));
+        return Ok(ArrayViewWords {
+            data: builder.ins().iadd_imm(header, LITERAL_HEADER_BYTES),
+            len: builder.ins().iconst(types::I32, i64::from(len)),
+            length: header,
+            char_length: builder.ins().iadd_imm(header, 4),
+        });
     }
     if let SimpleExpr::Identifier(name) = expression {
         if let Some(local) = values_by_name.get(name) {
             if let Some(view) = local.array_view {
-                return Ok((
-                    builder.use_var(view.data_var),
-                    builder.use_var(view.len_var),
-                ));
+                return Ok(use_array_view_words(builder, view));
             }
-        } else if let Some(direct) = runtime_call_refs
-            .direct_storage
-            .as_ref()
-            .and_then(|bindings| bindings.arrays.get(&(name.clone(), String::new())))
-            .copied()
-            .filter(|direct| {
-                direct.storage_bytes == address_array_element_bytes(array_type, type_table)
-            })
-        {
-            let data = emit_direct_slot_data_ptr(builder, direct.slot);
-            // Text storage may hold more bytes than its `max_length`, so a
-            // byte array's bound is its declared length.
-            let static_len = if direct.storage_bytes == 1 {
-                type_table
-                    .fixed_collection_len(array_type)
-                    .and_then(|len| usize::try_from(len).ok())
-            } else {
-                direct.static_len
-            };
-            let len = match static_len.and_then(|len| i32::try_from(len).ok()) {
-                Some(len) => builder.ins().iconst(types::I32, i64::from(len)),
-                None => {
-                    let slot = emit_direct_slot_address(builder, direct.slot);
-                    let len = builder.ins().load(
-                        types::I64,
-                        MemFlags::new(),
-                        slot,
-                        stasis_dynload::JitStorageSlot::LEN_OFFSET,
-                    );
-                    builder.ins().ireduce(types::I32, len)
-                }
-            };
-            return Ok((data, len));
+        } else if let Some(direct_storage) = runtime_call_refs.direct_storage.as_ref() {
+            if let Some(direct) = direct_storage
+                .arrays
+                .get(&(name.clone(), String::new()))
+                .copied()
+                .filter(|direct| {
+                    direct.storage_bytes == address_array_element_bytes(array_type, type_table)
+                })
+            {
+                let data = emit_direct_slot_data_ptr(builder, direct.slot);
+                // Text storage may hold more bytes than its `max_length`, so a
+                // byte array's bound is its declared length.
+                let static_len = if direct.storage_bytes == 1 {
+                    type_table
+                        .fixed_collection_len(array_type)
+                        .and_then(|len| usize::try_from(len).ok())
+                } else {
+                    direct.static_len
+                };
+                let len = match static_len.and_then(|len| i32::try_from(len).ok()) {
+                    Some(len) => builder.ins().iconst(types::I32, i64::from(len)),
+                    None => {
+                        let slot = emit_direct_slot_address(builder, direct.slot);
+                        let len = builder.ins().load(
+                            types::I64,
+                            MemFlags::new(),
+                            slot,
+                            stasis_dynload::JitStorageSlot::LEN_OFFSET,
+                        );
+                        builder.ins().ireduce(types::I32, len)
+                    }
+                };
+                let cell = |builder: &mut FunctionBuilder<'_>, suffix: &str| {
+                    direct_storage
+                        .scalars
+                        .get(&format!("{name}.{suffix}"))
+                        .map(|slot| emit_direct_slot_data_ptr(builder, *slot))
+                };
+                let length = cell(builder, "length").ok_or_else(|| {
+                    format!("array '{name}' has no '.length' storage to pass by address")
+                })?;
+                // Only `utf8` text counts characters apart from bytes.
+                let char_length = cell(builder, "char_length").unwrap_or(length);
+                return Ok(ArrayViewWords {
+                    data,
+                    len,
+                    length,
+                    char_length,
+                });
+            }
         }
     }
-    if !runtime_call_refs.collection_runtime {
-        // Without the collection runtime such a value can only go on to a host
-        // extern, which takes the hash alone.
-        return Ok((
-            builder.ins().iconst(types::I64, 0),
-            builder.ins().iconst(types::I32, 0),
-        ));
+    if let Some(words) = internal_calls.returned_array_words(handle) {
+        return Ok(words);
     }
-    let kind = builder
-        .ins()
-        .iconst(types::I32, i64::from(CollectionMetaKind::MaxLength as i32));
-    let call = builder
-        .ins()
-        .call(runtime_call_refs.collection_i32_load, &[handle, kind]);
-    let len = builder.inst_results(call)[0];
-    let field = builder.ins().iconst(types::I32, 0);
-    let pointer = if address_array_element_bytes(array_type, type_table) == 1 {
-        // Also finds the bytes of a string literal, which has no array.
-        runtime_call_refs.text_bytes_ptr
-    } else {
-        match type_table.indexed_element_type_id(array_type) {
-            Some(TYPE_ID_F32) => runtime_call_refs.global_f32_array_ptr,
-            Some(TYPE_ID_F64) => runtime_call_refs.global_f64_array_ptr,
-            _ => runtime_call_refs.global_i32_array_ptr,
-        }
-    };
-    let call = builder.ins().call(pointer, &[handle, field, len]);
-    let data = builder.inst_results(call)[0];
-    // An array the runtime does not know has no elements to reach.
-    let zero = builder.ins().iconst(types::I32, 0);
-    let known = builder.ins().icmp_imm(IntCC::NotEqual, data, 0);
-    let len = builder.ins().select(known, len, zero);
-    Ok((data, len))
+    Err(format!(
+        "array expression {expression:?} cannot be passed by address; pass a named array or a string literal"
+    ))
 }
 
 /// The address of element `index` of a local address array, after its bounds check.
@@ -1262,6 +1385,7 @@ fn emit_array_view_element_address(
     let index = builder.ins().uextend(types::I64, index);
     let offset = match address_array_element_bytes(array_type, type_table) {
         1 => index,
+        2 => builder.ins().ishl_imm(index, 1),
         8 => builder.ins().ishl_imm(index, 3),
         _ => builder.ins().ishl_imm(index, 2),
     };
@@ -1282,6 +1406,8 @@ fn emit_local_array_element_store(
             let value = handle_args[handle_args.len() - 1];
             if element_bytes == 1 {
                 builder.ins().istore8(MemFlags::new(), value, address, 0);
+            } else if element_bytes == 2 {
+                builder.ins().istore16(MemFlags::new(), value, address, 0);
             } else {
                 builder.ins().store(MemFlags::new(), value, address, 0);
             }
@@ -1416,18 +1542,18 @@ fn bind_parameters(
             (variable, None)
         };
         let array_view = if is_address_array_type(param_type, type_table) {
-            let data = next_value(&mut cursor, "array data")?;
-            let len = next_value(&mut cursor, "array length")?;
-            Some(ArrayViewBinding {
-                data_var: declare_new_pointer_variable(builder, next_variable, data)?,
-                len_var: declare_new_variable(
-                    builder,
-                    next_variable,
-                    len,
-                    TYPE_ID_I32,
-                    type_table,
-                )?,
-            })
+            let words = ArrayViewWords {
+                data: next_value(&mut cursor, "array data")?,
+                len: next_value(&mut cursor, "array max length")?,
+                length: next_value(&mut cursor, "array length cell")?,
+                char_length: next_value(&mut cursor, "array char length cell")?,
+            };
+            Some(declare_array_view_binding(
+                builder,
+                next_variable,
+                words,
+                type_table,
+            )?)
         } else {
             None
         };
@@ -1498,6 +1624,16 @@ fn try_emit_inlined_call(
         if body.requested {
             return Err(format!(
                 "@inline function '{}' cannot be expanded inside itself",
+                body.name
+            ));
+        }
+        return Ok(None);
+    }
+    // An inline frame holds one result value, not an array's address words.
+    if is_address_array_type(signature.return_type, type_table) {
+        if body.requested {
+            return Err(format!(
+                "@inline function '{}' returns an array and cannot be expanded",
                 body.name
             ));
         }
@@ -1645,20 +1781,13 @@ where
             named_struct_field_types,
         )?;
     }
-    if meta.return_type != TYPE_ID_VOID {
-        let clif_return_type =
-            clif_type_for_type_id(meta.return_type, type_table).map_err(|_| {
-                format!(
-                    "unsupported return type id {} for function {}",
-                    meta.return_type, meta.name
-                )
-            })?;
-        context
-            .func
-            .signature
-            .returns
-            .push(AbiParam::new(clif_return_type));
-    }
+    append_abi_returns_for_type_id(&mut context.func.signature, meta.return_type, type_table)
+        .map_err(|_| {
+            format!(
+                "unsupported return type id {} for function {}",
+                meta.return_type, meta.name
+            )
+        })?;
 
     let function_id = module
         .declare_function(symbol, Linkage::Export, &context.func.signature)
@@ -1674,19 +1803,9 @@ where
     let uses_runtime_storage = backend_mode == SharedCompileBackendMode::JitDirect
         || !global_path_types.is_empty()
         || has_struct_view_param;
-    // A text or array value returned by a call is passed on by address after
-    // one runtime lookup of its hash.
-    let passes_returned_arrays = referenced_call_targets.iter().any(|target| {
-        call_signatures.get(target).is_some_and(|signatures| {
-            signatures
-                .iter()
-                .any(|signature| is_address_array_type(signature.return_type, type_table))
-        })
-    });
     let uses_collection_runtime = backend_mode == SharedCompileBackendMode::JitDirect
         || !collection_infos.is_empty()
-        || has_struct_view_param
-        || passes_returned_arrays;
+        || has_struct_view_param;
     let runtime_call_imports = match backend_mode {
         SharedCompileBackendMode::JitDirect | SharedCompileBackendMode::AotDirect => {
             build_direct_runtime_call_import_ids(
@@ -1728,15 +1847,22 @@ where
                 builder.append_block_param(entry, types::I32);
                 builder.append_block_param(entry, types::I64);
                 builder.append_block_param(entry, types::I32);
+                builder.append_block_param(entry, types::I64);
+                builder.append_block_param(entry, types::I64);
             } else {
                 builder.append_block_param(entry, clif_type_for_type_id(*param_type, type_table)?);
             }
         }
+        let array_return_record = is_address_array_type(meta.return_type, type_table)
+            .then(|| builder.append_block_param(entry, types::I64));
         builder.switch_to_block(entry);
         builder.seal_block(entry);
 
         let next_variable = Cell::new(0u32);
-        let block_params: Vec<Value> = builder.block_params(entry).to_vec();
+        let mut block_params: Vec<Value> = builder.block_params(entry).to_vec();
+        if array_return_record.is_some() {
+            block_params.pop();
+        }
         let own_storage_kinds = data_flow_summary
             .map(|summary| summary.parameter_storage_kinds.as_slice())
             .unwrap_or_default();
@@ -1772,6 +1898,8 @@ where
             aot_view_descriptors: HashMap::new(),
             aot_view_descriptor_data: HashMap::new(),
             aot_literal_bytes: HashMap::new(),
+            returned_array_words: HashMap::new(),
+            array_return_record,
             backend_mode,
             range_facts: RangeFacts::analyze(
                 &hir.statements,
@@ -1855,6 +1983,12 @@ where
         }
         builder.finalize();
     }
+    reject_name_hash_lookups(
+        &context.func,
+        &runtime_call_imports,
+        function_id,
+        &meta.name,
+    )?;
 
     define_referenced_runtime_helper_trampolines(
         &mut module,
@@ -1865,6 +1999,88 @@ where
 
     on_function_built(meta, &context.func);
     finalize(module, function_id, context)
+}
+
+/// Compiled code reaches every value by address. A call to a runtime helper
+/// that finds storage by its name hash is a compile error, not a slow path.
+fn reject_name_hash_lookups(
+    func: &cranelift_codegen::ir::Function,
+    imports: &RuntimeCallImportIds,
+    self_id: FuncId,
+    function_name: &str,
+) -> Result<(), String> {
+    let hashed = [
+        (imports.global_i32_load, "stasis_jit_global_i32_load"),
+        (imports.global_i32_store, "stasis_jit_global_i32_store"),
+        (imports.global_f32_load, "stasis_jit_global_f32_load"),
+        (imports.global_f32_store, "stasis_jit_global_f32_store"),
+        (imports.global_f64_load, "stasis_jit_global_f64_load"),
+        (imports.global_f64_store, "stasis_jit_global_f64_store"),
+        (
+            imports.global_i32_array_load,
+            "stasis_jit_global_i32_array_load",
+        ),
+        (
+            imports.global_i32_array_store,
+            "stasis_jit_global_i32_array_store",
+        ),
+        (
+            imports.global_i32_array_ptr,
+            "stasis_jit_global_i32_array_ptr",
+        ),
+        (
+            imports.global_f32_array_load,
+            "stasis_jit_global_f32_array_load",
+        ),
+        (
+            imports.global_f32_array_store,
+            "stasis_jit_global_f32_array_store",
+        ),
+        (
+            imports.global_f32_array_ptr,
+            "stasis_jit_global_f32_array_ptr",
+        ),
+        (
+            imports.global_f64_array_load,
+            "stasis_jit_global_f64_array_load",
+        ),
+        (
+            imports.global_f64_array_store,
+            "stasis_jit_global_f64_array_store",
+        ),
+        (
+            imports.global_f64_array_ptr,
+            "stasis_jit_global_f64_array_ptr",
+        ),
+        (
+            imports.collection_i32_load,
+            "stasis_jit_collection_i32_load",
+        ),
+    ];
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            let cranelift_codegen::ir::InstructionData::Call { func_ref, .. } =
+                func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let cranelift_codegen::ir::ExternalName::User(name) =
+                &func.dfg.ext_funcs[func_ref].name
+            else {
+                continue;
+            };
+            let callee = &func.params.user_named_funcs()[*name];
+            // Unused helpers alias the function itself, so a self call is not one.
+            if let Some((_, helper)) = hashed.iter().find(|(id, _)| {
+                *id != self_id && callee.namespace == 0 && callee.index == id.as_u32()
+            }) {
+                return Err(format!(
+                    "function '{function_name}' would find storage by name hash ({helper}); every access must lower to an address"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2352,10 +2568,67 @@ pub(crate) fn append_abi_params_for_type_id(
         params.push(AbiParam::new(types::I32));
         params.push(AbiParam::new(types::I64));
         params.push(AbiParam::new(types::I32));
+        params.push(AbiParam::new(types::I64));
+        params.push(AbiParam::new(types::I64));
         Ok(())
     } else {
         params.push(AbiParam::new(clif_type_for_type_id(type_id, type_table)?));
         Ok(())
+    }
+}
+
+/// A guest function that returns an array returns its hash and writes its
+/// address words to a record the caller passes as a hidden last parameter
+/// (`ArrayReturnRecord`). Five return values do not fit in registers.
+fn append_abi_returns_for_type_id(
+    signature: &mut cranelift_codegen::ir::Signature,
+    type_id: TypeId,
+    type_table: &TypeTable,
+) -> Result<(), String> {
+    if type_id == TYPE_ID_VOID {
+        return Ok(());
+    }
+    signature
+        .returns
+        .push(AbiParam::new(clif_type_for_type_id(type_id, type_table)?));
+    if is_address_array_type(type_id, type_table) {
+        signature.params.push(AbiParam::new(types::I64));
+    }
+    Ok(())
+}
+
+/// Offsets in the record an array-returning function fills.
+struct ArrayReturnRecord;
+
+impl ArrayReturnRecord {
+    const DATA: i32 = 0;
+    const LENGTH: i32 = 8;
+    const CHAR_LENGTH: i32 = 16;
+    const LEN: i32 = 24;
+    const BYTES: u32 = 32;
+
+    fn store(builder: &mut FunctionBuilder<'_>, record: Value, words: ArrayViewWords) {
+        let flags = MemFlags::trusted();
+        builder.ins().store(flags, words.data, record, Self::DATA);
+        builder
+            .ins()
+            .store(flags, words.length, record, Self::LENGTH);
+        builder
+            .ins()
+            .store(flags, words.char_length, record, Self::CHAR_LENGTH);
+        builder.ins().store(flags, words.len, record, Self::LEN);
+    }
+
+    fn load(builder: &mut FunctionBuilder<'_>, record: Value) -> ArrayViewWords {
+        let flags = MemFlags::trusted();
+        ArrayViewWords {
+            data: builder.ins().load(types::I64, flags, record, Self::DATA),
+            length: builder.ins().load(types::I64, flags, record, Self::LENGTH),
+            char_length: builder
+                .ins()
+                .load(types::I64, flags, record, Self::CHAR_LENGTH),
+            len: builder.ins().load(types::I32, flags, record, Self::LEN),
+        }
     }
 }
 
@@ -2901,6 +3174,30 @@ pub(crate) fn try_emit_global_struct_copy_assignment(
         ));
     }
     fields.sort_by(|left, right| left.0.cmp(&right.0));
+    // A nested struct is copied through its leaf fields; its own path holds no value.
+    let parents: BTreeSet<String> = fields
+        .iter()
+        .filter_map(|(suffix, _)| {
+            suffix
+                .rsplit_once('.')
+                .map(|(parent, _)| parent.to_string())
+        })
+        .flat_map(|parent| {
+            let mut prefixes = Vec::new();
+            let mut rest = parent.as_str();
+            loop {
+                prefixes.push(rest.to_string());
+                match rest.rsplit_once('.') {
+                    Some((head, _)) => rest = head,
+                    None => break,
+                }
+            }
+            prefixes
+        })
+        .collect();
+    fields.retain(|(suffix, type_id)| {
+        !parents.contains(suffix) || is_collection_handle_type(*type_id, type_table)
+    });
 
     for (suffix, target_type) in &fields {
         if is_collection_handle_type(*target_type, type_table) {
@@ -3561,7 +3858,7 @@ pub(crate) fn emit_simple_statements(
                     type_table,
                 )?;
                 let array_view = if is_address_array_type(local_type_id, type_table) {
-                    let (data, len) = emit_array_view_words(
+                    let words = emit_array_view_words(
                         builder,
                         expression,
                         local_type_id,
@@ -3572,16 +3869,12 @@ pub(crate) fn emit_simple_statements(
                         constant_values,
                         type_table,
                     )?;
-                    Some(ArrayViewBinding {
-                        data_var: declare_new_pointer_variable(builder, next_variable, data)?,
-                        len_var: declare_new_variable(
-                            builder,
-                            next_variable,
-                            len,
-                            TYPE_ID_I32,
-                            type_table,
-                        )?,
-                    })
+                    Some(declare_array_view_binding(
+                        builder,
+                        next_variable,
+                        words,
+                        type_table,
+                    )?)
                 } else {
                     None
                 };
@@ -3783,7 +4076,7 @@ pub(crate) fn emit_simple_statements(
                                     ));
                                 }
                                 if let Some(view) = local.array_view {
-                                    let (data, len) = emit_array_view_words(
+                                    let words = emit_array_view_words(
                                         builder,
                                         expression,
                                         local.type_id,
@@ -3794,8 +4087,7 @@ pub(crate) fn emit_simple_statements(
                                         constant_values,
                                         type_table,
                                     )?;
-                                    builder.def_var(view.data_var, data);
-                                    builder.def_var(view.len_var, len);
+                                    define_array_view_binding(builder, view, words);
                                 }
                                 rhs.value
                             } else if is_i32_scalar_lane_type(local.type_id, type_table) {
@@ -3975,9 +4267,15 @@ pub(crate) fn emit_simple_statements(
                                         ));
                                     }
 
-                                    let base_value = builder.use_var(local.var);
-                                    let kind_value =
-                                        builder.ins().iconst(types::I32, i64::from(kind as i32));
+                                    let Some(cell) = local
+                                        .array_view
+                                        .and_then(|view| array_view_meta_cell(builder, view, kind))
+                                    else {
+                                        return Err(format!(
+                                            "assignment target '{}.{}' has no storage reachable by address",
+                                            base, suffix
+                                        ));
+                                    };
 
                                     let value = match op {
                                         AssignOp::Set => rhs.value,
@@ -3986,11 +4284,12 @@ pub(crate) fn emit_simple_statements(
                                         | AssignOp::Mul
                                         | AssignOp::Div
                                         | AssignOp::Mod => {
-                                            let current = builder.ins().call(
-                                                runtime_call_refs.collection_i32_load,
-                                                &[base_value, kind_value],
+                                            let current_value = builder.ins().load(
+                                                types::I32,
+                                                MemFlags::new(),
+                                                cell,
+                                                0,
                                             );
-                                            let current_value = builder.inst_results(current)[0];
                                             match op {
                                                 AssignOp::Add => {
                                                     builder.ins().iadd(current_value, rhs.value)
@@ -4012,10 +4311,7 @@ pub(crate) fn emit_simple_statements(
                                         }
                                     };
 
-                                    builder.ins().call(
-                                        runtime_call_refs.collection_i32_store,
-                                        &[base_value, kind_value, value],
-                                    );
+                                    builder.ins().store(MemFlags::new(), value, cell, 0);
                                     continue;
                                 }
                                 if let Some(field_types) =
@@ -4652,6 +4948,7 @@ pub(crate) fn emit_simple_statements(
                         continue;
                     }
                     let mut arg_values: Vec<Value> = Vec::with_capacity(args.len());
+                    let mut unaddressable_array_argument: Option<String> = None;
                     let mut arg_types: Vec<TypeId> = Vec::with_capacity(args.len());
                     let expected_params =
                         unambiguous_call_params(target, args.len(), call_signatures);
@@ -4709,7 +5006,7 @@ pub(crate) fn emit_simple_statements(
                         )?;
                         arg_values.push(binding.value);
                         if is_address_array_type(binding.type_id, type_table) {
-                            let (data, len) = emit_array_view_words(
+                            let words = emit_array_view_words(
                                 builder,
                                 arg,
                                 binding.type_id,
@@ -4719,8 +5016,13 @@ pub(crate) fn emit_simple_statements(
                                 internal_calls,
                                 constant_values,
                                 type_table,
-                            )?;
-                            arg_values.extend([data, len]);
+                            );
+                            push_array_argument_words(
+                                builder,
+                                words,
+                                &mut arg_values,
+                                &mut unaddressable_array_argument,
+                            );
                         }
                         arg_types.push(binding.type_id);
                     }
@@ -4742,6 +5044,9 @@ pub(crate) fn emit_simple_statements(
                                 named_struct_field_types,
                             )?;
                         } else {
+                            if let Some(error) = unaddressable_array_argument {
+                                return Err(error);
+                            }
                             let _ = emit_internal_call_for_signature(
                                 builder,
                                 runtime_call_refs,
@@ -4831,6 +5136,25 @@ pub(crate) fn emit_simple_statements(
                 }
                 if let Some(profile) = runtime_call_refs.profile.as_ref() {
                     emit_function_frame_boundary(builder, profile.frame_leave, function_id);
+                }
+                if is_address_array_type(expected_return_type, type_table) {
+                    let words = emit_array_view_words(
+                        builder,
+                        expression,
+                        binding.type_id,
+                        binding.value,
+                        values_by_name,
+                        runtime_call_refs,
+                        internal_calls,
+                        constant_values,
+                        type_table,
+                    )?;
+                    let record = internal_calls
+                        .array_return_record()
+                        .ok_or_else(|| "array return without a caller record".to_string())?;
+                    ArrayReturnRecord::store(builder, record, words);
+                    builder.ins().return_(&[value]);
+                    return Ok(true);
                 }
                 builder.ins().return_(&[value]);
                 return Ok(true);
@@ -5199,11 +5523,29 @@ pub(crate) fn emit_simple_statements(
                 let mut u16_array_base_ptrs: BTreeMap<String, Value> = BTreeMap::new();
                 let mut f32_array_base_ptrs: BTreeMap<String, Value> = BTreeMap::new();
                 let mut f64_array_base_ptrs: BTreeMap<String, Value> = BTreeMap::new();
-                if collection_info.element_type.is_some_and(|type_id| {
-                    is_i32_abi_compatible_type(type_id, type_table)
-                        && (owned_fixed.is_some()
-                            || (!is_u8_lane(type_table, type_id) && type_id != TYPE_ID_U16))
-                }) {
+                // An array parameter or local view brings its own address and length.
+                let local_array_view = values_by_name
+                    .get(collection_path)
+                    .and_then(|local| local.array_view);
+                if let Some(view) = local_array_view {
+                    loop_len_value = builder.use_var(view.len_var);
+                    let data = builder.use_var(view.data_var);
+                    let bases = match collection_info.element_type {
+                        Some(TYPE_ID_F32) => &mut f32_array_base_ptrs,
+                        Some(TYPE_ID_F64) => &mut f64_array_base_ptrs,
+                        Some(TYPE_ID_U16) => &mut u16_array_base_ptrs,
+                        Some(type_id) if is_u8_lane(type_table, type_id) => &mut u8_array_base_ptrs,
+                        _ => &mut i32_array_base_ptrs,
+                    };
+                    bases.insert(String::new(), data);
+                }
+                if local_array_view.is_none()
+                    && collection_info.element_type.is_some_and(|type_id| {
+                        is_i32_abi_compatible_type(type_id, type_table)
+                            && (owned_fixed.is_some()
+                                || (!is_u8_lane(type_table, type_id) && type_id != TYPE_ID_U16))
+                    })
+                {
                     let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
@@ -5229,9 +5571,10 @@ pub(crate) fn emit_simple_statements(
                     };
                     i32_array_base_ptrs.insert(String::new(), base);
                 }
-                if collection_info
-                    .element_type
-                    .is_some_and(|type_id| is_u8_lane(type_table, type_id))
+                if local_array_view.is_none()
+                    && collection_info
+                        .element_type
+                        .is_some_and(|type_id| is_u8_lane(type_table, type_id))
                 {
                     if let Some(direct) =
                         matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
@@ -5252,7 +5595,7 @@ pub(crate) fn emit_simple_statements(
                         );
                     }
                 }
-                if collection_info.element_type == Some(TYPE_ID_U16) {
+                if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_U16) {
                     if let Some(direct) =
                         matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
                             .then(|| runtime_call_refs.direct_storage.as_ref())
@@ -5272,7 +5615,7 @@ pub(crate) fn emit_simple_statements(
                         );
                     }
                 }
-                if collection_info.element_type == Some(TYPE_ID_F32) {
+                if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_F32) {
                     let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
@@ -5298,7 +5641,7 @@ pub(crate) fn emit_simple_statements(
                     };
                     f32_array_base_ptrs.insert(String::new(), base);
                 }
-                if collection_info.element_type == Some(TYPE_ID_F64) {
+                if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_F64) {
                     let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
@@ -12420,6 +12763,7 @@ fn emit_resolved_call(
         }
     }
     let mut arg_values = Vec::with_capacity(args.len());
+    let mut unaddressable_array_argument: Option<String> = None;
     let mut arg_types = Vec::with_capacity(args.len());
     for (arg_index, arg) in args.iter().enumerate() {
         if let Some(struct_view) = try_emit_struct_view_value(
@@ -12473,7 +12817,7 @@ fn emit_resolved_call(
         )?;
         arg_values.push(binding.value);
         if is_address_array_type(binding.type_id, type_table) {
-            let (data, len) = emit_array_view_words(
+            let words = emit_array_view_words(
                 builder,
                 arg,
                 binding.type_id,
@@ -12483,8 +12827,13 @@ fn emit_resolved_call(
                 internal_calls,
                 constant_values,
                 type_table,
-            )?;
-            arg_values.extend([data, len]);
+            );
+            push_array_argument_words(
+                builder,
+                words,
+                &mut arg_values,
+                &mut unaddressable_array_argument,
+            );
         }
         arg_types.push(binding.type_id);
     }
@@ -12496,6 +12845,11 @@ fn emit_resolved_call(
         named_struct_field_types,
     )?;
 
+    if signature.extern_symbol.is_none() {
+        if let Some(error) = unaddressable_array_argument {
+            return Err(error);
+        }
+    }
     let result = if signature.extern_symbol.is_some() {
         emit_extern_call_for_signature(
             builder,
@@ -12679,11 +13033,15 @@ pub(crate) fn emit_simple_expression(
                                 type_id: TYPE_ID_I32,
                             });
                         }
-                        if let (CollectionMetaKind::MaxLength, Some(view)) =
-                            (kind, local.array_view)
-                        {
+                        if let Some(view) = local.array_view {
+                            let value = match array_view_meta_cell(builder, view, kind) {
+                                Some(cell) => {
+                                    builder.ins().load(types::I32, MemFlags::new(), cell, 0)
+                                }
+                                None => builder.use_var(view.len_var),
+                            };
                             return Ok(ValueBinding {
-                                value: builder.use_var(view.len_var),
+                                value,
                                 type_id: TYPE_ID_I32,
                             });
                         }
@@ -12997,7 +13355,7 @@ pub(crate) fn emit_simple_expression(
                     named_struct_field_types,
                     foreach_bindings,
                 )?;
-                return emit_asset_path_select(builder, paths, index, type_table);
+                return emit_asset_path_select(builder, internal_calls, paths, index, type_table);
             }
             if let Some(result) = try_emit_typed_pool_call(
                 builder,
@@ -13207,6 +13565,7 @@ pub(crate) fn emit_simple_expression(
                 };
             }
             let mut arg_values: Vec<Value> = Vec::with_capacity(args.len());
+            let mut unaddressable_array_argument: Option<String> = None;
             let mut arg_types: Vec<TypeId> = Vec::with_capacity(args.len());
             let expected_params = unambiguous_call_params(target, args.len(), call_signatures);
             for (arg_index, arg) in args.iter().enumerate() {
@@ -13264,7 +13623,7 @@ pub(crate) fn emit_simple_expression(
                 )?;
                 arg_values.push(binding.value);
                 if is_address_array_type(binding.type_id, type_table) {
-                    let (data, len) = emit_array_view_words(
+                    let words = emit_array_view_words(
                         builder,
                         arg,
                         binding.type_id,
@@ -13274,8 +13633,13 @@ pub(crate) fn emit_simple_expression(
                         internal_calls,
                         constant_values,
                         type_table,
-                    )?;
-                    arg_values.extend([data, len]);
+                    );
+                    push_array_argument_words(
+                        builder,
+                        words,
+                        &mut arg_values,
+                        &mut unaddressable_array_argument,
+                    );
                 }
                 arg_types.push(binding.type_id);
             }
@@ -13494,6 +13858,9 @@ pub(crate) fn emit_simple_expression(
                     value,
                     type_id: signature.return_type,
                 });
+            }
+            if let Some(error) = unaddressable_array_argument {
+                return Err(error);
             }
             let value = emit_internal_call_for_signature(
                 builder,
@@ -15890,12 +16257,14 @@ fn emit_local_indexed_collection_load_for_handle(
     let index_binding = normalize_index_binding(index_binding, type_table)?;
     if let Some(address) = element_address {
         // Reached by address: the caller has already checked the bounds.
-        let value = if address_array_element_bytes(collection_type, type_table) == 1 {
-            builder
+        let value = match address_array_element_bytes(collection_type, type_table) {
+            1 => builder
                 .ins()
-                .uload8(types::I32, MemFlags::new(), address, 0)
-        } else {
-            emit_load_at(builder, address, resolved, type_table)?
+                .uload8(types::I32, MemFlags::new(), address, 0),
+            2 => builder
+                .ins()
+                .uload16(types::I32, MemFlags::new(), address, 0),
+            _ => emit_load_at(builder, address, resolved, type_table)?,
         };
         return Ok(ValueBinding {
             value,
@@ -16490,6 +16859,7 @@ fn emit_direct_array_store(
 /// string handle of the indexed path.
 fn emit_asset_path_select(
     builder: &mut FunctionBuilder<'_>,
+    internal_calls: &mut InternalCallMode<'_>,
     paths: &[String],
     index: ValueBinding,
     type_table: &TypeTable,
@@ -16497,18 +16867,40 @@ fn emit_asset_path_select(
     let index = normalize_index_binding(index, type_table)?.value;
     let len = builder.ins().iconst(types::I32, paths.len() as i64);
     emit_array_bounds_trap(builder, index, len, true);
-    let mut handles = paths.iter().map(|path| hash_string_literal(path));
-    let first = handles
-        .next()
+    let (first, rest) = paths
+        .split_first()
         .ok_or_else(|| "AssetPaths constant has no paths".to_string())?;
-    let mut selected = builder.ins().iconst(types::I32, i64::from(first));
-    for (position, handle) in handles.enumerate() {
+    // The selected path's handle, and its literal copy's header and length, so
+    // the path can be passed on by address.
+    let mut selected = builder
+        .ins()
+        .iconst(types::I32, i64::from(hash_string_literal(first)));
+    let mut header = internal_calls.literal_bytes_address(builder, first)?;
+    let mut byte_len = builder.ins().iconst(types::I32, first.len() as i64);
+    for (position, path) in rest.iter().enumerate() {
         let matches = builder
             .ins()
             .icmp_imm(IntCC::Equal, index, position as i64 + 1);
-        let handle = builder.ins().iconst(types::I32, i64::from(handle));
+        let handle = builder
+            .ins()
+            .iconst(types::I32, i64::from(hash_string_literal(path)));
         selected = builder.ins().select(matches, handle, selected);
+        let path_header = internal_calls.literal_bytes_address(builder, path)?;
+        header = builder.ins().select(matches, path_header, header);
+        let path_len = builder.ins().iconst(types::I32, path.len() as i64);
+        byte_len = builder.ins().select(matches, path_len, byte_len);
     }
+    let data = builder.ins().iadd_imm(header, LITERAL_HEADER_BYTES);
+    let char_length = builder.ins().iadd_imm(header, 4);
+    internal_calls.record_array_words(
+        selected,
+        ArrayViewWords {
+            data,
+            len: byte_len,
+            length: header,
+            char_length,
+        },
+    );
     Ok(ValueBinding {
         value: selected,
         type_id: type_table.string_literal_type_id().unwrap_or(TYPE_ID_I32),
@@ -17676,7 +18068,6 @@ fn build_direct_runtime_call_import_ids(
         };
     }
     Ok(RuntimeCallImportIds {
-        collection_runtime: uses_collection_runtime,
         print_i32,
         print_string,
         sin_fast,
@@ -17744,17 +18135,9 @@ fn build_direct_runtime_call_import_ids(
             uses_collection_runtime,
             declare_f64_array_ptr_import(module, "stasis_jit_global_f64_array_ptr", linkage,)
         ),
-        text_bytes_ptr: storage_import!(
-            uses_collection_runtime,
-            declare_i32_array_ptr_import(module, "stasis_jit_text_bytes_ptr", linkage,)
-        ),
         collection_i32_load: storage_import!(
             uses_collection_runtime,
             declare_i32_call_import(module, "stasis_jit_collection_i32_load", linkage, 2,)
-        ),
-        collection_i32_store: storage_import!(
-            uses_collection_runtime,
-            declare_void_call_import(module, "stasis_jit_collection_i32_store", linkage, 3,)
         ),
         debug_frame_enter: debug_instrumentation
             .then(|| declare_void_call_import(module, "stasis_jit_debug_frame_enter", linkage, 1))
@@ -17826,7 +18209,6 @@ pub(crate) fn build_runtime_call_refs(
             frame_leave: module.declare_func_in_func(frame_leave, func),
         });
     Ok(RuntimeCallRefs {
-        collection_runtime: imports.collection_runtime,
         print_i32: module.declare_func_in_func(imports.print_i32, func),
         print_string: module.declare_func_in_func(imports.print_string, func),
         sin_fast: module.declare_func_in_func(imports.sin_fast, func),
@@ -17846,9 +18228,7 @@ pub(crate) fn build_runtime_call_refs(
         global_f64_array_load: module.declare_func_in_func(imports.global_f64_array_load, func),
         global_f64_array_store: module.declare_func_in_func(imports.global_f64_array_store, func),
         global_f64_array_ptr: module.declare_func_in_func(imports.global_f64_array_ptr, func),
-        text_bytes_ptr: module.declare_func_in_func(imports.text_bytes_ptr, func),
         collection_i32_load: module.declare_func_in_func(imports.collection_i32_load, func),
-        collection_i32_store: module.declare_func_in_func(imports.collection_i32_store, func),
         debug,
         profile,
         extern_calls: imports
