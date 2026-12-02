@@ -6895,6 +6895,9 @@ pub struct EmbeddedGraphicsHost {
     pub load_sprite: fn(&[u8], i32, i32) -> i32,
     /// Creates a sprite from straight-alpha RGBA bytes (width x height).
     pub create_sprite_rgba: fn(&[u8], i32, i32) -> i32,
+    /// Changes when published sprites lost their pixels and must be
+    /// published again.
+    pub published_generation: fn() -> i32,
     pub release_sprite: fn(i32),
     pub load_font: fn(&[u8], i32) -> i32,
     pub font_status: fn(i32) -> i32,
@@ -8225,8 +8228,8 @@ fn publish_sprite_rgba(
 /// them report a constant.
 #[no_mangle]
 pub extern "C" fn stasis_jit_gfx_published_generation() -> i32 {
-    if embedded_graphics_host().is_some() {
-        return 1;
+    if let Some(host) = embedded_graphics_host() {
+        return (host.published_generation)();
     }
     let Ok(api) = stasis_graphics_assets_api() else {
         return 1;
@@ -10277,6 +10280,7 @@ mod tests {
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
             create_sprite_rgba: |_, _, _| 0,
+            published_generation: || 1,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -10313,6 +10317,7 @@ mod tests {
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
             create_sprite_rgba: |_, _, _| 0,
+            published_generation: || 1,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -10355,6 +10360,7 @@ mod tests {
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
             create_sprite_rgba: |_, _, _| 0,
+            published_generation: || 1,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,

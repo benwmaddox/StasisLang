@@ -44,6 +44,11 @@ final class WorkshopTextureProvider implements StasisPreviewRenderer.TextureProv
     private final ArrayList<DynamicTextTexture> dynamicTextTextures = new ArrayList<>();
     private final ArrayList<AtlasPage> atlasPages = new ArrayList<>();
     private final ArrayList<AtlasPage> dedicatedAtlasPages = new ArrayList<>();
+    // Atlas regions of published sprites that were released, by size, so a
+    // game that keeps publishing same-sized images reuses them instead of
+    // growing the atlas. Valid for the current resource generation only.
+    private final java.util.HashMap<Long, java.util.ArrayDeque<int[]>> freePublishedRegions =
+            new java.util.HashMap<>();
     private final int[] deletedTexture = new int[1];
     private File manifest;
     private String projectRootPath;
@@ -234,6 +239,10 @@ final class WorkshopTextureProvider implements StasisPreviewRenderer.TextureProv
     @Override
     public int textureFor(int handle, AndroidRasterPlan.Requirement requirement) {
         if (usesFallbackSprite(handle)) return fallbackTexture();
+        if (isPublishedHandleRange(handle)) {
+            int published = publishedTextureFor(handle);
+            if (published != 0) return published;
+        }
         SpriteTexture cached = textures.get(handle);
         AndroidRasterPlan.Result cachedPlan = null;
         if (cached != null) {
@@ -362,11 +371,87 @@ final class WorkshopTextureProvider implements StasisPreviewRenderer.TextureProv
         SpriteTexture cached = textures.get(handle);
         if (cached == null) return;
         textures.remove(handle);
+        if (cached.exactIdentity.startsWith(PUBLISHED_IDENTITY_PREFIX)
+                && cached.matches(surfaceGeneration, rendererGeneration)) {
+            AtlasPage page = pageForTexture(cached.texture);
+            if (page != null) {
+                java.util.ArrayDeque<int[]> free = freePublishedRegions.get(
+                        publishedSizeKey(cached.rasterWidth, cached.rasterHeight));
+                if (free == null) {
+                    free = new java.util.ArrayDeque<>();
+                    freePublishedRegions.put(
+                            publishedSizeKey(cached.rasterWidth, cached.rasterHeight), free);
+                }
+                free.add(new int[] {cached.texture, Math.round(cached.u0 * page.width),
+                        Math.round(cached.v0 * page.height)});
+            }
+        }
         releaseSpriteIfUnreferenced(cached);
+    }
+
+    private static long publishedSizeKey(int width, int height) {
+        return ((long)width << 32) | (height & 0xffffffffL);
     }
 
     static boolean usesFallbackSprite(int handle) {
         return handle == 0;
+    }
+
+    // Sprites the game painted and published use handles in this range (see
+    // PUBLISHED_SPRITE_BASE in the Rust bridge). A manifest handle may fall
+    // in it too; the bridge then reports the handle as not published.
+    static final int PUBLISHED_HANDLE_BASE = 0x7F000000;
+    static final String PUBLISHED_IDENTITY_PREFIX = "published:";
+
+    static boolean isPublishedHandleRange(int handle) {
+        return handle > PUBLISHED_HANDLE_BASE;
+    }
+
+    /**
+     * The texture for a sprite published from painted pixels, uploaded at its
+     * exact size (never rescaled for density). Returns 0 when the handle is
+     * not a published sprite. The pixels are handed over once; if they are
+     * needed again after a lost surface the bridge tells the game to publish
+     * again and the fallback texture is drawn until it does.
+     */
+    private int publishedTextureFor(int handle) {
+        SpriteTexture cached = textures.get(handle);
+        if (cached != null && cached.exactIdentity.startsWith(PUBLISHED_IDENTITY_PREFIX)) {
+            if (cached.matches(surfaceGeneration, rendererGeneration)) return cached.texture;
+            textures.remove(handle);
+            releaseSpriteIfUnreferenced(cached);
+        } else if (cached != null) {
+            return 0;
+        }
+        int[] data = MainActivity.nativeTakePublishedSprite(handle);
+        if (data == null || data.length < 2) return 0;
+        int width = data[0];
+        int height = data[1];
+        if (data.length != 2 + width * height) return fallbackTexture();
+        try {
+            ensureAtlas();
+            Bitmap bitmap = Bitmap.createBitmap(data, 2, width, width, height,
+                    Bitmap.Config.ARGB_8888);
+            long bytes = 4L * width * height;
+            SpriteTexture uploaded;
+            try {
+                java.util.ArrayDeque<int[]> free = freePublishedRegions.get(
+                        publishedSizeKey(width, height));
+                uploaded = uploadSprite(
+                        new DecodedSprite(bitmap, width, height, false, bytes, bytes),
+                        PUBLISHED_IDENTITY_PREFIX + handle + ":" + surfaceGeneration + ":"
+                                + rendererGeneration,
+                        manifestStamp, width, height,
+                        free == null ? null : free.poll());
+            } finally {
+                bitmap.recycle();
+            }
+            textures.put(handle, uploaded);
+            return uploaded.texture;
+        } catch (Exception error) {
+            recordFailure("sprite", handle, "<published>", width, height, error);
+            return fallbackTexture();
+        }
     }
 
     @Override
@@ -982,6 +1067,7 @@ final class WorkshopTextureProvider implements StasisPreviewRenderer.TextureProv
         }
         atlasPages.clear();
         dedicatedAtlasPages.clear();
+        freePublishedRegions.clear();
         atlasLayout = null;
         placeholderRegion = null;
         maximumTextureSize = 0;
@@ -1107,14 +1193,27 @@ final class WorkshopTextureProvider implements StasisPreviewRenderer.TextureProv
     private SpriteTexture uploadSprite(DecodedSprite decoded, String exactIdentity,
             long checkedStamp,
             int logicalWidth, int logicalHeight) throws IOException {
+        return uploadSprite(decoded, exactIdentity, checkedStamp, logicalWidth, logicalHeight,
+                null);
+    }
+
+    /** reuse: {page texture, x, y} of a freed region of the same size, or null. */
+    private SpriteTexture uploadSprite(DecodedSprite decoded, String exactIdentity,
+            long checkedStamp,
+            int logicalWidth, int logicalHeight, int[] reuse) throws IOException {
         Bitmap bitmap = decoded.bitmap;
         ensureAtlas();
-        WorkshopSpriteAtlas.Region region = atlasLayout.allocate(
+        AtlasPage reusedPage = reuse == null ? null : pageForTexture(reuse[0]);
+        WorkshopSpriteAtlas.Region region = reusedPage != null ? null : atlasLayout.allocate(
                 bitmap.getWidth(), bitmap.getHeight());
         AtlasPage page;
         int x;
         int y;
-        if (region != null) {
+        if (reusedPage != null) {
+            page = reusedPage;
+            x = reuse[1];
+            y = reuse[2];
+        } else if (region != null) {
             while (atlasPages.size() <= region.page) atlasPages.add(createAtlasPage(
                     atlasLayout.pageSize(), atlasLayout.pageSize()));
             page = atlasPages.get(region.page);
@@ -1144,7 +1243,7 @@ final class WorkshopTextureProvider implements StasisPreviewRenderer.TextureProv
                 throw new IOException("Android atlas upload failed with GL error " + error);
             }
             atlasUploadBytes += (long)padded.getWidth() * padded.getHeight() * 4L;
-            atlasLiveRegions += 1;
+            if (reusedPage == null) atlasLiveRegions += 1;
         } finally {
             padded.recycle();
         }

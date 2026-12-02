@@ -46,6 +46,8 @@ typedef char *(*stasis_android_bridge_inspect_runtime_state_fn)(const char *proj
 typedef char *(*stasis_android_bridge_set_i32_global_fn)(const char *project_root, const char *entry_file, const char *path, int value);
 typedef char *(*stasis_android_bridge_get_i32_global_fn)(const char *project_root, const char *entry_file, const char *path);
 typedef char *(*stasis_android_bridge_resolve_sprite_asset_fn)(const char *project_root, int handle);
+typedef int (*stasis_android_bridge_take_published_sprite_fn)(
+        int handle, int *width, int *height, int *argb, int capacity);
 typedef char *(*stasis_android_bridge_drain_sprite_releases_fn)(void);
 typedef char *(*stasis_android_bridge_poll_sprite_release_cancellations_fn)(void);
 typedef char *(*stasis_android_bridge_resolve_cached_text_fn)(const char *project_root, int handle);
@@ -98,6 +100,7 @@ typedef struct RustBridgeApi {
     stasis_android_bridge_set_i32_global_fn set_i32_global;
     stasis_android_bridge_get_i32_global_fn get_i32_global;
     stasis_android_bridge_resolve_sprite_asset_fn resolve_sprite_asset;
+    stasis_android_bridge_take_published_sprite_fn take_published_sprite;
     stasis_android_bridge_drain_sprite_releases_fn drain_sprite_releases;
     stasis_android_bridge_poll_sprite_release_cancellations_fn poll_sprite_release_cancellations;
     stasis_android_bridge_resolve_cached_text_fn resolve_cached_text;
@@ -394,6 +397,8 @@ static RustBridgeApi *load_rust_bridge_api(void) {
             (stasis_android_bridge_get_i32_global_fn)dlsym(rust_bridge_api.handle, "stasis_android_bridge_get_i32_global");
     rust_bridge_api.resolve_sprite_asset =
             (stasis_android_bridge_resolve_sprite_asset_fn)dlsym(rust_bridge_api.handle, "stasis_android_bridge_resolve_sprite_asset");
+    rust_bridge_api.take_published_sprite =
+            (stasis_android_bridge_take_published_sprite_fn)dlsym(rust_bridge_api.handle, "stasis_android_bridge_take_published_sprite");
     rust_bridge_api.drain_sprite_releases =
             (stasis_android_bridge_drain_sprite_releases_fn)dlsym(rust_bridge_api.handle, "stasis_android_bridge_drain_sprite_releases");
     rust_bridge_api.poll_sprite_release_cancellations =
@@ -749,6 +754,43 @@ Java_com_stasislang_workshop_MainActivity_nativeResolveSpriteAsset(
     }
     jstring result = (*env)->NewStringUTF(env, message);
     bridge->free_string(message);
+    return result;
+}
+
+/* Pixels of a sprite the guest published, handed over once. Returns null when
+ * the handle is not a published sprite, {width, height} alone when its pixels
+ * are gone (the guest is told to publish again), and {width, height, ARGB...}
+ * otherwise. */
+JNIEXPORT jintArray JNICALL
+Java_com_stasislang_workshop_MainActivity_nativeTakePublishedSprite(
+        JNIEnv *env, jclass activity_class, jint handle) {
+    (void)activity_class;
+    RustBridgeApi *bridge = load_rust_bridge_api();
+    if (bridge == NULL || bridge->take_published_sprite == NULL) return NULL;
+    int width = 0;
+    int height = 0;
+    int status = bridge->take_published_sprite((int)handle, &width, &height, NULL, 0);
+    if (status == 0 || width <= 0 || height <= 0) return NULL;
+    jint size[2] = {(jint)width, (jint)height};
+    if (status == 2) {
+        jintArray lost = (*env)->NewIntArray(env, 2);
+        if (lost != NULL) (*env)->SetIntArrayRegion(env, lost, 0, 2, size);
+        return lost;
+    }
+    jsize count = (jsize)width * (jsize)height;
+    jintArray result = (*env)->NewIntArray(env, count + 2);
+    if (result == NULL) return NULL;
+    jint *values = (*env)->GetIntArrayElements(env, result, NULL);
+    if (values == NULL) return NULL;
+    values[0] = size[0];
+    values[1] = size[1];
+    status = bridge->take_published_sprite((int)handle, &width, &height, (int *)(values + 2), (int)count);
+    (*env)->ReleaseIntArrayElements(env, result, values, 0);
+    if (status != 1) {
+        jintArray lost = (*env)->NewIntArray(env, 2);
+        if (lost != NULL) (*env)->SetIntArrayRegion(env, lost, 0, 2, size);
+        return lost;
+    }
     return result;
 }
 
