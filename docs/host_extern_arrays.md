@@ -30,6 +30,9 @@ same position. Other parameters are unchanged. Struct-view parameters
   `data`, stores the byte count in `*length`, and stores the character count
   in `*char_length` when that pointer is non-null and differs from `length`.
 - For `ascii` text, `char_length == length`.
+- Bulk byte and copy operations (`sys_*`) check their range against `len`.
+  A string literal is a valid argument: reading it is fine, and a write
+  changes only that constant copy.
 
 ## Lifetime
 

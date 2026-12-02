@@ -53,8 +53,8 @@ The block is aligned to 8 bytes.
   address is `base + W_k`.
 - A nested view (`self.player`, `self.pointers[j]`) is plain arithmetic on the parent's base.
 - An array parameter is `{data, len}`: the first element's address and the element count, plus
-  the addresses of its `.length` and `.char_length` cells. For now it also carries the array's
-  name hash for host externs (see Status).
+  the addresses of its `.length` and `.char_length` cells. Native code also carries the array's
+  name hash for now (see Status).
 
 ## Storage and the runtime
 
@@ -129,12 +129,17 @@ is no hashed fallback.
    picked a field's storage by the view's base are gone. A struct type with an instance outside
    any block is a compile error when used as a view. The web host reads view fields at their
    offsets (`collectionViewAbiVersion` 3). Enum fields are `i32` members in every target's blocks.
-6. Done: Wasm arrays by address. An array argument is the same five words as in item 4, passed as
-   five `i32` values, and a function that returns an array returns five values. Each string
-   literal sits in memory as `{length, char_length}` and then its bytes, so a literal is passed
-   like any array (`binding.offset` still points at the bytes). The `.length` and `.char_length`
-   cells of top-level text globals are memory cells, and the web host reads them at their
-   offsets. The lookups that found an array's storage, length cell or literal bytes by handle are
-   deleted. The checked byte operations trap for an array that is not global state (a literal):
-   its data address is at or past the end of the state. Host externs still take the handle
-   word.
+6. Done: Wasm arrays by address. An array argument is four `i32` words, `{data, len, length,
+   char_length}`, and a function that returns an array returns four values. Each string literal
+   sits in memory as `{length, char_length}` and then its bytes, so a literal is passed like any
+   array (`binding.offset` still points at the bytes). The `.length` and `.char_length` cells of
+   top-level text globals are memory cells, and the web host reads them at their offsets. The
+   lookups that found an array's storage, length cell or literal bytes by handle are deleted.
+7. Done: host externs take arrays by address (`docs/host_extern_arrays.md`). Every array or text
+   argument of a host extern is the array's words without the hash: `{data, len, length,
+   char_length}`, pointers in native code and memory offsets in Wasm. The native, Android and
+   web hosts read and write the array in place; their name-hash and literal-id resolvers are
+   deleted. A string literal is a constant copy that any array operation may read, including the
+   bulk byte operations, which check the range against `len`. Native array words still carry the
+   hash for the remaining runtime helpers; struct views passed to host externs still carry their
+   path hash.
