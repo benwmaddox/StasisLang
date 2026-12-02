@@ -2520,3 +2520,26 @@ libs and the web host node tests.
 Verification: `wasm_array_param_offsets` (fails before this change: 3975 vs
 1672 bytes of growth from 2 to 8 arrays; passes after), the compiler lib
 suite, every `*_wasm` target, `no_name_hash_lookups`, the web host node tests.
+
+## 2026-12-02 - Host externs take arrays by address
+
+- Every array or text argument of a host extern is passed as the array's
+  words, `{data, len, length, char_length}` (`docs/host_extern_arrays.md`,
+  `docs/state_blocks.md` Status 7): pointers in JIT, AOT and Android, memory
+  offsets on the web. The hosts read and write in place.
+- Deleted the hosts' name-hash and literal-id resolvers for these arguments:
+  dynload `jit_text_arg_bytes` and its helpers, the Android runtime's
+  `resolve_text`, and the web host's handle-keyed layout maps and literal
+  table lookups. Web storage scope and key now accept runtime text buffers.
+- Wasm arrays drop the handle word (five words to four).
+- String literals are valid arguments to the bulk byte operations (user
+  decision); every `sys_*` op checks its range against `len`. The native
+  copy helper no longer allocates.
+- Module sizes (B2 -> C1): brickout_defense 201116 -> 197866, swarm_field
+  20654 -> 20645, Bannerfall 88035 -> 86068, DollyHouse 63412 -> 63799,
+  RobotTournaments 82038 -> 82344, TowerIdle 103998 -> 103385.
+
+Verification: `stasis_compiler` lib and all 50 test targets (1226 tests),
+`stasis_dynload`/`stasis_runner`/`stasis_browser_compiler` libs (165), the
+Android runtime C test, web host node tests (322), the desktop input seam,
+web packages of TowerIdle and Brickout Defense played in the browser.
