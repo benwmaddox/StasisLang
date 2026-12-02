@@ -983,7 +983,10 @@ fn build_memory_bindings(
         if is_nested_fixed_array_collection_path(path, &analysis.collection_infos, types) {
             continue;
         }
-        if let Some(type_id) = collection.element_type.filter(|_| !bindings.contains_key(path)) {
+        if let Some(type_id) = collection
+            .element_type
+            .filter(|_| !bindings.contains_key(path))
+        {
             let width = storage_width(type_id, types, &analysis.named_struct_field_types).map_err(
                 |error| format!("web collection '{path}' has unsupported element storage: {error}"),
             )?;
@@ -1106,7 +1109,10 @@ fn build_memory_bindings(
     // array value can carry their addresses.
     for (path, type_id) in &analysis.global_path_types {
         let is_text = types.type_info(*type_id).is_some_and(|info| {
-            matches!(info.category, TypeCategory::AsciiFixed | TypeCategory::Utf8Fixed)
+            matches!(
+                info.category,
+                TypeCategory::AsciiFixed | TypeCategory::Utf8Fixed
+            )
         });
         if !is_text {
             continue;
@@ -1212,7 +1218,10 @@ fn struct_block_place(
         base += count * member.start;
         match member.kind {
             MemberKind::Struct(inner) => element = inner,
-            MemberKind::StructArray { element: inner, len } if count == 1 => {
+            MemberKind::StructArray {
+                element: inner,
+                len,
+            } if count == 1 => {
                 element = inner;
                 count = len;
             }
@@ -1868,7 +1877,11 @@ fn encode_module(
             intern_wasm_signature(
                 WasmSignature {
                     params: op.wasm_params(),
-                    results: if op.returns_index() { vec![I32] } else { Vec::new() },
+                    results: if op.returns_index() {
+                        vec![I32]
+                    } else {
+                        Vec::new()
+                    },
                 },
                 &mut wasm_signature_indices,
                 &mut wasm_signatures,
@@ -2163,7 +2176,7 @@ fn encode_module(
         code_section.extend(body);
     }
     for op in &byte_ops {
-        let body = encode_byte_op(*op, has_memory);
+        let body = encode_byte_op(*op, has_memory, memory_bytes);
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
     }
@@ -3483,8 +3496,7 @@ fn encode_statements(
                     continue;
                 }
                 if array_local(&binding, context) {
-                    let value_type =
-                        encode_array_words(expression, binding.type_id, context, out)?;
+                    let value_type = encode_array_words(expression, binding.type_id, context, out)?;
                     if !context
                         .types
                         .is_argument_compatible_with_param(value_type, binding.type_id)
@@ -3542,8 +3554,7 @@ fn encode_statements(
                             continue;
                         }
                         if suffix.is_empty()
-                            && receiver_struct_array(collection_path, context)?
-                                .is_some()
+                            && receiver_struct_array(collection_path, context)?.is_some()
                         {
                             encode_receiver_struct_collection_copy(
                                 collection_path,
@@ -4700,7 +4711,9 @@ fn encode_receiver_array_address(
         .ok_or_else(|| "web receiver array has no view metadata".to_string())?;
     let struct_type = binding.receiver.type_id;
     if binding.suffix.is_empty() {
-        let place = context.struct_blocks.place(struct_type, &binding.field_name)?;
+        let place = context
+            .struct_blocks
+            .place(struct_type, &binding.field_name)?;
         let len = place.array_len.ok_or_else(|| {
             format!(
                 "web receiver field '{struct_type}.{}' is not an array",
@@ -5173,9 +5186,7 @@ fn encode_struct_view_expr(
                     out.push(0x6a);
                     return Ok(collection.element_type);
                 }
-                if receiver_struct_array(&binding.collection_path, context)?
-                    .is_some()
-                {
+                if receiver_struct_array(&binding.collection_path, context)?.is_some() {
                     let collection_type = encode_named_struct_array_view_expr(
                         &SimpleExpr::Identifier(binding.collection_path.clone()),
                         context,
@@ -5667,7 +5678,6 @@ fn encode_struct_field_load_with_prevalidated_index(
     Ok(field_type)
 }
 
-
 fn encode_struct_field_store_from_local(
     binding: &LocalBinding,
     suffix: &str,
@@ -6029,7 +6039,10 @@ fn encode_local_collection_store(
         );
     }
     if !array_local(&binding, context) {
-        return Err(format!("web local of type {} is not an array", binding.type_id));
+        return Err(format!(
+            "web local of type {} is not an array",
+            binding.type_id
+        ));
     }
     let width = storage_width(element_type, context.types, context.named_structs)?;
     emit_array_element_address(binding.index, context.scratch_index, width, out);
@@ -6051,7 +6064,10 @@ fn encode_local_collection_load(
         return Ok(element_type);
     }
     if !array_local(&binding, context) {
-        return Err(format!("web local of type {} is not an array", binding.type_id));
+        return Err(format!(
+            "web local of type {} is not an array",
+            binding.type_id
+        ));
     }
     let width = storage_width(element_type, context.types, context.named_structs)?;
     emit_array_element_address(binding.index, context.scratch_index, width, out);
@@ -6334,7 +6350,10 @@ fn length_cell_address(context: &EncodeContext<'_>, path: &str, suffix: &str) ->
 
 fn is_utf8_type(type_id: TypeId, types: &TypeTable) -> bool {
     types.type_info(type_id).is_some_and(|info| {
-        matches!(info.category, TypeCategory::Utf8Fixed | TypeCategory::Utf8View)
+        matches!(
+            info.category,
+            TypeCategory::Utf8Fixed | TypeCategory::Utf8View
+        )
     })
 }
 
@@ -6359,7 +6378,13 @@ fn encode_array_words(
                 .get(&handle)
                 .ok_or_else(|| format!("web string literal {handle} has no storage"))?;
             let header = literal.offset as i32 - STRING_LITERAL_HEADER as i32;
-            for word in [handle, literal.offset as i32, literal.byte_len, header, header + 4] {
+            for word in [
+                handle,
+                literal.offset as i32,
+                literal.byte_len,
+                header,
+                header + 4,
+            ] {
                 push_i32(word, out);
             }
             Ok(expected)
@@ -6409,8 +6434,13 @@ fn encode_array_words(
                 } else {
                     length
                 };
-                for word in [binding.handle, binding.offset as i32, binding.len, length, char_length]
-                {
+                for word in [
+                    binding.handle,
+                    binding.offset as i32,
+                    binding.len,
+                    length,
+                    char_length,
+                ] {
                     push_i32(word, out);
                 }
                 // The checker has matched the argument to the parameter.
@@ -6460,7 +6490,9 @@ fn encode_receiver_array_words(
         .array_len
         .ok_or_else(|| format!("web receiver field '{name}' is not an array"))?;
     if block_leaf_width(place.kind_element) != width {
-        return Err(format!("web receiver array '{name}' has a different element width"));
+        return Err(format!(
+            "web receiver array '{name}' has a different element width"
+        ));
     }
     encode_receiver_array_handle(binding, out);
     emit_view_field_address(binding.receiver.index, view.len, &[view.index], place, out);
@@ -6486,13 +6518,19 @@ fn encode_array_call(
     else {
         return Err("web array call expected".to_string());
     };
-    let (index, encoded_args) =
-        resolve_call(target, args, Some(expected), resolved_target.as_ref(), context)?;
+    let (index, encoded_args) = resolve_call(
+        target,
+        args,
+        Some(expected),
+        resolved_target.as_ref(),
+        context,
+    )?;
     let signature = context
         .signatures
         .get(index as usize)
         .ok_or_else(|| format!("missing web signature for '{target}'"))?;
-    if signature.import || !is_wasm_array_type(signature.result, context.types, context.named_structs)
+    if signature.import
+        || !is_wasm_array_type(signature.result, context.types, context.named_structs)
     {
         return Err(format!(
             "web call '{target}' does not return an array value here"
@@ -7882,18 +7920,6 @@ fn encode_byte_op_call(
             args.len()
         ));
     }
-    // A literal has no writable byte storage; JIT and AOT reject it at run
-    // time, so the call traps here too.
-    if args.iter().enumerate().any(|(position, argument)| {
-        op.argument_type(position).is_none() && matches!(argument, SimpleExpr::StringLiteral(_))
-    }) {
-        out.push(0x00);
-        return Ok(if op.returns_index() {
-            TYPE_ID_I32
-        } else {
-            TYPE_ID_VOID
-        });
-    }
     for (position, argument) in args.iter().enumerate() {
         match op.argument_type(position) {
             Some(type_id) => {
@@ -7928,7 +7954,12 @@ fn encode_asset_path_select(
 ) -> Result<TypeId, String> {
     let mut index_code = Vec::new();
     encode_expr_as(index, Some(TYPE_ID_I32), context, &mut index_code)?;
-    emit_path_select(paths, &index_code, |path| Ok(hash_string_literal(path)), out)?;
+    emit_path_select(
+        paths,
+        &index_code,
+        |path| Ok(hash_string_literal(path)),
+        out,
+    )?;
     context
         .types
         .string_literal_type_id()
@@ -7997,7 +8028,12 @@ fn encode_asset_path_words(
     emit_path_select(paths, &index_code, header, out)?;
     out.push(0x21);
     uleb(header_local, out);
-    emit_path_select(paths, &index_code, |path| Ok(hash_string_literal(path)), out)?;
+    emit_path_select(
+        paths,
+        &index_code,
+        |path| Ok(hash_string_literal(path)),
+        out,
+    )?;
     let get_header = |out: &mut Vec<u8>| {
         out.push(0x20);
         uleb(header_local, out);

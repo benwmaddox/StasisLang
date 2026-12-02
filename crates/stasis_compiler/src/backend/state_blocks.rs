@@ -245,9 +245,8 @@ fn plan_struct(
                             }
                             None => None,
                         }
-                    } else if let Some(element) =
-                        resolve_block_scalar(element_name, type_table)
-                            .filter(|element| scalar_width(*element, type_table).is_some())
+                    } else if let Some(element) = resolve_block_scalar(element_name, type_table)
+                        .filter(|element| scalar_width(*element, type_table).is_some())
                     {
                         let width = scalar_width(element, type_table).unwrap_or(4);
                         Some((width * len, width, MemberKind::Array { element, len }))
@@ -641,7 +640,9 @@ pub(crate) fn plan_instance_blocks(
                 .map(|leaf| {
                     let (kind, width) = storage_kind(leaf.element);
                     let (collection_hash, field_hash) = match &leaf.default {
-                        LeafDefault::Scalar(path) => (crate::backend::emit::hash_global_path(path), 0),
+                        LeafDefault::Scalar(path) => {
+                            (crate::backend::emit::hash_global_path(path), 0)
+                        }
                         LeafDefault::Lane { collection, field } => (
                             crate::backend::emit::hash_global_path(collection),
                             if field.is_empty() {
@@ -805,7 +806,10 @@ mod tests {
         let collections = BTreeMap::new();
         let places = plan_block_places(&globals, &collections, &layouts, &types);
         assert_eq!(places.len(), 1);
-        assert!(places[0].leaves.iter().any(|leaf| leaf.is_text && leaf.count == 16));
+        assert!(places[0]
+            .leaves
+            .iter()
+            .any(|leaf| leaf.is_text && leaf.count == 16));
         // Native text length cells are not in blocks yet, so native places none.
         assert!(plan_instance_blocks(&globals, &collections, &layouts, &types).is_empty());
     }
