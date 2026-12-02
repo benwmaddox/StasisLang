@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { fakeWebGL2 } from "./fake_webgl2.mjs";
-import { installCollectionViewAbi } from "./collection_view_abi.mjs";
+import { COLLECTION_VIEW_ABI_VERSION, installCollectionViewAbi } from "./collection_view_abi.mjs";
 
 const source = fs.readFileSync(new URL("../game.js", import.meta.url), "utf8");
 
@@ -81,8 +81,8 @@ export async function loadRuntime(game, options = {}) {
     }
   };
   installCollectionViewAbi(game, instance.exports, {
-    packageVersion: options.collectionViewAbiVersion ?? game.collectionViewAbiVersion ?? 2,
-    wasmVersion: options.wasmCollectionViewAbiVersion ?? 2,
+    packageVersion: options.collectionViewAbiVersion ?? game.collectionViewAbiVersion ?? COLLECTION_VIEW_ABI_VERSION,
+    wasmVersion: options.wasmCollectionViewAbiVersion ?? COLLECTION_VIEW_ABI_VERSION,
     includeWasmExport: options.includeWasmCollectionViewAbi !== false,
     omitPackageVersion: options.omitCollectionViewAbiVersion === true,
   });
@@ -340,7 +340,7 @@ test("web startup waits for every FontFace load before the fonts-ready signal", 
   assert.equal(afterFontsResolve.addedFonts.length, 2);
 });
 
-test("web startup reaches main only when package and Wasm collection-view ABI v2 agree", async () => {
+test("web startup reaches main only when package and Wasm collection-view ABI agree", async () => {
   let mainCalls = 0;
   const result = await loadRuntime({ memory: {}, strings: {} }, {
     main: () => { mainCalls += 1; },
@@ -356,7 +356,7 @@ test("web startup rejects a missing package collection-view ABI before main", as
     main: () => { mainCalls += 1; },
     omitCollectionViewAbiVersion: true,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=2 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=3 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 
@@ -366,7 +366,7 @@ test("web startup rejects a mismatched package collection-view ABI before main",
     main: () => { mainCalls += 1; },
     collectionViewAbiVersion: 1,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=2 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=3 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 
@@ -376,7 +376,7 @@ test("web startup rejects a missing Wasm collection-view ABI export before main"
     main: () => { mainCalls += 1; },
     includeWasmCollectionViewAbi: false,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=2 wasm=0 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=3 wasm=0 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 
@@ -386,7 +386,7 @@ test("web startup rejects a mismatched Wasm collection-view ABI before main", as
     main: () => { mainCalls += 1; },
     wasmCollectionViewAbiVersion: 1,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=2 wasm=1 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=3 wasm=1 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 

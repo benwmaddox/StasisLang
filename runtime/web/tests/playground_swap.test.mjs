@@ -27,7 +27,7 @@ function metadata({ imports = IMPORTS, layoutDigest = LAYOUT_DIGEST, snapshotDes
       host_f32: { offset: 4096, length: 64 },
     },
     assets: {},
-    collectionViewAbiVersion: 2,
+    collectionViewAbiVersion: 3,
     renderContractVersion: 7,
     renderConstructionLifecycleVersion: 0,
     spriteAtlasPageSize: 512,
@@ -79,7 +79,7 @@ function fakeWasm(specs, counters) {
       const setState = value => new DataView(memory.buffer).setInt32(0, value | 0, true);
       const exports = {
         memory,
-        __stasis_collection_view_abi_version: new WebAssembly.Global({ value: "i32", mutable: false }, 2),
+        __stasis_collection_view_abi_version: new WebAssembly.Global({ value: "i32", mutable: false }, 3),
         main() {
           if (spec.mainValue !== undefined) setState(spec.mainValue);
           if (spec.mainDelta) setState(getState() + spec.mainDelta);
