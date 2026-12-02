@@ -45,6 +45,8 @@ void stasis_audio_pause_music(int asset_handle, int paused);
 void stasis_audio_set_music_volume(int asset_handle, float volume);
 int stasis_audio_play_effect(int asset_handle, float volume);
 int stasis_gfx_load_sprite(const char *path, int max_w, int max_h);
+int stasis_gfx_create_sprite_rgba(const unsigned char *rgba, int width, int height);
+int stasis_gfx_published_generation(void);
 int stasis_asset_request_sprite(const char *path, int max_w, int max_h);
 int stasis_asset_request_audio(const char *path);
 int stasis_asset_task_poll(int task);
@@ -998,6 +1000,92 @@ int stasis_jit_sprite_load_from(int32_t base, int32_t index, int32_t len, int32_
     stasis_struct_i32_store(base, index, len, "height", height);
     if (old_handle != 0) stasis_jit_gfx_release_sprite(old_handle);
     return 1;
+}
+
+/* Published pixels: sources must be global storage and every palette index
+ * must be inside the palette, otherwise the call fails and the sprite keeps
+ * its previous image. Colors are packed 0xRRGGBBAA. */
+static size_t published_pixel_count(int32_t width, int32_t height) {
+    if (width <= 0 || height <= 0) return 0;
+    if ((uint64_t)width * (uint64_t)height > (uint64_t)(SIZE_MAX / 4u)) return 0;
+    return (size_t)width * (size_t)height;
+}
+
+static const void *published_range(int32_t handle, int kind, int32_t at, size_t count, size_t element) {
+    StasisArray *entry = find_array(handle, 0, kind, 0);
+    if (entry == NULL || entry->data == NULL || at < 0 ||
+        (size_t)at > entry->length || count > entry->length - (size_t)at) {
+        return NULL;
+    }
+    return (const unsigned char *)entry->data + (size_t)at * element;
+}
+
+static void put_packed_rgba(unsigned char *out, int32_t color) {
+    uint32_t value = (uint32_t)color;
+    out[0] = (unsigned char)(value >> 24);
+    out[1] = (unsigned char)(value >> 16);
+    out[2] = (unsigned char)(value >> 8);
+    out[3] = (unsigned char)value;
+}
+
+static int publish_sprite_rgba(
+    int32_t base, int32_t index, int32_t len, unsigned char *rgba, int32_t width, int32_t height
+) {
+    int32_t handle;
+    int32_t old_handle;
+    handle = rgba != NULL ? stasis_gfx_create_sprite_rgba(rgba, width, height) : 0;
+    free(rgba);
+    if (handle == 0) return 0;
+    old_handle = stasis_struct_i32_load(base, index, "sprite_ref");
+    stasis_struct_i32_store(base, index, len, "sprite_ref", handle);
+    stasis_struct_i32_store(base, index, len, "width", width);
+    stasis_struct_i32_store(base, index, len, "height", height);
+    if (old_handle != 0) stasis_jit_gfx_release_sprite(old_handle);
+    return 1;
+}
+
+int32_t stasis_jit_gfx_published_generation(void) {
+    return stasis_gfx_published_generation();
+}
+
+int stasis_jit_sprite_publish_indexed(
+    int32_t base, int32_t index, int32_t len, int32_t indices, int32_t at,
+    int32_t width, int32_t height, int32_t palette
+) {
+    size_t count = published_pixel_count(width, height);
+    StasisArray *colors = find_array(palette, 0, STASIS_VALUE_I32, 0);
+    const uint8_t *source;
+    unsigned char *rgba;
+    size_t i;
+    if (count == 0 || (index >= 0 && index >= len)) return 0;
+    source = (const uint8_t *)published_range(indices, STASIS_VALUE_U8, at, count, 1);
+    if (source == NULL || colors == NULL || colors->data == NULL) return 0;
+    rgba = (unsigned char *)malloc(count * 4u);
+    if (rgba == NULL) return 0;
+    for (i = 0; i < count; i += 1) {
+        if (source[i] >= colors->length) {
+            free(rgba);
+            return 0;
+        }
+        put_packed_rgba(rgba + i * 4u, ((const int32_t *)colors->data)[source[i]]);
+    }
+    return publish_sprite_rgba(base, index, len, rgba, width, height);
+}
+
+int stasis_jit_sprite_publish_rgba(
+    int32_t base, int32_t index, int32_t len, int32_t pixels, int32_t at, int32_t width, int32_t height
+) {
+    size_t count = published_pixel_count(width, height);
+    const int32_t *source;
+    unsigned char *rgba;
+    size_t i;
+    if (count == 0 || (index >= 0 && index >= len)) return 0;
+    source = (const int32_t *)published_range(pixels, STASIS_VALUE_I32, at, count, sizeof(int32_t));
+    if (source == NULL) return 0;
+    rgba = (unsigned char *)malloc(count * 4u);
+    if (rgba == NULL) return 0;
+    for (i = 0; i < count; i += 1) put_packed_rgba(rgba + i * 4u, source[i]);
+    return publish_sprite_rgba(base, index, len, rgba, width, height);
 }
 
 int stasis_jit_text_run_load_from(int32_t base, int32_t index, int32_t len, int32_t font, int32_t text) {

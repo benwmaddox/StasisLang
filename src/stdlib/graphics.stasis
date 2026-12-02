@@ -380,6 +380,34 @@ function @internal @effects(graphics)@extern("stasis_jit_sprite_load_from") load
     height: i32
 ): bool;
 
+// Sprites from guest-painted pixels. The host keeps the pixels exactly as
+// given: it never rescales them for display density. One source pixel lands on
+// one drawable pixel when the sprite is drawn at width / content_scale logical
+// units (HostFrame display), or at width when the logical canvas is the
+// drawable size. Colors are packed 0xRRGGBBAA, as made by sprite_tint.
+// The source arrays must be global storage (a global or a field of one); a
+// range outside them, or a palette index outside the palette, fails the call
+// and leaves the sprite unchanged. A sprite that is published again replaces
+// and releases its previous image.
+
+// The host keeps no copy of published pixels. When this number changes (a
+// lost graphics device, an app returning from the background), every
+// published sprite has lost its image: paint and publish them again.
+function @effects(graphics)@extern("stasis_jit_gfx_published_generation") published_sprite_generation(): i32;
+
+// width * height palette indices starting at indices[at].
+function @effects(graphics)@extern("stasis_jit_sprite_publish_indexed") publish_indexed(
+    self: Sprite,
+    indices: u8[],
+    at: i32,
+    width: i32,
+    height: i32,
+    palette: i32[]
+): bool;
+
+// width * height packed colors starting at pixels[at].
+function @effects(graphics)@extern("stasis_jit_sprite_publish_rgba") publish_rgba(self: Sprite, pixels: i32[], at: i32, width: i32, height: i32): bool;
+
 function publish(self: ImageAsset, target: Sprite): bool {
     if (!self.ready()) {
         return false;

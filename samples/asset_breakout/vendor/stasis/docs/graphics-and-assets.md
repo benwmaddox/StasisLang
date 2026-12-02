@@ -76,6 +76,39 @@ function draw_walker(walker: Sprite, x: f32, y: f32, walking_left: bool): void {
 }
 ```
 
+## Sprites from painted pixels
+
+`Sprite.publish_indexed(indices, at, width, height, palette)` turns
+`width * height` palette indices from a global `u8` array into a sprite;
+`palette` is a global `i32` array of packed `0xRRGGBBAA` colors (build them
+with `sprite_tint`; alpha 0 makes an index transparent).
+`Sprite.publish_rgba(pixels, at, width, height)` takes packed colors directly.
+Both work on desktop (JIT and AOT) and Web. Android does not support them
+yet: the call returns `false` (the Android Workshop also reports a resource
+error), because the Android renderer draws packaged manifest sprites only.
+
+The host keeps the pixels exactly as painted and never rescales them for
+display density. Paint at the drawable's real size and draw the sprite at
+`width / content_scale` logical units, or set the logical canvas to the
+drawable size (`set_canvas_size(drawable_width_px, drawable_height_px)` from
+`HostFrame`) and draw at `width`. Publishing again replaces and releases the
+previous image. The host keeps no copy of the pixels: when
+`published_sprite_generation()` changes (a lost graphics device, an app
+returning from the background), paint and publish every such sprite again. A range outside the arrays or an index outside the palette
+fails the call and leaves the sprite unchanged.
+
+```stasis
+global chunk: u8[16384];
+global palette: i32[16];
+global tile: Sprite;
+
+function publish_tile(): bool {
+    palette[0] = 0;
+    palette[1] = sprite_tint(84, 80, 105, 255);
+    return tile.publish_indexed(chunk, 0, 128, 128, palette);
+}
+```
+
 ## Audio readiness
 
 `AudioAsset.load(path)` starts an asynchronous load. Poll `ready()` (or

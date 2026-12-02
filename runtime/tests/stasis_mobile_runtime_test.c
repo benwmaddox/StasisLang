@@ -300,6 +300,8 @@ int stasis_audio_play_effect(int asset_handle, float volume) {
     return asset_handle + (int)volume;
 }
 int stasis_gfx_load_sprite(const char *path, int max_w, int max_h) { return path && max_w && max_h; }
+int stasis_gfx_create_sprite_rgba(const unsigned char *rgba, int width, int height) { return rgba && width && height; }
+int stasis_gfx_published_generation(void) { return 1; }
 int stasis_asset_request_sprite(const char *path, int max_w, int max_h) { return path && max_w && max_h ? 31 : 0; }
 int stasis_asset_request_audio(const char *path) { return path ? 32 : 0; }
 int stasis_asset_task_poll(int task) { return task > 0 ? 3 : 0; }
