@@ -22,7 +22,7 @@ function main(): i32 {
     let chosen_integer: i32 = left.choose(1);
     let chosen_boolean: bool = right.choose(1);
     left.poll(17);
-    right.poll(23);
+    right.poll(message);
     if (!chosen_boolean) { return 1000; }
     return receiver_score + function_score - 25 + chosen_integer - 101;
 }
@@ -39,31 +39,11 @@ const RIGHT_SOURCE: &str = r#"
 struct RightItem { value: i32; }
 function score(self: RightItem): i32 { return self.value + 10; }
 function choose(value: i32): bool { return value == 1; }
-function @extern("stasis_jit_print_string") poll(value: i32): void;
+function @extern("stasis_jit_print_string") poll(value: string): void;
 "#;
 
 fn roots() -> Vec<String> {
     vec!["main".to_string()]
-}
-
-fn probe_string_literal_id() -> i32 {
-    let mut probe = AotProcess::new();
-    probe.set_required_emit_roots(&roots());
-    probe.upsert_file("main.stasis", MAIN_SOURCE);
-    probe.upsert_file("left.stasis", LEFT_SOURCE);
-    probe.upsert_file("right.stasis", RIGHT_SOURCE);
-    probe.compile().expect("compile literal-ID probe");
-    let (id, value) = probe
-        .string_literals()
-        .iter()
-        .find(|(_, value)| value.as_str() == "right")
-        .expect("literal-ID probe contains the right string");
-    assert_eq!(value, "right");
-    *id
-}
-
-fn main_source(literal_id: i32) -> String {
-    MAIN_SOURCE.replace("right.poll(23)", &format!("right.poll({literal_id})"))
 }
 
 fn configure_jit(process: &mut JitProcess, main: &str) {
@@ -116,7 +96,7 @@ fn run_wasm(wasm: &WasmProcess) -> String {
     let output = Command::new(node)
         .args([
             "-e",
-            "const fs=require('node:fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const seen=[];const i=new WebAssembly.Instance(m,{env:{stasis_jit_print_i32:x=>seen.push('i32:'+x),stasis_jit_print_string:x=>seen.push('string:'+x)}});process.stdout.write(String(i.exports.main())+'|'+seen.join(','));",
+            "const fs=require('node:fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const seen=[];let i;i=new WebAssembly.Instance(m,{env:{stasis_jit_print_i32:x=>seen.push('i32:'+x),stasis_jit_print_string:(data,len,lengthAddr)=>{const n=new DataView(i.exports.memory.buffer).getInt32(lengthAddr,true);seen.push('string:'+new TextDecoder().decode(new Uint8Array(i.exports.memory.buffer,data,Math.min(n,len))))}}});process.stdout.write(String(i.exports.main())+'|'+seen.join(','));",
         ])
         .arg(&module_path)
         .output()
@@ -235,20 +215,11 @@ fn run_linked_aot(aot: &AotProcess, expected_output: &str) {
 
 #[test]
 fn resolved_identity_selects_exact_extern_and_internal_calls() {
-    let literal_id = probe_string_literal_id();
-    let main_source = main_source(literal_id);
+    let main_source = MAIN_SOURCE;
 
     let mut jit = JitProcess::new();
-    configure_jit(&mut jit, &main_source);
+    configure_jit(&mut jit, main_source);
     jit.compile().expect("compile resolved-call JIT fixture");
-    assert_eq!(
-        jit.program_snapshot()
-            .unwrap()
-            .literal_table()
-            .get(&literal_id)
-            .map(String::as_str),
-        Some("right")
-    );
     let capture = JitOutputCapture::start();
     let jit_result = jit
         .execute_i32_noarg_by_name("main")
@@ -259,12 +230,8 @@ fn resolved_identity_selects_exact_extern_and_internal_calls() {
     assert_eq!(jit_output, "17right", "exact extern symbols in JIT");
 
     let mut aot = AotProcess::new();
-    configure_aot(&mut aot, &main_source);
+    configure_aot(&mut aot, main_source);
     aot.compile().expect("compile resolved-call AOT fixture");
-    assert_eq!(
-        aot.string_literals().get(&literal_id).map(String::as_str),
-        Some("right")
-    );
     let object_dir = std::env::temp_dir().join(format!(
         "stasis_resolved_calls_aot_{}_{}",
         std::process::id(),
@@ -299,7 +266,7 @@ fn resolved_identity_selects_exact_extern_and_internal_calls() {
     run_linked_aot(&aot, "17right");
 
     let mut wasm = WasmProcess::new();
-    configure_wasm(&mut wasm, &main_source);
+    configure_wasm(&mut wasm, main_source);
     wasm.compile().expect("compile resolved-call Wasm fixture");
-    assert_eq!(run_wasm(&wasm), format!("0|i32:17,string:{literal_id}"));
+    assert_eq!(run_wasm(&wasm), "0|i32:17,string:right");
 }

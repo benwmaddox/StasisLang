@@ -3,7 +3,7 @@ use std::fs;
 use std::process::Command;
 
 // Regression: the stdlib `print(value: string)` and `print(value: ascii[])`
-// overloads forward a text handle to the host `print_string` import. The web
+// overloads forward text to the host `print_string` import. The web
 // backend typed that import as plain i32 and rejected the handle with
 // "web call argument type mismatch: expected 1, found <text type>".
 const SOURCE: &str = r#"
@@ -64,22 +64,17 @@ fn a_run_of_mixed_print_overloads_compiles_and_prints_on_web() {
     wasm.upsert_file("main.stasis", SOURCE);
     wasm.compile().expect("compile mixed prints for web");
 
-    // Each host call is logged as `kind:value`; text arguments are literal ids.
-    let printed: Vec<String> = run_node_logging_prints(&wasm)
-        .split_whitespace()
-        .map(|entry| {
-            let (kind, value) = entry.split_once(':').expect("kind:value entry");
-            let value: i32 = value.parse().expect("i32 host argument");
-            if kind == "print_string" {
-                wasm.string_literals()
-                    .get(&value)
-                    .unwrap_or_else(|| panic!("print_string got non-literal handle {value}"))
-                    .clone()
-            } else {
-                value.to_string()
-            }
-        })
-        .collect();
+    // Each host call is logged as `[kind, value]`; text arrives as its
+    // address words and is read from memory.
+    let printed: Vec<String> =
+        serde_json::from_str::<Vec<(String, serde_json::Value)>>(&run_node_logging_prints(&wasm))
+            .expect("JSON print log")
+            .into_iter()
+            .map(|(_, value)| match value {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            })
+            .collect();
     assert_eq!(printed, ["t ", "7", " tile ", "2", ",", "1", "\n"]);
 }
 
@@ -93,7 +88,7 @@ fn run_node_logging_prints(wasm: &WasmProcess) -> String {
     let output = Command::new(node)
         .args([
             "-e",
-            "const fs=require('node:fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const log=[];const imports={};for(const entry of WebAssembly.Module.imports(m)){if(entry.kind!=='function'||!entry.name.startsWith('print_')){throw new Error('unexpected import: '+JSON.stringify(entry))}(imports[entry.module]??={})[entry.name]=value=>{log.push(entry.name+':'+value)}}const i=new WebAssembly.Instance(m,imports);const code=i.exports.main();if(code!==0){throw new Error('main returned '+code)}process.stdout.write(log.join(' '));",
+            "const fs=require('node:fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const log=[];const imports={};let i;for(const entry of WebAssembly.Module.imports(m)){if(entry.kind!=='function'||!entry.name.startsWith('print_')){throw new Error('unexpected import: '+JSON.stringify(entry))}(imports[entry.module]??={})[entry.name]=entry.name==='print_string'?(data,len,lengthAddr)=>{const n=new DataView(i.exports.memory.buffer).getInt32(lengthAddr,true);if(n<0||n>len){throw new Error('bad text length')}log.push([entry.name,new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(i.exports.memory.buffer,data,n))])}:value=>{log.push([entry.name,value])}}i=new WebAssembly.Instance(m,imports);const code=i.exports.main();if(code!==0){throw new Error('main returned '+code)}process.stdout.write(JSON.stringify(log));",
         ])
         .arg(&path)
         .output()

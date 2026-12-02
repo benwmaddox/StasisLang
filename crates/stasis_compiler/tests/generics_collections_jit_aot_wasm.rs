@@ -923,7 +923,7 @@ fn receiver_compound_assignment_preserves_nested_view_indices_and_owners() {
 }
 
 #[test]
-fn zero_extent_generic_views_have_distinct_tokens_and_trap_without_side_effect_replay() {
+fn zero_extent_generic_views_pass_their_extent_and_trap_without_side_effect_replay() {
     let wasm = compile_wasm_fixture(
         "focused/zero_extent_view_identity.stasis",
         ZERO_EXTENT_VIEW_IDENTITY,
@@ -935,7 +935,7 @@ fn zero_extent_generic_views_have_distinct_tokens_and_trap_without_side_effect_r
         r#"const fs=require('node:fs');
 const module=new WebAssembly.Module(fs.readFileSync(process.argv[1]));
 const seen=[];
-const env={capture:(token,slot)=>{seen[slot]=token;return 0;}};
+const env={capture:(data,len,lengthAddr,charLengthAddr,slot)=>{seen[slot]=data+'/'+len;return 0;}};
 WebAssembly.instantiate(module,{env}).then((instance)=>{
   const e=instance.exports;
   const trapped=(call)=>{try{call();return false;}catch(error){return error instanceof WebAssembly.RuntimeError;}};
@@ -944,9 +944,9 @@ WebAssembly.instantiate(module,{env}).then((instance)=>{
   const counters=e.tick();
   const minusOneTrapped=trapped(()=>e.render(-1));
   const zeroTrapped=trapped(()=>e.render(2));
-  const unique=new Set(seen.slice(0,3)).size===3;
+  const extents=seen.slice(0,3).map(token=>token.split('/')[1]).join(' ')==='0 0 2';
   const returned=seen[3]===seen[0];
-  process.stdout.write([e.__stasis_collection_view_abi_version.value,digest,unique,returned,writeTrapped,counters,minusOneTrapped,zeroTrapped].join(','));
+  process.stdout.write([e.__stasis_collection_view_abi_version.value,digest,extents,returned,writeTrapped,counters,minusOneTrapped,zeroTrapped].join(','));
 }).catch((error)=>{console.error(error);process.exit(1);});"#,
         "zero-extent generic view identity",
     );
