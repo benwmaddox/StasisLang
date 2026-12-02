@@ -1,6 +1,7 @@
 pub(super) const I32: u8 = 0x7f;
 pub(super) const F32: u8 = 0x7d;
 pub(super) const F64: u8 = 0x7c;
+pub(super) const I64: u8 = 0x7e;
 
 pub(super) fn append_name_section(function_names: &[(u32, String)], module: &mut Vec<u8>) {
     let mut function_subsection = Vec::new();

@@ -11,7 +11,8 @@ use crate::compiler::{FunctionId, FunctionMeta};
 use crate::data_flow::{FunctionDataFlowSummary, ParameterStorageKind};
 use crate::frontend::types::{
     TypeCategory, TypeId, TypeTable, TypedCollectionDescriptor, TypedCollectionKind, TYPE_ID_BOOL,
-    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8, TYPE_ID_VOID,
+    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_I64, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8,
+    TYPE_ID_VOID,
 };
 use crate::ir::hir::{
     asset_path_call, eval_const_i64, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
@@ -2677,6 +2678,7 @@ pub(crate) fn clif_type_for_type_id(
         TYPE_ID_I32 => Ok(types::I32),
         TYPE_ID_F32 => Ok(types::F32),
         TYPE_ID_F64 => Ok(types::F64),
+        TYPE_ID_I64 => Ok(types::I64),
         TYPE_ID_BOOL | TYPE_ID_U8 | TYPE_ID_U16 | TYPE_ID_U32 => Ok(types::I32),
         TYPE_ID_VOID => Err("void is not a value type".to_string()),
         other => {
@@ -4125,6 +4127,16 @@ pub(crate) fn emit_simple_statements(
                                     }
                                 };
                                 normalize_unsigned_value(builder, value, local.type_id, type_table)
+                            } else if local.type_id == TYPE_ID_I64 {
+                                let lhs = builder.use_var(local.var);
+                                match op {
+                                    AssignOp::Set => rhs.value,
+                                    AssignOp::Add => builder.ins().iadd(lhs, rhs.value),
+                                    AssignOp::Sub => builder.ins().isub(lhs, rhs.value),
+                                    AssignOp::Mul => builder.ins().imul(lhs, rhs.value),
+                                    AssignOp::Div => builder.ins().sdiv(lhs, rhs.value),
+                                    AssignOp::Mod => builder.ins().srem(lhs, rhs.value),
+                                }
                             } else if local.type_id == TYPE_ID_F32 {
                                 match op {
                                     AssignOp::Set => rhs.value,
@@ -12912,6 +12924,7 @@ pub(crate) fn emit_simple_expression(
             let value = match *type_id {
                 TYPE_ID_F32 => builder.ins().f32const(Ieee32::with_float(0.0)),
                 TYPE_ID_F64 => builder.ins().f64const(Ieee64::with_float(0.0)),
+                TYPE_ID_I64 => builder.ins().iconst(types::I64, 0),
                 _ => builder.ins().iconst(types::I32, 0),
             };
             Ok(ValueBinding {
@@ -12923,6 +12936,12 @@ pub(crate) fn emit_simple_expression(
             let literal_type = expected_type
                 .filter(|type_id| type_table.is_integer(*type_id))
                 .unwrap_or(TYPE_ID_I32);
+            if literal_type == TYPE_ID_I64 {
+                return Ok(ValueBinding {
+                    value: builder.ins().iconst(types::I64, *value),
+                    type_id: TYPE_ID_I64,
+                });
+            }
             let bits = type_table.unsigned_integer_bits(literal_type);
             let value = match bits {
                 Some(bits) => {
@@ -13848,6 +13867,40 @@ pub(crate) fn emit_simple_expression(
                     type_id: lane,
                 });
             }
+            if matches!(target.as_str(), "i32_to_i64" | "u32_to_i64" | "i64_to_i32") {
+                let (from, from_name) = match target.as_str() {
+                    "i32_to_i64" => (TYPE_ID_I32, "i32"),
+                    "u32_to_i64" => (TYPE_ID_U32, "u32"),
+                    _ => (TYPE_ID_I64, "i64"),
+                };
+                if arg_values.len() != 1 {
+                    return Err(format!(
+                        "conversion '{target}' expects exactly one argument, found {}",
+                        arg_values.len()
+                    ));
+                }
+                if arg_types[0] != from {
+                    return Err(format!(
+                        "conversion '{target}' requires a {from_name} argument, found type {}",
+                        arg_types[0]
+                    ));
+                }
+                // Sign extension, zero extension, and keeping the low 32 bits.
+                return Ok(match target.as_str() {
+                    "i32_to_i64" => ValueBinding {
+                        value: builder.ins().sextend(types::I64, arg_values[0]),
+                        type_id: TYPE_ID_I64,
+                    },
+                    "u32_to_i64" => ValueBinding {
+                        value: builder.ins().uextend(types::I64, arg_values[0]),
+                        type_id: TYPE_ID_I64,
+                    },
+                    _ => ValueBinding {
+                        value: builder.ins().ireduce(types::I32, arg_values[0]),
+                        type_id: TYPE_ID_I32,
+                    },
+                });
+            }
             if target == "f32_to_bits" {
                 if arg_values.len() != 1 {
                     return Err(format!(
@@ -14013,82 +14066,89 @@ pub(crate) fn emit_simple_expression(
                 Some(type_id) if type_table.is_integer(type_id) => Some(type_id),
                 _ => None,
             };
-            let (lhs_value, rhs_value) =
-                if child_expected.is_none() && matches!(lhs.as_ref(), SimpleExpr::Int(_)) {
-                    let rhs_value = emit_simple_expression(
-                        builder,
-                        rhs,
-                        None,
-                        values_by_name,
-                        runtime_call_refs,
-                        internal_calls,
-                        call_signatures,
-                        type_table,
-                        global_path_types,
-                        constant_values,
-                        collection_infos,
-                        named_struct_field_types,
-                        foreach_bindings,
-                    )?;
-                    let lhs_expected = type_table
-                        .unsigned_integer_bits(rhs_value.type_id)
+            let (lhs_value, rhs_value) = if child_expected.is_none()
+                && (matches!(lhs.as_ref(), SimpleExpr::Int(_)) || is_negated_int_literal(lhs))
+            {
+                let rhs_value = emit_simple_expression(
+                    builder,
+                    rhs,
+                    None,
+                    values_by_name,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
+                let lhs_expected = (rhs_value.type_id == TYPE_ID_I64
+                    || (matches!(lhs.as_ref(), SimpleExpr::Int(_))
+                        && type_table
+                            .unsigned_integer_bits(rhs_value.type_id)
+                            .is_some()))
+                .then_some(rhs_value.type_id);
+                let lhs_value = emit_simple_expression(
+                    builder,
+                    lhs,
+                    lhs_expected,
+                    values_by_name,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
+                (lhs_value, rhs_value)
+            } else {
+                let lhs_value = emit_simple_expression(
+                    builder,
+                    lhs,
+                    child_expected,
+                    values_by_name,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
+                let rhs_expected = child_expected.or_else(|| {
+                    (type_table
+                        .unsigned_integer_bits(lhs_value.type_id)
                         .is_some()
-                        .then_some(rhs_value.type_id);
-                    let lhs_value = emit_simple_expression(
-                        builder,
-                        lhs,
-                        lhs_expected,
-                        values_by_name,
-                        runtime_call_refs,
-                        internal_calls,
-                        call_signatures,
-                        type_table,
-                        global_path_types,
-                        constant_values,
-                        collection_infos,
-                        named_struct_field_types,
-                        foreach_bindings,
-                    )?;
-                    (lhs_value, rhs_value)
-                } else {
-                    let lhs_value = emit_simple_expression(
-                        builder,
-                        lhs,
-                        child_expected,
-                        values_by_name,
-                        runtime_call_refs,
-                        internal_calls,
-                        call_signatures,
-                        type_table,
-                        global_path_types,
-                        constant_values,
-                        collection_infos,
-                        named_struct_field_types,
-                        foreach_bindings,
-                    )?;
-                    let rhs_expected = child_expected.or_else(|| {
-                        type_table
-                            .unsigned_integer_bits(lhs_value.type_id)
-                            .is_some()
-                            .then_some(lhs_value.type_id)
-                    });
-                    let rhs_value = emit_simple_expression(
-                        builder,
-                        rhs,
-                        rhs_expected,
-                        values_by_name,
-                        runtime_call_refs,
-                        internal_calls,
-                        call_signatures,
-                        type_table,
-                        global_path_types,
-                        constant_values,
-                        collection_infos,
-                        named_struct_field_types,
-                        foreach_bindings,
-                    )?;
-                    (lhs_value, rhs_value)
-                };
+                        || lhs_value.type_id == TYPE_ID_I64)
+                        .then_some(lhs_value.type_id)
+                });
+                let rhs_value = emit_simple_expression(
+                    builder,
+                    rhs,
+                    rhs_expected,
+                    values_by_name,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
+                (lhs_value, rhs_value)
+            };
+            if lhs_value.type_id == TYPE_ID_I64 || rhs_value.type_id == TYPE_ID_I64 {
+                return emit_i64_arithmetic(builder, *op, lhs_value, rhs_value, type_table);
+            }
             if is_i32_numeric_type(lhs_value.type_id, type_table)
                 && is_i32_numeric_type(rhs_value.type_id, type_table)
             {
@@ -14222,6 +14282,71 @@ pub(crate) fn emit_simple_expression(
     }
 }
 
+/// `-5`: an integer literal under one negation.
+fn is_negated_int_literal(expression: &SimpleExpr) -> bool {
+    matches!(
+        expression,
+        SimpleExpr::Unary {
+            op: ExprUnaryOp::Negate,
+            operand,
+        } if matches!(operand.as_ref(), SimpleExpr::Int(_))
+    )
+}
+
+/// `+ - * / %` on `i64`. Both operands must already be `i64`: nothing converts
+/// implicitly. Cranelift's integer operations are lane-generic, and division
+/// by a constant keeps the ordinary (trapping) divide instruction.
+fn emit_i64_arithmetic(
+    builder: &mut FunctionBuilder<'_>,
+    op: ExprBinaryOp,
+    lhs: ValueBinding,
+    rhs: ValueBinding,
+    type_table: &TypeTable,
+) -> Result<ValueBinding, String> {
+    if lhs.type_id != TYPE_ID_I64 || rhs.type_id != TYPE_ID_I64 {
+        return Err(mixed_i64_operands_error(
+            op.spelling(),
+            lhs.type_id,
+            rhs.type_id,
+            type_table,
+        ));
+    }
+    let value = match op {
+        ExprBinaryOp::Add => builder.ins().iadd(lhs.value, rhs.value),
+        ExprBinaryOp::Subtract => builder.ins().isub(lhs.value, rhs.value),
+        ExprBinaryOp::Multiply => builder.ins().imul(lhs.value, rhs.value),
+        ExprBinaryOp::Divide => builder.ins().sdiv(lhs.value, rhs.value),
+        ExprBinaryOp::Remainder => builder.ins().srem(lhs.value, rhs.value),
+        ExprBinaryOp::ShiftLeft
+        | ExprBinaryOp::ShiftRight
+        | ExprBinaryOp::BitAnd
+        | ExprBinaryOp::BitXor
+        | ExprBinaryOp::BitOr => unreachable!("integer-only operators returned above"),
+    };
+    Ok(ValueBinding {
+        value,
+        type_id: TYPE_ID_I64,
+    })
+}
+
+fn mixed_i64_operands_error(
+    operator: &str,
+    lhs: TypeId,
+    rhs: TypeId,
+    type_table: &TypeTable,
+) -> String {
+    let name = |type_id: TypeId| {
+        type_table
+            .type_info(type_id)
+            .map_or_else(|| type_id.to_string(), |info| info.name.clone())
+    };
+    format!(
+        "operator '{operator}' needs operands of the same type, found {} and {}; i64 never converts implicitly (use i32_to_i64, u32_to_i64 or i64_to_i32)",
+        name(lhs),
+        name(rhs)
+    )
+}
+
 fn validate_bitwise_literal_context(
     expression: &SimpleExpr,
     expected_type: Option<TypeId>,
@@ -14282,6 +14407,12 @@ fn emit_contextual_bitwise_operand(
             return Err(format!(
                 "integer literal {value} does not fit contextual type {type_id}"
             ));
+        }
+        if type_id == TYPE_ID_I64 {
+            return Ok(ValueBinding {
+                value: builder.ins().iconst(types::I64, value),
+                type_id,
+            });
         }
         let value = if type_table.unsigned_integer_bits(type_id).is_some() {
             value as u32 as i32
@@ -16152,9 +16283,11 @@ pub(crate) fn normalize_index_binding(
     if is_i32_abi_compatible_type(index.type_id, type_table) {
         Ok(index)
     } else {
+        let found = type_table
+            .type_info(index.type_id)
+            .map_or_else(|| index.type_id.to_string(), |info| info.name.clone());
         Err(format!(
-            "indexed collection access requires i32 index, found type {}",
-            index.type_id
+            "indexed collection access requires i32 index, found type {found}"
         ))
     }
 }
@@ -17800,7 +17933,7 @@ pub(crate) fn emit_simple_condition(
 ) -> Result<Value, String> {
     match condition {
         SimpleCondition::Comparison { lhs, op, rhs } => {
-            let (lhs, rhs) = if matches!(lhs, SimpleExpr::Int(_)) {
+            let (lhs, rhs) = if matches!(lhs, SimpleExpr::Int(_)) || is_negated_int_literal(lhs) {
                 let rhs_value = emit_simple_expression(
                     builder,
                     rhs,
@@ -17816,10 +17949,14 @@ pub(crate) fn emit_simple_condition(
                     named_struct_field_types,
                     foreach_bindings,
                 )?;
-                let lhs_expected = type_table
-                    .unsigned_integer_bits(rhs_value.type_id)
-                    .is_some()
-                    .then_some(rhs_value.type_id);
+                // A negated literal keeps its `i32` lane unless the other side
+                // is an `i64`.
+                let lhs_expected = (rhs_value.type_id == TYPE_ID_I64
+                    || (matches!(lhs, SimpleExpr::Int(_))
+                        && type_table
+                            .unsigned_integer_bits(rhs_value.type_id)
+                            .is_some()))
+                .then_some(rhs_value.type_id);
                 let lhs_value = emit_simple_expression(
                     builder,
                     lhs,
@@ -17852,9 +17989,10 @@ pub(crate) fn emit_simple_condition(
                     named_struct_field_types,
                     foreach_bindings,
                 )?;
-                let rhs_expected = type_table
+                let rhs_expected = (type_table
                     .unsigned_integer_bits(lhs_value.type_id)
                     .is_some()
+                    || lhs_value.type_id == TYPE_ID_I64)
                     .then_some(lhs_value.type_id);
                 let rhs_value = emit_simple_expression(
                     builder,
@@ -17873,6 +18011,25 @@ pub(crate) fn emit_simple_condition(
                 )?;
                 (lhs_value, rhs_value)
             };
+            if lhs.type_id == TYPE_ID_I64 || rhs.type_id == TYPE_ID_I64 {
+                if lhs.type_id != rhs.type_id {
+                    return Err(mixed_i64_operands_error(
+                        "comparison",
+                        lhs.type_id,
+                        rhs.type_id,
+                        type_table,
+                    ));
+                }
+                let intcc = match op {
+                    ComparisonOp::Eq => IntCC::Equal,
+                    ComparisonOp::Ne => IntCC::NotEqual,
+                    ComparisonOp::Lt => IntCC::SignedLessThan,
+                    ComparisonOp::Le => IntCC::SignedLessThanOrEqual,
+                    ComparisonOp::Gt => IntCC::SignedGreaterThan,
+                    ComparisonOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                };
+                return Ok(builder.ins().icmp(intcc, lhs.value, rhs.value));
+            }
             if is_i32_abi_compatible_type(lhs.type_id, type_table)
                 && is_i32_abi_compatible_type(rhs.type_id, type_table)
             {
