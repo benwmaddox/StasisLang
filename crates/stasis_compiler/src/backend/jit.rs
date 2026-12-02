@@ -2457,7 +2457,13 @@ impl JitProcess {
         let artifact = self
             .artifact_for_function_id(function.id)
             .ok_or_else(|| format!("compiled artifact missing for function '{name}'"))?;
-        let handle = stasis_dynload::invoke_noarg_i32(artifact.code_ptr as usize)?;
+        // String functions return the handle and write their array words into a record the
+        // caller passes as a hidden last parameter.
+        let mut array_return_record = [0u64; 4];
+        let handle = stasis_dynload::invoke_ptr_to_i32(
+            artifact.code_ptr as usize,
+            array_return_record.as_mut_ptr() as usize,
+        )?;
         stasis_dynload::jit_string_value(handle)
     }
 
@@ -4202,7 +4208,6 @@ fn runtime_helper_addresses() -> BTreeMap<String, usize> {
         stasis_jit_global_f64_array_load,
         stasis_jit_global_f64_array_store,
         stasis_jit_global_f64_array_ptr,
-        stasis_jit_text_bytes_ptr,
         stasis_jit_reject_code_swap,
         stasis_jit_debug_frame_enter,
         stasis_jit_debug_frame_leave,
@@ -11457,7 +11462,7 @@ function main(): i32 { return read(0); }
         let mut process = JitProcess::new();
         process.upsert_file(
             "sample.stasis",
-            "extern function global_i32_load(path_hash: i32): i32;\nfunction main(): i32 { return global_i32_load(123) + 1; }\n",
+            "extern function print_i32(value: i32): void;\nfunction main(): i32 { print_i32(7); return 1; }\n",
         );
         process.compile().expect("compile");
         let value = process
@@ -11472,7 +11477,7 @@ function main(): i32 { return read(0); }
         let mut process = JitProcess::new();
         process.upsert_file(
             "sample.stasis",
-            "function @extern(\"stasis_jit_global_i32_load\") host_load(path_hash: i32): i32;\nfunction main(): i32 { return host_load(456) + 2; }\n",
+            "function @extern(\"stasis_jit_print_i32\") host_print(value: i32): void;\nfunction main(): i32 { host_print(9); return 2; }\n",
         );
         process.compile().expect("compile");
         let value = process

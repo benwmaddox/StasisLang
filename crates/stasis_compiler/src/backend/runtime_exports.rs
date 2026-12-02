@@ -48,7 +48,6 @@ pub(crate) const AOT_RUNTIME_EXPORT_SYMBOLS: &[&str] = &[
     "stasis_jit_sprite_load_from",
     "stasis_jit_sprite_publish_indexed",
     "stasis_jit_sprite_publish_rgba",
-    "stasis_jit_text_bytes_ptr",
     "stasis_jit_text_run_load_from",
     "stasis_jit_text_run_replace_from",
     "stasis_jit_upsert_string_literal",

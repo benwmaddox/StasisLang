@@ -111,8 +111,6 @@ typedef struct StasisCodePtr {
 typedef struct StasisStringLiteral {
     int32_t id;
     const char *value;
-    /* Writable copy of `value` for code that reaches the literal by address. */
-    uint8_t *bytes;
 } StasisStringLiteral;
 
 enum {
@@ -615,10 +613,6 @@ float stasis_jit_call_f32_8(int32_t fn, float a0, float a1, float a2, float a3, 
 float stasis_jit_call_f32_i32_1(int32_t fn, int32_t a0) { CALL_OR_ZERO(fn, F32I32Call1, target(a0)); }
 
 void stasis_jit_clear_string_literal_table(void) {
-    size_t index;
-    for (index = 0; index < string_count; index += 1) {
-        free(strings[index].bytes);
-    }
     if (strings != NULL && string_count > 0) {
         memset(strings, 0, string_count * sizeof(*strings));
     }
@@ -631,10 +625,6 @@ void stasis_jit_upsert_string_literal(int32_t id, const char *value) {
     StasisStringLiteral *next;
     for (index = 0; index < string_count; index += 1) {
         if (strings[index].id == id) {
-            if (strings[index].value != value) {
-                free(strings[index].bytes);
-                strings[index].bytes = NULL;
-            }
             strings[index].value = value;
             return;
         }
@@ -652,7 +642,7 @@ void stasis_jit_upsert_string_literal(int32_t id, const char *value) {
         strings = next;
         string_capacity = next_capacity;
     }
-    strings[string_count++] = (StasisStringLiteral){id, value, NULL};
+    strings[string_count++] = (StasisStringLiteral){id, value};
 }
 
 static const char *find_string(int32_t id) {
@@ -1759,29 +1749,6 @@ uint8_t *stasis_jit_global_u8_array_ptr(int32_t c, int32_t f, int32_t len) {
     if (len <= 0) return NULL;
     entry = find_array(c, f, STASIS_VALUE_U8, 1);
     return (uint8_t *)ensure_array(entry, (size_t)len);
-}
-
-/* Bytes of a u8/ascii/utf8 argument reached by address: a registered byte
- * array first, then a writable copy of the string literal with that id
- * (literals live in read-only memory), else a new byte array. */
-uint8_t *stasis_jit_text_bytes_ptr(int32_t c, int32_t f, int32_t len) {
-    size_t index;
-    size_t length;
-    if (len <= 0) return NULL;
-    if (find_array(c, f, STASIS_VALUE_U8, 0) == NULL && f == 0) {
-        for (index = 0; index < string_count; index += 1) {
-            if (strings[index].id != c || strings[index].value == NULL) continue;
-            length = strlen(strings[index].value);
-            if ((size_t)len > length) return NULL;
-            if (strings[index].bytes == NULL) {
-                strings[index].bytes = (uint8_t *)malloc(length + 1);
-                if (strings[index].bytes == NULL) return NULL;
-                memcpy(strings[index].bytes, strings[index].value, length + 1);
-            }
-            return strings[index].bytes;
-        }
-    }
-    return stasis_jit_global_u8_array_ptr(c, f, len);
 }
 
 static int32_t collection_meta_hash(int32_t hash, int32_t kind) {

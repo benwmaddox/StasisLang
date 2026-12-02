@@ -20,6 +20,9 @@ global word: ascii[__WORD__];
 global other: ascii[16];
 global wide: utf8[12];
 global player: Player;
+global halves: u16[4];
+enum Shade { Light, Dark, Deep }
+global shades: Shade[3];
 
 function fill(items: u8[], start: i32): void {
     for (let i: i32 = 0; i < items.max_length; i += 1) {
@@ -131,6 +134,64 @@ function run_utf8(): i32 {
     return byte_len(wide);
 }
 
+function set_chars(text: utf8[], chars: i32): i32 {
+    text.char_length = chars;
+    text.length += 1;
+    return text.char_length * 100 + text.length;
+}
+
+function run_char_length(): i32 {
+    wide.length = 4;
+    wide.char_length = 2;
+    let through: i32 = set_chars(wide, 3);
+    return through * 10000 + wide.char_length * 100 + wide.length;
+}
+
+function widen(items: u16[], start: i32): i32 {
+    let total: i32 = 0;
+    for (let i: i32 = 0; i < items.max_length; i += 1) {
+        items[i] = start + i;
+        total += items[i];
+    }
+    return total;
+}
+
+function run_u16(start: i32): i32 {
+    return widen(halves, start);
+}
+
+function darken(items: Shade[]): i32 {
+    let deep: i32 = 0;
+    for (let i: i32 = 0; i < items.max_length; i += 1) {
+        if (items[i] == Shade.Dark) { items[i] = Shade.Deep; }
+        if (items[i] == Shade.Deep) { deep += 1; }
+    }
+    return deep;
+}
+
+function run_enum(): i32 {
+    shades[0] = Shade.Dark;
+    shades[2] = Shade.Dark;
+    return darken(shades);
+}
+
+function pick(kind: i32): ascii[] {
+    if (kind == 0) { return word; }
+    return "spare";
+}
+
+function pass_on(text: ascii[]): ascii[] {
+    return text;
+}
+
+function run_returned(): i32 {
+    set_text(word, "hello");
+    let first: ascii[] = pick(0);
+    first.length = 2;
+    let again: ascii[] = pass_on(word);
+    return word.length * 1000 + count_byte(pass_on(pick(1)), 101) * 100 + first.length * 10 + again.length;
+}
+
 function copy_through(dst: u8[]): void {
     sys_memcpy_u8(dst, 0, bytes, 0, 4);
 }
@@ -160,6 +221,10 @@ const ROOTS: &[&str] = &[
     "run_text_as_bytes",
     "run_utf8",
     "run_extern",
+    "run_char_length",
+    "run_u16",
+    "run_returned",
+    "run_enum",
 ];
 
 fn source(word_capacity: i32) -> String {
@@ -330,5 +395,84 @@ fn growing_text_capacity_keeps_text_reachable_through_parameters() {
     assert_eq!(
         process.execute_i32_noarg_by_name("run_text"),
         Ok(5 * 10000 + 5 * 1000 + 2 * 100 + 2 * 10 + 5)
+    );
+}
+
+#[test]
+fn length_cells_are_reached_by_address() {
+    let _lock = jit_test_lock();
+    let process = compile();
+    // set_chars sees char_length 2 and length 4, sets 3 and 5; the global sees both.
+    assert_eq!(
+        process.execute_i32_noarg_by_name("run_char_length"),
+        Ok((3 * 100 + 5) * 10000 + 3 * 100 + 5)
+    );
+    // count_byte loops on `text.length`: a load, not a runtime call.
+    let count = process
+        .clif_for_function_name("count_byte")
+        .expect("count_byte CLIF");
+    assert!(
+        !count.lines().any(|line| line.contains(" call fn")),
+        "text.length still calls the runtime:
+{count}"
+    );
+}
+
+#[test]
+fn u16_parameters_use_two_byte_elements() {
+    let _lock = jit_test_lock();
+    let process = compile();
+    assert_eq!(
+        process.execute_i32_onearg_by_name("run_u16", 7),
+        Ok(7 + 8 + 9 + 10)
+    );
+    // Wraps like a u16 store.
+    assert_eq!(
+        process.execute_i32_onearg_by_name("run_u16", 65534),
+        Ok(65534 + 65535 + 0 + 1)
+    );
+    assert_eq!(
+        process.read_global_collection_scalar("halves", "", 3),
+        Ok(JitScalarValue::U16(1))
+    );
+    let widen = process.clif_for_function_name("widen").expect("widen CLIF");
+    assert!(
+        widen.contains("istore16"),
+        "u16 store is not two bytes wide:
+{widen}"
+    );
+    assert!(
+        !widen.lines().any(|line| line.contains(" call fn")),
+        "{widen}"
+    );
+}
+
+#[test]
+fn enum_array_parameters_are_passed_by_address() {
+    let _lock = jit_test_lock();
+    let process = compile();
+    assert_eq!(process.execute_i32_noarg_by_name("run_enum"), Ok(2));
+    let darken = process
+        .clif_for_function_name("darken")
+        .expect("darken CLIF");
+    assert!(
+        !darken.lines().any(|line| line.contains(" call fn")),
+        "{darken}"
+    );
+}
+
+#[test]
+fn returned_text_keeps_its_storage() {
+    let _lock = jit_test_lock();
+    let process = compile();
+    // pick(0) is `word`: setting its length through the returned view sets the
+    // global's. "spare" has one e.
+    assert_eq!(
+        process.execute_i32_noarg_by_name("run_returned"),
+        Ok(2 * 1000 + 100 + 2 * 10 + 2)
+    );
+    assert_eq!(
+        process.read_global_scalar("word.length"),
+        Ok(JitScalarValue::I32(2))
     );
 }
