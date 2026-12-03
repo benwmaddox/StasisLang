@@ -363,7 +363,6 @@ fn main() -> Result<(), String> {
     stasis_dynload::clear_jit_f32_global_table();
     stasis_dynload::clear_jit_i32_array_global_table();
     stasis_dynload::clear_jit_f32_array_global_table();
-    stasis_dynload::clear_jit_string_literal_table();
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

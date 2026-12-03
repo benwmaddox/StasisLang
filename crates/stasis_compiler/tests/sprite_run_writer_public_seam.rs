@@ -552,17 +552,12 @@ fn public_sprite_run_writer_matches_jit_and_linked_aot() {
         i32::MAX as usize + 1,
     )];
     assert!(
-        session.bootstrap(&[], &invalid).is_err(),
+        session.bootstrap(&invalid).is_err(),
         "reject a malformed descriptor before registry mutation"
     );
-    let literals = aot
-        .string_literals()
-        .iter()
-        .map(|(&id, value)| (id, value.clone()))
-        .collect::<Vec<_>>();
     let descriptors = aot_storage_descriptors(&aot);
     session
-        .bootstrap(&literals, &descriptors)
+        .bootstrap(&descriptors)
         .expect("bootstrap linked AOT storage");
     let reset = aot_symbol(&aot, RESET_ROOT);
     let finish = aot_symbol(&aot, FINISH_ROOT);

@@ -24,10 +24,10 @@ instruction-set level: the x86-64 baseline plus SSE3, SSSE3 and SSE4.1. That mea
 compiler (`AOT_X86_64_FEATURES`), not detected from the machine that runs the build, so the same
 source produces the same requirement everywhere.
 
-On desktop, the runtime checks for SSE4.1 when the program registers its state or string literals,
-before any guest code runs, and stops with a message on stderr if the CPU lacks it. A program with
-no global state and no string literals makes no such call and is not checked. The Android x86-64
-ABI already guarantees a higher level, so that target has no check.
+On desktop, startup code checks for SSE4.1 before any guest code runs, and stops with a message on
+stderr if the CPU lacks it. Registering global state makes the check, and a program that uses string
+literals calls `stasis_aot_require_cpu`. A program with no global state and no string literals is not
+checked. The Android x86-64 ABI already guarantees a higher level, so that target has no check.
 
 ARM64 builds use the base ARMv8-A instruction set. The development JIT compiles for the machine it
 runs on and is not covered by this section.

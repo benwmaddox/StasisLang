@@ -506,8 +506,6 @@ pub struct JitProcess {
     accepted_program: Option<AcceptedProgram>,
     accepted_lowering_references: BTreeMap<FunctionKey, FunctionLoweringReferences>,
     accepted_lowering_contracts: BTreeMap<FunctionKey, u64>,
-    staged_string_literals: HashMap<i32, String>,
-    active_string_literals: HashMap<i32, String>,
     last_failed_source_diagnostic: Option<crate::SourceDiagnostic>,
     required_emit_roots: Vec<String>,
     local_runtime_helper_trampolines: bool,
@@ -615,8 +613,6 @@ impl JitProcess {
             accepted_program: None,
             accepted_lowering_references: BTreeMap::new(),
             accepted_lowering_contracts: BTreeMap::new(),
-            staged_string_literals: HashMap::new(),
-            active_string_literals: HashMap::new(),
             last_failed_source_diagnostic: None,
             required_emit_roots: Vec::new(),
             local_runtime_helper_trampolines: false,
@@ -698,8 +694,6 @@ impl JitProcess {
         candidate.accepted_program = self.accepted_program.clone();
         candidate.accepted_lowering_references = self.accepted_lowering_references.clone();
         candidate.accepted_lowering_contracts = self.accepted_lowering_contracts.clone();
-        candidate.staged_string_literals = self.staged_string_literals.clone();
-        candidate.active_string_literals = self.active_string_literals.clone();
         candidate.required_emit_roots = self.required_emit_roots.clone();
         candidate
             .compiler
@@ -815,10 +809,8 @@ impl JitProcess {
         let previous_accepted_program = self.accepted_program.clone();
         let previous_lowering_references = self.accepted_lowering_references.clone();
         let previous_lowering_contracts = self.accepted_lowering_contracts.clone();
-        let previous_literals = self.staged_string_literals.clone();
         let previous_active_compiler = self.active_compiler.clone();
         let previous_active_snapshot = self.active_program_snapshot.clone();
-        let previous_active_literals = self.active_string_literals.clone();
         let previous_module_count = self.modules.len();
         let report = self.compile_staged()?;
         match self.activate_staged_runtime() {
@@ -832,10 +824,8 @@ impl JitProcess {
                 self.accepted_program = previous_accepted_program;
                 self.accepted_lowering_references = previous_lowering_references;
                 self.accepted_lowering_contracts = previous_lowering_contracts;
-                self.staged_string_literals = previous_literals;
                 self.active_compiler = previous_active_compiler;
                 self.active_program_snapshot = previous_active_snapshot;
-                self.active_string_literals = previous_active_literals;
                 self.rebuild_artifact_index();
                 Err(crate::compiler::CompileError::Backend(error))
             }
@@ -843,13 +833,12 @@ impl JitProcess {
     }
 
     pub fn compile_staged(&mut self) -> CompileResult<CompileReport> {
-        let result = self.compile_candidate_staged();
+        let result = self.compile_internal();
         match result {
             Ok(report) => {
                 self.last_failed_source_diagnostic = None;
                 self.active_compiler = Some(self.compiler.clone());
                 self.active_program_snapshot = self.program_snapshot.clone();
-                self.active_string_literals = self.staged_string_literals.clone();
                 Ok(report)
             }
             Err(error) => {
@@ -877,16 +866,6 @@ impl JitProcess {
         }
     }
 
-    fn compile_candidate_staged(&mut self) -> CompileResult<CompileReport> {
-        stasis_dynload::begin_jit_string_literal_staging()
-            .map_err(crate::compiler::CompileError::Backend)?;
-        let result = self.compile_internal();
-        if result.is_err() {
-            let _ = stasis_dynload::finish_jit_string_literal_staging();
-        }
-        result
-    }
-
     fn restore_active_compiler_with_pending_sources(&mut self) {
         let pending_files = self.compiler.files().to_vec();
         self.compiler = self.active_compiler.clone().unwrap_or_default();
@@ -899,7 +878,6 @@ impl JitProcess {
             self.compiler.upsert_file(file.path, file.original_content);
         }
         self.program_snapshot = self.active_program_snapshot.clone();
-        self.staged_string_literals = self.active_string_literals.clone();
     }
 
     fn compile_internal(&mut self) -> CompileResult<CompileReport> {
@@ -1393,13 +1371,6 @@ impl JitProcess {
             retained_jit_bytes,
             total_jit_bytes,
         };
-        stasis_dynload::finish_jit_string_literal_staging()
-            .map_err(crate::compiler::CompileError::Backend)?;
-        let staged_string_literals = snapshot
-            .literal_table()
-            .iter()
-            .map(|(id, value)| (*id, value.clone()))
-            .collect();
         drop(snapshot);
         let accepted_program = capture_accepted_program(
             self.compiler.functions(),
@@ -1433,7 +1404,6 @@ impl JitProcess {
         self.accepted_lowering_references = lowering_references;
         self.accepted_lowering_contracts = lowering_contracts;
         self.debug_metadata = staged_debug_metadata;
-        self.staged_string_literals = staged_string_literals;
         let report = CompileReport { index, emit };
         self.rebuild_artifact_index();
         Ok(report)
@@ -1544,10 +1514,6 @@ impl JitProcess {
             .or_else(|| self.compiler.last_source_diagnostic())
     }
 
-    pub fn activate_runtime_state(&self) {
-        stasis_dynload::replace_jit_string_literal_table(&self.staged_string_literals);
-    }
-
     pub fn activate_staged_runtime(&self) -> Result<(), String> {
         let snapshot = self
             .program_snapshot
@@ -1576,7 +1542,6 @@ impl JitProcess {
             &analysis.global_path_types,
             self.compiler.types(),
         )?;
-        stasis_dynload::replace_jit_string_literal_table(&self.staged_string_literals);
         Ok(())
     }
 
@@ -2844,7 +2809,6 @@ fn clear_jit_process_test_runtime() {
     stasis_dynload::clear_jit_i32_array_global_table();
     stasis_dynload::clear_jit_f32_array_global_table();
     stasis_dynload::clear_jit_f64_array_global_table();
-    stasis_dynload::clear_jit_string_literal_table();
     stasis_dynload::clear_registered_global_memory();
 }
 
@@ -8851,41 +8815,6 @@ function ring_zero_run(): i32 {
             .execute_i32_noarg_by_name("main")
             .expect("execute main");
         assert_eq!(value, 1);
-    }
-
-    #[test]
-    fn jit_process_stages_string_literals_until_runtime_activation() {
-        let mut process = JitProcess::new();
-        let live_id = crate::backend::emit::hash_string_literal("live");
-        let candidate_id = crate::backend::emit::hash_string_literal("candidate");
-        stasis_dynload::upsert_jit_string_literal(live_id, "live");
-        process.upsert_file(
-            "sample.stasis",
-            "function main(): i32 { print_string(\"candidate\"); return 0; }\n",
-        );
-
-        process.compile_staged().expect("staged compile");
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(live_id).as_deref(),
-            Some("live")
-        );
-        assert_eq!(stasis_dynload::jit_string_literal_value(candidate_id), None);
-
-        process
-            .activate_staged_runtime()
-            .expect("runtime activation");
-        assert_eq!(stasis_dynload::jit_string_literal_value(live_id), None);
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(candidate_id).as_deref(),
-            Some("candidate")
-        );
-
-        process.upsert_file("sample.stasis", "function main(): i32 { return 1; }\n");
-        process.compile_staged().expect("replacement compile");
-        process
-            .activate_staged_runtime()
-            .expect("replacement activation");
-        assert_eq!(stasis_dynload::jit_string_literal_value(candidate_id), None);
     }
 
     #[cfg(windows)]

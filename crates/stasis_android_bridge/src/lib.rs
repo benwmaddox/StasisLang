@@ -6252,17 +6252,6 @@ function tick(): void {}
         .expect("write rejecting hot reload source");
         compile_android_workshop_project(&root, Path::new("src/main.stasis"))
             .expect("stage rejecting hot reload source");
-        let live_literal = hash_global_path("live");
-        let candidate_literal = hash_global_path("candidate");
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(live_literal).as_deref(),
-            Some("live")
-        );
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(candidate_literal),
-            None
-        );
-
         let error =
             run_android_workshop_tick(&root, Path::new("src/main.stasis"), default_tick_input())
                 .expect_err("hook rejection should abort hot reload");
@@ -6277,14 +6266,6 @@ function tick(): void {}
                 Some(DevelopmentSwapStatus::Rejected)
             );
         });
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(live_literal).as_deref(),
-            Some("live")
-        );
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(candidate_literal),
-            None
-        );
 
         compile_android_workshop_project(&root, Path::new("src/main.stasis"))
             .expect("retry identical rejected source");
