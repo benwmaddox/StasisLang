@@ -8183,7 +8183,8 @@ fn strip_web_runtime_feature(source: &str, feature: &str, enabled: bool) -> Stri
 
 // Keep these aligned with the metadata reads in runtime/web/game.js. Development
 // packages retain the complete reflection tables for inspection and tooling.
-const WEB_RESOURCE_BINDING_FIELDS: [&str; 5] = ["sprite_ref", "handle", "width", "height", "font"];
+// TextRun fields the web host refreshes after a font loads.
+const WEB_RESOURCE_BINDING_FIELDS: [&str; 4] = ["handle", "width", "height", "font"];
 const WEB_RUNTIME_BUFFERS: [&str; 5] = [
     "gfx_cmd_i32",
     "gfx_cmd_f32",
@@ -8305,7 +8306,7 @@ fn web_runtime_config(
 fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTreeSet<String>) {
     let retain_byte_backed_memory = [
         "sys_memcpy_u8",
-        "stasis_jit_sprite_publish_indexed",
+        "stasis_jit_sprite_from_indexed",
         "stasis_jit_storage_load_ascii",
         "stasis_jit_storage_save_ascii",
         "stasis_jit_clipboard_load_ascii",
@@ -8316,8 +8317,8 @@ fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTree
     // Published pixels read guest i32 palettes and packed colors.
     let retain_i32_memory = [
         "sys_memcpy_i32",
-        "stasis_jit_sprite_publish_indexed",
-        "stasis_jit_sprite_publish_rgba",
+        "stasis_jit_sprite_from_indexed",
+        "stasis_jit_sprite_from_rgba",
     ]
     .iter()
     .any(|symbol| imported_symbols.contains(*symbol));
@@ -14594,7 +14595,7 @@ mod tests {
             .as_object()
             .expect("release view fields")
             .contains_key("handle")));
-        assert!(release_views.values().any(|fields| fields
+        assert!(release_views.values().all(|fields| !fields
             .as_object()
             .expect("release view fields")
             .contains_key("sprite_ref")));
@@ -14743,7 +14744,7 @@ mod tests {
         let mut config = runtime_config();
         prune_release_web_runtime_config(
             &mut config,
-            &BTreeSet::from(["stasis_jit_sprite_publish_indexed".to_string()]),
+            &BTreeSet::from(["stasis_jit_sprite_from_indexed".to_string()]),
         );
         let memory = config["memory"].as_object().expect("release memory");
         assert!(memory.contains_key("text") && memory.contains_key("unrelated"));
@@ -14751,7 +14752,7 @@ mod tests {
         let mut config = runtime_config();
         prune_release_web_runtime_config(
             &mut config,
-            &BTreeSet::from(["stasis_jit_sprite_publish_rgba".to_string()]),
+            &BTreeSet::from(["stasis_jit_sprite_from_rgba".to_string()]),
         );
         let memory = config["memory"].as_object().expect("release memory");
         assert!(memory.contains_key("unrelated"));

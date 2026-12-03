@@ -128,7 +128,7 @@
     "stasis_jit_asset_request_sprite",
     "stasis_jit_asset_task_poll", "stasis_jit_asset_task_take_handle", "stasis_jit_asset_task_cancel",
     "load_font", "stasis_load_font", "measure_text", "stasis_measure_text", "stasis_jit_measure_text",
-    "stasis_jit_sprite_load_from", "stasis_jit_sprite_publish_indexed", "stasis_jit_sprite_publish_rgba",
+    "stasis_jit_sprite_load_path", "stasis_jit_sprite_from_indexed", "stasis_jit_sprite_from_rgba",
     "stasis_jit_gfx_published_generation",
     "stasis_jit_gfx_cache_text",
     "stasis_jit_text_run_load_from", "stasis_jit_text_run_replace_from",
@@ -1928,17 +1928,9 @@
     }
     return rgba;
   };
-  const publishSpriteView = (base, index, rgba, width, height) => {
-    if (!rgba) return 0;
-    const handle = publishPixelSprite(rgba, width, height);
-    if (!handle) return 0;
-    const oldHandle = getViewField(base, index, "sprite_ref");
-    const stored = setViewField(base, index, "sprite_ref", handle)
-      && setViewField(base, index, "width", width)
-      && setViewField(base, index, "height", height);
-    if (oldHandle) releaseSprite(oldHandle);
-    return stored ? 1 : 0;
-  };
+  // Loads and publishes return the new sprite, or 0; the guest stores it and
+  // releases the sprite it replaces.
+  const publishedSprite = (rgba, width, height) => rgba ? publishPixelSprite(rgba, width, height) || 0 : 0;
   const loadSprite = (path, width, height) => {
     const handle = nextHandle++;
     sprites.set(handle, createSpriteResource(path, width, height));
@@ -2806,17 +2798,14 @@
     stasis_jit_measure_text: (font, data, len, lengthAddr) =>
       measureText(font, stringValue(data, len, lengthAddr)),
     stasis_jit_gfx_published_generation: () => 1,
-    stasis_jit_sprite_publish_indexed: (base, index, _len, id, il, _ia, _ic, at, width, height, pd, pl) =>
-      publishSpriteView(base, index,
-        indexedPixelsToRgba([id, il], at, width, height, [pd, pl]), width, height),
-    stasis_jit_sprite_publish_rgba: (base, index, _len, data, dataLen, _a, _c, at, width, height) =>
-      publishSpriteView(base, index,
-        packedPixelsToRgba([data, dataLen], at, width, height), width, height),
-    stasis_jit_sprite_load_from: (base, index, _len, data, dataLen, lengthAddr, _chars, width, height) => {
-      const handle = loadSprite(stringValue(data, dataLen, lengthAddr), width, height);
-      return setViewField(base, index, "sprite_ref", handle)
-        && setViewField(base, index, "width", width)
-        && setViewField(base, index, "height", height) ? 1 : 0;
+    stasis_jit_sprite_from_indexed: (id, il, _ia, _ic, at, width, height, pd, pl) =>
+      publishedSprite(indexedPixelsToRgba([id, il], at, width, height, [pd, pl]), width, height),
+    stasis_jit_sprite_from_rgba: (data, dataLen, _a, _c, at, width, height) =>
+      publishedSprite(packedPixelsToRgba([data, dataLen], at, width, height), width, height),
+    stasis_jit_sprite_load_path: (data, dataLen, lengthAddr, _chars, width, height) => {
+      if (!(width > 0 && height > 0)) return 0;
+      const path = stringValue(data, dataLen, lengthAddr);
+      return path ? loadSprite(path, width, height) : 0;
     },
     stasis_jit_gfx_cache_text: (font, data, len, lengthAddr) => {
       if (!fonts.has(font)) return 0;

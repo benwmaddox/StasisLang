@@ -3426,13 +3426,13 @@ mod tests {
         let previous = ResolvedExternCallSignature {
             identity: extern_identity(
                 "load_from",
-                "stasis_jit_sprite_load_from",
+                "stasis_jit_sprite_load_path",
                 "stdlib/graphics.stasis",
                 &["i32"],
                 "void",
             ),
             name: "load_from".to_string(),
-            symbol: "stasis_jit_sprite_load_from".to_string(),
+            symbol: "stasis_jit_sprite_load_path".to_string(),
             source_path: "stdlib/graphics.stasis".to_string(),
             trusted_graphics_source: true,
             source_start: 100,

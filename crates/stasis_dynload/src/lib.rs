@@ -8534,10 +8534,7 @@ fn struct_view_f32_store(base: i32, index: i32, len: i32, suffix: &str, value: f
 /// The path words must satisfy the host extern array contract
 /// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn stasis_jit_sprite_load_from(
-    base: i32,
-    index: i32,
-    len: i32,
+pub unsafe extern "C" fn stasis_jit_sprite_load_path(
     path_data: *const u8,
     path_len: i32,
     path_length: *const i32,
@@ -8545,25 +8542,14 @@ pub unsafe extern "C" fn stasis_jit_sprite_load_from(
     width: i32,
     height: i32,
 ) -> i32 {
-    if width <= 0 || height <= 0 || (index >= 0 && index >= len) {
+    if width <= 0 || height <= 0 {
         return 0;
     }
     // SAFETY: forwarded from this function's contract.
     let Some(path) = (unsafe { text_arg(path_data, path_len, path_length) }) else {
         return 0;
     };
-    let loaded_handle = gfx_load_sprite_bytes(path, width, height);
-    if loaded_handle == 0 {
-        return 0;
-    }
-    let old_handle = struct_view_i32_load(base, index, "sprite_ref");
-    struct_view_i32_store(base, index, len, "sprite_ref", loaded_handle);
-    struct_view_i32_store(base, index, len, "width", width);
-    struct_view_i32_store(base, index, len, "height", height);
-    if old_handle != 0 {
-        stasis_jit_gfx_release_sprite(old_handle);
-    }
-    1
+    gfx_load_sprite_bytes(path, width, height)
 }
 
 // ============================================================
@@ -8660,37 +8646,15 @@ fn create_sprite_rgba(rgba: &[u8], width: i32, height: i32) -> i32 {
     create(rgba.as_ptr(), width, height)
 }
 
-/// Publishes RGBA bytes into the Sprite view, releasing the sprite it held.
-fn publish_sprite_rgba(
-    base: i32,
-    index: i32,
-    len: i32,
-    rgba: Result<Vec<u8>, String>,
-    width: i32,
-    height: i32,
-) -> i32 {
-    if index >= 0 && index >= len {
-        return 0;
-    }
-    let rgba = match rgba {
-        Ok(rgba) => rgba,
+/// A new sprite from RGBA bytes, or 0.
+fn publish_sprite_rgba(rgba: Result<Vec<u8>, String>, width: i32, height: i32) -> i32 {
+    match rgba {
+        Ok(rgba) => create_sprite_rgba(&rgba, width, height),
         Err(error) => {
             eprintln!("sprite publish failed: {error}");
-            return 0;
+            0
         }
-    };
-    let handle = create_sprite_rgba(&rgba, width, height);
-    if handle == 0 {
-        return 0;
     }
-    let old_handle = struct_view_i32_load(base, index, "sprite_ref");
-    struct_view_i32_store(base, index, len, "sprite_ref", handle);
-    struct_view_i32_store(base, index, len, "width", width);
-    struct_view_i32_store(base, index, len, "height", height);
-    if old_handle != 0 {
-        stasis_jit_gfx_release_sprite(old_handle);
-    }
-    1
 }
 
 /// Changes when the host lost the pixels of published sprites (it keeps no
@@ -8718,10 +8682,7 @@ pub extern "C" fn stasis_jit_gfx_published_generation() -> i32 {
 /// Every text or array argument must satisfy the host extern array contract
 /// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn stasis_jit_sprite_publish_indexed(
-    base: i32,
-    index: i32,
-    len: i32,
+pub unsafe extern "C" fn stasis_jit_sprite_from_indexed(
     indices_data: *const u8,
     indices_len: i32,
     _indices_length: *const i32,
@@ -8744,17 +8705,14 @@ pub unsafe extern "C" fn stasis_jit_sprite_publish_indexed(
         return 0;
     };
     let rgba = indexed_pixels_to_rgba(indices, at, width, height, palette);
-    publish_sprite_rgba(base, index, len, rgba, width, height)
+    publish_sprite_rgba(rgba, width, height)
 }
 
 /// # Safety
 /// Every text or array argument must satisfy the host extern array contract
 /// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn stasis_jit_sprite_publish_rgba(
-    base: i32,
-    index: i32,
-    len: i32,
+pub unsafe extern "C" fn stasis_jit_sprite_from_rgba(
     pixels_data: *const u8,
     pixels_len: i32,
     _pixels_length: *const i32,
@@ -8768,7 +8726,7 @@ pub unsafe extern "C" fn stasis_jit_sprite_publish_rgba(
         return 0;
     };
     let rgba = packed_pixels_to_rgba(pixels, at, width, height);
-    publish_sprite_rgba(base, index, len, rgba, width, height)
+    publish_sprite_rgba(rgba, width, height)
 }
 
 /// # Safety
@@ -11174,7 +11132,7 @@ mod tests {
     }
 
     #[test]
-    fn jit_sprite_same_handle_replacement_releases_prior_acquisition() {
+    fn jit_sprite_load_path_returns_each_acquisition_without_releasing() {
         let _guard = test_lock();
         clear_registered_global_memory();
         clear_jit_i32_global_table();
@@ -11197,32 +11155,17 @@ mod tests {
             measure_text_cached_height: test_measure_cached,
             poll_reload: test_poll_reload,
         }));
-        let mut sprite_refs = [0_i32];
-        let mut widths = [0_i32];
-        let mut heights = [0_i32];
-        register_global_i32_array(
-            100,
-            global_path_hash("sprite_ref"),
-            sprite_refs.as_mut_ptr(),
-            1,
-        );
-        register_global_i32_array(100, global_path_hash("width"), widths.as_mut_ptr(), 1);
-        register_global_i32_array(100, global_path_hash("height"), heights.as_mut_ptr(), 1);
         let mut path = TextWords::new("assets/sprite.svg");
         let (pd, pl, pn, pc) = path.words();
+        // The host hands back each acquisition; the guest stores it and
+        // releases the sprite it replaces.
         // SAFETY: the words describe the live buffer above.
         unsafe {
-            assert_eq!(
-                stasis_jit_sprite_load_from(100, 0, 1, pd, pl, pn, pc, 32, 24),
-                1
-            );
-            assert_eq!(
-                stasis_jit_sprite_load_from(100, 0, 1, pd, pl, pn, pc, 32, 24),
-                1
-            );
+            assert_eq!(stasis_jit_sprite_load_path(pd, pl, pn, pc, 32, 24), 77);
+            assert_eq!(stasis_jit_sprite_load_path(pd, pl, pn, pc, 32, 24), 77);
+            assert_eq!(stasis_jit_sprite_load_path(pd, pl, pn, pc, 0, 24), 0);
         }
-        assert_eq!(sprite_refs[0], 77);
-        assert_eq!(TEST_SPRITE_RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(TEST_SPRITE_RELEASES.load(Ordering::SeqCst), 0);
         clear_registered_global_memory();
         clear_jit_i32_global_table();
         clear_jit_i32_array_global_table();
