@@ -1,4 +1,4 @@
-//! Bulk byte operations over global `u8` storage.
+//! Bulk byte operations over `u8` arrays.
 //!
 //! The Web target does not import these: each operation a program uses becomes
 //! one generated function. Array arguments arrive as the five array words

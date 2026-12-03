@@ -238,12 +238,17 @@ Stasis has no source-level `i64` type, so the standard library exposes no
 
 The returned index counts from the start of `data`, not from `at`.
 
-`data` must be global byte storage: a global `u8[N]`, `ascii[N]` or `utf8[N]`,
-or such a field of a global struct. The whole range is checked once, before any
-byte is read or written. `at < 0`, `count < 0`, a range past the capacity, or a
-string literal or other storage is a fatal runtime error. This differs from a
-byte loop, which would write the elements before the failing one. An empty
-range, including one at the capacity, is valid.
+`data` and `source` are `u8[]` arguments: a global `u8[N]`, `ascii[N]` or
+`utf8[N]`, such a field of a global struct, a parameter or borrowed local that
+refers to one, or a string literal. A literal is a constant copy: reading it is
+valid, and a write changes only that copy, so a program should not depend on
+what a later use of the literal sees.
+
+The whole range is checked once against the argument's capacity, before any
+byte is read or written. `at < 0`, `count < 0` or a range past the capacity is
+a fatal runtime error. This differs from a byte loop, which would write the
+elements before the failing one. An empty range, including one at the capacity,
+is valid.
 
 The range is bounded by capacity, not by a text buffer's logical length.
 `fill_bytes` is meant for `u8[]`; using it on `ascii` or `utf8` storage does not

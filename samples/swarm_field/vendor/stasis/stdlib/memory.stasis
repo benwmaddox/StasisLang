@@ -40,7 +40,7 @@ function @inline fill_bytes(data: u8[], at: i32, count: i32, value: u8): void {
 // Copy `count` bytes of `source`, starting at `source_at`, to `dst` at `at`.
 // The ranges may overlap. Much faster than `mem_copy_u8` for large copies, but
 // a Web program that calls it requires Wasm bulk memory. Both ranges must be
-// valid and global, as above; for `u8[]` only, like `fill_bytes`.
+// valid, as above; for `u8[]` only, like `fill_bytes`.
 function @inline copy_bytes(dst: u8[], at: i32, source: u8[], source_at: i32, count: i32): void {
     sys_copy_u8(dst, at, source, source_at, count);
 }
