@@ -6831,14 +6831,6 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../../mobile/shells/common/stasis_mobile_main.c"
     ));
-    const STASIS_MOBILE_AOT_RUNTIME_SOURCE: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../runtime/stasis_mobile_aot_runtime.c"
-    ));
-    const STASIS_MOBILE_AOT_RUNTIME_HEADER: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../runtime/stasis_mobile_aot_runtime.h"
-    ));
     const STASIS_RUNTIME_CMAKE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../runtime/CMakeLists.txt"
