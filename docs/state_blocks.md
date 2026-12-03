@@ -53,8 +53,7 @@ The block is aligned to 8 bytes.
   address is `base + W_k`.
 - A nested view (`self.player`, `self.pointers[j]`) is plain arithmetic on the parent's base.
 - An array parameter is `{data, len}`: the first element's address and the element count, plus
-  the addresses of its `.length` and `.char_length` cells. Native code also carries the array's
-  name hash for now (see Status).
+  the addresses of its `.length` and `.char_length` cells.
 
 ## Storage and the runtime
 
@@ -104,20 +103,20 @@ is no hashed fallback.
    removed. Host-bound externs look the instance's path hash up from the base address.
 4. Array parameters by address. Done for arrays of `u8`, `u16`, `i32`, `bool`, `u32`, `f32`,
    `f64` and enums (an enum value is an `i32`) and for text (`ascii[]`, `utf8[]`): the parameter is
-   `{hash, data, len, length, char_length}`. The callee loads and stores at
+   `{data, len, length, char_length}`. The callee loads and stores at
    `data + index x width` after one bounds check against `len`, and `.max_length` is `len`.
    `length` and `char_length` are the addresses of the array's `.length` and `.char_length` cells,
    so reading or setting them is one load or store. For text other than `utf8`, `char_length` is
    the `.length` cell. The caller supplies the words from the array's storage, or passes its own
-   parameter's words on. `hash` is the array's name hash; nothing reads it any more (host externs
-   take the address words), and it is the last word to remove.
+   parameter's words on. Native code carries no name hash for an array.
    Text shares the `u8[]` ABI because text is passed where `u8[]` is expected. A string literal
    has no storage, so it is passed as constant data: a writable copy that starts with its
    `.length` and `.char_length` (two `i32`) and then holds its bytes. The JIT bakes in the address
    of a process-lifetime copy; AOT emits a data object. A write through such a parameter changes
    only that copy.
-   A function that returns an array returns its hash and writes the other four words to a record
-   the caller passes as a hidden last parameter (five values do not fit in return registers). Such
+   A function that returns an array returns nothing and writes its four words to a record the
+   caller passes as a hidden last parameter (four values do not fit in return registers). The JIT
+   test runner reads a test's returned message from that record. Such
    a function is never expanded inline. Any other array expression is a compile error. The
    emitter no longer imports any runtime helper that finds storage by name hash: a global, array
    element or field without direct storage is a compile error, and a `foreach` over a global
@@ -142,8 +141,7 @@ is no hashed fallback.
    char_length}`, pointers in native code and memory offsets in Wasm. The native, Android and
    web hosts read and write the array in place; their name-hash and literal-id resolvers are
    deleted. A string literal is a constant copy that any array operation may read, including the
-   bulk byte operations, which check the range against `len`. Native array words still carry the
-   hash for the remaining runtime helpers.
+   bulk byte operations, which check the range against `len`.
 8. Done: a host extern's struct parameter is one address per field, in field-name order
    (`docs/host_extern_arrays.md`). The native lowering passed the struct's path hash, and the
    hosts looked each field up by name (native) or through a base-to-path table (web); both are

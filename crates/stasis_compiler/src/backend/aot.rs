@@ -3761,6 +3761,36 @@ mod tests {
     }
 
     #[test]
+    fn aot_arrays_pass_four_address_words_and_no_hash() {
+        let mut process = AotProcess::new();
+        process.upsert_file(
+            "array_words.stasis",
+            "global values: i32[4];
+function total(xs: i32[], extra: i32): i32 { let sum: i32 = extra; for (let i: i32 = 0; i < xs.max_length; i += 1) { sum += xs[i]; } return sum; }
+function label(): string { return \"ok\"; }
+function main(): i32 { values[0] = 2; let text: string = label(); return total(values, text.length); }
+",
+        );
+        let captured = capture_aot_clif_by_function(&mut process);
+        let header = |name: &str| {
+            let clif = captured.get(name).expect("captured CLIF");
+            clif.lines().next().unwrap_or_default().to_string()
+        };
+        // `{data, len, length, char_length}`, then the i32 parameter.
+        let total = header("total");
+        assert!(
+            total.contains("(i64, i32, i64, i64, i32) -> i32"),
+            "array parameter is not four address words: {total}"
+        );
+        // An array return is only the caller's record: no returned value.
+        let label = header("label");
+        assert!(
+            label.contains("(i64)") && !label.contains("->"),
+            "array return still returns a value: {label}"
+        );
+    }
+
+    #[test]
     fn aot_struct_views_reach_storage_by_address() {
         let mut process = AotProcess::new();
         process.upsert_file(

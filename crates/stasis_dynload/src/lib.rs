@@ -1576,26 +1576,39 @@ pub fn invoke_i32_to_i32(address: usize, arg0: i32) -> Result<i32, String> {
     }
 }
 
-/// Calls a guest function whose only parameter is a pointer, such as the hidden array return
-/// record of a no-argument function that returns an array.
-pub fn invoke_ptr_to_i32(address: usize, arg0: usize) -> Result<i32, String> {
+/// Calls a no-argument guest function that returns text and copies the text.
+/// The function writes the array's words to the record it is given
+/// (`{data, length, char_length, len}`, as `ArrayReturnRecord` lays them out).
+pub fn invoke_text_noarg(address: usize) -> Result<String, String> {
     if address == 0 {
         return Err("cannot invoke null function pointer".to_string());
     }
-    let _dispatch_lock = jit_dispatch_lock()
-        .lock()
-        .expect("jit dispatch lock mutex poisoned");
-    let _execution = JitExecutionGuard::enter();
-    #[cfg(windows)]
+    let mut record = [0u64; 4];
     {
-        let callback: extern "system" fn(usize) -> i32 = unsafe { std::mem::transmute(address) };
-        return Ok(callback(arg0));
+        let _dispatch_lock = jit_dispatch_lock()
+            .lock()
+            .expect("jit dispatch lock mutex poisoned");
+        let _execution = JitExecutionGuard::enter();
+        let record = record.as_mut_ptr() as usize;
+        #[cfg(windows)]
+        {
+            let callback: extern "system" fn(usize) = unsafe { std::mem::transmute(address) };
+            callback(record);
+        }
+        #[cfg(not(windows))]
+        {
+            let callback: extern "C" fn(usize) = unsafe { std::mem::transmute(address) };
+            callback(record);
+        }
     }
-    #[cfg(not(windows))]
-    {
-        let callback: extern "C" fn(usize) -> i32 = unsafe { std::mem::transmute(address) };
-        Ok(callback(arg0))
-    }
+    let data = record[0] as usize as *const u8;
+    let length = record[1] as usize as *const i32;
+    let len = record[3] as u32 as i32;
+    // SAFETY: the guest wrote words that satisfy the array contract; the text
+    // lives in guest storage or a process-lifetime literal copy.
+    let bytes = unsafe { bounded_text_arg(data, len, length, 1_048_576) }
+        .ok_or_else(|| "returned text has an invalid or oversized length".to_string())?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| "returned text is not valid UTF-8".to_string())
 }
 
 pub fn invoke_i32_i32_to_i32(address: usize, left: i32, right: i32) -> Result<i32, String> {
@@ -5908,30 +5921,6 @@ pub unsafe extern "C" fn stasis_jit_render_trace(
         stasis_render_trace_native(cmd_i32.as_ptr(), cmd_f32.as_ptr(), cmd_u8.as_ptr()) as i32
     }
 }
-fn jit_text_buffer_is_registered(value_id: i32) -> bool {
-    if jit_collection_runtime_metadata_is_registered(value_id) {
-        return true;
-    }
-    if registered_u8_arrays()
-        .lock()
-        .expect("registered u8 array table mutex poisoned")
-        .contains_key(&(value_id, 0))
-    {
-        return true;
-    }
-    if registered_i32_arrays()
-        .lock()
-        .expect("registered i32 array table mutex poisoned")
-        .contains_key(&(value_id, 0))
-    {
-        return true;
-    }
-    jit_i32_array_global_table()
-        .lock()
-        .expect("jit i32 array global table mutex poisoned")
-        .keys()
-        .any(|(collection_hash, field_hash, _)| *collection_hash == value_id && *field_hash == 0)
-}
 
 // ---------------------------------------------------------------------------
 // Host extern array words (docs/host_extern_arrays.md)
@@ -7043,36 +7032,6 @@ pub extern "C" fn stasis_jit_realtime_rematch() -> i32 {
     {
         -4
     }
-}
-
-// Check the guest length before allocating or copying any text.
-fn bounded_jit_text_arg_bytes(value_id: i32, limit: usize) -> Option<Vec<u8>> {
-    if jit_text_buffer_is_registered(value_id) {
-        let length = usize::try_from(stasis_jit_collection_i32_load(value_id, 1)).ok()?;
-        if length > limit {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(length);
-        for index in 0..length {
-            bytes.push(
-                u8::try_from(stasis_jit_global_i32_array_load(value_id, 0, index as i32)).ok()?,
-            );
-        }
-        return Some(bytes);
-    }
-    let guard = jit_string_literal_table()
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    let text = guard.get(&value_id)?;
-    (text.len() <= limit).then(|| text.as_bytes().to_vec())
-}
-
-/// Copy a guest string handle into owned UTF-8 text while the runtime is active.
-pub fn jit_string_value(value_id: i32) -> Result<String, String> {
-    let bytes = bounded_jit_text_arg_bytes(value_id, 1_048_576)
-        .ok_or_else(|| format!("invalid or oversized JIT string handle {value_id}"))?;
-    String::from_utf8(bytes)
-        .map_err(|_| format!("JIT string handle {value_id} contains invalid UTF-8"))
 }
 
 thread_local! {
@@ -8952,11 +8911,6 @@ fn jit_i32_slot_is_registered(path_hash: i32) -> bool {
         .lock()
         .expect("jit global table mutex poisoned")
         .contains_key(&path_hash)
-}
-
-fn jit_collection_runtime_metadata_is_registered(collection_hash: i32) -> bool {
-    let max_length_hash = fnv1a_extend_u32(collection_hash as u32, b".max_length") as i32;
-    jit_i32_slot_is_registered(max_length_hash)
 }
 
 fn stasis_meta_suffix_bytes(meta_kind: i32) -> Option<&'static [u8]> {
@@ -12270,32 +12224,6 @@ mod tests {
             .expect_err("hash collision")
             .contains("collision"));
         assert_eq!(jit_string_literal_value(3), None);
-    }
-
-    #[test]
-    fn jit_string_value_copies_handles_and_rejects_invalid_utf8_and_lengths() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-        let handle = 0x44556677;
-        upsert_jit_string_literal(handle, "literal");
-        assert_eq!(jit_string_value(handle).unwrap(), "literal");
-        assert!(jit_string_value(handle + 1).is_err());
-        stasis_jit_collection_i32_store(handle, 1, 2);
-        stasis_jit_global_i32_array_store(handle, 0, 0, 195);
-        stasis_jit_global_i32_array_store(handle, 0, 1, 169);
-        assert_eq!(jit_string_value(handle).unwrap(), "é");
-        stasis_jit_global_i32_array_store(handle, 0, 0, 255);
-        assert!(jit_string_value(handle).unwrap_err().contains("UTF-8"));
-        stasis_jit_collection_i32_store(handle, 1, -1);
-        assert!(jit_string_value(handle).is_err());
-        stasis_jit_collection_i32_store(handle, 1, 1_048_577);
-        assert!(jit_string_value(handle).is_err());
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
     }
 
     #[test]

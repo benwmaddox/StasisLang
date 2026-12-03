@@ -2457,14 +2457,9 @@ impl JitProcess {
         let artifact = self
             .artifact_for_function_id(function.id)
             .ok_or_else(|| format!("compiled artifact missing for function '{name}'"))?;
-        // String functions return the handle and write their array words into a record the
-        // caller passes as a hidden last parameter.
-        let mut array_return_record = [0u64; 4];
-        let handle = stasis_dynload::invoke_ptr_to_i32(
-            artifact.code_ptr as usize,
-            array_return_record.as_mut_ptr() as usize,
-        )?;
-        stasis_dynload::jit_string_value(handle)
+        // String functions write their array words into a record the caller passes as a hidden
+        // last parameter; the text is read at those addresses.
+        stasis_dynload::invoke_text_noarg(artifact.code_ptr as usize)
     }
 
     /// Execute either supported test contract and return an optional failure message.
