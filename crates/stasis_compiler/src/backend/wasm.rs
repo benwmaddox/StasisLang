@@ -10,7 +10,7 @@ use crate::backend::compile_analysis::{
     is_i32_numeric_type, is_nested_fixed_array_collection_path,
     resolve_extern_call_signatures_with, ConstantValue,
 };
-use crate::backend::emit::text_comparison_error;
+use crate::backend::emit::array_comparison_error;
 use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
@@ -6217,7 +6217,7 @@ fn encode_array_words(
             value: ResolvedConstantValue::String(text),
             ..
         } => {
-            encode_literal_words(text, context, out)?;
+            encode_literal_words(text, expected, context, out)?;
             Ok(expected)
         }
         SimpleExpr::Call {
@@ -6250,7 +6250,7 @@ fn encode_array_words(
             }
             if !context.locals.contains_key(name) {
                 if let Some(ConstantValue::String { value, .. }) = context.constants.get(name) {
-                    encode_literal_words(value, context, out)?;
+                    encode_literal_words(value, expected, context, out)?;
                     return Ok(expected);
                 }
             }
@@ -6285,12 +6285,26 @@ fn encode_array_words(
     }
 }
 
+fn text_as_value_error() -> String {
+    "web text cannot be used as a single value".to_string()
+}
+
 /// Pushes a string literal's words: its bytes, length, and header cells.
 fn encode_literal_words(
     text: &str,
+    expected: TypeId,
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    let ascii = context.types.type_info(expected).is_some_and(|info| {
+        matches!(
+            info.category,
+            TypeCategory::AsciiFixed | TypeCategory::AsciiView
+        )
+    });
+    if ascii && !text.is_ascii() {
+        return Err("non-ASCII string literal cannot initialize an ASCII buffer".to_string());
+    }
     let handle = hash_string_literal(text);
     let literal = context
         .string_literal_memory
@@ -7188,24 +7202,7 @@ fn encode_expr_as(
             out.extend([0x41, u8::from(*value)]);
             Ok(TYPE_ID_BOOL)
         }
-        SimpleExpr::StringLiteral(value) => {
-            if expected.is_some_and(|type_id| {
-                context.types.type_info(type_id).is_some_and(|info| {
-                    matches!(
-                        info.category,
-                        TypeCategory::AsciiFixed | TypeCategory::AsciiView
-                    )
-                })
-            }) && !value.is_ascii()
-            {
-                return Err(
-                    "non-ASCII string literal cannot initialize an ASCII buffer".to_string()
-                );
-            }
-            out.push(0x41);
-            sleb(hash_string_literal(value), out);
-            Ok(expected.unwrap_or(TYPE_ID_I32))
-        }
+        SimpleExpr::StringLiteral(_) => Err(text_as_value_error()),
         SimpleExpr::ResolvedConstant {
             id,
             type_id,
@@ -7263,37 +7260,9 @@ fn encode_expr_as(
             ..
         } => Err("AssetPaths has no runtime value; use count() or path(index)".to_string()),
         SimpleExpr::ResolvedConstant {
-            type_id,
-            value: ResolvedConstantValue::String(value),
+            value: ResolvedConstantValue::String(_),
             ..
-        } => {
-            let info = context
-                .types
-                .type_info(*type_id)
-                .ok_or_else(|| format!("resolved string constant has unknown type id {type_id}"))?;
-            if !matches!(
-                info.category,
-                TypeCategory::AsciiFixed
-                    | TypeCategory::AsciiView
-                    | TypeCategory::Utf8Fixed
-                    | TypeCategory::Utf8View
-            ) {
-                return Err(format!(
-                    "resolved string constant has unsupported type '{}'",
-                    info.name
-                ));
-            }
-            if matches!(
-                info.category,
-                TypeCategory::AsciiFixed | TypeCategory::AsciiView
-            ) && !value.is_ascii()
-            {
-                return Err("non-ASCII string constant cannot initialize an ASCII buffer".into());
-            }
-            out.push(0x41);
-            sleb(hash_string_literal(value), out);
-            Ok(*type_id)
-        }
+        } => Err(text_as_value_error()),
         SimpleExpr::Identifier(name) => {
             if let Some((binding, suffix)) = foreach_path(context, name) {
                 encode_foreach_load(binding, suffix, context, out)
@@ -7362,16 +7331,16 @@ fn encode_expr_as(
                     encode_scalar_memory_load(binding, out)?;
                     Ok(binding.type_id)
                 } else {
-                    out.push(0x41);
-                    sleb(binding.handle, out);
-                    Ok(expected.unwrap_or(TYPE_ID_I32))
+                    Err(format!(
+                        "web array '{name}' cannot be used as a single value"
+                    ))
                 }
             } else if let Some(index) = context.globals.get(name) {
                 out.push(0x23);
                 uleb(*index, out);
                 global_type(context, name)
             } else if let Some(value) = context.constants.get(name) {
-                encode_constant(value, expected, out)
+                encode_constant(value, out)
             } else {
                 Err(format!("unknown web value '{name}'"))
             }
@@ -7386,8 +7355,8 @@ fn encode_expr_as(
                 return encode_byte_op_call(op, args, context, out);
             }
             if resolved_target.is_none() {
-                if let Some((paths, index)) = asset_path_call(target, args) {
-                    return encode_asset_path_select(paths, index, context, out);
+                if asset_path_call(target, args).is_some() {
+                    return Err(text_as_value_error());
                 }
                 if is_inline_intrinsic(target) {
                     return encode_inline_intrinsic(target, args, context, out);
@@ -7828,29 +7797,6 @@ fn encode_byte_op_call(
     })
 }
 
-/// `PATHS.path(index)`: a `br_table` evaluates the index once and yields the
-/// indexed literal handle. Every other index, including negative ones, takes
-/// the default label and traps like an array access.
-fn encode_asset_path_select(
-    paths: &[String],
-    index: &SimpleExpr,
-    context: &EncodeContext<'_>,
-    out: &mut Vec<u8>,
-) -> Result<TypeId, String> {
-    let mut index_code = Vec::new();
-    encode_expr_as(index, Some(TYPE_ID_I32), context, &mut index_code)?;
-    emit_path_select(
-        paths,
-        &index_code,
-        |path| Ok(hash_string_literal(path)),
-        out,
-    )?;
-    context
-        .types
-        .string_literal_type_id()
-        .ok_or_else(|| "web string type is unavailable".to_string())
-}
-
 /// `br_table` over `paths` on the index `index_code` pushes, yielding
 /// `value(path)`. Any other index, including a negative one, traps.
 fn emit_path_select(
@@ -8145,11 +8091,7 @@ fn encode_exact_i32_arg(
     Ok(())
 }
 
-fn encode_constant(
-    value: &ConstantValue,
-    expected: Option<TypeId>,
-    out: &mut Vec<u8>,
-) -> Result<TypeId, String> {
+fn encode_constant(value: &ConstantValue, out: &mut Vec<u8>) -> Result<TypeId, String> {
     match value {
         ConstantValue::I32 { value, type_id } => {
             out.push(0x41);
@@ -8170,11 +8112,7 @@ fn encode_constant(
             out.extend(value.to_le_bytes());
             Ok(TYPE_ID_F64)
         }
-        ConstantValue::String { value, type_id } => {
-            out.push(0x41);
-            sleb(hash_string_literal(value), out);
-            Ok(expected.unwrap_or(*type_id))
-        }
+        ConstantValue::String { .. } => Err(text_as_value_error()),
         ConstantValue::AssetPaths { .. } => {
             Err("AssetPaths has no runtime value; use count() or path(index)".to_string())
         }
@@ -8192,11 +8130,12 @@ fn encode_condition(
             if operand_types
                 .iter()
                 .flatten()
-                .any(|type_id| is_text_collection_type(*type_id, context.types))
+                .any(|type_id| context.types.is_array_or_text(*type_id))
             {
                 let [lhs_type, rhs_type] =
                     operand_types.map(|type_id| type_id.unwrap_or(TYPE_ID_VOID));
-                if let Some(error) = text_comparison_error(*op, lhs_type, rhs_type, context.types) {
+                if let Some(error) = array_comparison_error(*op, lhs_type, rhs_type, context.types)
+                {
                     return Err(error);
                 }
                 return encode_text_comparison(
