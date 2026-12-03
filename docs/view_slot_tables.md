@@ -50,7 +50,7 @@ The two shapes lower the same way. A scalar field `k` of width `w` is at
 `load(load(desc + 8k).data) + index * w`, checked by `index <u len`. The runtime AoS/SoA branch
 (`index < 0`) disappears, because a whole struct is a collection of one.
 
-A numeric, byte or text array parameter passes `{hash, data, len, length, char_length}`: an
+A numeric, byte or text array parameter passes `{data, len, length, char_length}`: an
 element access is a load at `data + index x width`, `.max_length` is `len`, and `.length` and
 `.char_length` are loads through their cell addresses (see `docs/state_blocks.md`, Status 4).
 

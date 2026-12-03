@@ -1002,16 +1002,17 @@ fn emit_direct_call_for_signature(
     };
     if signature.return_type == TYPE_ID_VOID {
         Ok(None)
+    } else if let Some(record) = record {
+        // The returned array is its words; the record stands for it as a value.
+        let words = ArrayReturnRecord::load(builder, record);
+        mode.returned_array_words.insert(record, words);
+        Ok(Some(record))
     } else {
         let value = builder
             .inst_results(call)
             .first()
             .copied()
             .ok_or_else(|| "direct call expected value result but produced none".to_string())?;
-        if let Some(record) = record {
-            let words = ArrayReturnRecord::load(builder, record);
-            mode.returned_array_words.insert(value, words);
-        }
         Ok(Some(value))
     }
 }
@@ -1078,11 +1079,11 @@ impl ArrayViewWords {
 }
 
 /// Guest ABI words of an address array:
-/// `{hash: i32, data: i64, len: i32, length: i64, char_length: i64}`.
+/// `{data: i64, len: i32, length: i64, char_length: i64}`.
 /// `len` is the array's `max_length`. `length` and `char_length` are the
 /// addresses of the array's `.length` and `.char_length` cells, so reading or
 /// setting them is one load or store.
-pub(crate) const ARRAY_VIEW_ABI_WORDS: usize = 5;
+pub(crate) const ARRAY_VIEW_ABI_WORDS: usize = 4;
 
 /// A string literal's copy holds `.length` and `.char_length` (two `i32`)
 /// before its bytes.
@@ -1187,9 +1188,10 @@ fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
     }
 }
 
-/// Adds an array argument's address words. A host extern takes only the hash,
-/// so an argument with no address is an error only for a guest callee: the
-/// caller checks `unaddressable` once it knows the callee.
+/// Adds an array argument's address words. A host extern gets null words for
+/// an argument with no address (see `docs/state_blocks.md`, "Not in blocks"),
+/// so the error applies only to a guest callee: the caller checks
+/// `unaddressable` once it knows the callee.
 fn push_array_argument_words(
     builder: &mut FunctionBuilder<'_>,
     words: Result<ArrayViewWords, String>,
@@ -1438,6 +1440,7 @@ fn bind_parameters(
     };
     for (index, name) in param_names.iter().enumerate() {
         let param_type = params[index];
+        let mut array_view = None;
         let (variable, struct_view) = if is_struct_view_type(param_type, named_struct_field_types) {
             let base_value = next_value(&mut cursor, "struct view base")?;
             let index_value = next_value(&mut cursor, "struct view index")?;
@@ -1464,6 +1467,17 @@ fn bind_parameters(
                     bounds_proven: false,
                 }),
             )
+        } else if is_address_array_type(param_type, type_table) {
+            let words = ArrayViewWords {
+                data: next_value(&mut cursor, "array data")?,
+                len: next_value(&mut cursor, "array max length")?,
+                length: next_value(&mut cursor, "array length cell")?,
+                char_length: next_value(&mut cursor, "array char length cell")?,
+            };
+            let view = declare_array_view_binding(builder, next_variable, words, type_table)?;
+            array_view = Some(view);
+            // The array is its words; its data pointer stands for it as a value.
+            (view.data_var, None)
         } else {
             let value = next_value(&mut cursor, "block")?;
             let variable =
@@ -1475,22 +1489,6 @@ fn bind_parameters(
                     declare_new_variable(builder, next_variable, value, param_type, type_table)?
                 };
             (variable, None)
-        };
-        let array_view = if is_address_array_type(param_type, type_table) {
-            let words = ArrayViewWords {
-                data: next_value(&mut cursor, "array data")?,
-                len: next_value(&mut cursor, "array max length")?,
-                length: next_value(&mut cursor, "array length cell")?,
-                char_length: next_value(&mut cursor, "array char length cell")?,
-            };
-            Some(declare_array_view_binding(
-                builder,
-                next_variable,
-                words,
-                type_table,
-            )?)
-        } else {
-            None
         };
         if values_by_name.contains_key(name) {
             return Err(format!("parameter '{}' shadows existing variable", name));
@@ -1767,7 +1765,6 @@ where
             {
                 builder.append_block_param(entry, types::I64);
             } else if is_address_array_type(*param_type, type_table) {
-                builder.append_block_param(entry, types::I32);
                 builder.append_block_param(entry, types::I64);
                 builder.append_block_param(entry, types::I32);
                 builder.append_block_param(entry, types::I64);
@@ -2222,7 +2219,6 @@ pub(crate) fn append_abi_params_for_type_id(
         params.push(AbiParam::new(types::I64));
         Ok(())
     } else if is_address_array_type(type_id, type_table) {
-        params.push(AbiParam::new(types::I32));
         params.push(AbiParam::new(types::I64));
         params.push(AbiParam::new(types::I32));
         params.push(AbiParam::new(types::I64));
@@ -2234,9 +2230,9 @@ pub(crate) fn append_abi_params_for_type_id(
     }
 }
 
-/// A guest function that returns an array returns its hash and writes its
+/// A guest function that returns an array returns nothing and writes its
 /// address words to a record the caller passes as a hidden last parameter
-/// (`ArrayReturnRecord`). Five return values do not fit in registers.
+/// (`ArrayReturnRecord`). Four return values do not fit in registers.
 fn append_abi_returns_for_type_id(
     signature: &mut cranelift_codegen::ir::Signature,
     type_id: TypeId,
@@ -2245,11 +2241,12 @@ fn append_abi_returns_for_type_id(
     if type_id == TYPE_ID_VOID {
         return Ok(());
     }
-    signature
-        .returns
-        .push(AbiParam::new(clif_type_for_type_id(type_id, type_table)?));
     if is_address_array_type(type_id, type_table) {
         signature.params.push(AbiParam::new(types::I64));
+    } else {
+        signature
+            .returns
+            .push(AbiParam::new(clif_type_for_type_id(type_id, type_table)?));
     }
     Ok(())
 }
@@ -2320,7 +2317,7 @@ pub(crate) fn append_host_abi_params_for_type_id(
         params.extend(fields.map(|_| AbiParam::new(types::I64)));
         Ok(())
     } else if is_address_array_type(type_id, type_table) {
-        // `{data, len, length, char_length}`: the array's words without its hash.
+        // `{data, len, length, char_length}`, as for a guest callee.
         for word in [types::I64, types::I32, types::I64, types::I64] {
             params.push(AbiParam::new(word));
         }
@@ -2544,10 +2541,9 @@ fn host_extern_arguments(
                 out.push(builder.ins().iadd(data, offset));
             }
         } else if is_address_array_type(*param, type_table) {
-            // The host reads and writes the array at its address: every word
-            // but the leading hash.
+            // The host reads and writes the array at its address.
             let words = arg_values
-                .get(cursor + 1..cursor + ARRAY_VIEW_ABI_WORDS)
+                .get(cursor..cursor + ARRAY_VIEW_ABI_WORDS)
                 .ok_or_else(|| "array extern argument is missing ABI words".to_string())?;
             out.extend_from_slice(words);
             cursor += ARRAY_VIEW_ABI_WORDS;
@@ -3530,14 +3526,7 @@ pub(crate) fn emit_simple_statements(
                 } else {
                     binding.type_id
                 };
-                let variable = declare_new_variable(
-                    builder,
-                    next_variable,
-                    binding.value,
-                    local_type_id,
-                    type_table,
-                )?;
-                let array_view = if is_address_array_type(local_type_id, type_table) {
+                let (variable, array_view) = if is_address_array_type(local_type_id, type_table) {
                     let words = emit_array_view_words(
                         builder,
                         expression,
@@ -3549,14 +3538,19 @@ pub(crate) fn emit_simple_statements(
                         constant_values,
                         type_table,
                     )?;
-                    Some(declare_array_view_binding(
+                    let view =
+                        declare_array_view_binding(builder, next_variable, words, type_table)?;
+                    // The array is its words; its data pointer stands for it as a value.
+                    (view.data_var, Some(view))
+                } else {
+                    let variable = declare_new_variable(
                         builder,
                         next_variable,
-                        words,
+                        binding.value,
+                        local_type_id,
                         type_table,
-                    )?)
-                } else {
-                    None
+                    )?;
+                    (variable, None)
                 };
                 values_by_name.insert(
                     name.clone(),
@@ -3768,8 +3762,11 @@ pub(crate) fn emit_simple_statements(
                                         type_table,
                                     )?;
                                     define_array_view_binding(builder, view, words);
+                                    // The local is its words; `var` is the data pointer.
+                                    words.data
+                                } else {
+                                    rhs.value
                                 }
-                                rhs.value
                             } else if is_i32_scalar_lane_type(local.type_id, type_table) {
                                 let unsigned =
                                     type_table.unsigned_integer_bits(local.type_id).is_some();
@@ -4682,8 +4679,9 @@ pub(crate) fn emit_simple_statements(
                             named_struct_field_types,
                             foreach_bindings,
                         )?;
-                        arg_values.push(binding.value);
-                        if is_address_array_type(binding.type_id, type_table) {
+                        if !is_address_array_type(binding.type_id, type_table) {
+                            arg_values.push(binding.value);
+                        } else {
                             let words = emit_array_view_words(
                                 builder,
                                 arg,
@@ -4831,7 +4829,7 @@ pub(crate) fn emit_simple_statements(
                         .array_return_record()
                         .ok_or_else(|| "array return without a caller record".to_string())?;
                     ArrayReturnRecord::store(builder, record, words);
-                    builder.ins().return_(&[value]);
+                    builder.ins().return_(&[]);
                     return Ok(true);
                 }
                 builder.ins().return_(&[value]);
@@ -12462,8 +12460,9 @@ fn emit_resolved_call(
             named_struct_field_types,
             foreach_bindings,
         )?;
-        arg_values.push(binding.value);
-        if is_address_array_type(binding.type_id, type_table) {
+        if !is_address_array_type(binding.type_id, type_table) {
+            arg_values.push(binding.value);
+        } else {
             let words = emit_array_view_words(
                 builder,
                 arg,
@@ -13262,8 +13261,9 @@ pub(crate) fn emit_simple_expression(
                     named_struct_field_types,
                     foreach_bindings,
                 )?;
-                arg_values.push(binding.value);
-                if is_address_array_type(binding.type_id, type_table) {
+                if !is_address_array_type(binding.type_id, type_table) {
+                    arg_values.push(binding.value);
+                } else {
                     let words = emit_array_view_words(
                         builder,
                         arg,
@@ -16853,8 +16853,8 @@ pub(crate) fn emit_global_load(
         });
     }
     if is_collection_handle_type(path_type, type_table) {
-        // An array's first ABI word. Callees reach the array through the
-        // address words that follow it, never through this value.
+        // A placeholder that names the array inside the compiler. Callees get
+        // the array's address words; this value never reaches compiled code.
         return Ok(ValueBinding {
             value: builder
                 .ins()
