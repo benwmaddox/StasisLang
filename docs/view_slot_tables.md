@@ -76,7 +76,7 @@ holds no name hash.
 An access shape the compiler cannot lower by address is a compile error with a clear diagnostic.
 There is no hashed fallback.
 
-The mobile runtime gets the globals it uses every frame as addresses, in `StasisHostGlobals`. Host
+Packaged games register nothing at startup and contain no registry. The mobile runtime gets the
+globals it uses every frame as addresses, in `StasisHostGlobals`. In development builds, host
 seeding, migration, inspect, replay and the Android Workshop still find globals through the hashed
-registry, and packaged games still register their globals in it at startup. Those are being replaced
-next.
+registry. Those are being replaced next.
