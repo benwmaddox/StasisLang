@@ -4,7 +4,9 @@ mod cargo_layout;
 use stasis_compiler::backend::{aot::AotProcess, jit::JitProcess, wasm::WasmProcess};
 use stasis_jit::{AotLinkConfig, AotTarget};
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// Returns 100, or the number of the first comparison that is wrong.
@@ -53,6 +55,7 @@ function main(): i32 {
 }
 "#;
 
+#[cfg(windows)]
 fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
