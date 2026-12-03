@@ -1,7 +1,6 @@
 //! Source-derived compiler analysis shared by all target backends.
 #![allow(clippy::type_complexity)]
 
-#[cfg(feature = "native")]
 use crate::backend::runtime_exports::is_aot_runtime_export_symbol;
 use crate::compiler::{FunctionId, FunctionMeta, SourceFile};
 use crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME;
@@ -18,9 +17,49 @@ use crate::frontend::types::{
     TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_I64, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8,
     TYPE_ID_VOID,
 };
-use crate::ir::hir::{ExternCallIdentity, FunctionHIR, SimpleCondition, SimpleExpr, SimpleStmt};
+use crate::ir::hir::{
+    ComparisonOp, ExternCallIdentity, FunctionHIR, SimpleCondition, SimpleExpr, SimpleStmt,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+
+/// `ascii` and `utf8` text, including `string`.
+pub(crate) fn is_text_type(type_id: TypeId, type_table: &TypeTable) -> bool {
+    type_table.type_info(type_id).is_some_and(|info| {
+        matches!(
+            info.category,
+            TypeCategory::AsciiFixed
+                | TypeCategory::AsciiView
+                | TypeCategory::Utf8Fixed
+                | TypeCategory::Utf8View
+        )
+    })
+}
+
+/// Why a comparison with text on at least one side cannot compile, if it cannot.
+pub(crate) fn text_comparison_error(
+    op: ComparisonOp,
+    lhs: TypeId,
+    rhs: TypeId,
+    type_table: &TypeTable,
+) -> Option<String> {
+    if !matches!(op, ComparisonOp::Eq | ComparisonOp::Ne) {
+        return Some("text can only be compared with '==' or '!='".to_string());
+    }
+    if is_text_type(lhs, type_table) && is_text_type(rhs, type_table) {
+        return None;
+    }
+    let name = |type_id: TypeId| {
+        type_table
+            .type_info(type_id)
+            .map_or_else(|| type_id.to_string(), |info| info.name.clone())
+    };
+    Some(format!(
+        "text can only be compared with text, found {} and {}",
+        name(lhs),
+        name(rhs)
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CallSignature {

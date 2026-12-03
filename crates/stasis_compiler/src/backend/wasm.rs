@@ -8,9 +8,8 @@ use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, build_compile_analysis_cache,
     compute_files_fingerprint, enum_member_ranges, fixed_array_lane_type_and_len, is_enum_type,
     is_i32_numeric_type, is_nested_fixed_array_collection_path,
-    resolve_extern_call_signatures_with, ConstantValue,
+    resolve_extern_call_signatures_with, text_comparison_error, ConstantValue,
 };
-use crate::backend::emit::text_comparison_error;
 use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
