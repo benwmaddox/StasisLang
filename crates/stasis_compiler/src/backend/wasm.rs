@@ -48,9 +48,14 @@ use bytes::{append_target_features_section, encode_byte_op, ByteOp};
 
 use binary::{append_name_section, section, sleb, sleb64, string, uleb, F32, F64, I32, I64};
 
-pub fn wasm_global_hash(path: &str) -> i32 {
-    hash_global_path(path)
-}
+/// Globals the web host reads every frame. A Wasm-global one is exported under
+/// its path in every build; one in linear memory is read at its layout offset.
+pub const WEB_HOST_GLOBALS: [&str; 4] = [
+    "host_req_seq",
+    "host_req_flags",
+    "host_req_window_w_px",
+    "host_req_window_h_px",
+];
 
 pub const COLLECTION_VIEW_ABI_VERSION: i32 = 3;
 pub const STRING_LITERAL_TABLE_VERSION: i32 = 1;
@@ -1788,24 +1793,6 @@ fn encode_module(
     let struct_scalars = build_struct_scalars(analysis, types, &block_offsets);
     let struct_blocks = StructBlocks::new(analysis, types, &block_offsets);
 
-    let accessor_signatures = [
-        WasmSignature {
-            params: vec![I32],
-            results: vec![I32],
-        },
-        WasmSignature {
-            params: vec![I32, I32],
-            results: vec![I32],
-        },
-        WasmSignature {
-            params: vec![I32],
-            results: vec![F32],
-        },
-        WasmSignature {
-            params: vec![I32, F32],
-            results: vec![I32],
-        },
-    ];
     let mut wasm_signatures = Vec::new();
     let mut wasm_signature_indices = BTreeMap::new();
     let signature_type_indices = signatures
@@ -1822,9 +1809,6 @@ fn encode_module(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let accessor_type_indices = accessor_signatures.map(|signature| {
-        intern_wasm_signature(signature, &mut wasm_signature_indices, &mut wasm_signatures)
-    });
     let replay_state_type_indices = replay_state_plan.as_ref().map(|_| {
         let size = intern_wasm_signature(
             WasmSignature {
@@ -1853,7 +1837,7 @@ fn encode_module(
         .filter(|name| !internal_by_name.contains_key(*name))
         .filter_map(|name| ByteOp::from_extern_name(name))
         .collect::<BTreeSet<_>>();
-    let byte_op_base = (imports.len() + functions.len()) as u32 + 4 + replay_state_function_count;
+    let byte_op_base = (imports.len() + functions.len()) as u32 + replay_state_function_count;
     let byte_op_indices = byte_ops
         .iter()
         .enumerate()
@@ -1951,7 +1935,7 @@ fn encode_module(
     }
     let mut function_section = Vec::new();
     uleb(
-        functions.len() as u32 + 4 + replay_state_function_count + byte_ops.len() as u32,
+        functions.len() as u32 + replay_state_function_count + byte_ops.len() as u32,
         &mut function_section,
     );
     for index in 0..functions.len() {
@@ -1959,9 +1943,6 @@ fn encode_module(
             signature_type_indices[imports.len() + index],
             &mut function_section,
         );
-    }
-    for index in accessor_type_indices {
-        uleb(index, &mut function_section);
     }
     if let Some((size, write, restore)) = replay_state_type_indices.as_ref() {
         uleb(*size, &mut function_section);
@@ -2008,20 +1989,21 @@ fn encode_module(
     global_section.push(0x0b);
     section(6, global_section, &mut module);
 
+    let exported_globals = globals
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _, _))| debug_symbols || WEB_HOST_GLOBALS.contains(&name.as_str()))
+        .map(|(index, (name, _, _))| (index as u32, name))
+        .collect::<Vec<_>>();
     let mut export_section = Vec::new();
     uleb(
         functions
             .iter()
             .filter(|(function, _)| is_host_export(function, reachability_policy))
             .count() as u32
-            + if debug_symbols {
-                globals.len() as u32
-            } else {
-                0
-            }
+            + exported_globals.len() as u32
             + u32::from(has_memory)
             + 1
-            + 4
             + replay_state_function_count,
         &mut export_section,
     );
@@ -2033,12 +2015,10 @@ fn encode_module(
         export_section.push(0);
         uleb((imports.len() + index) as u32, &mut export_section);
     }
-    if debug_symbols {
-        for (index, (name, _, _)) in globals.iter().enumerate() {
-            string(name, &mut export_section);
-            export_section.push(3);
-            uleb(index as u32, &mut export_section);
-        }
+    for (index, name) in &exported_globals {
+        string(name, &mut export_section);
+        export_section.push(3);
+        uleb(*index, &mut export_section);
     }
     if has_memory {
         string("memory", &mut export_section);
@@ -2048,22 +2028,8 @@ fn encode_module(
     string("__stasis_collection_view_abi_version", &mut export_section);
     export_section.push(3);
     uleb(globals.len() as u32, &mut export_section);
-    let accessor_base = (imports.len() + functions.len()) as u32;
-    for (offset, name) in [
-        "__stasis_global_get_i32",
-        "__stasis_global_set_i32",
-        "__stasis_global_get_f32",
-        "__stasis_global_set_f32",
-    ]
-    .iter()
-    .enumerate()
-    {
-        string(name, &mut export_section);
-        export_section.push(0);
-        uleb(accessor_base + offset as u32, &mut export_section);
-    }
     if replay_state_type_indices.is_some() {
-        let replay_state_base = accessor_base + 4;
+        let replay_state_base = (imports.len() + functions.len()) as u32;
         for (offset, name) in [
             "stasis_replay_state_snapshot_size",
             "stasis_replay_state_snapshot_write",
@@ -2081,7 +2047,7 @@ fn encode_module(
 
     let mut code_section = Vec::new();
     uleb(
-        functions.len() as u32 + 4 + replay_state_function_count + byte_ops.len() as u32,
+        functions.len() as u32 + replay_state_function_count + byte_ops.len() as u32,
         &mut code_section,
     );
     // Bodies the encoder expands at call sites: every `@inline` function and
@@ -2139,11 +2105,6 @@ fn encode_module(
             &byte_op_indices,
             &struct_blocks,
         )?;
-        uleb(body.len() as u32, &mut code_section);
-        code_section.extend(body);
-    }
-    for (lane, setter) in [(I32, false), (I32, true), (F32, false), (F32, true)] {
-        let body = encode_global_accessor(&globals, &memory_bindings, lane, setter)?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
     }
@@ -2315,95 +2276,6 @@ fn encode_module(
         string_literal_metadata,
         byte_ops.contains(&ByteOp::Copy),
     ))
-}
-
-#[derive(Clone)]
-enum ScalarAccessorStorage {
-    Global(u32),
-    Memory(MemoryBinding),
-}
-
-#[derive(Clone)]
-struct ScalarAccessorBinding {
-    name: String,
-    storage: ScalarAccessorStorage,
-}
-
-fn encode_global_accessor(
-    globals: &[(String, TypeId, Option<i32>)],
-    memory: &BTreeMap<String, MemoryBinding>,
-    lane: u8,
-    setter: bool,
-) -> Result<Vec<u8>, String> {
-    fn branch(
-        bindings: &[ScalarAccessorBinding],
-        lane: u8,
-        setter: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<(), String> {
-        let Some((binding, rest)) = bindings.split_first() else {
-            if setter || lane == I32 {
-                out.extend([0x41, 0]);
-            } else {
-                out.push(0x43);
-                out.extend(0.0f32.to_le_bytes());
-            }
-            return Ok(());
-        };
-        out.extend([0x20, 0, 0x41]);
-        sleb(hash_global_path(&binding.name), out);
-        out.extend([0x46, 0x04, if setter { I32 } else { lane }]);
-        match (&binding.storage, setter) {
-            (ScalarAccessorStorage::Global(index), true) => {
-                out.extend([0x20, 1, 0x24]);
-                uleb(*index, out);
-                out.extend([0x41, 1]);
-            }
-            (ScalarAccessorStorage::Global(index), false) => {
-                out.push(0x23);
-                uleb(*index, out);
-            }
-            (ScalarAccessorStorage::Memory(memory), true) => {
-                out.push(0x41);
-                sleb(memory.offset as i32, out);
-                out.extend([0x20, 1]);
-                encode_memory_store(memory.type_id, out)?;
-                out.extend([0x41, 1]);
-            }
-            (ScalarAccessorStorage::Memory(memory), false) => {
-                out.push(0x41);
-                sleb(memory.offset as i32, out);
-                encode_memory_load(memory.type_id, out)?;
-            }
-        }
-        out.push(0x05);
-        branch(rest, lane, setter, out)?;
-        out.push(0x0b);
-        Ok(())
-    }
-
-    let mut matching = globals
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, type_id, _))| wasm_value_type(*type_id).is_ok_and(|value| value == lane))
-        .map(|(index, (name, _, _))| ScalarAccessorBinding {
-            name: name.clone(),
-            storage: ScalarAccessorStorage::Global(index as u32),
-        })
-        .collect::<Vec<_>>();
-    matching.extend(memory.iter().filter_map(|(name, binding)| {
-        (binding.scalar && wasm_value_type(binding.type_id).is_ok_and(|value| value == lane)).then(
-            || ScalarAccessorBinding {
-                name: name.clone(),
-                storage: ScalarAccessorStorage::Memory(binding.clone()),
-            },
-        )
-    }));
-    matching.sort_by(|left, right| left.name.cmp(&right.name));
-    let mut body = vec![0];
-    branch(&matching, lane, setter, &mut body)?;
-    body.push(0x0b);
-    Ok(body)
 }
 
 // Writer and restore keep their two parameters in locals 0 and 1; local 2 is the
@@ -8787,8 +8659,8 @@ mod tests {
         assert!(process.module_bytes().starts_with(b"\0asm\x01\0\0\0"));
         assert_eq!(
             section_entry_count(process.module_bytes(), 1),
-            6,
-            "equivalent import, internal, and accessor signatures should share Wasm types"
+            4,
+            "equivalent import and internal signatures should share Wasm types"
         );
         assert_eq!(
             process
@@ -9521,18 +9393,56 @@ function render(): i32 { return consume(""); }
             .module_bytes()
             .windows("internal_score".len())
             .any(|window| window == b"internal_score"));
-        for exported in [
-            "__stasis_global_get_i32",
-            "__stasis_global_set_i32",
-            "main",
-            "tick",
-            "render",
-        ] {
+        for exported in ["main", "tick", "render"] {
             assert!(process
                 .module_bytes()
                 .windows(exported.len())
                 .any(|window| window == exported.as_bytes()));
         }
+        assert!(!process
+            .module_bytes()
+            .windows(b"__stasis_global".len())
+            .any(|window| window == b"__stasis_global"));
+    }
+
+    #[test]
+    fn release_wasm_exports_only_web_host_globals() {
+        let mut process = WasmProcess::new();
+        process.set_required_emit_roots(&["main".into(), "tick".into(), "render".into()]);
+        process.upsert_file(
+            "release.stasis",
+            "global host_req_seq: i32; global host_req_flags: i32; global internal_score: i32; function main(): i32 { host_req_seq = 7; host_req_flags = 4; internal_score = 3; return 0; } function tick(): i32 { return internal_score; } function render(): i32 { return 0; }",
+        );
+        process.compile().expect("compile release web module");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let wasm_path = std::env::temp_dir().join(format!(
+            "stasis_wasm_host_globals_{}_{}.wasm",
+            std::process::id(),
+            stamp
+        ));
+        fs::write(&wasm_path, process.module_bytes()).expect("write host globals wasm");
+        let output = Command::new("node")
+            .args([
+                "-e",
+                "const fs=require('node:fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1]), {}).then(({instance}) => { const e=instance.exports; e.main(); const globals=WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).filter(x=>x.kind==='global').map(x=>x.name).sort(); process.stdout.write(JSON.stringify([globals, e.host_req_seq.value, e.host_req_flags.value])); }).catch((error) => { console.error(error); process.exit(1); });",
+            ])
+            .arg(&wasm_path)
+            .output()
+            .expect("run host globals wasm in Node");
+        let _ = fs::remove_file(&wasm_path);
+        assert!(
+            output.status.success(),
+            "Node failed:
+{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            r#"[["__stasis_collection_view_abi_version","host_req_flags","host_req_seq"],7,4]"#
+        );
     }
 
     #[test]
@@ -9857,6 +9767,7 @@ function render(): i32 { return 0; }
             include_str!("../../../../tests/stasis/seams/receiver_struct_array_probe.stasis");
 
         let mut process = WasmProcess::new();
+        process.set_debug_symbols(true);
         process.set_required_emit_roots(&["main".into(), "tick".into(), "render".into()]);
         process.upsert_file(
             FIXTURE_PATH,
@@ -9904,10 +9815,9 @@ function render(): i32 { return 0; }
         let output = Command::new("node")
             .args([
                 "-e",
-                "const fs=require('node:fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1]), {}).then(({instance}) => { const e=instance.exports; const hash=Number(process.argv[2]); const at=(index,operation)=>{e.__stasis_global_set_i32(hash,index);return operation();}; const read=(index)=>at(index,e.tick); const write=(index)=>at(index,e.render); const trapped=(operation,index)=>{try{operation(index);return false;}catch(error){return error instanceof WebAssembly.RuntimeError;}}; process.stdout.write([e.main(),read(0),write(0),read(0),read(23),write(23),read(23),trapped(read,-1),trapped(read,24),trapped(write,-1),trapped(write,24)].join(',')); }).catch((error) => { console.error(error); process.exit(1); });",
+                "const fs=require('node:fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1]), {}).then(({instance}) => { const e=instance.exports; const at=(index,operation)=>{e.receiver_web_index.value=index;return operation();}; const read=(index)=>at(index,e.tick); const write=(index)=>at(index,e.render); const trapped=(operation,index)=>{try{operation(index);return false;}catch(error){return error instanceof WebAssembly.RuntimeError;}}; process.stdout.write([e.main(),read(0),write(0),read(0),read(23),write(23),read(23),trapped(read,-1),trapped(read,24),trapped(write,-1),trapped(write,24)].join(',')); }).catch((error) => { console.error(error); process.exit(1); });",
             ])
             .arg(&wasm_path)
-            .arg(wasm_global_hash("receiver_web_index").to_string())
             .output()
             .expect("run receiver array wasm in Node");
         let _ = fs::remove_file(&wasm_path);

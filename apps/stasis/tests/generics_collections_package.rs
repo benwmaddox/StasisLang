@@ -286,25 +286,22 @@ const module = new WebAssembly.Module(bytes);
 const imports = WebAssembly.Module.imports(module).map(({ module, name, kind }) => ({ module, name, kind }));
 if (imports.length !== 0) throw new Error(`unexpected Wasm imports: ${JSON.stringify(imports)}`);
 const exportNames = WebAssembly.Module.exports(module).map(({ name }) => name);
-for (const name of ['main', 'tick', 'render', 'memory', '__stasis_global_get_i32', '__stasis_global_set_i32', '__stasis_collection_view_abi_version', 'gfx_cmd_construction_reset', 'gfx_cmd_construction_finish']) {
+for (const name of ['main', 'tick', 'render', 'memory', 'generics_collections_digest_value', 'web_bounds_probe_index', '__stasis_collection_view_abi_version', 'gfx_cmd_construction_reset', 'gfx_cmd_construction_finish']) {
   if (!exportNames.includes(name)) throw new Error(`missing export ${name}`);
 }
 WebAssembly.instantiate(module, {}).then(instance => {
   const e = instance.exports;
   const mainResult = e.main();
   const tickResult = e.tick();
-  const digestHash = game.globals.generics_collections_digest_value.hash;
-  const stateDigest = e.__stasis_global_get_i32(digestHash);
-  const mathDigestHash = game.globals.math_oracle_raw_digest_value.hash;
-  const mathRawDigest = e.__stasis_global_get_i32(mathDigestHash);
-  const probeHash = game.globals.web_bounds_probe_index.hash;
+  const stateDigest = e.generics_collections_digest_value.value;
+  const mathRawDigest = e.math_oracle_raw_digest_value.value;
   const trapped = index => {
-    e.__stasis_global_set_i32(probeHash, index);
+    e.web_bounds_probe_index.value = index;
     try { e.tick(); return false; } catch (error) { return error instanceof WebAssembly.RuntimeError; }
   };
   const lowTrap = trapped(-1);
   const highTrap = trapped(2);
-  e.__stasis_global_set_i32(probeHash, 0);
+  e.web_bounds_probe_index.value = 0;
   e.gfx_cmd_construction_reset();
   const renderResult = e.render();
   const finishResult = e.gfx_cmd_construction_finish(renderResult);

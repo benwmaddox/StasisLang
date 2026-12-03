@@ -31,7 +31,7 @@ use stasis_compiler::backend::jit::{JitExternProfile, JitProcess};
 use stasis_compiler::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use stasis_compiler::backend::state_migration::MAX_STATE_SNAPSHOT_BYTES;
 use stasis_compiler::backend::wasm::{
-    WasmProcess, COLLECTION_VIEW_ABI_VERSION, STRING_LITERAL_TABLE_VERSION,
+    WasmProcess, COLLECTION_VIEW_ABI_VERSION, STRING_LITERAL_TABLE_VERSION, WEB_HOST_GLOBALS,
 };
 use stasis_compiler::backend::ReachabilityPolicy;
 use stasis_compiler::frontend::formatter::format_source;
@@ -8190,13 +8190,6 @@ const WEB_RUNTIME_BUFFERS: [&str; 5] = [
     "host_i32",
     "host_f32",
 ];
-const WEB_HOST_GLOBALS: [&str; 4] = [
-    "host_req_seq",
-    "host_req_flags",
-    "host_req_window_w_px",
-    "host_req_window_h_px",
-];
-
 fn web_runtime_config(
     workspace: &Workspace,
     process: &WasmProcess,
@@ -8219,7 +8212,6 @@ fn web_runtime_config(
             (
                 path.clone(),
                 json!({
-                    "hash": stasis_compiler::backend::wasm::wasm_global_hash(path),
                     "handle": layout.handle,
                     "offset": layout.offset,
                     "type_id": layout.type_id,
@@ -8227,16 +8219,6 @@ fn web_runtime_config(
                     "stride": layout.stride,
                     "byte_backed": layout.byte_backed,
                 }),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    let globals = process
-        .global_types()
-        .iter()
-        .map(|(path, type_id)| {
-            (
-                path.clone(),
-                json!({"hash": stasis_compiler::backend::wasm::wasm_global_hash(path), "type_id": type_id}),
             )
         })
         .collect::<serde_json::Map<_, _>>();
@@ -8266,7 +8248,6 @@ fn web_runtime_config(
         "stringLiteralTable": string_literal_table,
         "stringLiteralTableVersion": STRING_LITERAL_TABLE_VERSION,
         "memory": memory,
-        "globals": globals,
         "assets": {},
         "collectionViewAbiVersion": COLLECTION_VIEW_ABI_VERSION,
         "host_exports": process.host_exports(),
@@ -8339,19 +8320,11 @@ fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTree
         .expect("generated memory layouts")
         .retain(|path, layout| {
             WEB_RUNTIME_BUFFERS.contains(&path.as_str())
+                || WEB_HOST_GLOBALS.contains(&path.as_str())
                 || dynamic_text_paths.contains(path)
                 || (retain_byte_backed_memory && layout["byte_backed"].as_bool() == Some(true))
                 || (retain_i32_memory && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_I32)))
                 || (retain_f32_memory && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_F32)))
-        });
-    config["globals"]
-        .as_object_mut()
-        .expect("generated globals")
-        .retain(|path, _| {
-            WEB_HOST_GLOBALS.contains(&path.as_str())
-                || path
-                    .strip_suffix(".length")
-                    .is_some_and(|collection| dynamic_text_paths.contains(collection))
         });
 }
 
@@ -14564,27 +14537,18 @@ mod tests {
             .iter()
             .all(
                 |(path, layout)| WEB_RUNTIME_BUFFERS.contains(&path.as_str())
+                    || WEB_HOST_GLOBALS.contains(&path.as_str())
                     || (process
                         .imported_symbols()
                         .contains("stasis_jit_text_run_replace")
                         && layout["byte_backed"].as_bool() == Some(true))
             ));
-        let retained_dynamic_text_paths = release_memory
-            .iter()
-            .filter(|(_, layout)| layout["byte_backed"].as_bool() == Some(true))
-            .map(|(path, _)| path.as_str())
-            .collect::<BTreeSet<_>>();
-        let release_globals = release["globals"].as_object().expect("release globals");
-        assert!(release_globals.keys().all(|path| {
-            WEB_HOST_GLOBALS.contains(&path.as_str())
-                || path
-                    .strip_suffix(".length")
-                    .is_some_and(|collection| retained_dynamic_text_paths.contains(collection))
-        }));
+        // The host reads exported Wasm globals or memory offsets, never a globals table.
+        assert!(release.get("globals").is_none());
 
         let development = web_runtime_config(&workspace, &process, true);
         assert!(development.get("views").is_none());
-        assert!(development.get("globals").is_some());
+        assert!(development.get("globals").is_none());
         assert!(development.get("memory").is_some());
         assert!(
             serde_json::to_vec(&release)
@@ -14621,20 +14585,12 @@ mod tests {
                 .get(path)
                 .unwrap_or_else(|| panic!("release omitted u8 layout {path}"));
             assert_eq!(layout["type_id"], json!(TYPE_ID_U8));
-            assert_eq!(
-                layout["hash"],
-                json!(stasis_compiler::backend::wasm::wasm_global_hash(path))
-            );
         }
         for path in ["source_utf8", "destination_ascii"] {
             let layout = memory
                 .get(path)
                 .unwrap_or_else(|| panic!("release omitted byte-backed layout {path}"));
             assert_eq!(layout["byte_backed"], json!(true));
-            assert_eq!(
-                layout["hash"],
-                json!(stasis_compiler::backend::wasm::wasm_global_hash(path))
-            );
         }
         assert!(!memory.contains_key("unrelated"));
 
@@ -14646,7 +14602,6 @@ mod tests {
     fn release_web_runtime_retains_layouts_for_direct_collection_host_calls() {
         let runtime_config = || {
             json!({
-                "globals": {},
                 "memory": {
                     "text": { "byte_backed": true, "type_id": TYPE_ID_U8 },
                     "samples": { "byte_backed": false, "type_id": TYPE_ID_F32 },
@@ -14728,7 +14683,6 @@ mod tests {
 
         let release = web_runtime_config(&workspace, &process, false);
         assert_eq!(release["memory"]["text"]["byte_backed"], json!(true));
-        assert!(release["globals"].get("text.length").is_some());
     }
 
     #[test]
@@ -14748,7 +14702,6 @@ mod tests {
 
         let release = web_runtime_config(&workspace, &process, false);
         assert_eq!(release["memory"]["url"]["byte_backed"], json!(true));
-        assert!(release["globals"].get("url.length").is_some());
         let runtime = link_web_runtime(&process, false, false).expect("link Web runtime");
         assert!(runtime.contains("stasis_jit_open_external_url: openExternalUrl"));
     }
@@ -14814,10 +14767,6 @@ mod tests {
                     .get(path)
                     .unwrap_or_else(|| panic!("release omitted typed layout {path}"));
                 assert_eq!(layout["type_id"], json!(type_id));
-                assert_eq!(
-                    layout["hash"],
-                    json!(stasis_compiler::backend::wasm::wasm_global_hash(path))
-                );
                 assert_eq!(
                     layout["offset"],
                     json!(

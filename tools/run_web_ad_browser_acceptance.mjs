@@ -415,11 +415,8 @@ try {
       }
       const result = await originalInstantiate(bytes, imports);
       proof.guest = (result.instance || result).exports;
-      proof.readGlobal = name => {
-        let hash = 2166136261;
-        for (const byte of new TextEncoder().encode(name)) hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-        return proof.guest.__stasis_global_get_i32(hash | 0);
-      };
+      // Development packages export every Wasm global under its path.
+      proof.readGlobal = name => proof.guest[name].value;
       return result;
     };
     addEventListener("error", event => proof.failures.push(event.message));

@@ -118,10 +118,11 @@ operations resolve the handle before touching linear memory. Package config and
 the immutable module export identify collection-view ABI version 2, and startup
 rejects mixed versions before invoking the guest.
 
-The exported `__stasis_global_get_*` and `__stasis_global_set_*` reflection
-helpers preserve path-hash access for both physical storage lanes. This keeps
-host inspection independent of whether a path is backed by linear memory or a
-Wasm global.
+The host never looks a global up by name hash. Release modules export only the
+window-request globals the host reads each frame (`WEB_HOST_GLOBALS`) as Wasm
+globals under their paths; development modules export every Wasm global. A
+global stored in linear memory is read at its `memory` layout offset. The
+package config carries no `globals` table.
 
 The package must be served over HTTP. From the package root, for example, run
 `python -m http.server 8000` and open `http://localhost:8000/`.
