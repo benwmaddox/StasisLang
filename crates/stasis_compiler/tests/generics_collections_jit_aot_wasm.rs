@@ -263,13 +263,12 @@ fn compile_wasm_fixture(
 }
 
 fn run_wasm_node(module: &WasmProcess, script: &str, label: &str) -> String {
+    // Tests run in parallel, and two can read the same clock value.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let wasm_path = std::env::temp_dir().join(format!(
         "stasis_generics_focused_{}_{}.wasm",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&wasm_path, module.module_bytes()).expect("write focused Wasm fixture");
     let output = Command::new("node")

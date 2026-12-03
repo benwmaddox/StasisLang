@@ -1001,8 +1001,8 @@ Struct and struct-element parameters lower to an explicit "struct view" ABI. On 
 Every global struct instance and every global collection of structs has one immutable descriptor,
 built from the state layout. It holds one entry per leaf field of the struct type, in sorted field
 order. Each entry is that field's storage (a scalar, a lane of a struct collection, or a fixed-array
-field), or the descriptor of an array-of-structs field. Its header records the instance kind, its
-element count and its path hash. `docs/view_slot_tables.md` gives the layout.
+field), or the descriptor of an array-of-structs field. Its header records the instance kind and its
+element count. `docs/view_slot_tables.md` gives the layout.
 
 Interpretation:
 - Single struct view (for example a global `pipe: Pipe` passed as `read_active(pipe)`):
@@ -1025,9 +1025,7 @@ Field access on a struct view:
   reuses the validated `{desc, index, len}` instead of repeating the check. A compiler-proven
   index omits even the alias-creation check.
 
-Host-bound externs (for example `Sprite.load_from`) keep the earlier host ABI `(path hash, index,
-len)`, with a whole struct as `index = -1, len = 0`. Guest code converts a view to that form only at
-the extern call. Wasm keeps its own view lowering; its field accesses are already linear-memory
+A host extern's struct parameter is one address per field (`docs/host_extern_arrays.md`). Wasm keeps its own view lowering; its field accesses are already linear-memory
 addresses.
 
 Rationale:
