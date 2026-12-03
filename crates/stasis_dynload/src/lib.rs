@@ -3796,9 +3796,9 @@ fn view_descriptors() -> &'static Mutex<HashMap<Vec<u64>, Box<[u64]>>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Words a view descriptor keeps before its first field entry: kind, length and
-/// the instance's path hash (see docs/view_slot_tables.md).
-pub const VIEW_DESCRIPTOR_HEADER_WORDS: usize = 3;
+/// Words a view descriptor keeps before its first field entry: kind and length
+/// (see docs/view_slot_tables.md).
+pub const VIEW_DESCRIPTOR_HEADER_WORDS: usize = 2;
 
 /// Interns an immutable struct-view descriptor and returns the address of its
 /// first field entry. Identical words always return the same address, so code
@@ -10382,6 +10382,16 @@ mod tests {
 
     use super::*;
     use std::sync::MutexGuard;
+
+    #[test]
+    fn a_view_descriptor_header_is_kind_and_len_only() {
+        let address = intern_view_descriptor(&[1, 4, 0xfeed]).expect("intern");
+        let entries = address as *const u64;
+        // SAFETY: the descriptor lives in the interned table for the whole test.
+        let [kind, len, first] = unsafe { [*entries.sub(2), *entries.sub(1), *entries] };
+        assert_eq!((kind, len, first), (1, 4, 0xfeed));
+        assert_eq!(VIEW_DESCRIPTOR_HEADER_WORDS, 2);
+    }
 
     /// Text as compiled code passes it: the bytes, their capacity, and the `.length` and
     /// `.char_length` cells.
