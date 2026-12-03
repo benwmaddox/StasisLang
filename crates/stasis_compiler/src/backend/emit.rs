@@ -8,6 +8,7 @@ use crate::backend::compile_analysis::{
     NamedStructFieldTypeMap,
 };
 pub(crate) use crate::backend::hash::hash_string_literal;
+use crate::backend::jit_unwind::{define_jit_function, JitUnwindEntry};
 use crate::compiler::{FunctionId, FunctionMeta};
 use crate::data_flow::{FunctionDataFlowSummary, ParameterStorageKind};
 use crate::frontend::types::{
@@ -1732,7 +1733,7 @@ pub(crate) fn compile_function_with_module<M, T, BeforeStatement, OnFunctionBuil
     inline_bodies: Option<&InlineBodies>,
     expanded_functions: Option<&mut BTreeSet<FunctionId>>,
     direct_storage: Option<&DirectStorageBindings>,
-    defined_runtime_helper_trampolines: Option<&mut BTreeSet<String>>,
+    defined_runtime_helper_trampolines: Option<&mut DefinedTrampolines>,
     debug_instrumentation: bool,
     profile_instrumentation: bool,
     mut before_statement: BeforeStatement,
@@ -2003,11 +2004,14 @@ pub(crate) fn declare_runtime_helper(
     }
 }
 
+/// Runtime helper trampolines already defined in a JIT module, by symbol.
+pub(crate) type DefinedTrampolines = BTreeMap<String, Option<JitUnwindEntry>>;
+
 fn define_referenced_runtime_helper_trampolines(
     module: &mut impl Module,
     linkage: RuntimeHelperLinkage<'_>,
     function: &cranelift_codegen::ir::Function,
-    mut defined: Option<&mut BTreeSet<String>>,
+    mut defined: Option<&mut DefinedTrampolines>,
 ) -> Result<(), String> {
     let RuntimeHelperLinkage::LocalTrampolines(addresses) = linkage else {
         return Ok(());
@@ -2055,12 +2059,16 @@ fn define_referenced_runtime_helper_trampolines(
     }
     for (func_id, symbol, signature, address) in trampolines {
         if defined
-            .as_deref_mut()
-            .is_some_and(|defined| !defined.insert(symbol.clone()))
+            .as_deref()
+            .is_some_and(|defined| defined.contains_key(&symbol))
         {
             continue;
         }
-        define_runtime_helper_trampoline(module, func_id, &symbol, signature, address)?;
+        let unwind =
+            define_runtime_helper_trampoline(module, func_id, &symbol, signature, address)?;
+        if let Some(defined) = defined.as_deref_mut() {
+            defined.insert(symbol, unwind);
+        }
     }
     Ok(())
 }
@@ -2071,7 +2079,7 @@ fn define_runtime_helper_trampoline(
     symbol: &str,
     signature: cranelift_codegen::ir::Signature,
     address: usize,
-) -> Result<(), String> {
+) -> Result<Option<JitUnwindEntry>, String> {
     let pointer_type = module.target_config().pointer_type();
     let pointer_bits = pointer_type.bits();
     if pointer_bits < usize::BITS && address > u32::MAX as usize {
@@ -2100,13 +2108,12 @@ fn define_runtime_helper_trampoline(
         builder.ins().return_(&results);
         builder.finalize();
     }
-    module
-        .define_function(func_id, &mut context)
+    let unwind = define_jit_function(module, func_id, &mut context)
         .map_err(|error| format!("failed to define runtime helper trampoline {symbol}: {error}"))?;
     module.clear_context(&mut context);
     #[cfg(test)]
     RUNTIME_HELPER_TRAMPOLINES_DEFINED.fetch_add(1, Ordering::SeqCst);
-    Ok(())
+    Ok(unwind)
 }
 
 pub(crate) fn declare_direct_f32_unary_import(

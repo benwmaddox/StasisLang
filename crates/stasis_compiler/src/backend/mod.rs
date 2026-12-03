@@ -12,6 +12,8 @@ pub mod input_usage;
 #[cfg(feature = "native")]
 pub mod jit;
 #[cfg(feature = "native")]
+mod jit_unwind;
+#[cfg(feature = "native")]
 pub mod patch_plan;
 pub mod program_snapshot;
 pub(crate) mod reachability;

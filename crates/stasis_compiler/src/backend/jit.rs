@@ -8,8 +8,10 @@ use crate::backend::compile_analysis::{
     TypedCollectionInfoMap,
 };
 use crate::backend::emit::{
-    debug_variable_slot, DirectStorageBinding, DirectStorageBindings, RuntimeHelperLinkage,
+    debug_variable_slot, DefinedTrampolines, DirectStorageBinding, DirectStorageBindings,
+    RuntimeHelperLinkage,
 };
+use crate::backend::jit_unwind::{define_jit_function, register_jit_unwind, JitUnwindEntry};
 use crate::backend::patch_plan::{
     capture_accepted_program, plan_patch, AcceptedProgram, FunctionKey, PatchReason,
     PatchReasonChain,
@@ -1119,7 +1121,8 @@ impl JitProcess {
             )
         };
         let mut staged_functions = Vec::with_capacity(emit_function_ids.len());
-        let mut defined_runtime_helper_trampolines = BTreeSet::new();
+        let mut defined_runtime_helper_trampolines = DefinedTrampolines::new();
+        let mut unwind_entries = Vec::new();
         let codegen_started = Instant::now();
         let inline_bodies = self.compiler.inline_bodies_for(
             &emit_function_ids,
@@ -1169,7 +1172,7 @@ impl JitProcess {
                         &mut defined_runtime_helper_trampolines,
                     )
                 }));
-                let (module, function_id, clif, executable_bytes) = match compiled {
+                let (module, function_id, clif, executable_bytes, unwind) = match compiled {
                     Ok(result) => result?,
                     Err(payload) => {
                         let message = payload
@@ -1184,6 +1187,7 @@ impl JitProcess {
                     }
                 };
                 staged_module = Some(module);
+                unwind_entries.extend(unwind);
                 let function_key = function_keys_by_id
                     .get(&meta.id)
                     .cloned()
@@ -1216,6 +1220,12 @@ impl JitProcess {
                     "failed to finalize selective JIT patch: {error}"
                 ))
             })?;
+            let trampolines = defined_runtime_helper_trampolines.values().copied();
+            register_jit_unwind(
+                module,
+                unwind_entries.into_iter().chain(trampolines.flatten()),
+            )
+            .map_err(crate::compiler::CompileError::Backend)?;
         }
         let finalize_micros = elapsed_micros(finalize_started);
         let executable_bytes = staged_functions
@@ -4103,8 +4113,17 @@ fn compile_function_into_jit_module(
     local_runtime_helper_trampolines: bool,
     debug_instrumentation: bool,
     profile_instrumentation: bool,
-    defined_runtime_helper_trampolines: &mut BTreeSet<String>,
-) -> Result<(JITModule, cranelift_module::FuncId, String, usize), String> {
+    defined_runtime_helper_trampolines: &mut DefinedTrampolines,
+) -> Result<
+    (
+        JITModule,
+        cranelift_module::FuncId,
+        String,
+        usize,
+        Option<JitUnwindEntry>,
+    ),
+    String,
+> {
     let runtime_helper_addresses = local_runtime_helper_trampolines.then(|| {
         let mut addresses = runtime_helper_addresses();
         addresses.extend(
@@ -4121,7 +4140,7 @@ fn compile_function_into_jit_module(
         });
     let clif = Rc::new(RefCell::new(String::new()));
     let clif_capture = Rc::clone(&clif);
-    let (module, function_id, executable_bytes) = compile_function_with_module(
+    let (module, function_id, executable_bytes, unwind) = compile_function_with_module(
         module,
         meta,
         hir,
@@ -4146,19 +4165,18 @@ fn compile_function_into_jit_module(
             *clif_capture.borrow_mut() = function.display().to_string();
         },
         |mut module, function_id, mut context| {
-            module
-                .define_function(function_id, &mut context)
+            let unwind = define_jit_function(&mut module, function_id, &mut context)
                 .map_err(|error| format!("failed to define JIT function {symbol}: {error:?}"))?;
             let executable_bytes = context
                 .compiled_code()
                 .map(|code| code.code_buffer().len())
                 .unwrap_or(0);
             module.clear_context(&mut context);
-            Ok((module, function_id, executable_bytes))
+            Ok((module, function_id, executable_bytes, unwind))
         },
     )?;
     let clif = clif.borrow().clone();
-    Ok((module, function_id, clif, executable_bytes))
+    Ok((module, function_id, clif, executable_bytes, unwind))
 }
 
 #[cfg(test)]
