@@ -66,7 +66,7 @@ fn write_zero_view_fixture(project: &Path) {
     fs::create_dir_all(project.join("src")).expect("create zero-view package source directory");
     fs::write(
         project.join("stasis.json"),
-        r#"{"manifest_version":1,"name":"generic_zero_view_handles","entry":"src/main.stasis","tests":"tests","output":"build","web":{"entry":"src/main.stasis"}}"#,
+        r#"{"manifest_version":1,"name":"generic_zero_views","entry":"src/main.stasis","tests":"tests","output":"build","web":{"entry":"src/main.stasis"}}"#,
     )
     .expect("write zero-view package manifest");
     fs::write(
@@ -121,7 +121,7 @@ function render(): void {
     .expect("write zero-view package source");
 }
 
-fn execute_zero_view_handle_fixture(package: &Path) -> std::process::Output {
+fn execute_zero_view_fixture(package: &Path) -> std::process::Output {
     Command::new("node")
         .arg("-e")
         .arg(
@@ -328,7 +328,7 @@ WebAssembly.instantiate(module, {}).then(instance => {
 }
 
 #[test]
-fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
+fn generic_collections_web_package_addresses_zero_capacity_views() {
     let project = temp_dir();
     write_zero_view_fixture(&project);
 
@@ -388,11 +388,8 @@ fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
         empty_a["offset"], source["offset"],
         "zero-capacity collection storage must not reserve physical bytes"
     );
-    assert_ne!(empty_a["handle"], empty_b["handle"]);
-    assert_ne!(empty_a["handle"], source["handle"]);
-    assert_ne!(empty_b["handle"], source["handle"]);
 
-    let execution = execute_zero_view_handle_fixture(&package);
+    let execution = execute_zero_view_fixture(&package);
     assert!(
         execution.status.success(),
         "zero-view Wasm execution failed: stdout={} stderr={}",

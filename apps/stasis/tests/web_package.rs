@@ -547,17 +547,13 @@ function render(): i32 {
             "release metadata omitted byte-backed marker for {path}"
         );
         assert!(
-            game["memory"][path]["handle"].as_i64().is_some(),
-            "release metadata omitted collection handle for {path}"
-        );
-        assert!(
             game["memory"][path]["offset"].as_u64().is_some(),
             "release metadata omitted physical memory offset for {path}"
         );
     }
     assert_ne!(
-        game["memory"]["source"]["handle"],
-        game["memory"]["destination"]["handle"]
+        game["memory"]["source"]["offset"],
+        game["memory"]["destination"]["offset"]
     );
     let execution = execute_web_main(&output.join("game.wasm"));
     assert!(
