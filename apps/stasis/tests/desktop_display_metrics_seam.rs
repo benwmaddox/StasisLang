@@ -3,9 +3,9 @@
 use serde_json::json;
 use stasis_compiler::backend::jit::JitProcess;
 use stasis_dynload::{
-    global_path_hash, register_global_f32_array, register_global_i32_array,
-    register_global_u8_array, Library, StasisGraphicsApi, STASIS_RENDER_F32_COUNT,
-    STASIS_RENDER_I32_COUNT, STASIS_RENDER_U8_COUNT,
+    register_global_f32_array, register_global_i32_array, register_global_u8_array, Library,
+    StasisGraphicsApi, StateName, STASIS_RENDER_F32_COUNT, STASIS_RENDER_I32_COUNT,
+    STASIS_RENDER_U8_COUNT,
 };
 use std::ffi::CString;
 use std::fs;
@@ -271,11 +271,11 @@ fn repository_root() -> PathBuf {
 }
 
 fn scalar_i32(path: &str) -> i32 {
-    stasis_dynload::stasis_jit_global_i32_load(global_path_hash(path))
+    stasis_dynload::stasis_jit_global_i32_load(StateName::of(path))
 }
 
 fn scalar_f32(path: &str) -> f32 {
-    stasis_dynload::stasis_jit_global_f32_load(global_path_hash(path))
+    stasis_dynload::stasis_jit_global_f32_load(StateName::of(path))
 }
 
 fn assert_close(actual: f32, expected: f32, field: &str) {
@@ -500,32 +500,32 @@ fn desktop_surface_metrics_reach_stasis_and_renderer_in_one_generation() {
     let mut gfx_f32 = vec![0.0; STASIS_RENDER_F32_COUNT];
     let mut gfx_u8 = vec![0; STASIS_RENDER_U8_COUNT];
     register_global_i32_array(
-        global_path_hash("host_i32"),
-        0,
+        StateName::of("host_i32"),
+        stasis_dynload::StateName::NONE,
         host_i32.as_mut_ptr(),
         host_i32.len(),
     );
     register_global_f32_array(
-        global_path_hash("host_f32"),
-        0,
+        StateName::of("host_f32"),
+        stasis_dynload::StateName::NONE,
         host_f32.as_mut_ptr(),
         host_f32.len(),
     );
     register_global_i32_array(
-        global_path_hash("gfx_cmd_i32"),
-        0,
+        StateName::of("gfx_cmd_i32"),
+        stasis_dynload::StateName::NONE,
         gfx_i32.as_mut_ptr(),
         gfx_i32.len(),
     );
     register_global_f32_array(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        stasis_dynload::StateName::NONE,
         gfx_f32.as_mut_ptr(),
         gfx_f32.len(),
     );
     register_global_u8_array(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        stasis_dynload::StateName::NONE,
         gfx_u8.as_mut_ptr(),
         gfx_u8.len(),
     );

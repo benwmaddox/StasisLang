@@ -2107,15 +2107,6 @@ fn run_android_workshop_tick_internal(
     })
 }
 
-fn hash_global_path(path: &str) -> i32 {
-    let mut hash = 2_166_136_261u32;
-    for byte in path.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    hash as i32
-}
-
 fn write_production_host_frame(
     session: &mut AndroidRuntimeSession,
     input: AndroidBridgeTickInput,
@@ -2124,13 +2115,13 @@ fn write_production_host_frame(
     const HOST_F32_COUNT: i32 = 64;
     const POINTER_I32_BASE: usize = 544;
     let host_i32_ptr = stasis_dynload::stasis_jit_global_i32_array_ptr(
-        hash_global_path("host_i32"),
-        0,
+        stasis_dynload::StateName::of("host_i32"),
+        stasis_dynload::StateName::NONE,
         HOST_I32_COUNT,
     );
     let host_f32_ptr = stasis_dynload::stasis_jit_global_f32_array_ptr(
-        hash_global_path("host_f32"),
-        0,
+        stasis_dynload::StateName::of("host_f32"),
+        stasis_dynload::StateName::NONE,
         HOST_F32_COUNT,
     );
     if host_i32_ptr.is_null() || host_f32_ptr.is_null() {
@@ -5442,13 +5433,13 @@ function tick(): void {}
             write_production_host_frame(session, input)?;
 
             let host_i32_ptr = stasis_dynload::stasis_jit_global_i32_array_ptr(
-                hash_global_path("host_i32"),
-                0,
+                stasis_dynload::StateName::of("host_i32"),
+                stasis_dynload::StateName::NONE,
                 768,
             );
             let host_f32_ptr = stasis_dynload::stasis_jit_global_f32_array_ptr(
-                hash_global_path("host_f32"),
-                0,
+                stasis_dynload::StateName::of("host_f32"),
+                stasis_dynload::StateName::NONE,
                 64,
             );
             if host_i32_ptr.is_null() || host_f32_ptr.is_null() {
@@ -6303,8 +6294,12 @@ function tick(): void {}
             .compile_staged()
             .expect("compile code-only candidate");
         let oversized_len = MAX_STATE_SNAPSHOT_BYTES / std::mem::size_of::<i32>() + 1;
-        stasis_dynload::ensure_jit_i32_array_capacity(91_153, 0, oversized_len)
-            .expect("allocate oversized state fixture");
+        stasis_dynload::ensure_jit_i32_array_capacity(
+            stasis_dynload::StateName::of("test_91_153"),
+            stasis_dynload::StateName::NONE,
+            oversized_len,
+        )
+        .expect("allocate oversized state fixture");
         assert!(
             stasis_dynload::snapshot_jit_runtime_state_bounded(MAX_STATE_SNAPSHOT_BYTES).is_err()
         );
@@ -6764,8 +6759,9 @@ function tick(): void {}
             &frame_i32[16..20],
             &[safe_x as i32, safe_y as i32, safe_w as i32, safe_h as i32]
         );
-        let global_f32 =
-            |path: &str| stasis_dynload::stasis_jit_global_f32_load(hash_global_path(path));
+        let global_f32 = |path: &str| {
+            stasis_dynload::stasis_jit_global_f32_load(stasis_dynload::StateName::of(path))
+        };
 
         let outside_down = run_android_touch_slot_frame(
             &root,
@@ -7859,8 +7855,11 @@ function on_code_swap(): void {}\n",
         .expect("write source");
         compile_android_workshop_project(&root, Path::new("src/main.stasis"))
             .expect("render-schema source compiles before invocation");
-        let command_header =
-            stasis_dynload::stasis_jit_global_i32_array_ptr(hash_global_path("gfx_cmd_i32"), 0, 2);
+        let command_header = stasis_dynload::stasis_jit_global_i32_array_ptr(
+            stasis_dynload::StateName::of("gfx_cmd_i32"),
+            stasis_dynload::StateName::NONE,
+            2,
+        );
         assert!(!command_header.is_null(), "canonical command header");
         unsafe {
             *command_header = 1196967473;

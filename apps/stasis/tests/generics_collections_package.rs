@@ -365,25 +365,15 @@ fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
         "source.values",
         "destination.values",
     ];
-    let mut handles = std::collections::BTreeSet::new();
     for path in paths {
         let layout = memory
             .get(path)
             .unwrap_or_else(|| panic!("missing retained memory layout {path}"));
         assert!(
-            layout["handle"].as_i64().is_some(),
-            "layout {path} omitted its opaque collection handle"
-        );
-        assert!(
             layout["offset"].as_u64().is_some(),
             "layout {path} omitted its physical memory offset"
         );
-        assert!(
-            handles.insert(layout["handle"].as_i64().expect("collection handle")),
-            "duplicate collection handle in layout {path}"
-        );
     }
-    assert_eq!(handles.len(), paths.len());
 
     let empty_a = &memory["empty_a.values"];
     let empty_b = &memory["empty_b.values"];

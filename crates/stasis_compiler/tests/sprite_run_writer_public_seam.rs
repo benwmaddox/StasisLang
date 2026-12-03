@@ -7,9 +7,8 @@ use stasis_compiler::backend::aot::AotProcess;
 use stasis_compiler::backend::jit::JitProcess;
 use stasis_compiler::backend::state_layout::{aot_storage_symbol, AotStorageSymbolKind};
 use stasis_dynload::{
-    global_path_hash, register_global_f32_array, register_global_i32_array,
-    register_global_u8_array, Library, STASIS_RENDER_F32_COUNT, STASIS_RENDER_I32_COUNT,
-    STASIS_RENDER_U8_COUNT,
+    register_global_f32_array, register_global_i32_array, register_global_u8_array, Library,
+    StateName, STASIS_RENDER_F32_COUNT, STASIS_RENDER_I32_COUNT, STASIS_RENDER_U8_COUNT,
 };
 use stasis_jit::{link_objects_to_dynamic_library, AotLinkConfig, AotTarget};
 use std::fs;
@@ -397,20 +396,20 @@ fn public_sprite_run_writer_matches_jit_and_linked_aot() {
     let mut f32s = vec![0.0; GFX_F32_COUNT];
     let mut u8s = vec![0; GFX_U8_COUNT];
     register_global_i32_array(
-        global_path_hash("gfx_cmd_i32"),
-        0,
+        StateName::of("gfx_cmd_i32"),
+        stasis_dynload::StateName::NONE,
         i32s.as_mut_ptr(),
         i32s.len(),
     );
     register_global_f32_array(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        stasis_dynload::StateName::NONE,
         f32s.as_mut_ptr(),
         f32s.len(),
     );
     register_global_u8_array(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        stasis_dynload::StateName::NONE,
         u8s.as_mut_ptr(),
         u8s.len(),
     );

@@ -92,7 +92,7 @@ is no hashed fallback.
    Activation checks that every block field's registry entry and slot point into the block.
    Compiled code uses block addresses as constants, and JIT view descriptor entries hold the
    field's address in the block instead of its slot.
-2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<hash>_<digest>`) holding
+2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<instance>_<digest>`) holding
    the defaults at their offsets. A covered field binds to `block symbol + offset`. Standalone executables define the blocks in their storage
    object. Bundle and Android builds define them in the generated C storage, from
    `ProgramSnapshot::state_blocks()`, with the same bytes. The replay snapshot bridge reads and

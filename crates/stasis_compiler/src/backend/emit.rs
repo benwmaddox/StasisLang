@@ -7,7 +7,7 @@ use crate::backend::compile_analysis::{
     ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
     NamedStructFieldTypeMap,
 };
-pub(crate) use crate::backend::hash::{hash_global_path, hash_string_literal};
+pub(crate) use crate::backend::hash::hash_string_literal;
 use crate::compiler::{FunctionId, FunctionMeta};
 use crate::data_flow::{FunctionDataFlowSummary, ParameterStorageKind};
 use crate::frontend::types::{
@@ -15426,14 +15426,6 @@ pub(crate) fn resolve_foreach_binding_value_type(
         .get(suffix)
         .copied()
         .ok_or_else(|| format!("unknown foreach field path '{}'", suffix))
-}
-
-pub(crate) fn hash_foreach_field_suffix(suffix: &str) -> i32 {
-    if suffix.is_empty() {
-        0
-    } else {
-        hash_global_path(suffix)
-    }
 }
 
 /// Position of `suffix` among the struct type's sorted leaf fields: its entry in a

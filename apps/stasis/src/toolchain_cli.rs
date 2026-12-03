@@ -8212,7 +8212,6 @@ fn web_runtime_config(
             (
                 path.clone(),
                 json!({
-                    "handle": layout.handle,
                     "offset": layout.offset,
                     "type_id": layout.type_id,
                     "length": layout.length,

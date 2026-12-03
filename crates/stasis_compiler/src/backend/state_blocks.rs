@@ -541,8 +541,9 @@ impl InstanceBlockPlan {
     /// The AOT data symbol holding this block.
     pub(crate) fn symbol(&self) -> String {
         format!(
-            "stasis_state_block_{:08x}_{:016x}",
-            self.key.0 as u32, self.key.1
+            "stasis_state_block_{}_{:016x}",
+            self.path.replace('.', "__"),
+            self.key.1
         )
     }
 
@@ -634,29 +635,29 @@ pub(crate) fn plan_instance_blocks(
         // into blocks too.
         .filter(|block| block.leaves.iter().all(|leaf| !leaf.is_text))
         .map(|block| {
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            fnv(&mut digest, block.path.as_bytes());
+            fnv(&mut digest, &block.count.to_le_bytes());
             let leaves = block
                 .leaves
                 .into_iter()
                 .map(|leaf| {
                     let (kind, width) = storage_kind(leaf.element);
-                    let (collection_hash, field_hash) = match &leaf.default {
-                        LeafDefault::Scalar(path) => {
-                            (crate::backend::emit::hash_global_path(path), 0)
+                    let (collection, field) = match &leaf.default {
+                        LeafDefault::Scalar(path) => (path.as_str(), ""),
+                        LeafDefault::Lane { collection, field } => {
+                            (collection.as_str(), field.as_str())
                         }
-                        LeafDefault::Lane { collection, field } => (
-                            crate::backend::emit::hash_global_path(collection),
-                            if field.is_empty() {
-                                0
-                            } else {
-                                crate::backend::emit::hash_foreach_field_suffix(field)
-                            },
-                        ),
                     };
+                    for name in [collection, field] {
+                        fnv(&mut digest, name.as_bytes());
+                        fnv(&mut digest, &[0]);
+                    }
                     BlockLeaf {
                         field: stasis_dynload::StateBlockField {
                             kind,
-                            collection_hash,
-                            field_hash,
+                            collection: stasis_dynload::StateName::of(collection),
+                            field: stasis_dynload::StateName::of(field),
                             offset: leaf.offset as usize,
                             len: leaf.is_lane.then_some(leaf.count as usize),
                         },
@@ -666,19 +667,14 @@ pub(crate) fn plan_instance_blocks(
                     }
                 })
                 .collect::<Vec<_>>();
-            let mut digest = 0xcbf2_9ce4_8422_2325u64;
-            fnv(&mut digest, block.path.as_bytes());
-            fnv(&mut digest, &block.count.to_le_bytes());
             for leaf in &leaves {
                 let field = &leaf.field;
                 fnv(&mut digest, &[field.kind as u8]);
-                fnv(&mut digest, &field.collection_hash.to_le_bytes());
-                fnv(&mut digest, &field.field_hash.to_le_bytes());
                 fnv(&mut digest, &field.offset.to_le_bytes());
                 fnv(&mut digest, &field.len.unwrap_or(0).to_le_bytes());
             }
             InstanceBlockPlan {
-                key: (crate::backend::emit::hash_global_path(&block.path), digest),
+                key: (stasis_dynload::StateName::of(&block.path), digest),
                 path: block.path,
                 bytes: block.bytes as usize,
                 leaves,

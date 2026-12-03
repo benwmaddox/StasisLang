@@ -1321,7 +1321,12 @@ mod tests {
 
         // This deliberately non-dereferenceable pointer represents an unrelated host bridge
         // registration. A generation-scoped transaction must never inspect or restore it.
-        stasis_dynload::register_global_i32_array(0x5a17_5a17, 0, 1usize as *mut i32, 2);
+        stasis_dynload::register_global_i32_array(
+            stasis_dynload::StateName::of("unrelated_host_bridge"),
+            stasis_dynload::StateName::NONE,
+            1usize as *mut i32,
+            2,
+        );
         let accepted = activate_candidate_transactionally(
             Some(&active),
             &candidate,
@@ -1359,10 +1364,7 @@ mod tests {
 
         // A preexisting fallback value is preserved by provisioning. The migration
         // Initialize step must still apply the incoming declaration default.
-        stasis_dynload::stasis_jit_global_i32_store(
-            crate::backend::emit::hash_global_path("game.bonus"),
-            3,
-        );
+        stasis_dynload::stasis_jit_global_i32_store(stasis_dynload::StateName::of("game.bonus"), 3);
         let accepted = activate_candidate_transactionally(
             Some(&active),
             &candidate,
@@ -1402,10 +1404,7 @@ mod tests {
             None,
         )
         .expect("plan added field migration");
-        stasis_dynload::stasis_jit_global_i32_store(
-            crate::backend::emit::hash_global_path("game.bonus"),
-            5,
-        );
+        stasis_dynload::stasis_jit_global_i32_store(stasis_dynload::StateName::of("game.bonus"), 5);
 
         let accepted = activate_candidate_transactionally(
             Some(&active),

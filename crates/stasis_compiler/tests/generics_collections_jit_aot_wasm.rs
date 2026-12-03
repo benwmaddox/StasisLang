@@ -1082,7 +1082,7 @@ fn generic_collection_sample_tests_pass_in_the_production_jit_shape() {
         507
     );
     assert_eq!(
-        stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::global_path_hash(
+        stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::StateName::of(
             "math_oracle_raw_digest_value"
         )),
         EXPECTED_MATH_ORACLE_RAW_DIGEST,
