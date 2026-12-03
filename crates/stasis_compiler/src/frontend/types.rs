@@ -1031,9 +1031,11 @@ impl TypeTable {
         {
             return false;
         }
-        // An array or text is an address, never a number.
-        if self.is_array_or_text(target_type) != self.is_array_or_text(expression_type) {
-            return false;
+        // An array or text is an address, never a number, and its elements
+        // must match.
+        if self.is_array_or_text(target_type) || self.is_array_or_text(expression_type) {
+            return self.is_argument_compatible_with_param(expression_type, target_type)
+                || self.is_argument_compatible_with_param(target_type, expression_type);
         }
         self.is_i32_abi_compatible(target_type) && self.is_i32_abi_compatible(expression_type)
     }

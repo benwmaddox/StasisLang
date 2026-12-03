@@ -5,7 +5,7 @@ use stasis_compiler::backend::{jit::JitProcess, wasm::WasmProcess};
 const GLOBALS: &str = "global n: i32;\nglobal xs: i32[4];\nglobal ys: i32[4];\n";
 
 #[rustfmt::skip]
-const CASES: [(&str, &str); 17] = [
+const CASES: [(&str, &str); 18] = [
     ("assign text", "function main(): i32 { n = \"abc\"; return n; }"),
     ("let text", "function main(): i32 { let k: i32 = \"abc\"; return k; }"),
     ("return text", "function main(): i32 { return \"abc\"; }"),
@@ -22,6 +22,8 @@ const CASES: [(&str, &str); 17] = [
     ("store array in element", "function main(): i32 { xs[0] = ys; return 0; }"),
     ("array as i32 argument", "function f(a: i32): i32 { return a; }\nfunction main(): i32 { return f(xs); }"),
     ("text as i32 argument", "function f(a: i32): i32 { return a; }\nfunction main(): i32 { return f(\"a\"); }"),
+    ("array of another element type", "global fs: f32[4];
+function main(): i32 { let a: i32[] = fs; return a[0]; }"),
     ("array of text", "global ts: string[2];\nfunction main(): i32 { ts[0] = \"abc\"; return 0; }"),
 ];
 
