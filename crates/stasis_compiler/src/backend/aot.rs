@@ -3876,7 +3876,7 @@ mod tests {
     }
 
     #[test]
-    fn aot_dynamic_global_array_fallback_uses_runtime_helper_signature() {
+    fn aot_dynamic_global_array_index_needs_no_hash_helper() {
         let mut process = AotProcess::new();
         process.upsert_file(
             "dynamic_global_array.stasis",
@@ -3886,9 +3886,17 @@ mod tests {
         process
             .compile()
             .expect("compile dynamic global array AOT fixture");
+        // A dynamic index reads the array at its address after a bounds
+        // check; no helper that finds storage by name hash is even declared.
+        let hashed = undefined_runtime_symbols(&process)
+            .into_iter()
+            .filter(|name| {
+                name.starts_with("stasis_jit_global_") || name == "stasis_jit_collection_i32_load"
+            })
+            .collect::<Vec<_>>();
         assert!(
-            undefined_runtime_symbols(&process).contains("stasis_jit_global_i32_array_load"),
-            "dynamic bounds fallback should reference the array-load runtime helper"
+            hashed.is_empty(),
+            "name-hash helpers referenced: {hashed:?}"
         );
     }
 

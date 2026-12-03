@@ -53,6 +53,8 @@ pub(crate) fn runtime_helper_trampoline_count_for_test() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ForeachBinding {
     pub(crate) collection_handle: ForeachCollectionHandle,
+    /// The collection the loop walks, as declared in source.
+    pub(crate) collection_path: String,
     pub(crate) index_var: Variable,
     pub(crate) len: i32,
     pub(crate) element_type: Option<TypeId>,
@@ -69,7 +71,8 @@ pub(crate) struct ForeachBinding {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForeachCollectionHandle {
-    PathHash(i32),
+    /// A global collection, reached through its direct storage.
+    Global,
     LocalVar(Variable),
 }
 
@@ -237,22 +240,6 @@ pub(crate) struct RuntimeCallImportIds {
     pub(crate) print_string: FuncId,
     pub(crate) sin_fast: FuncId,
     pub(crate) cos_fast: FuncId,
-    pub(crate) global_i32_load: FuncId,
-    pub(crate) global_i32_store: FuncId,
-    pub(crate) global_f32_load: FuncId,
-    pub(crate) global_f32_store: FuncId,
-    pub(crate) global_f64_load: FuncId,
-    pub(crate) global_f64_store: FuncId,
-    pub(crate) global_i32_array_load: FuncId,
-    pub(crate) global_i32_array_store: FuncId,
-    pub(crate) global_i32_array_ptr: FuncId,
-    pub(crate) global_f32_array_load: FuncId,
-    pub(crate) global_f32_array_store: FuncId,
-    pub(crate) global_f32_array_ptr: FuncId,
-    pub(crate) global_f64_array_load: FuncId,
-    pub(crate) global_f64_array_store: FuncId,
-    pub(crate) global_f64_array_ptr: FuncId,
-    pub(crate) collection_i32_load: FuncId,
     pub(crate) debug_frame_enter: Option<FuncId>,
     pub(crate) debug_frame_leave: Option<FuncId>,
     pub(crate) debug_statement: Option<FuncId>,
@@ -269,22 +256,6 @@ pub(crate) struct RuntimeCallRefs {
     pub(crate) print_string: FuncRef,
     pub(crate) sin_fast: FuncRef,
     pub(crate) cos_fast: FuncRef,
-    pub(crate) global_i32_load: FuncRef,
-    pub(crate) global_i32_store: FuncRef,
-    pub(crate) global_f32_load: FuncRef,
-    pub(crate) global_f32_store: FuncRef,
-    pub(crate) global_f64_load: FuncRef,
-    pub(crate) global_f64_store: FuncRef,
-    pub(crate) global_i32_array_load: FuncRef,
-    pub(crate) global_i32_array_store: FuncRef,
-    pub(crate) global_i32_array_ptr: FuncRef,
-    pub(crate) global_f32_array_load: FuncRef,
-    pub(crate) global_f32_array_store: FuncRef,
-    pub(crate) global_f32_array_ptr: FuncRef,
-    pub(crate) global_f64_array_load: FuncRef,
-    pub(crate) global_f64_array_store: FuncRef,
-    pub(crate) global_f64_array_ptr: FuncRef,
-    pub(crate) collection_i32_load: FuncRef,
     pub(crate) debug: Option<DebugRuntimeRefs>,
     pub(crate) profile: Option<ProfileRuntimeRefs>,
     pub(crate) extern_calls: BTreeMap<ExternImportKey, FuncRef>,
@@ -514,27 +485,6 @@ pub(crate) fn emit_view_descriptor(
     Ok(builder
         .ins()
         .iadd_imm(start, i64::from(VIEW_DESCRIPTOR_HEADER_BYTES)))
-}
-
-/// Descriptor of the struct collection or instance whose path hashes to `hash`.
-pub(crate) fn emit_view_descriptor_for_hash(
-    builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
-    internal_calls: &mut InternalCallMode<'_>,
-    hash: i32,
-) -> Result<Value, String> {
-    let path = runtime_call_refs
-        .direct_storage
-        .as_ref()
-        .and_then(|storage| {
-            storage
-                .view_descriptors
-                .iter()
-                .find(|(_, plan)| plan.hash == hash)
-                .map(|(path, _)| path.clone())
-        })
-        .ok_or_else(|| format!("no struct view descriptor for collection hash {hash}"))?;
-    emit_view_descriptor(builder, runtime_call_refs, internal_calls, &path)
 }
 
 /// The element count a descriptor records (`desc[-2]`), as an i32.
@@ -1390,25 +1340,16 @@ fn emit_array_view_element_address(
 /// reached by address, otherwise through the runtime by name hash.
 fn emit_local_array_element_store(
     builder: &mut FunctionBuilder<'_>,
-    element_address: Option<Value>,
+    address: Value,
     element_bytes: u8,
-    store: FuncRef,
-    handle_args: &[Value],
+    value: Value,
 ) {
-    match element_address {
-        Some(address) => {
-            let value = handle_args[handle_args.len() - 1];
-            if element_bytes == 1 {
-                builder.ins().istore8(MemFlags::new(), value, address, 0);
-            } else if element_bytes == 2 {
-                builder.ins().istore16(MemFlags::new(), value, address, 0);
-            } else {
-                builder.ins().store(MemFlags::new(), value, address, 0);
-            }
-        }
-        None => {
-            builder.ins().call(store, handle_args);
-        }
+    if element_bytes == 1 {
+        builder.ins().istore8(MemFlags::new(), value, address, 0);
+    } else if element_bytes == 2 {
+        builder.ins().istore16(MemFlags::new(), value, address, 0);
+    } else {
+        builder.ins().store(MemFlags::new(), value, address, 0);
     }
 }
 
@@ -1790,24 +1731,12 @@ where
     // they keep every call a call.
     let inline_bodies = inline_bodies.filter(|_| !debug_instrumentation);
     let referenced_call_targets = collect_call_targets_with_inlined(&hir.statements, inline_bodies);
-    let has_struct_view_param = meta
-        .params
-        .iter()
-        .any(|type_id| is_struct_view_type(*type_id, named_struct_field_types));
-    let uses_runtime_storage = backend_mode == SharedCompileBackendMode::JitDirect
-        || !global_path_types.is_empty()
-        || has_struct_view_param;
-    let uses_collection_runtime = backend_mode == SharedCompileBackendMode::JitDirect
-        || !collection_infos.is_empty()
-        || has_struct_view_param;
     let runtime_call_imports = match backend_mode {
         SharedCompileBackendMode::JitDirect | SharedCompileBackendMode::AotDirect => {
             build_direct_runtime_call_import_ids(
                 &mut module,
                 function_id,
                 runtime_helper_linkage,
-                uses_runtime_storage,
-                uses_collection_runtime,
                 &referenced_call_targets,
                 call_signatures,
                 type_table,
@@ -1977,13 +1906,6 @@ where
         }
         builder.finalize();
     }
-    reject_name_hash_lookups(
-        &context.func,
-        &runtime_call_imports,
-        function_id,
-        &meta.name,
-    )?;
-
     define_referenced_runtime_helper_trampolines(
         &mut module,
         runtime_helper_linkage,
@@ -1993,88 +1915,6 @@ where
 
     on_function_built(meta, &context.func);
     finalize(module, function_id, context)
-}
-
-/// Compiled code reaches every value by address. A call to a runtime helper
-/// that finds storage by its name hash is a compile error, not a slow path.
-fn reject_name_hash_lookups(
-    func: &cranelift_codegen::ir::Function,
-    imports: &RuntimeCallImportIds,
-    self_id: FuncId,
-    function_name: &str,
-) -> Result<(), String> {
-    let hashed = [
-        (imports.global_i32_load, "stasis_jit_global_i32_load"),
-        (imports.global_i32_store, "stasis_jit_global_i32_store"),
-        (imports.global_f32_load, "stasis_jit_global_f32_load"),
-        (imports.global_f32_store, "stasis_jit_global_f32_store"),
-        (imports.global_f64_load, "stasis_jit_global_f64_load"),
-        (imports.global_f64_store, "stasis_jit_global_f64_store"),
-        (
-            imports.global_i32_array_load,
-            "stasis_jit_global_i32_array_load",
-        ),
-        (
-            imports.global_i32_array_store,
-            "stasis_jit_global_i32_array_store",
-        ),
-        (
-            imports.global_i32_array_ptr,
-            "stasis_jit_global_i32_array_ptr",
-        ),
-        (
-            imports.global_f32_array_load,
-            "stasis_jit_global_f32_array_load",
-        ),
-        (
-            imports.global_f32_array_store,
-            "stasis_jit_global_f32_array_store",
-        ),
-        (
-            imports.global_f32_array_ptr,
-            "stasis_jit_global_f32_array_ptr",
-        ),
-        (
-            imports.global_f64_array_load,
-            "stasis_jit_global_f64_array_load",
-        ),
-        (
-            imports.global_f64_array_store,
-            "stasis_jit_global_f64_array_store",
-        ),
-        (
-            imports.global_f64_array_ptr,
-            "stasis_jit_global_f64_array_ptr",
-        ),
-        (
-            imports.collection_i32_load,
-            "stasis_jit_collection_i32_load",
-        ),
-    ];
-    for block in func.layout.blocks() {
-        for inst in func.layout.block_insts(block) {
-            let cranelift_codegen::ir::InstructionData::Call { func_ref, .. } =
-                func.dfg.insts[inst]
-            else {
-                continue;
-            };
-            let cranelift_codegen::ir::ExternalName::User(name) =
-                &func.dfg.ext_funcs[func_ref].name
-            else {
-                continue;
-            };
-            let callee = &func.params.user_named_funcs()[*name];
-            // Unused helpers alias the function itself, so a self call is not one.
-            if let Some((_, helper)) = hashed.iter().find(|(id, _)| {
-                *id != self_id && callee.namespace == 0 && callee.index == id.as_u32()
-            }) {
-                return Err(format!(
-                    "function '{function_name}' would find storage by name hash ({helper}); every access must lower to an address"
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2228,19 +2068,6 @@ fn define_runtime_helper_trampoline(
     RUNTIME_HELPER_TRAMPOLINES_DEFINED.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
-pub(crate) fn declare_i32_call_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-    param_count: usize,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    for _ in 0..param_count {
-        signature.params.push(AbiParam::new(types::I32));
-    }
-    signature.returns.push(AbiParam::new(types::I32));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
 
 pub(crate) fn declare_direct_f32_unary_import(
     module: &mut impl Module,
@@ -2286,167 +2113,6 @@ fn declare_debug_value_f64_import(
     signature.params.push(AbiParam::new(types::I32));
     signature.params.push(AbiParam::new(types::F64));
     declare_runtime_helper(module, "stasis_jit_debug_value_f64", signature, linkage)
-}
-
-pub(crate) fn declare_f32_global_load_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::F32));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f32_global_store_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::F32));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f64_global_load_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::F64));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f64_global_store_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::F64));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_i32_array_load_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::I32));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_i32_array_store_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_i32_array_ptr_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::I64));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f32_array_load_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::F32));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f32_array_store_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::F32));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f32_array_ptr_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::I64));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f64_array_load_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::F64));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f64_array_store_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::F64));
-    declare_runtime_helper(module, symbol, signature, linkage)
-}
-
-pub(crate) fn declare_f64_array_ptr_import(
-    module: &mut impl Module,
-    symbol: &str,
-    linkage: RuntimeHelperLinkage<'_>,
-) -> Result<FuncId, String> {
-    let mut signature = module.make_signature();
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.params.push(AbiParam::new(types::I32));
-    signature.returns.push(AbiParam::new(types::I64));
-    declare_runtime_helper(module, symbol, signature, linkage)
 }
 
 pub(crate) fn declare_extern_call_imports(
@@ -3542,7 +3208,6 @@ fn emit_debug_statement(
     function_id: FunctionId,
     site_id: u32,
     values_by_name: &BTreeMap<String, LocalBinding>,
-    runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
     foreach_bindings: &ForeachBindingMap,
 ) -> Result<(), String> {
@@ -3576,7 +3241,7 @@ fn emit_debug_statement(
                 "debug variable slot collision between '{existing}' and '{name}'"
             ));
         }
-        let value = emit_foreach_binding_load(builder, runtime_call_refs, type_table, binding, "")?;
+        let value = emit_foreach_binding_load(builder, type_table, binding, "")?;
         emit_debug_value(
             builder,
             debug,
@@ -3670,7 +3335,6 @@ pub(crate) fn emit_simple_statements(
                 function_id,
                 debug.source_offset,
                 values_by_name,
-                runtime_call_refs,
                 type_table,
                 foreach_bindings,
             )?;
@@ -4223,13 +3887,7 @@ pub(crate) fn emit_simple_statements(
                                 resolve_foreach_binding_for_path(name, foreach_bindings)
                             {
                                 emit_foreach_binding_assignment(
-                                    builder,
-                                    runtime_call_refs,
-                                    type_table,
-                                    binding,
-                                    &suffix,
-                                    *op,
-                                    rhs,
+                                    builder, type_table, binding, &suffix, *op, rhs,
                                 )?;
                                 continue;
                             }
@@ -4255,13 +3913,7 @@ pub(crate) fn emit_simple_statements(
                             resolve_foreach_binding_for_path(path, foreach_bindings)
                         {
                             emit_foreach_binding_assignment(
-                                builder,
-                                runtime_call_refs,
-                                type_table,
-                                binding,
-                                &suffix,
-                                *op,
-                                rhs,
+                                builder, type_table, binding, &suffix, *op, rhs,
                             )?;
                             continue;
                         }
@@ -5522,7 +5174,7 @@ pub(crate) fn emit_simple_statements(
                             .filter(|type_id| named_struct_field_types.contains_key(type_id));
                         (
                             collection_info.clone(),
-                            ForeachCollectionHandle::PathHash(hash_global_path(collection_path)),
+                            ForeachCollectionHandle::Global,
                             struct_type_id,
                             None,
                         )
@@ -5536,10 +5188,7 @@ pub(crate) fn emit_simple_statements(
                     type_table,
                 )?;
 
-                // Cache collection field pointers once per foreach loop, so hot inner loops can
-                // use direct loads/stores instead of calling runtime helpers on every iteration.
-                let collection_hash_value =
-                    emit_foreach_collection_handle_value(builder, collection_handle);
+                // Cache collection field pointers once per foreach loop.
                 let len_value = builder
                     .ins()
                     .iconst(types::I32, i64::from(collection_info.len));
@@ -5572,7 +5221,7 @@ pub(crate) fn emit_simple_statements(
                                 || (!is_u8_lane(type_table, type_id) && type_id != TYPE_ID_U16))
                     })
                 {
-                    let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
+                    let direct = matches!(collection_handle, ForeachCollectionHandle::Global)
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
                         .and_then(|bindings| {
@@ -5588,12 +5237,7 @@ pub(crate) fn emit_simple_statements(
                             emit_bounded_direct_array_len(builder, direct, loop_len_value);
                         emit_direct_slot_data_ptr(builder, direct.slot)
                     } else {
-                        let field_hash_value = builder.ins().iconst(types::I32, 0);
-                        let call = builder.ins().call(
-                            runtime_call_refs.global_i32_array_ptr,
-                            &[collection_hash_value, field_hash_value, len_value],
-                        );
-                        builder.inst_results(call)[0]
+                        return Err("compiled code reaches every array by address; this one has no direct storage".to_string());
                     };
                     i32_array_base_ptrs.insert(String::new(), base);
                 }
@@ -5603,7 +5247,7 @@ pub(crate) fn emit_simple_statements(
                         .is_some_and(|type_id| is_u8_lane(type_table, type_id))
                 {
                     if let Some(direct) =
-                        matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
+                        matches!(collection_handle, ForeachCollectionHandle::Global)
                             .then(|| runtime_call_refs.direct_storage.as_ref())
                             .flatten()
                             .and_then(|bindings| {
@@ -5623,7 +5267,7 @@ pub(crate) fn emit_simple_statements(
                 }
                 if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_U16) {
                     if let Some(direct) =
-                        matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
+                        matches!(collection_handle, ForeachCollectionHandle::Global)
                             .then(|| runtime_call_refs.direct_storage.as_ref())
                             .flatten()
                             .and_then(|bindings| {
@@ -5642,7 +5286,7 @@ pub(crate) fn emit_simple_statements(
                     }
                 }
                 if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_F32) {
-                    let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
+                    let direct = matches!(collection_handle, ForeachCollectionHandle::Global)
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
                         .and_then(|bindings| {
@@ -5658,17 +5302,12 @@ pub(crate) fn emit_simple_statements(
                             emit_bounded_direct_array_len(builder, direct, loop_len_value);
                         emit_direct_slot_data_ptr(builder, direct.slot)
                     } else {
-                        let field_hash_value = builder.ins().iconst(types::I32, 0);
-                        let call = builder.ins().call(
-                            runtime_call_refs.global_f32_array_ptr,
-                            &[collection_hash_value, field_hash_value, len_value],
-                        );
-                        builder.inst_results(call)[0]
+                        return Err("compiled code reaches every array by address; this one has no direct storage".to_string());
                     };
                     f32_array_base_ptrs.insert(String::new(), base);
                 }
                 if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_F64) {
-                    let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
+                    let direct = matches!(collection_handle, ForeachCollectionHandle::Global)
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
                         .and_then(|bindings| {
@@ -5684,12 +5323,7 @@ pub(crate) fn emit_simple_statements(
                             emit_bounded_direct_array_len(builder, direct, loop_len_value);
                         emit_direct_slot_data_ptr(builder, direct.slot)
                     } else {
-                        let field_hash_value = builder.ins().iconst(types::I32, 0);
-                        let call = builder.ins().call(
-                            runtime_call_refs.global_f64_array_ptr,
-                            &[collection_hash_value, field_hash_value, len_value],
-                        );
-                        builder.inst_results(call)[0]
+                        return Err("compiled code reaches every array by address; this one has no direct storage".to_string());
                     };
                     f64_array_base_ptrs.insert(String::new(), base);
                 }
@@ -5719,9 +5353,7 @@ pub(crate) fn emit_simple_statements(
                         }
                         continue;
                     }
-                    let field_hash = hash_foreach_field_suffix(suffix);
-                    let field_hash_value = builder.ins().iconst(types::I32, i64::from(field_hash));
-                    let direct = matches!(collection_handle, ForeachCollectionHandle::PathHash(_))
+                    let direct = matches!(collection_handle, ForeachCollectionHandle::Global)
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
                         .and_then(|bindings| {
@@ -5739,11 +5371,7 @@ pub(crate) fn emit_simple_statements(
                                 emit_bounded_direct_array_len(builder, direct, loop_len_value);
                             emit_direct_slot_data_ptr(builder, direct.slot)
                         } else {
-                            let call = builder.ins().call(
-                                runtime_call_refs.global_i32_array_ptr,
-                                &[collection_hash_value, field_hash_value, len_value],
-                            );
-                            builder.inst_results(call)[0]
+                            return Err("compiled code reaches every array by address; this one has no direct storage".to_string());
                         };
                         i32_array_base_ptrs.insert(suffix.clone(), base);
                     } else if is_u8_lane(type_table, *type_id) {
@@ -5770,11 +5398,7 @@ pub(crate) fn emit_simple_statements(
                                 emit_bounded_direct_array_len(builder, direct, loop_len_value);
                             emit_direct_slot_data_ptr(builder, direct.slot)
                         } else {
-                            let call = builder.ins().call(
-                                runtime_call_refs.global_f32_array_ptr,
-                                &[collection_hash_value, field_hash_value, len_value],
-                            );
-                            builder.inst_results(call)[0]
+                            return Err("compiled code reaches every array by address; this one has no direct storage".to_string());
                         };
                         f32_array_base_ptrs.insert(suffix.clone(), base);
                     } else if *type_id == TYPE_ID_F64 {
@@ -5783,11 +5407,7 @@ pub(crate) fn emit_simple_statements(
                                 emit_bounded_direct_array_len(builder, direct, loop_len_value);
                             emit_direct_slot_data_ptr(builder, direct.slot)
                         } else {
-                            let call = builder.ins().call(
-                                runtime_call_refs.global_f64_array_ptr,
-                                &[collection_hash_value, field_hash_value, len_value],
-                            );
-                            builder.inst_results(call)[0]
+                            return Err("compiled code reaches every array by address; this one has no direct storage".to_string());
                         };
                         f64_array_base_ptrs.insert(suffix.clone(), base);
                     }
@@ -5846,6 +5466,7 @@ pub(crate) fn emit_simple_statements(
                     item_name.clone(),
                     ForeachBinding {
                         collection_handle,
+                        collection_path: collection_path.clone(),
                         index_var,
                         len: collection_info.len,
                         element_type: collection_info.element_type,
@@ -6345,11 +5966,11 @@ pub(crate) fn try_emit_struct_view_value(
             if let Some(binding) = foreach_bindings.get(name) {
                 if let Some(struct_type_id) = binding.struct_type_id {
                     let base = match binding.collection_handle {
-                        ForeachCollectionHandle::PathHash(hash) => emit_view_descriptor_for_hash(
+                        ForeachCollectionHandle::Global => emit_view_descriptor(
                             builder,
                             runtime_call_refs,
                             internal_calls,
-                            hash,
+                            &binding.collection_path,
                         )?,
                         // A struct-array parameter already holds its collection descriptor.
                         ForeachCollectionHandle::LocalVar(var) => builder.use_var(var),
@@ -13093,17 +12714,7 @@ pub(crate) fn emit_simple_expression(
                             });
                         }
                         if is_collection_handle_type(local.type_id, type_table) {
-                            let base_value = builder.use_var(local.var);
-                            let kind_value =
-                                builder.ins().iconst(types::I32, i64::from(kind as i32));
-                            let call = builder.ins().call(
-                                runtime_call_refs.collection_i32_load,
-                                &[base_value, kind_value],
-                            );
-                            return Ok(ValueBinding {
-                                value: builder.inst_results(call)[0],
-                                type_id: TYPE_ID_I32,
-                            });
+                            return Err(format!("array '{base}' has no address for '.{suffix}'"));
                         }
                     }
                     if let Some(field_types) = named_struct_field_types.get(&local.type_id) {
@@ -13142,7 +12753,7 @@ pub(crate) fn emit_simple_expression(
             } else if let Some((binding, suffix)) =
                 resolve_foreach_binding_for_path(name, foreach_bindings)
             {
-                emit_foreach_binding_load(builder, runtime_call_refs, type_table, binding, &suffix)
+                emit_foreach_binding_load(builder, type_table, binding, &suffix)
             } else if let Some(constant) = constant_values.get(name) {
                 emit_constant_value(builder, constant)
             } else {
@@ -13161,12 +12772,9 @@ pub(crate) fn emit_simple_expression(
                     return Err(format!("unknown identifier '{}' in current jit path", name));
                 };
                 if named_struct_field_types.contains_key(&path_type) {
-                    return Ok(ValueBinding {
-                        value: builder
-                            .ins()
-                            .iconst(types::I32, i64::from(hash_global_path(name))),
-                        type_id: path_type,
-                    });
+                    return Err(format!(
+                        "struct global '{name}' cannot be used as a value here; pass it to a struct parameter or read its fields"
+                    ));
                 }
                 emit_global_load(builder, runtime_call_refs, type_table, name, path_type)
             }
@@ -15488,7 +15096,6 @@ pub(crate) fn build_local_foreach_collection_info(
 
 pub(crate) fn emit_foreach_binding_load(
     builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
     binding: &ForeachBinding,
     suffix: &str,
@@ -15501,13 +15108,7 @@ pub(crate) fn emit_foreach_binding_load(
                 type_id: resolved,
             });
         }
-        let loaded = emit_foreach_binding_load_uncached(
-            builder,
-            runtime_call_refs,
-            type_table,
-            binding,
-            suffix,
-        )?;
+        let loaded = emit_foreach_binding_load_uncached(builder, type_table, binding, suffix)?;
         let value = normalize_unsigned_value(builder, loaded.value, resolved, type_table);
         builder.def_var(variable, value);
         binding
@@ -15519,12 +15120,11 @@ pub(crate) fn emit_foreach_binding_load(
             type_id: resolved,
         });
     }
-    emit_foreach_binding_load_uncached(builder, runtime_call_refs, type_table, binding, suffix)
+    emit_foreach_binding_load_uncached(builder, type_table, binding, suffix)
 }
 
 fn emit_foreach_binding_load_uncached(
     builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
     binding: &ForeachBinding,
     suffix: &str,
@@ -15565,19 +15165,7 @@ fn emit_foreach_binding_load_uncached(
                 type_id: resolved,
             });
         }
-
-        let field_hash = hash_foreach_field_suffix(suffix);
-        let collection_hash =
-            emit_foreach_collection_handle_value(builder, binding.collection_handle);
-        let field_hash_value = builder.ins().iconst(types::I32, i64::from(field_hash));
-        let call = builder.ins().call(
-            runtime_call_refs.global_i32_array_load,
-            &[collection_hash, field_hash_value, index_value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: resolved,
-        });
+        return Err(format!("foreach field '{suffix}' has no address"));
     }
     if resolved == TYPE_ID_F32 {
         if let Some(base_ptr) = binding.f32_array_base_ptrs.get(suffix).copied() {
@@ -15590,19 +15178,7 @@ fn emit_foreach_binding_load_uncached(
                 type_id: TYPE_ID_F32,
             });
         }
-
-        let field_hash = hash_foreach_field_suffix(suffix);
-        let collection_hash =
-            emit_foreach_collection_handle_value(builder, binding.collection_handle);
-        let field_hash_value = builder.ins().iconst(types::I32, i64::from(field_hash));
-        let call = builder.ins().call(
-            runtime_call_refs.global_f32_array_load,
-            &[collection_hash, field_hash_value, index_value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F32,
-        });
+        return Err(format!("foreach field '{suffix}' has no address"));
     }
     if resolved == TYPE_ID_F64 {
         if let Some(base_ptr) = binding.f64_array_base_ptrs.get(suffix).copied() {
@@ -15615,19 +15191,7 @@ fn emit_foreach_binding_load_uncached(
                 type_id: TYPE_ID_F64,
             });
         }
-
-        let field_hash = hash_foreach_field_suffix(suffix);
-        let collection_hash =
-            emit_foreach_collection_handle_value(builder, binding.collection_handle);
-        let field_hash_value = builder.ins().iconst(types::I32, i64::from(field_hash));
-        let call = builder.ins().call(
-            runtime_call_refs.global_f64_array_load,
-            &[collection_hash, field_hash_value, index_value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F64,
-        });
+        return Err(format!("foreach field '{suffix}' has no address"));
     }
     Err(format!(
         "unsupported foreach binding load type {} for suffix '{}'",
@@ -15655,7 +15219,6 @@ fn update_foreach_cached_field(
 
 pub(crate) fn emit_foreach_binding_assignment(
     builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
     binding: &ForeachBinding,
     suffix: &str,
@@ -15669,19 +15232,13 @@ pub(crate) fn emit_foreach_binding_assignment(
             suffix, path_type, rhs.type_id
         ));
     }
-    let field_hash = hash_foreach_field_suffix(suffix);
-    let collection_hash = emit_foreach_collection_handle_value(builder, binding.collection_handle);
-    let field_hash_value = builder.ins().iconst(types::I32, i64::from(field_hash));
     let index_value = builder.use_var(binding.index_var);
 
     if is_i32_scalar_lane_type(path_type, type_table) {
         let lhs = if op == AssignOp::Set {
             None
         } else {
-            Some(
-                emit_foreach_binding_load(builder, runtime_call_refs, type_table, binding, suffix)?
-                    .value,
-            )
+            Some(emit_foreach_binding_load(builder, type_table, binding, suffix)?.value)
         };
         let value =
             emit_integer_assignment_value(builder, lhs, rhs.value, op, type_table, path_type);
@@ -15702,9 +15259,9 @@ pub(crate) fn emit_foreach_binding_assignment(
             let addr = builder.ins().iadd(base_ptr, byte_offset);
             builder.ins().store(MemFlags::new(), value, addr, 0);
         } else {
-            builder.ins().call(
-                runtime_call_refs.global_i32_array_store,
-                &[collection_hash, field_hash_value, index_value, value],
+            return Err(
+                "compiled code reaches every array by address; this one has no direct storage"
+                    .to_string(),
             );
         }
         update_foreach_cached_field(builder, type_table, binding, suffix, path_type, value);
@@ -15723,9 +15280,9 @@ pub(crate) fn emit_foreach_binding_assignment(
             let addr = builder.ins().iadd(base_ptr, byte_offset);
             builder.ins().store(MemFlags::new(), rhs.value, addr, 0);
         } else {
-            builder.ins().call(
-                runtime_call_refs.global_i32_array_store,
-                &[collection_hash, field_hash_value, index_value, rhs.value],
+            return Err(
+                "compiled code reaches every array by address; this one has no direct storage"
+                    .to_string(),
             );
         }
         update_foreach_cached_field(builder, type_table, binding, suffix, path_type, rhs.value);
@@ -15735,47 +15292,19 @@ pub(crate) fn emit_foreach_binding_assignment(
         let value = match op {
             AssignOp::Set => rhs.value,
             AssignOp::Add => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fadd(lhs, rhs.value)
             }
             AssignOp::Sub => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fsub(lhs, rhs.value)
             }
             AssignOp::Mul => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fmul(lhs, rhs.value)
             }
             AssignOp::Div => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fdiv(lhs, rhs.value)
             }
             AssignOp::Mod => {
@@ -15791,9 +15320,9 @@ pub(crate) fn emit_foreach_binding_assignment(
             let addr = builder.ins().iadd(base_ptr, byte_offset);
             builder.ins().store(MemFlags::new(), value, addr, 0);
         } else {
-            builder.ins().call(
-                runtime_call_refs.global_f32_array_store,
-                &[collection_hash, field_hash_value, index_value, value],
+            return Err(
+                "compiled code reaches every array by address; this one has no direct storage"
+                    .to_string(),
             );
         }
         update_foreach_cached_field(builder, type_table, binding, suffix, path_type, value);
@@ -15803,47 +15332,19 @@ pub(crate) fn emit_foreach_binding_assignment(
         let value = match op {
             AssignOp::Set => rhs.value,
             AssignOp::Add => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fadd(lhs, rhs.value)
             }
             AssignOp::Sub => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fsub(lhs, rhs.value)
             }
             AssignOp::Mul => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fmul(lhs, rhs.value)
             }
             AssignOp::Div => {
-                let lhs = emit_foreach_binding_load(
-                    builder,
-                    runtime_call_refs,
-                    type_table,
-                    binding,
-                    suffix,
-                )?
-                .value;
+                let lhs = emit_foreach_binding_load(builder, type_table, binding, suffix)?.value;
                 builder.ins().fdiv(lhs, rhs.value)
             }
             AssignOp::Mod => {
@@ -15859,9 +15360,9 @@ pub(crate) fn emit_foreach_binding_assignment(
             let addr = builder.ins().iadd(base_ptr, byte_offset);
             builder.ins().store(MemFlags::new(), value, addr, 0);
         } else {
-            builder.ins().call(
-                runtime_call_refs.global_f64_array_store,
-                &[collection_hash, field_hash_value, index_value, value],
+            return Err(
+                "compiled code reaches every array by address; this one has no direct storage"
+                    .to_string(),
             );
         }
         update_foreach_cached_field(builder, type_table, binding, suffix, path_type, value);
@@ -16259,18 +15760,6 @@ pub(crate) fn emit_struct_view_field_assignment(
     emit_assignment_at(builder, address, field_type, op, rhs, type_table, suffix)
 }
 
-pub(crate) fn emit_foreach_collection_handle_value(
-    builder: &mut FunctionBuilder<'_>,
-    handle: ForeachCollectionHandle,
-) -> Value {
-    match handle {
-        ForeachCollectionHandle::PathHash(hash) => {
-            builder.ins().iconst(types::I32, i64::from(hash))
-        }
-        ForeachCollectionHandle::LocalVar(var) => builder.use_var(var),
-    }
-}
-
 pub(crate) fn resolve_collection_value_type(
     collection_info: &ForeachCollectionInfo,
     suffix: &str,
@@ -16397,69 +15886,33 @@ pub(crate) fn emit_local_indexed_collection_load(
             type_id: field_type,
         });
     }
-    let collection_handle = builder.use_var(collection_binding.var);
     let index_binding = normalize_index_binding(index_binding, type_table)?;
-    if let Some(view) = collection_binding.struct_view {
-        if !view.bounds_proven {
-            let len = builder.use_var(view.len_var);
-            emit_array_bounds_trap(builder, index_binding.value, len, view.len_non_negative);
-        }
-    }
-    let element_address = match collection_binding.array_view {
-        Some(view) if suffix.is_empty() => Some(emit_array_view_element_address(
-            builder,
-            view,
-            collection_binding.type_id,
-            index_binding.value,
-            type_table,
-        )),
-        _ => None,
-    };
-    emit_local_indexed_collection_load_for_handle(
+    let element_address = local_array_element_address(
         builder,
-        runtime_call_refs,
-        type_table,
-        named_struct_field_types,
+        collection_binding,
         collection_name,
-        collection_binding.type_id,
-        collection_handle,
         suffix,
         index_binding,
-        collection_binding.struct_view.is_some(),
+        type_table,
+    )?;
+    emit_local_indexed_collection_load_for_handle(
+        builder,
+        type_table,
+        named_struct_field_types,
+        collection_binding.type_id,
+        suffix,
         element_address,
     )
-}
-
-fn emit_collection_handle_bounds_trap(
-    builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
-    collection_handle: Value,
-    index: Value,
-) {
-    let max_length_kind = builder
-        .ins()
-        .iconst(types::I32, i64::from(CollectionMetaKind::MaxLength as i32));
-    let call = builder.ins().call(
-        runtime_call_refs.collection_i32_load,
-        &[collection_handle, max_length_kind],
-    );
-    let len = builder.inst_results(call)[0];
-    emit_array_bounds_trap(builder, index, len, false);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_local_indexed_collection_load_for_handle(
     builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
     named_struct_field_types: &NamedStructFieldTypeMap,
-    collection_name: &str,
     collection_type: TypeId,
-    collection_handle: Value,
     suffix: &str,
-    index_binding: ValueBinding,
-    bounds_proven: bool,
-    element_address: Option<Value>,
+    element_address: Value,
 ) -> Result<ValueBinding, String> {
     let resolved = resolve_local_collection_value_type(
         collection_type,
@@ -16467,68 +15920,20 @@ fn emit_local_indexed_collection_load_for_handle(
         type_table,
         named_struct_field_types,
     )?;
-    let index_binding = normalize_index_binding(index_binding, type_table)?;
-    if let Some(address) = element_address {
-        // Reached by address: the caller has already checked the bounds.
-        let value = match address_array_element_bytes(collection_type, type_table) {
-            1 => builder
-                .ins()
-                .uload8(types::I32, MemFlags::new(), address, 0),
-            2 => builder
-                .ins()
-                .uload16(types::I32, MemFlags::new(), address, 0),
-            _ => emit_load_at(builder, address, resolved, type_table)?,
-        };
-        return Ok(ValueBinding {
-            value,
-            type_id: resolved,
-        });
-    }
-    if !bounds_proven {
-        emit_collection_handle_bounds_trap(
-            builder,
-            runtime_call_refs,
-            collection_handle,
-            index_binding.value,
-        );
-    }
-    let field_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_foreach_field_suffix(suffix)));
-    if is_i32_abi_compatible_type(resolved, type_table) {
-        let call = builder.ins().call(
-            runtime_call_refs.global_i32_array_load,
-            &[collection_handle, field_hash, index_binding.value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: resolved,
-        });
-    }
-    if resolved == TYPE_ID_F32 {
-        let call = builder.ins().call(
-            runtime_call_refs.global_f32_array_load,
-            &[collection_handle, field_hash, index_binding.value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F32,
-        });
-    }
-    if resolved == TYPE_ID_F64 {
-        let call = builder.ins().call(
-            runtime_call_refs.global_f64_array_load,
-            &[collection_handle, field_hash, index_binding.value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F64,
-        });
-    }
-    Err(format!(
-        "unsupported local indexed collection load type {} for '{}[...].{}'",
-        resolved, collection_name, suffix
-    ))
+    // Reached by address: the caller has already checked the bounds.
+    let value = match address_array_element_bytes(collection_type, type_table) {
+        1 => builder
+            .ins()
+            .uload8(types::I32, MemFlags::new(), element_address, 0),
+        2 => builder
+            .ins()
+            .uload16(types::I32, MemFlags::new(), element_address, 0),
+        _ => emit_load_at(builder, element_address, resolved, type_table)?,
+    };
+    Ok(ValueBinding {
+        value,
+        type_id: resolved,
+    })
 }
 
 pub(crate) fn emit_local_indexed_collection_assignment(
@@ -16620,39 +16025,50 @@ pub(crate) fn emit_local_indexed_collection_assignment(
         builder.ins().store(MemFlags::new(), value, address, 0);
         return Ok(());
     }
-    let collection_handle = builder.use_var(collection_binding.var);
     let index_binding = normalize_index_binding(index_binding, type_table)?;
-    if let Some(view) = collection_binding.struct_view {
-        if !view.bounds_proven {
-            let len = builder.use_var(view.len_var);
-            emit_array_bounds_trap(builder, index_binding.value, len, view.len_non_negative);
-        }
-    }
-    let element_address = match collection_binding.array_view {
-        Some(view) if suffix.is_empty() => Some(emit_array_view_element_address(
+    let element_address = local_array_element_address(
+        builder,
+        collection_binding,
+        collection_name,
+        suffix,
+        index_binding,
+        type_table,
+    )?;
+    emit_local_indexed_collection_assignment_for_handle(
+        builder,
+        type_table,
+        named_struct_field_types,
+        collection_name,
+        collection_binding.type_id,
+        suffix,
+        op,
+        rhs,
+        element_address,
+    )
+}
+
+/// Address of element `index` of a local array, after its bounds check. Only
+/// an address array view has one; anything else is a compile error.
+fn local_array_element_address(
+    builder: &mut FunctionBuilder<'_>,
+    collection_binding: LocalBinding,
+    collection_name: &str,
+    suffix: &str,
+    index_binding: ValueBinding,
+    type_table: &TypeTable,
+) -> Result<Value, String> {
+    match collection_binding.array_view {
+        Some(view) if suffix.is_empty() => Ok(emit_array_view_element_address(
             builder,
             view,
             collection_binding.type_id,
             index_binding.value,
             type_table,
         )),
-        _ => None,
-    };
-    emit_local_indexed_collection_assignment_for_handle(
-        builder,
-        runtime_call_refs,
-        type_table,
-        named_struct_field_types,
-        collection_name,
-        collection_binding.type_id,
-        collection_handle,
-        suffix,
-        index_binding,
-        op,
-        rhs,
-        collection_binding.struct_view.is_some(),
-        element_address,
-    )
+        _ => Err(format!(
+            "local array '{collection_name}' has no address; pass a named address array"
+        )),
+    }
 }
 
 fn emit_owned_fixed_array_address(
@@ -16675,18 +16091,14 @@ fn emit_owned_fixed_array_address(
 #[allow(clippy::too_many_arguments)]
 fn emit_local_indexed_collection_assignment_for_handle(
     builder: &mut FunctionBuilder<'_>,
-    runtime_call_refs: &RuntimeCallRefs,
     type_table: &TypeTable,
     named_struct_field_types: &NamedStructFieldTypeMap,
     collection_name: &str,
     collection_type: TypeId,
-    collection_handle: Value,
     suffix: &str,
-    index_binding: ValueBinding,
     op: AssignOp,
     rhs: ValueBinding,
-    bounds_proven: bool,
-    element_address: Option<Value>,
+    element_address: Value,
 ) -> Result<(), String> {
     let path_type = resolve_local_collection_value_type(
         collection_type,
@@ -16694,25 +16106,12 @@ fn emit_local_indexed_collection_assignment_for_handle(
         type_table,
         named_struct_field_types,
     )?;
-    let index_binding = normalize_index_binding(index_binding, type_table)?;
-    if !bounds_proven && element_address.is_none() {
-        emit_collection_handle_bounds_trap(
-            builder,
-            runtime_call_refs,
-            collection_handle,
-            index_binding.value,
-        );
-    }
     if !are_assignment_types_compatible(path_type, rhs.type_id, type_table) {
         return Err(format!(
             "local indexed assignment type mismatch for '{}[...].{}': target type {}, expression type {}",
             collection_name, suffix, path_type, rhs.type_id
         ));
     }
-    let field_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_foreach_field_suffix(suffix)));
-
     if is_i32_scalar_lane_type(path_type, type_table) {
         let lhs = if op == AssignOp::Set {
             None
@@ -16720,15 +16119,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             Some(
                 emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value,
@@ -16740,8 +16134,7 @@ fn emit_local_indexed_collection_assignment_for_handle(
             builder,
             element_address,
             address_array_element_bytes(collection_type, type_table),
-            runtime_call_refs.global_i32_array_store,
-            &[collection_handle, field_hash, index_binding.value, value],
+            value,
         );
         return Ok(());
     }
@@ -16756,13 +16149,7 @@ fn emit_local_indexed_collection_assignment_for_handle(
             builder,
             element_address,
             address_array_element_bytes(collection_type, type_table),
-            runtime_call_refs.global_i32_array_store,
-            &[
-                collection_handle,
-                field_hash,
-                index_binding.value,
-                rhs.value,
-            ],
+            rhs.value,
         );
         return Ok(());
     }
@@ -16772,15 +16159,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Add => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16789,15 +16171,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Sub => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16806,15 +16183,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Mul => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16823,15 +16195,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Div => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16848,8 +16215,7 @@ fn emit_local_indexed_collection_assignment_for_handle(
             builder,
             element_address,
             address_array_element_bytes(collection_type, type_table),
-            runtime_call_refs.global_f32_array_store,
-            &[collection_handle, field_hash, index_binding.value, value],
+            value,
         );
         return Ok(());
     }
@@ -16859,15 +16225,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Add => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16876,15 +16237,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Sub => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16893,15 +16249,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Mul => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16910,15 +16261,10 @@ fn emit_local_indexed_collection_assignment_for_handle(
             AssignOp::Div => {
                 let lhs = emit_local_indexed_collection_load_for_handle(
                     builder,
-                    runtime_call_refs,
                     type_table,
                     named_struct_field_types,
-                    collection_name,
                     collection_type,
-                    collection_handle,
                     suffix,
-                    index_binding,
-                    true,
                     element_address,
                 )?
                 .value;
@@ -16935,8 +16281,7 @@ fn emit_local_indexed_collection_assignment_for_handle(
             builder,
             element_address,
             address_array_element_bytes(collection_type, type_table),
-            runtime_call_refs.global_f64_array_store,
-            &[collection_handle, field_hash, index_binding.value, value],
+            value,
         );
         return Ok(());
     }
@@ -17240,45 +16585,8 @@ pub(crate) fn emit_indexed_collection_load(
             type_id: resolved,
         });
     }
-    let collection_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_global_path(collection_path)));
-    let field_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_foreach_field_suffix(suffix)));
-    if is_i32_abi_compatible_type(resolved, type_table) {
-        let call = builder.ins().call(
-            runtime_call_refs.global_i32_array_load,
-            &[collection_hash, field_hash, index_binding.value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: resolved,
-        });
-    }
-    if resolved == TYPE_ID_F32 {
-        let call = builder.ins().call(
-            runtime_call_refs.global_f32_array_load,
-            &[collection_hash, field_hash, index_binding.value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F32,
-        });
-    }
-    if resolved == TYPE_ID_F64 {
-        let call = builder.ins().call(
-            runtime_call_refs.global_f64_array_load,
-            &[collection_hash, field_hash, index_binding.value],
-        );
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F64,
-        });
-    }
     Err(format!(
-        "unsupported indexed collection load type {} for '{}[...].{}'",
-        resolved, collection_path, suffix
+        "array '{collection_path}[...].{suffix}' has no direct storage"
     ))
 }
 
@@ -17302,7 +16610,7 @@ pub(crate) fn emit_indexed_collection_assignment(
             collection_path, suffix, path_type, rhs.type_id
         ));
     }
-    let direct_slot = runtime_call_refs
+    let direct = runtime_call_refs
         .direct_storage
         .as_ref()
         .and_then(|bindings| {
@@ -17310,13 +16618,8 @@ pub(crate) fn emit_indexed_collection_assignment(
                 .arrays
                 .get(&(collection_path.to_string(), suffix.to_string()))
         })
-        .copied();
-    let collection_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_global_path(collection_path)));
-    let field_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_foreach_field_suffix(suffix)));
+        .copied()
+        .ok_or_else(|| format!("array '{collection_path}[...].{suffix}' has no direct storage"))?;
 
     if is_i32_scalar_lane_type(path_type, type_table) {
         let lhs = if op == AssignOp::Set {
@@ -17338,23 +16641,16 @@ pub(crate) fn emit_indexed_collection_assignment(
         };
         let value =
             emit_integer_assignment_value(builder, lhs, rhs.value, op, type_table, path_type);
-        if let Some(direct) = direct_slot {
-            emit_direct_array_store(
-                builder,
-                direct.slot,
-                index_binding.value,
-                value,
-                path_type,
-                direct.storage_bytes,
-                direct.static_len,
-                bounds_proven,
-            )?;
-        } else {
-            builder.ins().call(
-                runtime_call_refs.global_i32_array_store,
-                &[collection_hash, field_hash, index_binding.value, value],
-            );
-        }
+        emit_direct_array_store(
+            builder,
+            direct.slot,
+            index_binding.value,
+            value,
+            path_type,
+            direct.storage_bytes,
+            direct.static_len,
+            bounds_proven,
+        )?;
         return Ok(());
     }
     if path_type == TYPE_ID_BOOL {
@@ -17364,23 +16660,16 @@ pub(crate) fn emit_indexed_collection_assignment(
                 collection_path, suffix
             ));
         }
-        if let Some(direct) = direct_slot {
-            emit_direct_array_store(
-                builder,
-                direct.slot,
-                index_binding.value,
-                rhs.value,
-                path_type,
-                direct.storage_bytes,
-                direct.static_len,
-                bounds_proven,
-            )?;
-        } else {
-            builder.ins().call(
-                runtime_call_refs.global_i32_array_store,
-                &[collection_hash, field_hash, index_binding.value, rhs.value],
-            );
-        }
+        emit_direct_array_store(
+            builder,
+            direct.slot,
+            index_binding.value,
+            rhs.value,
+            path_type,
+            direct.storage_bytes,
+            direct.static_len,
+            bounds_proven,
+        )?;
         return Ok(());
     }
     if path_type == TYPE_ID_F32 {
@@ -17449,23 +16738,16 @@ pub(crate) fn emit_indexed_collection_assignment(
                 ))
             }
         };
-        if let Some(direct) = direct_slot {
-            emit_direct_array_store(
-                builder,
-                direct.slot,
-                index_binding.value,
-                value,
-                path_type,
-                direct.storage_bytes,
-                direct.static_len,
-                bounds_proven,
-            )?;
-        } else {
-            builder.ins().call(
-                runtime_call_refs.global_f32_array_store,
-                &[collection_hash, field_hash, index_binding.value, value],
-            );
-        }
+        emit_direct_array_store(
+            builder,
+            direct.slot,
+            index_binding.value,
+            value,
+            path_type,
+            direct.storage_bytes,
+            direct.static_len,
+            bounds_proven,
+        )?;
         return Ok(());
     }
     if path_type == TYPE_ID_F64 {
@@ -17534,23 +16816,16 @@ pub(crate) fn emit_indexed_collection_assignment(
                 ))
             }
         };
-        if let Some(direct) = direct_slot {
-            emit_direct_array_store(
-                builder,
-                direct.slot,
-                index_binding.value,
-                value,
-                path_type,
-                direct.storage_bytes,
-                direct.static_len,
-                bounds_proven,
-            )?;
-        } else {
-            builder.ins().call(
-                runtime_call_refs.global_f64_array_store,
-                &[collection_hash, field_hash, index_binding.value, value],
-            );
-        }
+        emit_direct_array_store(
+            builder,
+            direct.slot,
+            index_binding.value,
+            value,
+            path_type,
+            direct.storage_bytes,
+            direct.static_len,
+            bounds_proven,
+        )?;
         return Ok(());
     }
     Err(format!(
@@ -17577,45 +16852,19 @@ pub(crate) fn emit_global_load(
             type_id: path_type,
         });
     }
-    let path_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_global_path(path)));
     if is_collection_handle_type(path_type, type_table) {
+        // An array's first ABI word. Callees reach the array through the
+        // address words that follow it, never through this value.
         return Ok(ValueBinding {
-            value: path_hash,
+            value: builder
+                .ins()
+                .iconst(types::I32, i64::from(hash_global_path(path))),
             type_id: path_type,
         });
     }
-    if is_i32_abi_compatible_type(path_type, type_table) {
-        let call = builder
-            .ins()
-            .call(runtime_call_refs.global_i32_load, &[path_hash]);
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: path_type,
-        });
-    }
-    if path_type == TYPE_ID_F32 {
-        let call = builder
-            .ins()
-            .call(runtime_call_refs.global_f32_load, &[path_hash]);
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F32,
-        });
-    }
-    if path_type == TYPE_ID_F64 {
-        let call = builder
-            .ins()
-            .call(runtime_call_refs.global_f64_load, &[path_hash]);
-        return Ok(ValueBinding {
-            value: builder.inst_results(call)[0],
-            type_id: TYPE_ID_F64,
-        });
-    }
+    // Every scalar global has direct storage; a missing one is a compiler bug.
     Err(format!(
-        "unsupported global path type {} for '{}'",
-        path_type, path
+        "global '{path}' has no direct storage (type {path_type})"
     ))
 }
 
@@ -17915,20 +17164,9 @@ fn emit_global_scalar_store(
         builder.ins().store(MemFlags::new(), value, data, 0);
         return Ok(());
     }
-    let path_hash = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_global_path(path)));
-    let helper = if is_i32_abi_compatible_type(type_id, type_table) {
-        runtime_call_refs.global_i32_store
-    } else if type_id == TYPE_ID_F32 {
-        runtime_call_refs.global_f32_store
-    } else if type_id == TYPE_ID_F64 {
-        runtime_call_refs.global_f64_store
-    } else {
-        return Err(format!("unsupported global scalar store type {type_id}"));
-    };
-    builder.ins().call(helper, &[path_hash, value]);
-    Ok(())
+    Err(format!(
+        "global '{path}' has no direct storage (type {type_id})"
+    ))
 }
 
 pub(crate) fn emit_simple_condition(
@@ -18258,8 +17496,6 @@ fn build_direct_runtime_call_import_ids(
     module: &mut impl Module,
     fallback: FuncId,
     linkage: RuntimeHelperLinkage<'_>,
-    uses_runtime_storage: bool,
-    uses_collection_runtime: bool,
     referenced_call_targets: &BTreeSet<String>,
     call_signatures: &CallSignatureMap,
     type_table: &TypeTable,
@@ -18300,87 +17536,11 @@ fn build_direct_runtime_call_import_ids(
         .filter(|(target, _)| referenced_call_targets.contains(*target))
         .map(|(target, signatures)| (target.clone(), signatures.clone()))
         .collect();
-    macro_rules! storage_import {
-        ($used:expr, $declaration:expr) => {
-            if $used {
-                $declaration?
-            } else {
-                fallback
-            }
-        };
-    }
     Ok(RuntimeCallImportIds {
         print_i32,
         print_string,
         sin_fast,
         cos_fast,
-        // Direct storage handles known standalone globals, but dynamic paths and
-        // bounds fallbacks still use the runtime registry. Never alias a runtime
-        // helper to the current function: their ABIs are unrelated.
-        global_i32_load: storage_import!(
-            uses_runtime_storage,
-            declare_i32_call_import(module, "stasis_jit_global_i32_load", linkage, 1)
-        ),
-        global_i32_store: storage_import!(
-            uses_runtime_storage,
-            declare_void_call_import(module, "stasis_jit_global_i32_store", linkage, 2,)
-        ),
-        global_f32_load: storage_import!(
-            uses_runtime_storage,
-            declare_f32_global_load_import(module, "stasis_jit_global_f32_load", linkage,)
-        ),
-        global_f32_store: storage_import!(
-            uses_runtime_storage,
-            declare_f32_global_store_import(module, "stasis_jit_global_f32_store", linkage,)
-        ),
-        global_f64_load: storage_import!(
-            uses_runtime_storage,
-            declare_f64_global_load_import(module, "stasis_jit_global_f64_load", linkage,)
-        ),
-        global_f64_store: storage_import!(
-            uses_runtime_storage,
-            declare_f64_global_store_import(module, "stasis_jit_global_f64_store", linkage,)
-        ),
-        global_i32_array_load: storage_import!(
-            uses_collection_runtime,
-            declare_i32_array_load_import(module, "stasis_jit_global_i32_array_load", linkage,)
-        ),
-        global_i32_array_store: storage_import!(
-            uses_collection_runtime,
-            declare_i32_array_store_import(module, "stasis_jit_global_i32_array_store", linkage,)
-        ),
-        global_i32_array_ptr: storage_import!(
-            uses_collection_runtime,
-            declare_i32_array_ptr_import(module, "stasis_jit_global_i32_array_ptr", linkage,)
-        ),
-        global_f32_array_load: storage_import!(
-            uses_collection_runtime,
-            declare_f32_array_load_import(module, "stasis_jit_global_f32_array_load", linkage,)
-        ),
-        global_f32_array_store: storage_import!(
-            uses_collection_runtime,
-            declare_f32_array_store_import(module, "stasis_jit_global_f32_array_store", linkage,)
-        ),
-        global_f32_array_ptr: storage_import!(
-            uses_collection_runtime,
-            declare_f32_array_ptr_import(module, "stasis_jit_global_f32_array_ptr", linkage,)
-        ),
-        global_f64_array_load: storage_import!(
-            uses_collection_runtime,
-            declare_f64_array_load_import(module, "stasis_jit_global_f64_array_load", linkage,)
-        ),
-        global_f64_array_store: storage_import!(
-            uses_collection_runtime,
-            declare_f64_array_store_import(module, "stasis_jit_global_f64_array_store", linkage,)
-        ),
-        global_f64_array_ptr: storage_import!(
-            uses_collection_runtime,
-            declare_f64_array_ptr_import(module, "stasis_jit_global_f64_array_ptr", linkage,)
-        ),
-        collection_i32_load: storage_import!(
-            uses_collection_runtime,
-            declare_i32_call_import(module, "stasis_jit_collection_i32_load", linkage, 2,)
-        ),
         debug_frame_enter: debug_instrumentation
             .then(|| declare_void_call_import(module, "stasis_jit_debug_frame_enter", linkage, 1))
             .transpose()?,
@@ -18455,22 +17615,6 @@ pub(crate) fn build_runtime_call_refs(
         print_string: module.declare_func_in_func(imports.print_string, func),
         sin_fast: module.declare_func_in_func(imports.sin_fast, func),
         cos_fast: module.declare_func_in_func(imports.cos_fast, func),
-        global_i32_load: module.declare_func_in_func(imports.global_i32_load, func),
-        global_i32_store: module.declare_func_in_func(imports.global_i32_store, func),
-        global_f32_load: module.declare_func_in_func(imports.global_f32_load, func),
-        global_f32_store: module.declare_func_in_func(imports.global_f32_store, func),
-        global_f64_load: module.declare_func_in_func(imports.global_f64_load, func),
-        global_f64_store: module.declare_func_in_func(imports.global_f64_store, func),
-        global_i32_array_load: module.declare_func_in_func(imports.global_i32_array_load, func),
-        global_i32_array_store: module.declare_func_in_func(imports.global_i32_array_store, func),
-        global_i32_array_ptr: module.declare_func_in_func(imports.global_i32_array_ptr, func),
-        global_f32_array_load: module.declare_func_in_func(imports.global_f32_array_load, func),
-        global_f32_array_store: module.declare_func_in_func(imports.global_f32_array_store, func),
-        global_f32_array_ptr: module.declare_func_in_func(imports.global_f32_array_ptr, func),
-        global_f64_array_load: module.declare_func_in_func(imports.global_f64_array_load, func),
-        global_f64_array_store: module.declare_func_in_func(imports.global_f64_array_store, func),
-        global_f64_array_ptr: module.declare_func_in_func(imports.global_f64_array_ptr, func),
-        collection_i32_load: module.declare_func_in_func(imports.collection_i32_load, func),
         debug,
         profile,
         extern_calls: imports

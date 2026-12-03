@@ -109,8 +109,8 @@ is no hashed fallback.
    `length` and `char_length` are the addresses of the array's `.length` and `.char_length` cells,
    so reading or setting them is one load or store. For text other than `utf8`, `char_length` is
    the `.length` cell. The caller supplies the words from the array's storage, or passes its own
-   parameter's words on. `hash` is the array's name hash and is used only when the array goes to a
-   host extern, which still takes it by name; it goes away when host externs take addresses.
+   parameter's words on. `hash` is the array's name hash; nothing reads it any more (host externs
+   take the address words), and it is the last word to remove.
    Text shares the `u8[]` ABI because text is passed where `u8[]` is expected. A string literal
    has no storage, so it is passed as constant data: a writable copy that starts with its
    `.length` and `.char_length` (two `i32`) and then holds its bytes. The JIT bakes in the address
@@ -118,8 +118,10 @@ is no hashed fallback.
    only that copy.
    A function that returns an array returns its hash and writes the other four words to a record
    the caller passes as a hidden last parameter (five values do not fit in return registers). Such
-   a function is never expanded inline. Any other array expression is a compile error, and the
-   emitter rejects any compiled call to a runtime helper that finds storage by name hash.
+   a function is never expanded inline. Any other array expression is a compile error. The
+   emitter no longer imports any runtime helper that finds storage by name hash: a global, array
+   element or field without direct storage is a compile error, and a `foreach` over a global
+   struct array finds its descriptor by path at compile time.
    `crates/stasis_compiler/tests/no_name_hash_lookups.rs` checks the AOT objects of the Brickout
    Defense and Swarm Field samples for such calls.
 5. Done: Wasm struct views. Wasm lays each root struct instance and struct collection out as a
