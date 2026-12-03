@@ -197,12 +197,12 @@ async function evaluate(cdp, expression) {
 
 async function send(cdp, value) {
   const json = JSON.stringify(value);
-  const expression = `(() => { const api = window.__STASIS_CHARACTERIZATION__; const bytes = new TextEncoder().encode(${JSON.stringify(json)}); const memory = api.networkTestMemory(); new Uint8Array(memory.buffer, 0, bytes.length).set(bytes); return api.networkSend(7, bytes.length); })()`;
+  const expression = `(() => { const api = window.__STASIS_CHARACTERIZATION__; const bytes = new TextEncoder().encode(${JSON.stringify(json)}); const memory = api.networkTestMemory(); new Uint8Array(memory.buffer, 0, bytes.length).set(bytes); return api.networkSend(0, 65536, 0, 0, bytes.length); })()`;
   assert.equal(await evaluate(cdp, expression), 0);
 }
 
 async function receive(cdp) {
-  const expression = `(() => { const api = window.__STASIS_CHARACTERIZATION__; const memory = api.networkTestMemory(); const length = api.networkPoll(7, 65536); if (length <= 0) return null; return new TextDecoder().decode(new Uint8Array(memory.buffer, 0, length)); })()`;
+  const expression = `(() => { const api = window.__STASIS_CHARACTERIZATION__; const memory = api.networkTestMemory(); const length = api.networkPoll(0, 65536, 0, 0, 65536); if (length <= 0) return null; return new TextDecoder().decode(new Uint8Array(memory.buffer, 0, length)); })()`;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     const value = await evaluate(cdp, expression);

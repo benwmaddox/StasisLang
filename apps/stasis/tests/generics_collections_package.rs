@@ -133,30 +133,15 @@ const start = marker.length;
 const end = source.indexOf(';\n', start);
 const game = JSON.parse(source.slice(start, end));
 if (game.collectionViewAbiVersion !== 3) throw new Error('expected collectionViewAbiVersion 3');
-const byHandle = new Map(Object.values(game.memory || {})
-  .filter(layout => Number.isSafeInteger(layout?.handle))
-  .map(layout => [layout.handle | 0, layout]));
 let instance;
-const resolve = reference => {
-  const layout = byHandle.get(reference | 0);
-  if (!layout) throw new Error(`unknown collection handle ${reference}`);
-  return layout;
-};
-function memcpy_i32(destinationHandle, destinationIndex, sourceHandle, sourceIndex, count) {
-  if (!Number.isInteger(count) || count <= 0) return;
-  const destination = resolve(destinationHandle);
-  const sourceLayout = resolve(sourceHandle);
-  if (destination.length < destinationIndex + count || sourceLayout.length < sourceIndex + count) {
-    throw new Error('collection handle bounds check failed');
+// An array argument is its data address, element count, and the addresses of
+// its `.length` and `.char_length`.
+function memcpy_i32(to, toCount, _toLength, _toChars, toIndex, from, fromCount, _fromLength, _fromChars, fromIndex, count) {
+  if (toCount < toIndex + count || fromCount < fromIndex + count) {
+    throw new Error('array bounds check failed');
   }
-  const view = new DataView(instance.exports.memory.buffer);
-  const values = [];
-  for (let index = 0; index < count; index += 1) {
-    values.push(view.getInt32(sourceLayout.offset + (sourceIndex + index) * sourceLayout.stride, true));
-  }
-  values.forEach((value, index) => {
-    view.setInt32(destination.offset + (destinationIndex + index) * destination.stride, value, true);
-  });
+  const words = new Int32Array(instance.exports.memory.buffer);
+  words.copyWithin(to / 4 + toIndex, from / 4 + fromIndex, from / 4 + fromIndex + count);
 }
 WebAssembly.instantiate(fs.readFileSync(`${root}/game.wasm`), { env: { sys_memcpy_i32: memcpy_i32 } })
   .then(({ instance: value }) => { instance = value; process.stdout.write(String(instance.exports.main())); })
@@ -420,7 +405,7 @@ fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
     let execution = execute_zero_view_handle_fixture(&package);
     assert!(
         execution.status.success(),
-        "handle-based Wasm execution failed: stdout={} stderr={}",
+        "zero-view Wasm execution failed: stdout={} stderr={}",
         String::from_utf8_lossy(&execution.stdout),
         String::from_utf8_lossy(&execution.stderr)
     );

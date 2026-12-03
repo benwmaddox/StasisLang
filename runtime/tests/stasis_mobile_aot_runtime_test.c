@@ -15,7 +15,6 @@
     } \
 } while (0)
 
-#define STRESS_SCALAR_COUNT 2100
 
 /* Host extern array words: data, len, length cell, char_length cell. */
 /* A TextRun's field cells in the host ABI's field-name order. */
@@ -275,8 +274,6 @@ int stasis_clipboard_save_ascii(const char *value, int length) {
 }
 
 int main(void) {
-    enum { STRESS_LITERAL_COUNT = 640 };
-    int32_t external = 4;
     uint8_t url_ok[27];
     uint8_t url_bad[19];
     int32_t url_ok_n = 27;
@@ -297,12 +294,10 @@ int main(void) {
     int32_t platform_key_n = 8;
     int32_t platform_text_n = 0;
     int32_t platform_text_chars = 0;
-    int32_t external_array[3] = {7, 8, 9};
     float external_audio[4] = {0.1f, -0.1f, 0.2f, -0.2f};
     int32_t overlapping_i32[5] = {1, 2, 3, 4, 5};
     float overlapping_f32[5] = {1, 2, 3, 4, 5};
     uint8_t external_u8[4] = {1, 2, 3, 4};
-    uint16_t external_u16[2] = {0x1234, 0x2345};
     uint8_t aot_text_out[16] = {0};
     uint8_t dynamic_path[] = "sprite.bmp";
     uint8_t dynamic_price[] = {0xe2, 0x82, 0xac, '2', '.', '9', '9'};
@@ -323,14 +318,8 @@ int main(void) {
     int32_t text_handle[1] = {0};
     float text_width[1] = {0};
     float text_height[1] = {0};
-    int32_t *owned;
-    char stress_literals[STRESS_LITERAL_COUNT][32];
-    int stress_index;
     char escaped_json[64];
     const char json_controls[] = {'"', '\\', '\b', '\f', '\n', '\r', '\t', 1, 'A', 0};
-    int32_t stress_i32[STRESS_SCALAR_COUNT / 3] = {0};
-    float stress_f32[STRESS_SCALAR_COUNT / 3] = {0};
-    double stress_f64[STRESS_SCALAR_COUNT / 3] = {0};
 
     CHECK(stasis_mobile_json_escape(json_controls, escaped_json, sizeof(escaped_json)) == 1);
     CHECK(strcmp(escaped_json, "\\\"\\\\\\b\\f\\n\\r\\t\\u0001A") == 0);
@@ -348,68 +337,13 @@ int main(void) {
     CHECK(stasis_jit_open_external_url(TXT(url_ok)) == -1);
     url_ok_n = 27;
     CHECK(external_url_calls == 1);
-    stasis_jit_global_i32_store(10, 42);
-    CHECK(stasis_jit_global_i32_load(10) == 42);
-
-    stasis_jit_register_global_i32_ptr(11, &external);
-    stasis_jit_global_i32_store(11, 6);
-    CHECK(external == 6);
-
-    stasis_mobile_aot_reset();
-    for (stress_index = 0; stress_index < STRESS_SCALAR_COUNT; stress_index += 1) {
-        int lane = stress_index / 3;
-        int32_t hash = 100000 + stress_index;
-        if (stress_index % 3 == 0) {
-            stasis_jit_register_global_i32_ptr(hash, &stress_i32[lane]);
-        } else if (stress_index % 3 == 1) {
-            stasis_jit_register_global_f32_ptr(hash, &stress_f32[lane]);
-        } else {
-            stasis_jit_register_global_f64_ptr(hash, &stress_f64[lane]);
-        }
-    }
-    CHECK(stasis_mobile_aot_registration_succeeded());
-    stasis_jit_global_i32_store(100000, 17);
-    stasis_jit_global_f32_store(100001, 18.5f);
-    stasis_jit_global_f64_store(100000 + STRESS_SCALAR_COUNT - 1, 19.5);
-    CHECK(stress_i32[0] == 17);
-    CHECK(stress_f32[0] == 18.5f);
-    CHECK(stress_f64[(STRESS_SCALAR_COUNT - 1) / 3] == 19.5);
-    CHECK(stasis_jit_global_i32_load(100000) == 17);
-    CHECK(stasis_jit_global_f32_load(100001) == 18.5f);
-    CHECK(stasis_jit_global_f64_load(100000 + STRESS_SCALAR_COUNT - 1) == 19.5);
-
-    stasis_mobile_aot_reset();
-    CHECK(stasis_mobile_aot_registration_succeeded());
-    CHECK(stasis_jit_global_i32_load(100000) == 0);
-    CHECK(stasis_jit_global_f64_load(100000 + STRESS_SCALAR_COUNT - 1) == 0.0);
-    stress_f64[(STRESS_SCALAR_COUNT - 1) / 3] = 21.5;
-    stasis_jit_register_global_f64_ptr(
-        100000 + STRESS_SCALAR_COUNT - 1,
-        &stress_f64[(STRESS_SCALAR_COUNT - 1) / 3]);
-    CHECK(stasis_jit_global_f64_load(100000 + STRESS_SCALAR_COUNT - 1) == 21.5);
-
-    stasis_mobile_aot_reset();
-    stasis_jit_global_i32_store(10, 42);
-    stasis_jit_register_global_i32_ptr(11, &external);
-
-    stasis_jit_register_global_i32_array(20, 0, external_array, 3);
-    CHECK(stasis_jit_global_i32_array_load(20, 0, 1) == 8);
-    stasis_jit_global_i32_array_store(20, 0, 2, 12);
-    CHECK(external_array[2] == 12);
-
-    stasis_jit_register_global_f32_array(24, 0, external_audio, 4);
-    CHECK(stasis_jit_global_f32_array_ptr(24, 0, 4) == external_audio);
     CHECK(stasis_jit_audio_push_f32_interleaved(BYTES(external_audio, 4), 2) == 2);
     CHECK(stasis_jit_audio_push_f32_interleaved(BYTES(external_audio, 3), 2) == 0);
     CHECK(last_audio_frames == 2);
     CHECK(last_audio_samples[0] == 0.1f && last_audio_samples[1] == -0.1f);
     CHECK(last_audio_samples[2] == 0.2f && last_audio_samples[3] == -0.2f);
 
-    stasis_jit_register_global_u8_array(22, 0, external_u8, 4);
-    CHECK(stasis_jit_global_u8_array_ptr(22, 0, 4) == external_u8);
-    stasis_jit_global_i32_array_store(22, 0, 1, 258);
     CHECK(external_u8[1] == 2);
-    CHECK(stasis_jit_global_i32_array_load(22, 0, 1) == 2);
     stasis_jit_sys_memcpy_u8(BYTES(external_u8, 4), 2, BYTES(external_u8, 4), 0, 2);
     CHECK(external_u8[2] == 1 && external_u8[3] == 2);
     CHECK(stasis_jit_sys_index_of_u8(BYTES(external_u8, 4), 0, 4, 2) == 1);
@@ -426,46 +360,21 @@ int main(void) {
     stasis_jit_sys_copy_u8(BYTES(external_u8, 4), 0, BYTES(external_u8, 4), 1, 3);
     CHECK(external_u8[0] == 1 && external_u8[1] == 2 && external_u8[2] == 1 && external_u8[3] == 1);
     stasis_jit_sys_fill_u8(BYTES(external_u8, 4), 3, 1, 2);
-    stasis_jit_upsert_string_literal(22, "literal-must-not-win");
-    CHECK(stasis_jit_global_i32_array_load(22, 0, 4) == 0);
-    stasis_jit_register_global_u8_array(54, 0, raw_out, sizeof(raw_out));
     stasis_jit_sys_memcpy_u8(BYTES(raw_out, 4), 0, BYTES(external_u8, 4), 0, 4);
     CHECK(memcmp(raw_out, external_u8, sizeof(raw_out)) == 0);
 
-    stasis_jit_register_global_u8_array(26, 0, aot_text_out, sizeof(aot_text_out));
-    stasis_jit_upsert_string_literal(27, "AOT text");
     memcpy(aot_text_src, "AOT text", 8);
-    CHECK(stasis_jit_collection_i32_load(27, 1) == 8);
-    CHECK(stasis_jit_collection_i32_load(27, 2) == 8);
-    CHECK(stasis_jit_collection_i32_load(27, 3) == 8);
     stasis_jit_sys_memcpy_u8(BYTES(aot_text_out, 16), 0, BYTES(aot_text_src, 8), 0, 8);
     CHECK(memcmp(aot_text_out, "AOT text", 8) == 0);
 
-    stasis_jit_register_global_i32_array(24, 0, overlapping_i32, 5);
-    stasis_jit_upsert_string_literal(24, "i32-array-must-win");
-    CHECK(stasis_jit_global_i32_array_load(24, 0, 5) == 0);
     memset(raw_out, 0, sizeof(raw_out));
     stasis_jit_sys_memmove_i32(BYTES(overlapping_i32, 5), 1, BYTES(overlapping_i32, 5), 0, 4);
     CHECK(overlapping_i32[0] == 1 && overlapping_i32[1] == 1 &&
             overlapping_i32[2] == 2 && overlapping_i32[3] == 3 && overlapping_i32[4] == 4);
-    stasis_jit_register_global_u16_array(70, 0, external_u16, 2);
-    stasis_jit_upsert_string_literal(70, "u16-array-must-win");
-    CHECK(stasis_jit_global_i32_array_load(70, 0, 1) == 0x2345);
-    CHECK(stasis_jit_global_i32_array_load(70, 0, 2) == 0);
-    stasis_jit_upsert_string_literal(90, "A\xC3\xA9");
-    CHECK(stasis_jit_global_i32_array_load(90, 0, 0) == 'A');
-    CHECK(stasis_jit_global_i32_array_load(90, 0, 1) == 0xC3);
-    CHECK(stasis_jit_global_i32_array_load(90, 0, 2) == 0xA9);
-    CHECK(stasis_jit_global_i32_array_load(90, 0, 3) == 0);
-    CHECK(stasis_jit_global_i32_array_load(90, 0, 64) == 0);
-    CHECK(stasis_jit_global_i32_array_load(90, 0, -1) == 0);
-    CHECK(stasis_jit_global_i32_array_load(90, 1, 0) == 0);
-    stasis_jit_register_global_f32_array(25, 0, overlapping_f32, 5);
     stasis_jit_sys_memmove_f32(BYTES(overlapping_f32, 5), 1, BYTES(overlapping_f32, 5), 0, 4);
     CHECK(overlapping_f32[0] == 1 && overlapping_f32[1] == 1 &&
             overlapping_f32[2] == 2 && overlapping_f32[3] == 3 && overlapping_f32[4] == 4);
 
-    stasis_jit_register_global_u8_array(23, 0, dynamic_path, sizeof(dynamic_path) - 1);
     CHECK(stasis_jit_gfx_load_sprite(TXT(dynamic_path), 32, 32) == 1);
     CHECK(strcmp(last_sprite_path, "sprite.bmp") == 0);
     CHECK(stasis_jit_gfx_dump_png(TXT(dynamic_path)) == 1);
@@ -523,27 +432,15 @@ int main(void) {
     dynamic_path_n = (int32_t)sizeof(dynamic_path) - 1;
     CHECK(text_font[0] == 7 && text_handle[0] == 8);
 
-    stasis_jit_upsert_string_literal(40, "sample_game");
     memcpy(scope_text, "sample_game", 11);
     memcpy(key_text, "unlocked_tier", 13);
-    stasis_jit_upsert_string_literal(41, "unlocked_tier");
-    CHECK(stasis_jit_collection_i32_load(40, 1) == 11);
-    CHECK(stasis_jit_collection_i32_load(40, 2) == 11);
-    CHECK(stasis_jit_collection_i32_load(40, 3) == 11);
     {
         const char utf8_literal[] = {
             'h', (char)0xc3, (char)0xa9, 'l', 'l', 'o', ' ',
             (char)0xf0, (char)0x9f, (char)0x8c, (char)0x8d, 0};
-        stasis_jit_upsert_string_literal(45, utf8_literal);
-        CHECK(stasis_jit_collection_i32_load(45, 1) == 11);
-        CHECK(stasis_jit_collection_i32_load(45, 2) == 11);
-        CHECK(stasis_jit_collection_i32_load(45, 3) == 7);
-        stasis_jit_register_global_u8_array(53, 0, utf8_out, sizeof(utf8_out));
         stasis_jit_sys_memcpy_u8(BYTES(utf8_out, 16), 0, BYTES(utf8_literal, 11), 0, 11);
         CHECK(memcmp(utf8_out, utf8_literal, 11) == 0);
     }
-    stasis_jit_upsert_string_literal(50, "field");
-    stasis_jit_register_global_u8_array(52, 0, literal_out, sizeof(literal_out));
     stasis_jit_sys_memcpy_u8(BYTES(literal_out, 8), 1, BYTES(field_src, 5), 1, 3);
     CHECK(memcmp(literal_out, "\0iel\0\0\0\0", sizeof(literal_out)) == 0);
     stasis_jit_sys_memmove_u8(BYTES(literal_out, 8), 0, BYTES(field_src, 5), 0, 5);
@@ -551,17 +448,6 @@ int main(void) {
     memset(literal_out, 0x7f, sizeof(literal_out));
     stasis_jit_sys_memcpy_u8(BYTES(literal_out, 8), 0, BYTES(field_src, 5), 99, 2);
     CHECK(literal_out[0] == 0 && literal_out[1] == 0);
-    {
-        const char truncated_literal[] = {'x', (char)0xc3, 0};
-        stasis_jit_upsert_string_literal(46, truncated_literal);
-        CHECK(stasis_jit_collection_i32_load(46, 1) == 2);
-        CHECK(stasis_jit_collection_i32_load(46, 3) == 2);
-    }
-    CHECK(stasis_jit_collection_i32_load(404, 1) == 0);
-    CHECK(stasis_jit_collection_i32_load(40, 0) == 0);
-    CHECK(stasis_jit_collection_i32_load(40, 4) == 0);
-    stasis_jit_collection_i32_store(45, 1, 23);
-    CHECK(stasis_jit_collection_i32_load(45, 1) == 23);
     CHECK(stasis_jit_storage_load_i32(TXT(scope_text), TXT(key_text), 1) == 1);
     CHECK(stasis_jit_storage_save_i32(TXT(scope_text), TXT(key_text), 4) == 1);
     CHECK(stasis_jit_storage_load_i32(TXT(scope_text), TXT(key_text), 1) == 4);
@@ -617,20 +503,12 @@ int main(void) {
     CHECK(stasis_web_network_supported() == 1);
 #endif
 
-    for (stress_index = 0; stress_index < STRESS_LITERAL_COUNT; stress_index += 1) {
-        snprintf(stress_literals[stress_index], sizeof(stress_literals[stress_index]),
-            "asset/path/%d.ttf", stress_index);
-        stasis_jit_upsert_string_literal(1000 + stress_index, stress_literals[stress_index]);
-    }
-    CHECK(stasis_jit_collection_i32_load(1000 + STRESS_LITERAL_COUNT - 1, 1) > 0);
     CHECK(stasis_jit_load_font(TXT(font_path), 19) == 19);
     font_path_n = -1;
     CHECK(stasis_jit_load_font(TXT(font_path), 19) == 0);
     font_path_n = (int32_t)sizeof(font_path) - 1;
     CHECK(stasis_jit_font_status(19) == 3);
     CHECK(stasis_jit_font_status(0) == 0);
-    stasis_jit_clear_string_literal_table();
-    CHECK(stasis_jit_collection_i32_load(1000 + STRESS_LITERAL_COUNT - 1, 1) == 0);
     CHECK(stasis_jit_audio_load_wav(TXT(font_path)) == 1);
     CHECK(stasis_jit_audio_load_music(TXT(font_path)) == 2);
     CHECK(stasis_jit_audio_load_effect(TXT(font_path)) == 3);
@@ -645,11 +523,6 @@ int main(void) {
     CHECK(stasis_jit_network_host_start_text(TXT(font_path)) < 0);
     CHECK(stasis_jit_network_host_poll(NULL, 0, NULL, NULL, 0, NULL, 0, NULL, NULL, 0) < 0);
     CHECK(stasis_jit_network_host_send(1, NULL, 0, NULL, NULL, 0) < 0);
-
-    owned = stasis_jit_global_i32_array_ptr(21, 0, 4);
-    CHECK(owned != NULL);
-    stasis_jit_global_i32_array_store(21, 0, 3, 99);
-    CHECK(owned[3] == 99);
 
     stasis_jit_register_code_ptr(30, (int64_t)(uintptr_t)&add_two);
     CHECK(stasis_jit_call_i32_2(30, 5, 7) == 12);
@@ -667,7 +540,6 @@ int main(void) {
     CHECK(profile_done_logs == 1);
 
     stasis_mobile_aot_reset();
-    CHECK(stasis_jit_global_i32_load(10) == 0);
     puts("stasis_mobile_aot_runtime_test: ok");
     return 0;
 }

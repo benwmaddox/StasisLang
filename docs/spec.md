@@ -519,6 +519,9 @@ Arithmetic and comparison are infix only:
 
 Method-style arithmetic/comparison forms are not part of the language surface.
 
+`==` and `!=` on text (`string`, `ascii` or `utf8`) compare contents: equal `.length`, then equal bytes.
+Text compares only with text, and the ordering operators reject it.
+
 ### 5.2 Integer Bitwise and Shift Operators
 
 Integer bitwise operators are `&`, `^`, and `|`; unary `~` complements every

@@ -127,28 +127,73 @@ int stasis_mobile_poll_events(void);
 #endif
 #endif
 
-static int32_t hash_global_path(const char *path) {
-    uint32_t hash = 2166136261U;
-    while (*path != '\0') {
-        hash ^= (uint8_t)*path++;
-        hash *= 16777619U;
-    }
-    return (int32_t)hash;
-}
-
-static int32_t seam_i32(const char *path) {
-    return stasis_jit_global_i32_load(hash_global_path(path));
-}
-
-static float seam_f32(const char *path) {
-    return stasis_jit_global_f32_load(hash_global_path(path));
-}
+/* The acceptance sample's own globals, read by the receipts below. A game
+ * without one of them gets this unused zero instead. */
+#define seam_global(name) stasis_state_scalar__##name
+#define SEAM_GLOBAL(type, name) __attribute__((weak)) type seam_global(name)
+SEAM_GLOBAL(int32_t, generics_collections_digest_value);
+SEAM_GLOBAL(int32_t, math_oracle_raw_digest_value);
+SEAM_GLOBAL(int32_t, numeric_text_negative_zero_verified);
+SEAM_GLOBAL(int32_t, numeric_text_receipt__length);
+SEAM_GLOBAL(int32_t, numeric_text_receipt__max_length);
+SEAM_GLOBAL(int32_t, seam_audio_handle);
+SEAM_GLOBAL(int32_t, seam_cached_text_handle);
+SEAM_GLOBAL(int32_t, seam_density_generation);
+SEAM_GLOBAL(int32_t, seam_display_generation);
+SEAM_GLOBAL(int32_t, seam_down_count);
+SEAM_GLOBAL(int32_t, seam_drawable_h);
+SEAM_GLOBAL(int32_t, seam_drawable_w);
+SEAM_GLOBAL(int32_t, seam_font_handle);
+SEAM_GLOBAL(int32_t, seam_input_phase);
+SEAM_GLOBAL(int32_t, seam_main_calls);
+SEAM_GLOBAL(int32_t, seam_move_count);
+SEAM_GLOBAL(int32_t, seam_native_h);
+SEAM_GLOBAL(int32_t, seam_native_w);
+SEAM_GLOBAL(int32_t, seam_pointer_count);
+SEAM_GLOBAL(int32_t, seam_pointer_id);
+SEAM_GLOBAL(int32_t, seam_pointer_is_down);
+SEAM_GLOBAL(int32_t, seam_pointer_went_down);
+SEAM_GLOBAL(int32_t, seam_pointer_went_up);
+SEAM_GLOBAL(int32_t, seam_probe_kind);
+SEAM_GLOBAL(int32_t, seam_probe_sequence);
+SEAM_GLOBAL(int32_t, seam_probe_tick);
+SEAM_GLOBAL(int32_t, seam_render_calls);
+SEAM_GLOBAL(int32_t, seam_sprite_handle);
+SEAM_GLOBAL(int32_t, seam_state_checksum);
+SEAM_GLOBAL(int32_t, seam_state_transitions);
+SEAM_GLOBAL(int32_t, seam_storage_checksum);
+SEAM_GLOBAL(int32_t, seam_storage_loaded_value);
+SEAM_GLOBAL(int32_t, seam_storage_phase);
+SEAM_GLOBAL(int32_t, seam_storage_traversal_rejected);
+SEAM_GLOBAL(int32_t, seam_storage_unrelated_key);
+SEAM_GLOBAL(int32_t, seam_storage_unrelated_scope);
+SEAM_GLOBAL(int32_t, seam_tick_calls);
+SEAM_GLOBAL(int32_t, seam_up_count);
+SEAM_GLOBAL(int32_t, seam_voice_handle);
+SEAM_GLOBAL(int32_t, web_bounds_probe_index);
+SEAM_GLOBAL(float, seam_cached_text_width);
+SEAM_GLOBAL(float, seam_content_scale);
+SEAM_GLOBAL(float, seam_direct_text_width);
+SEAM_GLOBAL(float, seam_logical_h);
+SEAM_GLOBAL(float, seam_logical_w);
+SEAM_GLOBAL(float, seam_pointer_dx);
+SEAM_GLOBAL(float, seam_pointer_dy);
+SEAM_GLOBAL(float, seam_pointer_x);
+SEAM_GLOBAL(float, seam_pointer_x_n);
+SEAM_GLOBAL(float, seam_pointer_y);
+SEAM_GLOBAL(float, seam_pointer_y_n);
+SEAM_GLOBAL(float, seam_raster_scale);
+SEAM_GLOBAL(float, seam_safe_h);
+SEAM_GLOBAL(float, seam_safe_w);
+SEAM_GLOBAL(float, seam_safe_x);
+SEAM_GLOBAL(float, seam_safe_y);
+__attribute__((weak)) uint8_t stasis_state_array__numeric_text_receipt[4096];
 
 static int log_android_numeric_text_receipt(void) {
     enum { NUMERIC_TEXT_RECEIPT_CAPACITY = 4096 };
-    int32_t length = seam_i32("numeric_text_receipt.length");
-    int32_t capacity = seam_i32("numeric_text_receipt.max_length");
-    if (seam_i32("numeric_text_negative_zero_verified") != 1) {
+    int32_t length = seam_global(numeric_text_receipt__length);
+    int32_t capacity = seam_global(numeric_text_receipt__max_length);
+    if (seam_global(numeric_text_negative_zero_verified) != 1) {
         SDL_Log("Stasis Android numeric text negative-zero input was not preserved");
         return 0;
     }
@@ -160,9 +205,8 @@ static int log_android_numeric_text_receipt(void) {
             capacity);
         return 0;
     }
-    uint8_t *bytes = stasis_jit_global_u8_array_ptr(
-        hash_global_path("numeric_text_receipt"), 0, NUMERIC_TEXT_RECEIPT_CAPACITY);
-    if (bytes == NULL || bytes[length] != 0) {
+    const uint8_t *bytes = stasis_state_array__numeric_text_receipt;
+    if (bytes[length] != 0) {
         SDL_Log("Stasis Android numeric text receipt is missing or unterminated");
         return 0;
     }
@@ -194,8 +238,8 @@ static int write_ios_generics_receipt(int frame) {
     if (written < 0 || (size_t)written >= sizeof(temporary_path)) return 0;
     FILE *file = fopen(temporary_path, "wb");
     if (file == NULL) return 0;
-    int32_t digest = seam_i32("generics_collections_digest_value");
-    int32_t math_raw_digest = seam_i32("math_oracle_raw_digest_value");
+    int32_t digest = seam_global(generics_collections_digest_value);
+    int32_t math_raw_digest = seam_global(math_oracle_raw_digest_value);
     int ok = fprintf(
         file,
         "{\"schema\":\"stasis.ios.generics.v2\","
@@ -403,8 +447,8 @@ static void collect_it021_audio_telemetry(void) {
     float output[64] = {0};
     float replay_output[64] = {0};
     const int frame_count = 32;
-    int asset_handle = seam_i32("seam_audio_handle");
-    int voice_handle = seam_i32("seam_voice_handle");
+    int asset_handle = seam_global(seam_audio_handle);
+    int voice_handle = seam_global(seam_voice_handle);
     seam_audio_queued_before = stasis_audio_get_queued_frames();
     seam_audio_frames_mixed = stasis_recording_audio_pull_f32_interleaved(output, frame_count);
     seam_audio_queued_after = stasis_audio_get_queued_frames();
@@ -441,7 +485,7 @@ static void log_seam_marker(const char *test_id, const char *event, int32_t fram
     int has_render = stasis_test_get_render_submission_state(render, 7);
     int has_lifecycle = stasis_gfx_get_resource_lifecycle(lifecycle, 6);
     int has_presentation = stasis_test_get_display_presentation(presentation, 14);
-    int32_t checksum = seam_i32("seam_state_checksum");
+    int32_t checksum = seam_global(seam_state_checksum);
     char input_presentation[192] = "null";
     if (has_presentation) {
         snprintf(
@@ -496,42 +540,42 @@ static void log_seam_marker(const char *test_id, const char *event, int32_t fram
         has_render ? render[2] : 0,
         has_render ? render[3] : 0,
         has_render ? (uint32_t)render[4] : 0U,
-        seam_i32("seam_probe_sequence"),
-        seam_i32("seam_probe_kind"),
-        seam_i32("seam_probe_tick"),
-        seam_i32("seam_pointer_id"),
-        seam_i32("seam_pointer_count"),
-        seam_i32("seam_pointer_is_down"),
-        seam_i32("seam_pointer_went_down"),
-        seam_i32("seam_pointer_went_up"),
-        seam_i32("seam_down_count"),
-        seam_i32("seam_move_count"),
-        seam_i32("seam_up_count"),
-        seam_i32("seam_state_transitions"),
-        seam_i32("seam_input_phase"),
-        seam_f32("seam_pointer_x"),
-        seam_f32("seam_pointer_y"),
-        seam_f32("seam_pointer_dx"),
-        seam_f32("seam_pointer_dy"),
-        seam_f32("seam_pointer_x_n"),
-        seam_f32("seam_pointer_y_n"),
-        seam_f32("seam_safe_x"),
-        seam_f32("seam_safe_y"),
-        seam_f32("seam_safe_w"),
-        seam_f32("seam_safe_h"),
+        seam_global(seam_probe_sequence),
+        seam_global(seam_probe_kind),
+        seam_global(seam_probe_tick),
+        seam_global(seam_pointer_id),
+        seam_global(seam_pointer_count),
+        seam_global(seam_pointer_is_down),
+        seam_global(seam_pointer_went_down),
+        seam_global(seam_pointer_went_up),
+        seam_global(seam_down_count),
+        seam_global(seam_move_count),
+        seam_global(seam_up_count),
+        seam_global(seam_state_transitions),
+        seam_global(seam_input_phase),
+        seam_global(seam_pointer_x),
+        seam_global(seam_pointer_y),
+        seam_global(seam_pointer_dx),
+        seam_global(seam_pointer_dy),
+        seam_global(seam_pointer_x_n),
+        seam_global(seam_pointer_y_n),
+        seam_global(seam_safe_x),
+        seam_global(seam_safe_y),
+        seam_global(seam_safe_w),
+        seam_global(seam_safe_h),
         input_presentation,
-        seam_f32("seam_logical_w"),
-        seam_f32("seam_logical_h"),
-        seam_i32("seam_native_w"),
-        seam_i32("seam_native_h"),
-        seam_i32("seam_drawable_w"),
-        seam_i32("seam_drawable_h"),
-        seam_i32("seam_display_generation"),
-        seam_i32("seam_density_generation"),
+        seam_global(seam_logical_w),
+        seam_global(seam_logical_h),
+        seam_global(seam_native_w),
+        seam_global(seam_native_h),
+        seam_global(seam_drawable_w),
+        seam_global(seam_drawable_h),
+        seam_global(seam_display_generation),
+        seam_global(seam_density_generation),
         has_render ? render[5] : 0,
         has_render ? render[6] : 0,
-        seam_f32("seam_content_scale"),
-        seam_f32("seam_raster_scale"),
+        seam_global(seam_content_scale),
+        seam_global(seam_raster_scale),
         has_lifecycle ? lifecycle[0] : 0,
         has_lifecycle ? lifecycle[1] : 0,
         has_lifecycle ? lifecycle[2] : 0,
@@ -540,13 +584,13 @@ static void log_seam_marker(const char *test_id, const char *event, int32_t fram
         has_lifecycle ? lifecycle[5] : 0,
         SDL_getenv("STASIS_ASSET_ROOT") ? SDL_getenv("STASIS_ASSET_ROOT") : "",
         SDL_getenv("STASIS_ASSET_MANIFEST_SHA256") ? SDL_getenv("STASIS_ASSET_MANIFEST_SHA256") : "",
-        seam_i32("seam_sprite_handle"),
-        seam_i32("seam_font_handle"),
-        seam_i32("seam_cached_text_handle"),
-        seam_i32("seam_audio_handle"),
-        seam_i32("seam_voice_handle"),
-        seam_f32("seam_direct_text_width"),
-        seam_f32("seam_cached_text_width"),
+        seam_global(seam_sprite_handle),
+        seam_global(seam_font_handle),
+        seam_global(seam_cached_text_handle),
+        seam_global(seam_audio_handle),
+        seam_global(seam_voice_handle),
+        seam_global(seam_direct_text_width),
+        seam_global(seam_cached_text_width),
         seam_audio_queued_before,
         seam_audio_queued_after,
         seam_audio_frames_mixed,
@@ -555,12 +599,12 @@ static void log_seam_marker(const char *test_id, const char *event, int32_t fram
         seam_audio_sample_checksum,
         seam_audio_replay_checksum,
         seam_audio_replay_matches,
-        seam_i32("seam_storage_phase"),
-        seam_i32("seam_storage_loaded_value"),
-        seam_i32("seam_storage_unrelated_scope"),
-        seam_i32("seam_storage_unrelated_key"),
-        seam_i32("seam_storage_traversal_rejected"),
-        seam_i32("seam_storage_checksum")
+        seam_global(seam_storage_phase),
+        seam_global(seam_storage_loaded_value),
+        seam_global(seam_storage_unrelated_scope),
+        seam_global(seam_storage_unrelated_key),
+        seam_global(seam_storage_traversal_rejected),
+        seam_global(seam_storage_checksum)
     );
 }
 #endif
@@ -667,9 +711,9 @@ static void log_entry_failure_marker(
         test_id,
         entry,
         code,
-        seam_i32("seam_main_calls"),
-        seam_i32("seam_tick_calls"),
-        seam_i32("seam_render_calls"),
+        seam_global(seam_main_calls),
+        seam_global(seam_tick_calls),
+        seam_global(seam_render_calls),
         has_render ? render[0] : 0,
         has_render ? render[1] : 0,
         has_render ? render[2] : 0,
@@ -1018,8 +1062,7 @@ int SDL_main(int argc, char **argv) {
                 SDL_Log("Stasis iOS generics invalid bounds index: %s", bounds_index);
                 status = STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
             } else {
-                stasis_jit_global_i32_store(
-                    hash_global_path("web_bounds_probe_index"), (int32_t)parsed);
+                seam_global(web_bounds_probe_index) = (int32_t)parsed;
                 SDL_Log("Stasis iOS generics bounds probe index=%ld", parsed);
             }
         }
@@ -1034,8 +1077,7 @@ int SDL_main(int argc, char **argv) {
                 SDL_Log("Stasis Android generics invalid bounds index: %s", bounds_index);
                 status = STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
             } else {
-                stasis_jit_global_i32_store(
-                    hash_global_path("web_bounds_probe_index"), (int32_t)parsed);
+                seam_global(web_bounds_probe_index) = (int32_t)parsed;
                 SDL_Log("Stasis Android generics bounds probe index=%ld", parsed);
             }
         }
@@ -1107,8 +1149,8 @@ int SDL_main(int argc, char **argv) {
                     "Stasis Android generics: {\"schema\":\"stasis.android.generics.v2\","
                     "\"test_id\":\"ANDROID-GENERICS\",\"event\":\"oracle\","
                     "\"digest\":%d,\"math_raw_digest\":%d,\"frame\":%d}",
-                    seam_i32("generics_collections_digest_value"),
-                    seam_i32("math_oracle_raw_digest_value"),
+                    seam_global(generics_collections_digest_value),
+                    seam_global(math_oracle_raw_digest_value),
                     frame);
             }
             if (android_numeric_text_acceptance && frame == 1 &&
@@ -1116,8 +1158,8 @@ int SDL_main(int argc, char **argv) {
                 status = STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
             }
             if (seam_it021_audio && !seam_it021_audio_collected &&
-                    seam_i32("seam_audio_handle") > 0 &&
-                    seam_i32("seam_voice_handle") > 0) {
+                    seam_global(seam_audio_handle) > 0 &&
+                    seam_global(seam_voice_handle) > 0) {
                 collect_it021_audio_telemetry();
                 seam_it021_audio_collected = 1;
             }
@@ -1138,7 +1180,7 @@ int SDL_main(int argc, char **argv) {
                         log_seam_marker(seam_test_id, "lifecycle", frame);
                     }
                 }
-                int32_t probe_sequence = seam_i32("seam_probe_sequence");
+                int32_t probe_sequence = seam_global(seam_probe_sequence);
                 if (probe_sequence != last_probe_sequence) {
                     log_seam_marker(seam_test_id, "probe", frame);
                     last_probe_sequence = probe_sequence;

@@ -13,10 +13,12 @@
 #define POINTER_I32_BASE 548
 #define POINTER_F32_BASE 6
 
-static int32_t *host_i32;
-static float *host_f32;
-static int32_t *gfx_cmd_i32;
-static float *gfx_cmd_f32;
+static int32_t host_i32[HOST_I32_COUNT];
+static float host_f32[HOST_F32_COUNT];
+static int32_t gfx_cmd_i32[STASIS_RENDER_I32_COUNT];
+static float gfx_cmd_f32[STASIS_RENDER_F32_COUNT];
+static uint8_t gfx_cmd_u8[STASIS_RENDER_U8_COUNT];
+static int32_t host_req[4];
 static int frame;
 static int native_w;
 static int native_h;
@@ -76,15 +78,6 @@ int stasis_test_push_display_event(
 );
 int stasis_test_push_input_event(int kind, int code, float logical_x, float logical_y);
 
-static int32_t hash_path(const char *path) {
-    uint32_t hash = UINT32_C(2166136261);
-    while (*path != '\0') {
-        hash ^= (uint8_t)*path++;
-        hash *= UINT32_C(16777619);
-    }
-    return (int32_t)hash;
-}
-
 static int write_receipt(const char *stage) {
     int logical_w = 0;
     int logical_h = 0;
@@ -143,32 +136,27 @@ static int write_receipt(const char *stage) {
         presentation[8], presentation[9], presentation[10], presentation[11],
         content_scale, raster_scale, display_generation, density_generation,
         left_safe_x, safe_w, safe_h,
-        host_i32 ? host_i32[POINTER_I32_BASE] : 0,
-        host_i32 ? host_i32[POINTER_I32_BASE + 1] : 0,
-        host_i32 ? host_i32[POINTER_I32_BASE + 2] : 0,
-        host_i32 ? host_i32[POINTER_I32_BASE + 3] : 0,
-        host_f32 ? host_f32[POINTER_F32_BASE] : 0.0f,
-        host_f32 ? host_f32[POINTER_F32_BASE + 1] : 0.0f,
-        host_f32 ? host_f32[POINTER_F32_BASE + 4] : 0.0f,
-        host_f32 ? host_f32[POINTER_F32_BASE + 5] : 0.0f) > 0;
+        host_i32[POINTER_I32_BASE],
+        host_i32[POINTER_I32_BASE + 1],
+        host_i32[POINTER_I32_BASE + 2],
+        host_i32[POINTER_I32_BASE + 3],
+        host_f32[POINTER_F32_BASE],
+        host_f32[POINTER_F32_BASE + 1],
+        host_f32[POINTER_F32_BASE + 4],
+        host_f32[POINTER_F32_BASE + 5]) > 0;
     ok = fclose(file) == 0 && ok;
     if (ok) SDL_Log("Stasis iOS aspect-fit qualification stage=%s receipt=%s", stage, path);
     return ok;
 }
 
 void stasis_aot_bind_runtime_globals(void) {
-    host_i32 = stasis_jit_global_i32_array_ptr(
-        hash_path("host_i32"), 0, HOST_I32_COUNT);
-    host_f32 = stasis_jit_global_f32_array_ptr(
-        hash_path("host_f32"), 0, HOST_F32_COUNT);
-    gfx_cmd_i32 = stasis_jit_global_i32_array_ptr(
-        hash_path("gfx_cmd_i32"), 0, STASIS_RENDER_I32_COUNT);
-    gfx_cmd_f32 = stasis_jit_global_f32_array_ptr(
-        hash_path("gfx_cmd_f32"), 0, STASIS_RENDER_F32_COUNT);
+    stasis_mobile_bind_host_globals(&(StasisHostGlobals){
+        host_i32, host_f32, gfx_cmd_i32, gfx_cmd_f32, gfx_cmd_u8,
+        &host_req[0], &host_req[1], &host_req[2], &host_req[3],
+    });
 }
 
 int32_t stasis_mobile_main_entry(void) {
-    if (!host_i32 || !host_f32 || !gfx_cmd_i32 || !gfx_cmd_f32) return 70;
     stasis_set_window_size(1600, 720);
     return 0;
 }
@@ -228,7 +216,7 @@ int32_t stasis_mobile_tick_entry(void) {
 }
 
 int32_t stasis_mobile_render_entry(void) {
-    memset(gfx_cmd_i32, 0, STASIS_RENDER_I32_COUNT * sizeof(*gfx_cmd_i32));
+    memset(gfx_cmd_i32, 0, sizeof(gfx_cmd_i32));
     gfx_cmd_i32[STASIS_RENDER_I_MAGIC] = STASIS_RENDER_MAGIC;
     gfx_cmd_i32[STASIS_RENDER_I_VERSION] = STASIS_RENDER_VERSION;
     gfx_cmd_i32[STASIS_RENDER_I_FLAGS] =

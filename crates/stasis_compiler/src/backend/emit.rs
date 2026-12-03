@@ -1,10 +1,11 @@
 use crate::backend::compile_analysis::{
-    are_call_argument_and_param_compatible, enum_member_ranges, fixed_array_lane_type_and_len,
-    host_struct_param_fields, is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type,
-    is_i32_numeric_type, is_i32_scalar_lane_type, is_struct_view_type, resolve_call_signature,
-    unambiguous_call_params, validate_owned_local_fixed_array_contract, CallSignature,
-    CallSignatureMap, CollectionInfoMap, ConstantValue, ConstantValueMap, ExternImportKey,
-    ForeachCollectionInfo, GlobalPathTypeMap, NamedStructFieldTypeMap,
+    are_call_argument_and_param_compatible, array_comparison_error, enum_member_ranges,
+    fixed_array_lane_type_and_len, host_struct_param_fields, is_collection_handle_type,
+    is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type, is_i32_scalar_lane_type,
+    is_struct_view_type, is_text_type, resolve_call_signature, unambiguous_call_params,
+    validate_owned_local_fixed_array_contract, CallSignature, CallSignatureMap, CollectionInfoMap,
+    ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
+    NamedStructFieldTypeMap,
 };
 pub(crate) use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::jit_unwind::{define_jit_function, JitUnwindEntry};
@@ -1156,19 +1157,68 @@ pub(crate) fn is_address_array_type(type_id: TypeId, type_table: &TypeTable) -> 
     }
 }
 
+/// Whether two texts hold the same bytes: equal `.length`, then byte by byte.
+fn emit_text_equality(
+    builder: &mut FunctionBuilder<'_>,
+    lhs: ArrayViewWords,
+    rhs: ArrayViewWords,
+) -> Value {
+    let lhs_length = builder
+        .ins()
+        .load(types::I32, MemFlags::new(), lhs.length, 0);
+    let rhs_length = builder
+        .ins()
+        .load(types::I32, MemFlags::new(), rhs.length, 0);
+    // `.length` is writable, so it must not reach past the text's storage.
+    for (length, words) in [(lhs_length, lhs), (rhs_length, rhs)] {
+        let outside = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, length, words.len);
+        builder.ins().trapnz(outside, TrapCode::HEAP_OUT_OF_BOUNDS);
+    }
+    let same_length = builder.ins().icmp(IntCC::Equal, lhs_length, rhs_length);
+    let count = builder.ins().uextend(types::I64, lhs_length);
+    let first = builder.ins().iconst(types::I64, 0);
+
+    let check = builder.create_block();
+    let compare = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(check, types::I64);
+    builder.append_block_param(done, types::I8);
+    builder
+        .ins()
+        .brif(same_length, check, &[first], done, &[same_length]);
+
+    builder.switch_to_block(check);
+    let index = builder.block_params(check)[0];
+    let more = builder.ins().icmp(IntCC::UnsignedLessThan, index, count);
+    // Every byte matched when none is left, so the result is `same_length`: 1.
+    builder.ins().brif(more, compare, &[], done, &[same_length]);
+
+    builder.switch_to_block(compare);
+    let byte_at = |builder: &mut FunctionBuilder<'_>, data: Value| {
+        let address = builder.ins().iadd(data, index);
+        builder.ins().load(types::I8, MemFlags::new(), address, 0)
+    };
+    let lhs_byte = byte_at(builder, lhs.data);
+    let rhs_byte = byte_at(builder, rhs.data);
+    let same_byte = builder.ins().icmp(IntCC::Equal, lhs_byte, rhs_byte);
+    let next = builder.ins().iadd_imm(index, 1);
+    builder
+        .ins()
+        .brif(same_byte, check, &[next], done, &[same_byte]);
+
+    builder.seal_block(check);
+    builder.seal_block(compare);
+    builder.seal_block(done);
+    builder.switch_to_block(done);
+    builder.block_params(done)[0]
+}
+
 /// Bytes one element of an address array occupies. Text is always bytes,
 /// whatever element type the table resolves for it.
 fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
-    let text = type_table.type_info(type_id).is_some_and(|info| {
-        matches!(
-            info.category,
-            TypeCategory::AsciiFixed
-                | TypeCategory::AsciiView
-                | TypeCategory::Utf8Fixed
-                | TypeCategory::Utf8View
-        )
-    });
-    if text {
+    if is_text_type(type_id, type_table) {
         return 1;
     }
     match type_table.indexed_element_type_id(type_id) {
@@ -1177,6 +1227,12 @@ fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
         Some(element) if type_table.unsigned_integer_bits(element) == Some(16) => 2,
         _ => 4,
     }
+}
+
+/// The value of an array or text expression. Compiled code uses the array's
+/// address words instead, so this only identifies the expression here.
+fn array_stand_in(builder: &mut FunctionBuilder<'_>) -> Value {
+    builder.ins().iconst(types::I32, 0)
 }
 
 /// Adds an array argument's address words. An argument with no address is a
@@ -12614,7 +12670,6 @@ pub(crate) fn emit_simple_expression(
             type_id: TYPE_ID_BOOL,
         }),
         SimpleExpr::StringLiteral(value) => {
-            let literal_id = hash_string_literal(value);
             let string_type_id = if let Some(expected) = expected_type.filter(|expected| {
                 type_table.type_info(*expected).is_some_and(|info| {
                     matches!(
@@ -12633,7 +12688,7 @@ pub(crate) fn emit_simple_expression(
                 type_table.string_literal_type_id().unwrap_or(TYPE_ID_I32)
             };
             Ok(ValueBinding {
-                value: builder.ins().iconst(types::I32, i64::from(literal_id)),
+                value: array_stand_in(builder),
                 type_id: string_type_id,
             })
         }
@@ -14633,13 +14688,10 @@ pub(crate) fn emit_constant_value(
                 .iconst(types::I32, if *value { 1_i64 } else { 0_i64 }),
             type_id: TYPE_ID_BOOL,
         }),
-        ConstantValue::String { value, type_id } => {
-            let literal_id = hash_string_literal(value);
-            Ok(ValueBinding {
-                value: builder.ins().iconst(types::I32, i64::from(literal_id)),
-                type_id: *type_id,
-            })
-        }
+        ConstantValue::String { type_id, .. } => Ok(ValueBinding {
+            value: array_stand_in(builder),
+            type_id: *type_id,
+        }),
         ConstantValue::AssetPaths { .. } => {
             Err("AssetPaths has no runtime value; use count() or path(index)".to_string())
         }
@@ -15775,7 +15827,9 @@ pub(crate) fn normalize_index_binding(
     index: ValueBinding,
     type_table: &TypeTable,
 ) -> Result<ValueBinding, String> {
-    if is_i32_abi_compatible_type(index.type_id, type_table) {
+    if is_i32_abi_compatible_type(index.type_id, type_table)
+        && !type_table.is_array_or_text(index.type_id)
+    {
         Ok(index)
     } else {
         let found = type_table
@@ -16420,21 +16474,13 @@ fn emit_asset_path_select(
     let (first, rest) = paths
         .split_first()
         .ok_or_else(|| "AssetPaths constant has no paths".to_string())?;
-    // The selected path's handle, and its literal copy's header and length, so
-    // the path can be passed on by address.
-    let mut selected = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_string_literal(first)));
+    // The selected path's literal copy and length.
     let mut header = internal_calls.literal_bytes_address(builder, first)?;
     let mut byte_len = builder.ins().iconst(types::I32, first.len() as i64);
     for (position, path) in rest.iter().enumerate() {
         let matches = builder
             .ins()
             .icmp_imm(IntCC::Equal, index, position as i64 + 1);
-        let handle = builder
-            .ins()
-            .iconst(types::I32, i64::from(hash_string_literal(path)));
-        selected = builder.ins().select(matches, handle, selected);
         let path_header = internal_calls.literal_bytes_address(builder, path)?;
         header = builder.ins().select(matches, path_header, header);
         let path_len = builder.ins().iconst(types::I32, path.len() as i64);
@@ -16442,6 +16488,7 @@ fn emit_asset_path_select(
     }
     let data = builder.ins().iadd_imm(header, LITERAL_HEADER_BYTES);
     let char_length = builder.ins().iadd_imm(header, 4);
+    let selected = array_stand_in(builder);
     internal_calls.record_array_words(
         selected,
         ArrayViewWords {
@@ -16845,12 +16892,8 @@ pub(crate) fn emit_global_load(
         });
     }
     if is_collection_handle_type(path_type, type_table) {
-        // A placeholder that names the array inside the compiler. Callees get
-        // the array's address words; this value never reaches compiled code.
         return Ok(ValueBinding {
-            value: builder
-                .ins()
-                .iconst(types::I32, i64::from(hash_global_path(path))),
+            value: array_stand_in(builder),
             type_id: path_type,
         });
     }
@@ -17177,6 +17220,7 @@ pub(crate) fn emit_simple_condition(
 ) -> Result<Value, String> {
     match condition {
         SimpleCondition::Comparison { lhs, op, rhs } => {
+            let operands = [lhs, rhs];
             let (lhs, rhs) = if matches!(lhs, SimpleExpr::Int(_)) || is_negated_int_literal(lhs) {
                 let rhs_value = emit_simple_expression(
                     builder,
@@ -17255,6 +17299,35 @@ pub(crate) fn emit_simple_condition(
                 )?;
                 (lhs_value, rhs_value)
             };
+            if type_table.is_array_or_text(lhs.type_id) || type_table.is_array_or_text(rhs.type_id)
+            {
+                if let Some(error) =
+                    array_comparison_error(*op, lhs.type_id, rhs.type_id, type_table)
+                {
+                    return Err(error);
+                }
+                let mut words = |expression: &SimpleExpr, binding: ValueBinding| {
+                    emit_array_view_words(
+                        builder,
+                        expression,
+                        binding.type_id,
+                        binding.value,
+                        values_by_name,
+                        runtime_call_refs,
+                        internal_calls,
+                        constant_values,
+                        type_table,
+                    )
+                };
+                let lhs_words = words(operands[0], lhs)?;
+                let rhs_words = words(operands[1], rhs)?;
+                let equal = emit_text_equality(builder, lhs_words, rhs_words);
+                return Ok(if *op == ComparisonOp::Eq {
+                    equal
+                } else {
+                    builder.ins().icmp_imm(IntCC::Equal, equal, 0)
+                });
+            }
             if lhs.type_id == TYPE_ID_I64 || rhs.type_id == TYPE_ID_I64 {
                 if lhs.type_id != rhs.type_id {
                     return Err(mixed_i64_operands_error(
