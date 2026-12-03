@@ -1178,10 +1178,9 @@ fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
     }
 }
 
-/// Adds an array argument's address words. A host extern gets null words for
-/// an argument with no address (see `docs/state_blocks.md`, "Not in blocks"),
-/// so the error applies only to a guest callee: the caller checks
-/// `unaddressable` once it knows the callee.
+/// Adds an array argument's address words. An argument with no address is a
+/// compile error for any callee, host or guest; the caller reports
+/// `unaddressable` after it resolves the callee.
 fn push_array_argument_words(
     builder: &mut FunctionBuilder<'_>,
     words: Result<ArrayViewWords, String>,
@@ -4699,6 +4698,9 @@ pub(crate) fn emit_simple_statements(
                         type_table,
                         named_struct_field_types,
                     )?;
+                    if let Some(error) = unaddressable_array_argument {
+                        return Err(error);
+                    }
                     if signature.return_type == TYPE_ID_VOID {
                         if signature.extern_symbol.is_some() {
                             let _ = emit_extern_call_for_signature(
@@ -4710,9 +4712,6 @@ pub(crate) fn emit_simple_statements(
                                 named_struct_field_types,
                             )?;
                         } else {
-                            if let Some(error) = unaddressable_array_argument {
-                                return Err(error);
-                            }
                             let _ = emit_internal_call_for_signature(
                                 builder,
                                 runtime_call_refs,
@@ -12481,10 +12480,8 @@ fn emit_resolved_call(
         named_struct_field_types,
     )?;
 
-    if signature.extern_symbol.is_none() {
-        if let Some(error) = unaddressable_array_argument {
-            return Err(error);
-        }
+    if let Some(error) = unaddressable_array_argument {
+        return Err(error);
     }
     let result = if signature.extern_symbol.is_some() {
         emit_extern_call_for_signature(
@@ -13570,6 +13567,9 @@ pub(crate) fn emit_simple_expression(
                 type_table,
                 named_struct_field_types,
             )?;
+            if let Some(error) = unaddressable_array_argument {
+                return Err(error);
+            }
             if signature.extern_symbol.is_some() {
                 let result = emit_extern_call_for_signature(
                     builder,
@@ -13589,9 +13589,6 @@ pub(crate) fn emit_simple_expression(
                     value,
                     type_id: signature.return_type,
                 });
-            }
-            if let Some(error) = unaddressable_array_argument {
-                return Err(error);
             }
             let value = emit_internal_call_for_signature(
                 builder,

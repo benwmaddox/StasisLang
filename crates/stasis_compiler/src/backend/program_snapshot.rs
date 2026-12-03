@@ -1464,7 +1464,7 @@ function main(): i32 {
     }
 
     #[test]
-    fn text_coverage_marks_unresolved_indexed_sink_arguments_unknown() {
+    fn text_coverage_never_sees_text_fields_of_struct_array_elements() {
         let seam_path = "tests/stasis/text_coverage_graphics_seam.stasis";
         let seam = r#"
 struct TextRun { handle: i32; }
@@ -1489,15 +1489,14 @@ function main(): i32 {{
             ),
         );
         aot.upsert_file(seam_path, seam);
-        aot.compile().expect("compile indexed text fixture");
-        let TextCoverageProof::Unknown { reasons, .. } =
-            aot.program_snapshot().expect("snapshot").text_coverage()
-        else {
-            panic!("unresolved indexed sink argument must be unknown");
-        };
-        assert!(reasons
-            .iter()
-            .any(|reason| reason.code == "unresolved_indexed_text_call"));
+        // The element's text has no storage to cover, so compilation stops first.
+        let error = aot
+            .compile()
+            .expect_err("a struct array cannot hold a text field");
+        assert!(
+            format!("{error:?}").contains("an array of 'Label' cannot hold text field 'value'"),
+            "{error:?}"
+        );
     }
 
     #[test]
