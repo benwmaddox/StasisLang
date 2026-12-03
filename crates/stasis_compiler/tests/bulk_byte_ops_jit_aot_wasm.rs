@@ -308,8 +308,19 @@ fn bulk_byte_ops_match_scalar_loops_in_node_wasm_without_imports() {
     wasm.upsert_file("memory.stasis", MEMORY_SOURCE);
     wasm.upsert_file("main.stasis", ORACLE_SOURCE);
     wasm.compile().expect("compile bulk byte oracle Wasm");
-    // `wasm-opt` rejects the instructions unless the module declares them.
+    // `wasm-opt` rejects the instructions unless the module declares them, and
+    // a declared section turns off multivalue unless it is listed too.
     assert!(declares_target_features(wasm.module_bytes()));
+    assert!(wasm
+        .module_bytes()
+        .windows(
+            b"+
+multivalue"
+                .len()
+        )
+        .any(|window| window
+            == b"+
+multivalue"));
     let mut plain = WasmProcess::new();
     plain.set_required_emit_roots(&["main".to_string()]);
     plain.upsert_file("main.stasis", "function main(): i32 { return 0; }\n");
