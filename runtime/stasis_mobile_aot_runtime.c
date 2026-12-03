@@ -478,8 +478,19 @@ static void register_array(
     entry->length = (size_t)len;
 }
 
+static StasisHostGlobals host_globals;
+
+void stasis_mobile_bind_host_globals(const StasisHostGlobals *globals) {
+    host_globals = *globals;
+}
+
+const StasisHostGlobals *stasis_mobile_host_globals(void) {
+    return &host_globals;
+}
+
 void stasis_mobile_aot_reset(void) {
     size_t index;
+    host_globals = (StasisHostGlobals){0};
     stasis_profile_reset();
     for (index = 0; index < array_count; index += 1) {
         if (!arrays[index].external) free(arrays[index].data);

@@ -3,8 +3,11 @@ use crate::compiler_backend::{
     append_replay_state_snapshot_bridge_source, replay_snapshot_bridge_can_emit, state_block_places,
 };
 use stasis_assets::{load_project_asset_manifest, AssetFormat, AssetLimits, ResolvedAssetManifest};
+use stasis_compiler::backend::input_usage::{HOST_F32_COUNT, HOST_I32_COUNT};
 use stasis_compiler::backend::program_snapshot::{ProgramReplayStateSnapshot, ProgramSnapshot};
-use stasis_compiler::backend::state_layout::StateLayout;
+use stasis_compiler::backend::state_layout::{
+    aot_storage_symbol, AotStorageSymbolKind, StateLayout,
+};
 use std::fs;
 use std::path::Path;
 
@@ -243,7 +246,11 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
          \x20   return 0;\n\
          }\n",
     );
+    let host_globals = host_global_addresses(state_layout, &mut out)?;
     out.push_str("\nvoid stasis_aot_bind_runtime_globals(void) {\n");
+    out.push_str(&format!(
+        "    stasis_mobile_bind_host_globals(&(StasisHostGlobals){{{host_globals}}});\n"
+    ));
     for line in direct_storage_register_lines {
         out.push_str(&format!("    {line}\n"));
     }
@@ -285,6 +292,72 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
             output_path.display()
         )
     })
+}
+
+/// The initializer of the C `StasisHostGlobals`: the address of each global
+/// the host uses, in field order. A global the program left out gets its own
+/// unused storage.
+fn host_global_addresses(layout: &StateLayout, out: &mut String) -> Result<String, String> {
+    const GLOBALS: [(&str, &str, Option<usize>); 9] = [
+        ("host_i32", "int32_t", Some(HOST_I32_COUNT)),
+        ("host_f32", "float", Some(HOST_F32_COUNT)),
+        (
+            "gfx_cmd_i32",
+            "int32_t",
+            Some(stasis_dynload::STASIS_RENDER_I32_COUNT),
+        ),
+        (
+            "gfx_cmd_f32",
+            "float",
+            Some(stasis_dynload::STASIS_RENDER_F32_COUNT),
+        ),
+        (
+            "gfx_cmd_u8",
+            "uint8_t",
+            Some(stasis_dynload::STASIS_RENDER_U8_COUNT),
+        ),
+        ("host_req_seq", "int32_t", None),
+        ("host_req_flags", "int32_t", None),
+        ("host_req_window_w_px", "int32_t", None),
+        ("host_req_window_h_px", "int32_t", None),
+    ];
+    let mut addresses = Vec::new();
+    for (path, c_type, length) in GLOBALS {
+        let (kind, present) = match length {
+            None => (
+                AotStorageSymbolKind::Scalar,
+                layout.scalars.iter().any(|scalar| scalar.path == path),
+            ),
+            Some(length) => {
+                let capacity = layout
+                    .collections
+                    .iter()
+                    .find(|collection| collection.path == path)
+                    .map(|collection| collection.capacity);
+                if let Some(capacity) =
+                    capacity.filter(|capacity| i64::from(*capacity) < length as i64)
+                {
+                    return Err(format!(
+                        "host global '{path}' holds {capacity} values, but the host needs {length}"
+                    ));
+                }
+                (AotStorageSymbolKind::Array, capacity.is_some())
+            }
+        };
+        let symbol = if present {
+            aot_storage_symbol(kind, path, "")
+        } else {
+            let symbol = format!("stasis_unused_{path}");
+            out.push_str(&format!(
+                "static {c_type} {symbol}[{}];\n",
+                length.unwrap_or(1)
+            ));
+            symbol
+        };
+        let reference = if present && length.is_none() { "&" } else { "" };
+        addresses.push(format!("{reference}{symbol}"));
+    }
+    Ok(addresses.join(", "))
 }
 
 pub fn audit_mobile_aot_bindings(

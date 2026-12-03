@@ -22,6 +22,21 @@ void stasis_jit_register_global_u8_array(
 void stasis_jit_register_global_u16_array(
     int32_t collection_hash, int32_t field_hash, uint16_t *ptr, int32_t len);
 int stasis_mobile_aot_registration_succeeded(void);
+
+/* Where the game keeps the globals the host reads and writes every frame. */
+typedef struct StasisHostGlobals {
+    int32_t *host_i32;
+    float *host_f32;
+    int32_t *gfx_cmd_i32;
+    float *gfx_cmd_f32;
+    uint8_t *gfx_cmd_u8;
+    int32_t *host_req_seq;
+    int32_t *host_req_flags;
+    int32_t *host_req_window_w_px;
+    int32_t *host_req_window_h_px;
+} StasisHostGlobals;
+void stasis_mobile_bind_host_globals(const StasisHostGlobals *globals);
+const StasisHostGlobals *stasis_mobile_host_globals(void);
 void stasis_jit_register_code_ptr(int32_t fn_id, int64_t code_ptr);
 void stasis_jit_clear_string_literal_table(void);
 void stasis_jit_upsert_string_literal(int32_t id, const char *value);

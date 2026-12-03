@@ -72,24 +72,13 @@ static void dispose_replay(void) {
     }
 }
 
-static int32_t hash_global_path(const char *path) {
-    uint32_t hash = 2166136261U;
-    while (*path != '\0') {
-        hash ^= (uint8_t)*path++;
-        hash *= 16777619U;
-    }
-    return (int32_t)hash;
-}
-
 static int bind_guest_globals(void) {
-    host_i32 = stasis_jit_global_i32_array_ptr(hash_global_path("host_i32"), 0, 768);
-    host_f32 = stasis_jit_global_f32_array_ptr(hash_global_path("host_f32"), 0, 64);
-    gfx_cmd_i32 = stasis_jit_global_i32_array_ptr(
-        hash_global_path("gfx_cmd_i32"), 0, STASIS_RENDER_I32_COUNT);
-    gfx_cmd_f32 = stasis_jit_global_f32_array_ptr(
-        hash_global_path("gfx_cmd_f32"), 0, STASIS_RENDER_F32_COUNT);
-    gfx_cmd_u8 = stasis_jit_global_u8_array_ptr(
-        hash_global_path("gfx_cmd_u8"), 0, STASIS_RENDER_U8_COUNT);
+    const StasisHostGlobals *globals = stasis_mobile_host_globals();
+    host_i32 = globals->host_i32;
+    host_f32 = globals->host_f32;
+    gfx_cmd_i32 = globals->gfx_cmd_i32;
+    gfx_cmd_f32 = globals->gfx_cmd_f32;
+    gfx_cmd_u8 = globals->gfx_cmd_u8;
     if (host_i32 == NULL || host_f32 == NULL || gfx_cmd_i32 == NULL ||
         gfx_cmd_f32 == NULL || gfx_cmd_u8 == NULL) {
         fprintf(stderr,
@@ -107,11 +96,10 @@ static int bind_guest_globals(void) {
 }
 
 static void apply_guest_host_requests(void) {
-    int32_t seq = stasis_jit_global_i32_load(hash_global_path("host_req_seq"));
-    int32_t flags = stasis_jit_global_i32_load(hash_global_path("host_req_flags"));
-    int32_t width = stasis_jit_global_i32_load(hash_global_path("host_req_window_w_px"));
-    int32_t height = stasis_jit_global_i32_load(hash_global_path("host_req_window_h_px"));
-    stasis_host_bulk_apply_requests(&seq, &flags, &width, &height);
+    const StasisHostGlobals *globals = stasis_mobile_host_globals();
+    stasis_host_bulk_apply_requests(
+        globals->host_req_seq, globals->host_req_flags,
+        globals->host_req_window_w_px, globals->host_req_window_h_px);
 }
 
 static int entries_are_valid(const StasisMobileGameEntries *entries) {
