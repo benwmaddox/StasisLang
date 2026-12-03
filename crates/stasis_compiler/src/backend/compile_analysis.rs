@@ -3140,6 +3140,26 @@ pub(crate) fn build_collection_info_for_element_type(
         &mut field_types,
         visiting_structs,
     )?;
+    // An element holds one value per field lane; text has no per-element byte
+    // or length storage, so it must not be stored as a stand-in value.
+    if let Some(field) = field_types.iter().find_map(|(field, type_id)| {
+        type_table
+            .type_info(*type_id)
+            .is_some_and(|info| {
+                matches!(
+                    info.category,
+                    TypeCategory::AsciiFixed
+                        | TypeCategory::AsciiView
+                        | TypeCategory::Utf8Fixed
+                        | TypeCategory::Utf8View
+                )
+            })
+            .then_some(field)
+    }) {
+        return Err(format!(
+            "an array of '{element_type_name}' cannot hold text field '{field}'; keep the text in its own global, or use a single '{element_type_name}'"
+        ));
+    }
     Ok(ForeachCollectionInfo {
         len: 0,
         element_type: None,
