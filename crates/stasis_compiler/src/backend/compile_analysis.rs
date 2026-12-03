@@ -36,18 +36,17 @@ pub(crate) fn is_text_type(type_id: TypeId, type_table: &TypeTable) -> bool {
     })
 }
 
-/// Why a comparison with text on at least one side cannot compile, if it cannot.
-pub(crate) fn text_comparison_error(
+/// Why a comparison with an array or text on at least one side cannot compile,
+/// if it cannot.
+pub(crate) fn array_comparison_error(
     op: ComparisonOp,
     lhs: TypeId,
     rhs: TypeId,
     type_table: &TypeTable,
 ) -> Option<String> {
-    if !matches!(op, ComparisonOp::Eq | ComparisonOp::Ne) {
-        return Some("text can only be compared with '==' or '!='".to_string());
-    }
     if is_text_type(lhs, type_table) && is_text_type(rhs, type_table) {
-        return None;
+        return (!matches!(op, ComparisonOp::Eq | ComparisonOp::Ne))
+            .then(|| "text can only be compared with '==' or '!='".to_string());
     }
     let name = |type_id: TypeId| {
         type_table
@@ -55,7 +54,7 @@ pub(crate) fn text_comparison_error(
             .map_or_else(|| type_id.to_string(), |info| info.name.clone())
     };
     Some(format!(
-        "text can only be compared with text, found {} and {}",
+        "cannot compare {} and {}: text can only be compared with text, and arrays element by element",
         name(lhs),
         name(rhs)
     ))
@@ -3158,6 +3157,12 @@ pub(crate) fn build_collection_info_for_element_type(
             .ok_or_else(|| {
                 format!("collection element type '{element_type_name}' has no indexed lane")
             })?;
+        // One element is one value; text has no per-element storage.
+        if type_table.is_array_or_text(element_type) {
+            return Err(format!(
+                "an array cannot hold '{element_type_name}' elements; keep each text in its own global"
+            ));
+        }
         return Ok(ForeachCollectionInfo {
             len: 0,
             element_type: Some(element_type),
