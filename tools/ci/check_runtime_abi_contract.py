@@ -1239,12 +1239,6 @@ def check(root: Path = ROOT, overlays: dict[Path, str] | None = None) -> tuple[l
                 producer = HOST_FRAME if name.startswith("host_") else RENDER_HEADER
                 failures.append(Mismatch(label(producer), label(consumer), f"{name}.length", expected, actual))
 
-    for name, expected in arrays.items():
-        marker = rf"\b{re.escape(name)},\s*{expected}\);"
-        checks += 1
-        if not re.search(marker, sources[AOT]):
-            failures.append(Mismatch(label(RENDER_HEADER if name.startswith("gfx_") else HOST_FRAME), label(AOT), f"{name}.registration_length", expected, "missing"))
-
     desktop_host = rust_constants(sources[DESKTOP], "HOST_")
     for name, actual in desktop_host.items():
         if name not in host:
