@@ -1178,6 +1178,12 @@ fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
     }
 }
 
+/// The value of an array or text expression. Compiled code uses the array's
+/// address words instead, so this only identifies the expression here.
+fn array_stand_in(builder: &mut FunctionBuilder<'_>) -> Value {
+    builder.ins().iconst(types::I32, 0)
+}
+
 /// Adds an array argument's address words. An argument with no address is a
 /// compile error for any callee, host or guest; the caller reports
 /// `unaddressable` after it resolves the callee.
@@ -12607,7 +12613,6 @@ pub(crate) fn emit_simple_expression(
             type_id: TYPE_ID_BOOL,
         }),
         SimpleExpr::StringLiteral(value) => {
-            let literal_id = hash_string_literal(value);
             let string_type_id = if let Some(expected) = expected_type.filter(|expected| {
                 type_table.type_info(*expected).is_some_and(|info| {
                     matches!(
@@ -12626,7 +12631,7 @@ pub(crate) fn emit_simple_expression(
                 type_table.string_literal_type_id().unwrap_or(TYPE_ID_I32)
             };
             Ok(ValueBinding {
-                value: builder.ins().iconst(types::I32, i64::from(literal_id)),
+                value: array_stand_in(builder),
                 type_id: string_type_id,
             })
         }
@@ -14626,13 +14631,10 @@ pub(crate) fn emit_constant_value(
                 .iconst(types::I32, if *value { 1_i64 } else { 0_i64 }),
             type_id: TYPE_ID_BOOL,
         }),
-        ConstantValue::String { value, type_id } => {
-            let literal_id = hash_string_literal(value);
-            Ok(ValueBinding {
-                value: builder.ins().iconst(types::I32, i64::from(literal_id)),
-                type_id: *type_id,
-            })
-        }
+        ConstantValue::String { value, type_id } => Ok(ValueBinding {
+            value: array_stand_in(builder),
+            type_id: *type_id,
+        }),
         ConstantValue::AssetPaths { .. } => {
             Err("AssetPaths has no runtime value; use count() or path(index)".to_string())
         }
@@ -16413,21 +16415,13 @@ fn emit_asset_path_select(
     let (first, rest) = paths
         .split_first()
         .ok_or_else(|| "AssetPaths constant has no paths".to_string())?;
-    // The selected path's handle, and its literal copy's header and length, so
-    // the path can be passed on by address.
-    let mut selected = builder
-        .ins()
-        .iconst(types::I32, i64::from(hash_string_literal(first)));
+    // The selected path's literal copy and length.
     let mut header = internal_calls.literal_bytes_address(builder, first)?;
     let mut byte_len = builder.ins().iconst(types::I32, first.len() as i64);
     for (position, path) in rest.iter().enumerate() {
         let matches = builder
             .ins()
             .icmp_imm(IntCC::Equal, index, position as i64 + 1);
-        let handle = builder
-            .ins()
-            .iconst(types::I32, i64::from(hash_string_literal(path)));
-        selected = builder.ins().select(matches, handle, selected);
         let path_header = internal_calls.literal_bytes_address(builder, path)?;
         header = builder.ins().select(matches, path_header, header);
         let path_len = builder.ins().iconst(types::I32, path.len() as i64);
@@ -16435,6 +16429,7 @@ fn emit_asset_path_select(
     }
     let data = builder.ins().iadd_imm(header, LITERAL_HEADER_BYTES);
     let char_length = builder.ins().iadd_imm(header, 4);
+    let selected = array_stand_in(builder);
     internal_calls.record_array_words(
         selected,
         ArrayViewWords {
@@ -16838,12 +16833,8 @@ pub(crate) fn emit_global_load(
         });
     }
     if is_collection_handle_type(path_type, type_table) {
-        // A placeholder that names the array inside the compiler. Callees get
-        // the array's address words; this value never reaches compiled code.
         return Ok(ValueBinding {
-            value: builder
-                .ins()
-                .iconst(types::I32, i64::from(hash_global_path(path))),
+            value: array_stand_in(builder),
             type_id: path_type,
         });
     }

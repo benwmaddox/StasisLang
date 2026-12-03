@@ -1031,7 +1031,25 @@ impl TypeTable {
         {
             return false;
         }
+        // An array or text is an address, never a number.
+        if self.is_array_or_text(target_type) != self.is_array_or_text(expression_type) {
+            return false;
+        }
         self.is_i32_abi_compatible(target_type) && self.is_i32_abi_compatible(expression_type)
+    }
+
+    pub(crate) fn is_array_or_text(&self, type_id: TypeId) -> bool {
+        self.type_info(type_id).is_some_and(|info| {
+            matches!(
+                info.category,
+                TypeCategory::ArrayFixed
+                    | TypeCategory::ArrayView
+                    | TypeCategory::AsciiFixed
+                    | TypeCategory::AsciiView
+                    | TypeCategory::Utf8Fixed
+                    | TypeCategory::Utf8View
+            )
+        })
     }
 }
 
