@@ -24,11 +24,6 @@ mod jit_unwind;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use jit_unwind::register_jit_unwind_table;
 
-#[cfg(windows)]
-mod aot_probe_session;
-#[cfg(windows)]
-pub use aot_probe_session::{AotProbeSession, AotProbeStorageDescriptor, AotProbeStorageKind};
-
 #[cfg(feature = "cross-atlas-research")]
 mod cross_atlas_research;
 #[cfg(feature = "cross-atlas-research")]
@@ -1699,64 +1694,6 @@ pub fn invoke_i32_i32_i32_to_void(
     Ok(())
 }
 
-pub fn invoke_i32_i32_i32_i32_to_void(
-    address: usize,
-    arg0: i32,
-    arg1: i32,
-    arg2: i32,
-    arg3: i32,
-) -> Result<(), String> {
-    if address == 0 {
-        return Err("cannot invoke null function pointer".to_string());
-    }
-    let _dispatch_lock = jit_dispatch_lock()
-        .lock()
-        .expect("jit dispatch lock mutex poisoned");
-    let _execution = JitExecutionGuard::enter();
-    #[cfg(windows)]
-    {
-        let callback: extern "system" fn(i32, i32, i32, i32) =
-            unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        return Ok(());
-    }
-    #[cfg(not(windows))]
-    {
-        let callback: extern "C" fn(i32, i32, i32, i32) = unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        Ok(())
-    }
-}
-
-pub fn invoke_i32_i32_i32_f32_to_void(
-    address: usize,
-    arg0: i32,
-    arg1: i32,
-    arg2: i32,
-    arg3: f32,
-) -> Result<(), String> {
-    if address == 0 {
-        return Err("cannot invoke null function pointer".to_string());
-    }
-    let _dispatch_lock = jit_dispatch_lock()
-        .lock()
-        .expect("jit dispatch lock mutex poisoned");
-    let _execution = JitExecutionGuard::enter();
-    #[cfg(windows)]
-    {
-        let callback: extern "system" fn(i32, i32, i32, f32) =
-            unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        return Ok(());
-    }
-    #[cfg(not(windows))]
-    {
-        let callback: extern "C" fn(i32, i32, i32, f32) = unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        Ok(())
-    }
-}
-
 // ============================================================
 // stasis_graphics host API (dev in-process runner)
 // ============================================================
@@ -3270,10 +3207,6 @@ impl Drop for JitExecutionGuard {
 }
 
 fn ensure_rebind_allowed() -> Result<(), String> {
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return Err("the active AOT probe session owns the runtime storage registry".to_string());
-    }
     (guest_execution_count().load(Ordering::Acquire) == 0)
         .then_some(())
         .ok_or_else(|| {
@@ -5228,94 +5161,6 @@ pub fn register_global_u8_array(collection_hash: i32, field_hash: i32, ptr: *mut
         ptr as usize,
         len,
     );
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_i32_ptr(path_hash: i32, ptr: *mut i32) {
-    require_aot_cpu_features();
-    register_global_i32_ptr(path_hash, ptr);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f32_ptr(path_hash: i32, ptr: *mut f32) {
-    require_aot_cpu_features();
-    register_global_f32_ptr(path_hash, ptr);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f64_ptr(path_hash: i32, ptr: *mut f64) {
-    require_aot_cpu_features();
-    register_global_f64_ptr(path_hash, ptr);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_i32_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut i32,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_i32_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f32_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut f32,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_f32_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f64_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut f64,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_f64_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_u8_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut u8,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_u8_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_u16_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut u16,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_u16_array(collection_hash, field_hash, ptr, len as usize);
 }
 
 #[no_mangle]

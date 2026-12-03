@@ -181,6 +181,27 @@ impl Library {
         }
     }
 
+    /// Copies the first `len` elements of the array or scalar the library exports as `symbol`.
+    pub fn read_exported<T: Copy>(&self, symbol: &str, len: usize) -> Result<Vec<T>, String> {
+        let data = self.symbol_address(symbol)? as *const T;
+        // SAFETY: the library keeps its exported data alive while it is loaded,
+        // and the caller names a symbol holding at least `len` elements of type T.
+        Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+    }
+
+    /// Writes element `index` of the array or scalar the library exports as `symbol`.
+    pub fn write_exported<T: Copy>(
+        &self,
+        symbol: &str,
+        index: usize,
+        value: T,
+    ) -> Result<(), String> {
+        let data = self.symbol_address(symbol)? as *mut T;
+        // SAFETY: as for `read_exported`.
+        unsafe { data.add(index).write(value) };
+        Ok(())
+    }
+
     pub fn symbol_address(&self, symbol: &str) -> Result<usize, String> {
         #[cfg(windows)]
         {
@@ -218,26 +239,6 @@ impl Library {
             )
         }
     }
-
-    #[cfg(windows)]
-    pub(crate) fn owns_address(&self, address: usize) -> bool {
-        if address == 0 {
-            return false;
-        }
-        let mut module = std::ptr::null_mut();
-        const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
-        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
-        // SAFETY: FROM_ADDRESS treats the value as an address; the output pointer is valid.
-        let result = unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
-                    | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                address as *const u16,
-                &mut module,
-            )
-        };
-        result != 0 && module == self.handle
-    }
 }
 
 impl Drop for Library {
@@ -268,8 +269,6 @@ unsafe extern "system" {
     fn LoadLibraryW(path: *const u16) -> *mut c_void;
     fn FreeLibrary(handle: *mut c_void) -> i32;
     fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn GetModuleHandleExW(flags: u32, name_or_address: *const u16, module: *mut *mut c_void)
-        -> i32;
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
