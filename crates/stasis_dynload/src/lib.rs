@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 mod atlas_native_bridge;
 mod atlas_placement;
 mod dynamic_library;
+mod guarded_call;
 pub use atlas_native_bridge::*;
 pub use atlas_placement::*;
 pub use dynamic_library::{atomic_rename_no_replace, Library};
@@ -1469,6 +1470,19 @@ pub fn invoke_noarg_u64(address: usize) -> Result<u64, String> {
     }
 }
 
+/// Like [`invoke_noarg_u64`], but a trap in the guest returns an error.
+pub fn invoke_noarg_u64_guarded(address: usize) -> Result<u64, String> {
+    if address == 0 {
+        return Err("cannot invoke null function pointer".to_string());
+    }
+    let _dispatch_lock = jit_dispatch_lock()
+        .lock()
+        .expect("jit dispatch lock mutex poisoned");
+    let _execution = JitExecutionGuard::enter();
+    // SAFETY: the caller passes a no-argument guest function, which ignores the argument.
+    unsafe { guarded_call::guarded_call(address, std::ptr::null_mut()) }
+}
+
 pub fn invoke_noarg_i32(address: usize) -> Result<i32, String> {
     if address == 0 {
         return Err("cannot invoke null function pointer".to_string());
@@ -1577,6 +1591,7 @@ pub fn invoke_i32_to_i32(address: usize, arg0: i32) -> Result<i32, String> {
 }
 
 /// Calls a no-argument guest function that returns text and copies the text.
+/// A trap in the guest returns an error.
 /// The function writes the array's words to the record it is given
 /// (`{data, length, char_length, len}`, as `ArrayReturnRecord` lays them out).
 pub fn invoke_text_noarg(address: usize) -> Result<String, String> {
@@ -1589,17 +1604,8 @@ pub fn invoke_text_noarg(address: usize) -> Result<String, String> {
             .lock()
             .expect("jit dispatch lock mutex poisoned");
         let _execution = JitExecutionGuard::enter();
-        let record = record.as_mut_ptr() as usize;
-        #[cfg(windows)]
-        {
-            let callback: extern "system" fn(usize) = unsafe { std::mem::transmute(address) };
-            callback(record);
-        }
-        #[cfg(not(windows))]
-        {
-            let callback: extern "C" fn(usize) = unsafe { std::mem::transmute(address) };
-            callback(record);
-        }
+        // SAFETY: text functions take a pointer to this record.
+        unsafe { guarded_call::guarded_call(address, record.as_mut_ptr().cast()) }?;
     }
     let data = record[0] as usize as *const u8;
     let length = record[1] as usize as *const i32;
