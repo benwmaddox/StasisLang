@@ -238,9 +238,9 @@ Stasis has no source-level `i64` type, so the standard library exposes no
 
 The returned index counts from the start of `data`, not from `at`.
 
-`data` and `source` are `u8[]` arguments: a global `u8[N]`, `ascii[N]` or
-`utf8[N]`, such a field of a global struct, a parameter or borrowed local that
-refers to one, or a string literal. A literal is a constant copy: reading it is
+`data` and `source` accept any `u8[]` argument, for example a global `u8[N]`,
+`ascii[N]` or `utf8[N]`, such a field of a global struct, a parameter or
+borrowed local that refers to one, or a string literal. A literal is a constant copy: reading it is
 valid, and a write changes only that copy, so a program should not depend on
 what a later use of the literal sees.
 
