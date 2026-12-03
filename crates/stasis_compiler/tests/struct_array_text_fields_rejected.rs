@@ -31,7 +31,9 @@ fn assert_rejected(backend: &str, error: String) {
 fn jit_rejects_text_fields_in_struct_arrays() {
     let mut process = JitProcess::new();
     process.upsert_file("main.stasis", SOURCE);
-    let error = process.compile().expect_err("JIT must reject the text field");
+    let error = process
+        .compile()
+        .expect_err("JIT must reject the text field");
     assert_rejected("JIT", format!("{error:?}"));
 }
 
@@ -39,7 +41,9 @@ fn jit_rejects_text_fields_in_struct_arrays() {
 fn aot_rejects_text_fields_in_struct_arrays() {
     let mut process = AotProcess::new();
     process.upsert_file("main.stasis", SOURCE);
-    let error = process.compile().expect_err("AOT must reject the text field");
+    let error = process
+        .compile()
+        .expect_err("AOT must reject the text field");
     assert_rejected("AOT", format!("{error:?}"));
 }
 
@@ -47,7 +51,9 @@ fn aot_rejects_text_fields_in_struct_arrays() {
 fn wasm_rejects_text_fields_in_struct_arrays() {
     let mut process = WasmProcess::new();
     process.upsert_file("main.stasis", SOURCE);
-    let error = process.compile().expect_err("Wasm must reject the text field");
+    let error = process
+        .compile()
+        .expect_err("Wasm must reject the text field");
     assert_rejected("Wasm", format!("{error:?}"));
 }
 
