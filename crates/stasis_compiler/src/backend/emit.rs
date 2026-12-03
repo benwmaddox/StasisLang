@@ -1,10 +1,11 @@
 use crate::backend::compile_analysis::{
-    are_call_argument_and_param_compatible, enum_member_ranges, fixed_array_lane_type_and_len,
-    host_struct_param_fields, is_collection_handle_type, is_enum_type, is_i32_abi_compatible_type,
-    is_i32_numeric_type, is_i32_scalar_lane_type, is_struct_view_type, resolve_call_signature,
-    unambiguous_call_params, validate_owned_local_fixed_array_contract, CallSignature,
-    CallSignatureMap, CollectionInfoMap, ConstantValue, ConstantValueMap, ExternImportKey,
-    ForeachCollectionInfo, GlobalPathTypeMap, NamedStructFieldTypeMap,
+    are_call_argument_and_param_compatible, array_comparison_error, enum_member_ranges,
+    fixed_array_lane_type_and_len, host_struct_param_fields, is_collection_handle_type,
+    is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type, is_i32_scalar_lane_type,
+    is_struct_view_type, is_text_type, resolve_call_signature, unambiguous_call_params,
+    validate_owned_local_fixed_array_contract, CallSignature, CallSignatureMap, CollectionInfoMap,
+    ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
+    NamedStructFieldTypeMap,
 };
 pub(crate) use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::compiler::{FunctionId, FunctionMeta};
@@ -1153,43 +1154,6 @@ pub(crate) fn is_address_array_type(type_id: TypeId, type_table: &TypeTable) -> 
         }
         _ => false,
     }
-}
-
-/// `ascii` and `utf8` text, including `string`.
-pub(crate) fn is_text_type(type_id: TypeId, type_table: &TypeTable) -> bool {
-    type_table.type_info(type_id).is_some_and(|info| {
-        matches!(
-            info.category,
-            TypeCategory::AsciiFixed
-                | TypeCategory::AsciiView
-                | TypeCategory::Utf8Fixed
-                | TypeCategory::Utf8View
-        )
-    })
-}
-
-/// Why a comparison with an array or text on at least one side cannot compile,
-/// if it cannot.
-pub(crate) fn array_comparison_error(
-    op: ComparisonOp,
-    lhs: TypeId,
-    rhs: TypeId,
-    type_table: &TypeTable,
-) -> Option<String> {
-    if is_text_type(lhs, type_table) && is_text_type(rhs, type_table) {
-        return (!matches!(op, ComparisonOp::Eq | ComparisonOp::Ne))
-            .then(|| "text can only be compared with '==' or '!='".to_string());
-    }
-    let name = |type_id: TypeId| {
-        type_table
-            .type_info(type_id)
-            .map_or_else(|| type_id.to_string(), |info| info.name.clone())
-    };
-    Some(format!(
-        "cannot compare {} and {}: text can only be compared with text, and arrays element by element",
-        name(lhs),
-        name(rhs)
-    ))
 }
 
 /// Whether two texts hold the same bytes: equal `.length`, then byte by byte.
