@@ -1,9 +1,9 @@
-//! Bulk byte operations over global `u8` storage.
+//! Bulk byte operations over `u8` arrays.
 //!
 //! The Web target does not import these: each operation a program uses becomes
-//! one generated function. Array arguments arrive as the five array words
-//! (handle, data, len, length and char_length addresses), so an operation reads
-//! an array's address and capacity directly.
+//! one generated function. Array arguments arrive as the four array words
+//! (data, len, length and char_length addresses), so an operation reads an
+//! array's address and capacity directly.
 //!
 //! `sys_memcpy_u8` is used by the standard library, including text drawing, so
 //! it must not raise the browser requirement: it keeps its lenient contract and

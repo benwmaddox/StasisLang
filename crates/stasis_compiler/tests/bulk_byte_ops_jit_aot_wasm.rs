@@ -1,6 +1,7 @@
-//! Bulk byte operations (`index_of_byte`, `index_of_non_ascii`, `fill_bytes`)
-//! agree with scalar reference loops in JIT, linked native AOT and Wasm, and an
-//! invalid range is fatal before any byte is written.
+//! Bulk byte operations (`index_of_byte`, `index_of_non_ascii`, `fill_bytes`,
+//! `copy_bytes`) agree with scalar reference loops in JIT, linked native AOT and
+//! Wasm, accept any `u8[]` argument, and treat an invalid range as fatal before
+//! any byte is written.
 
 #[cfg(windows)]
 #[path = "support/cargo_layout.rs"]
@@ -57,6 +58,48 @@ function view_index(values: u8[], at: i32, count: i32, value: u8): i32 {
 
 function view_fill(values: u8[], at: i32, count: i32, value: u8): void {
     values.fill_bytes(at, count, value);
+}
+
+function view_non_ascii(values: u8[], count: i32): i32 {
+    return values.index_of_non_ascii(0, count);
+}
+
+function view_copy(to: u8[], at: i32, source: u8[], count: i32): void {
+    to.copy_bytes(at, source, 0, count);
+}
+
+// A write into a literal argument is visible through that same argument.
+function fill_then_scan(values: u8[]): bool {
+    values.fill_bytes(0, 2, 122);
+    return values.index_of_byte(0, 3, 122) == 0 && values.index_of_byte(0, 3, 115) == 2;
+}
+
+// The operations accept any `u8[]` argument, not only a global named in place.
+function check_view_arguments(): i32 {
+    view_fill(holder.label, 0, 40, 65);
+    holder.label[37] = 66;
+    if (view_index(holder.label, 0, 40, 66) != 37) {
+        return 1;
+    }
+    let borrowed: u8[] = holder.label;
+    borrowed.fill_bytes(0, 4, 67);
+    if (borrowed.index_of_byte(0, 40, 66) != 37 || holder.label[3] != 67 || holder.label[4] != 65) {
+        return 2;
+    }
+    if (view_index("view", 0, 4, 119) != 3) {
+        return 3;
+    }
+    if (view_non_ascii("view", 4) != -1) {
+        return 4;
+    }
+    view_copy(data, 8, "copy", 4);
+    if (data[8] != 99 || data[11] != 121) {
+        return 5;
+    }
+    if (!fill_then_scan("qrs")) {
+        return 6;
+    }
+    return 0;
 }
 
 function check_scans(at: i32, count: i32): i32 {
@@ -210,7 +253,16 @@ function main(): i32 {
     if (index_of_byte("abc", 0, 3, 99) != 2) {
         return 906000;
     }
+    let views: i32 = check_view_arguments();
+    if (views != 0) {
+        return 907000 + views;
+    }
     return 0;
+}
+
+// The range is checked against the argument's own capacity.
+function @host_export(trap_view_past_end) trap_view_past_end(): i32 {
+    return view_index(holder.label, 38, 3, 0);
 }
 
 function @host_export(trap_negative_at) trap_negative_at(): i32 {
@@ -262,7 +314,8 @@ function @host_export(check_tail) check_tail(): i32 {
 }
 "#;
 
-const TRAPS: [&str; 7] = [
+const TRAPS: [&str; 8] = [
+    "trap_view_past_end",
     "trap_negative_at",
     "trap_negative_count",
     "trap_past_end",

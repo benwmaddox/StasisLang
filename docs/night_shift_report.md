@@ -2543,3 +2543,19 @@ Verification: `stasis_compiler` lib and all 50 test targets (1226 tests),
 `stasis_dynload`/`stasis_runner`/`stasis_browser_compiler` libs (165), the
 Android runtime C test, web host node tests (322), the desktop input seam,
 web packages of TowerIdle and Brickout Defense played in the browser.
+
+## 2026-12-03 - Bulk byte operations take any `u8[]` argument (docs and tests)
+
+- The spec still required global storage and called a string literal fatal.
+  Since byte arrays and host externs are passed by address, the operations only
+  check the range against the argument's capacity. The spec, the `copy_bytes`
+  comment, the Wasm module header and `docs/auto_simd_research.md` now say so.
+  Vendored `memory.stasis` copies are refreshed.
+- `bulk_byte_ops_jit_aot_wasm` now covers a struct field, a borrowed local and
+  string literals passed through `u8[]` arguments (read, fill and copy source),
+  and a range past a field argument's capacity. No compiler or runtime behavior
+  changed, so the new cases passed without an implementation change.
+
+Verification: `bulk_byte_ops_jit_aot_wasm` (JIT, linked Windows AOT, Node
+Wasm), `bundled_projects_record_the_hash_of_their_vendored_library`,
+`cargo fmt --check`. `tools/validate_repo.sh` was not run.

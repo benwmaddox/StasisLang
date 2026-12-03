@@ -63,20 +63,20 @@ register without anyone observing that. Whole-array operations on such arrays
 block) would let Stasis code express the fast algorithm without a new type. It
 is explicit SIMD, not automatic, and is not planned here.
 
-## A larger native gain to look at first
+## Byte parameters in native builds
 
 In the development JIT, a byte loop over a `u8[]` parameter ran about 160 times
 slower than the same loop over the global array (about 20 MB/s against 3.3 GB/s),
 because byte views were not passed by address the way `i32`, `f32` and `f64`
 arrays were. Vectorizing a loop that looks up each byte through the runtime would
 gain nothing until that changed. `u8`, `ascii` and `utf8` parameters are now
-passed by address (`docs/state_blocks.md`, Status 4), so step 1 below is done.
+passed by address (`docs/state_blocks.md`, Status 4). The parameter loop has not
+been measured against the global loop again since.
 
 ## Recommendation
 
-1. Pass byte arrays by address in native builds.
-2. Use the bulk kernels explicitly in the few standard library loops that
+1. Use the bulk kernels explicitly in the few standard library loops that
    benefit.
-3. Revisit automatic recognition only if profiles of real games show hot byte
-   loops that those two steps do not reach. Start with fill, copy and
-   first-match loops over global arrays.
+2. Revisit automatic recognition only if profiles of real games show hot byte
+   loops that the first step does not reach. Start with fill, copy and
+   first-match loops.
