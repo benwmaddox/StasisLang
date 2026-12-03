@@ -28,9 +28,8 @@ There is one descriptor per global struct instance and one per global struct col
 immutable, built from the compiler's state layout, and keyed by instance path and layout identity.
 
 ```
-desc[-3]  kind      0 = whole struct, 1 = collection of structs
-desc[-2]  len       1 for a whole struct, capacity for a collection
-desc[-1]  hash      hash_global_path(instance path), for host-bound externs only
+desc[-2]  kind      0 = whole struct, 1 = collection of structs
+desc[-1]  len       1 for a whole struct, capacity for a collection
 desc[ 0.. ] entries one u64 per field of the struct type, in declaration order:
             scalar field         -> its slot (whole struct: the scalar; collection: the lane)
             fixed-array field    -> that array's slot
@@ -56,10 +55,10 @@ element access is a load at `data + index x width`, `.max_length` is `len`, and 
 
 ## Host-bound externs
 
-`Sprite.load_from`, `TextRun.load_text_from` and `TextRun.replace_from` keep their host ABI
-`(hash, index, len)`. At those calls only, the compiler reads `hash` from `desc[-1]`, and maps a
-whole struct to `index = -1, len = 0`. The `utf8[]` argument passes the array's name hash, read from
-the slot's registry key. Moving the host side to addresses is a separate decision.
+A host extern such as `Sprite.load_from` or `TextRun.replace_from` gets one address per field of
+a struct argument: the field's data address for the viewed element, after the same bounds check
+(a whole struct is element 0 of one). An array argument passes its four words. The descriptor
+holds no name hash.
 
 ## Lifetime and hot swap
 

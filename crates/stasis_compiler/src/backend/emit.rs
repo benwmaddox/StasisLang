@@ -293,7 +293,6 @@ pub(crate) struct DirectStorageBindings {
 pub(crate) struct ViewDescriptorPlan {
     pub(crate) collection: bool,
     pub(crate) len: u64,
-    pub(crate) hash: i32,
     pub(crate) entries: Vec<ViewDescriptorEntry>,
 }
 
@@ -364,7 +363,6 @@ pub(crate) fn attach_view_descriptor_plans(
             ViewDescriptorPlan {
                 collection,
                 len,
-                hash: hash_global_path(path),
                 entries,
             },
         );
@@ -390,10 +388,9 @@ fn aot_view_descriptor_data(
         .get(path)
         .ok_or_else(|| format!("no struct view descriptor for '{path}'"))?;
     let name = format!(
-        "stasis_view_desc_{}_{}_{:08x}",
+        "stasis_view_desc_{}_{}",
         mode.self_function_id,
         mode.aot_view_descriptor_data.len(),
-        plan.hash as u32
     );
     let data_id = mode
         .module
@@ -401,17 +398,17 @@ fn aot_view_descriptor_data(
         .map_err(|error| format!("failed to declare view descriptor for '{path}': {error}"))?;
     mode.aot_view_descriptor_data
         .insert(path.to_string(), data_id);
-    let words = 3 + plan.entries.len();
+    let header = stasis_dynload::VIEW_DESCRIPTOR_HEADER_WORDS;
+    let words = header + plan.entries.len();
     let mut bytes = Vec::with_capacity(words * 8);
     bytes.extend_from_slice(&u64::from(plan.collection).to_le_bytes());
     bytes.extend_from_slice(&plan.len.to_le_bytes());
-    bytes.extend_from_slice(&u64::from(plan.hash as u32).to_le_bytes());
     bytes.resize(words * 8, 0);
     let mut description = cranelift_module::DataDescription::new();
     description.define(bytes.into_boxed_slice());
     description.set_align(8);
     for (entry, binding) in plan.entries.iter().enumerate() {
-        let offset = u32::try_from((3 + entry) * 8)
+        let offset = u32::try_from((header + entry) * 8)
             .map_err(|_| format!("view descriptor for '{path}' is too large"))?;
         match binding {
             ViewDescriptorEntry::Storage(DirectStorageBinding::Symbol(symbol)) => {
@@ -487,14 +484,11 @@ pub(crate) fn emit_view_descriptor(
         .iadd_imm(start, i64::from(VIEW_DESCRIPTOR_HEADER_BYTES)))
 }
 
-/// The element count a descriptor records (`desc[-2]`), as an i32.
+/// The element count a descriptor records (`desc[-1]`), as an i32.
 pub(crate) fn emit_view_descriptor_len(builder: &mut FunctionBuilder<'_>, desc: Value) -> Value {
-    let len = builder.ins().load(
-        types::I64,
-        MemFlags::trusted().with_readonly(),
-        desc,
-        -2 * 8,
-    );
+    let len = builder
+        .ins()
+        .load(types::I64, MemFlags::trusted().with_readonly(), desc, -8);
     builder.ins().ireduce(types::I32, len)
 }
 
@@ -519,11 +513,7 @@ pub(crate) fn materialize_jit_view_descriptors(
         let plan = plans
             .get(path)
             .ok_or_else(|| format!("no view descriptor plan for '{path}'"))?;
-        let mut words = vec![
-            u64::from(plan.collection),
-            plan.len,
-            u64::from(plan.hash as u32),
-        ];
+        let mut words = vec![u64::from(plan.collection), plan.len];
         for entry in &plan.entries {
             words.push(match entry {
                 ViewDescriptorEntry::Storage(DirectStorageBinding::Absolute(address)) => {
@@ -2524,7 +2514,7 @@ fn host_extern_arguments(
                 types::I64,
                 MemFlags::trusted().with_readonly(),
                 desc,
-                -3 * 8,
+                -2 * 8,
             );
             let whole = builder.ins().icmp_imm(IntCC::Equal, kind, 0);
             let zero = builder.ins().iconst(types::I32, 0);
