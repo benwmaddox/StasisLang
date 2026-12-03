@@ -22,11 +22,11 @@ global title: Title;
 function fill_title(target: Title, width: i32): void {
     target.width = width;
     target.marks[1] = target.width + 1;
+    target.text[5] = 33;
 }
 
 function title_is_intact(): bool {
     title.text[0] = 72;
-    title.text[5] = 33;
     fill_title(title, 7);
     return title.width == 7 && title.marks[0] == 0 && title.marks[1] == 8 && title.text[0] == 72 && title.text[5] == 33;
 }

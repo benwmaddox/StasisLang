@@ -35,7 +35,7 @@ pub(crate) enum MemberKind {
         len: u64,
     },
     /// `ascii[len]` / `utf8[len]` text bytes. Its length cells live outside the
-    /// block, so a struct view cannot reach it.
+    /// block, so a struct view reaches only its bytes.
     Text {
         element: TypeId,
         len: u64,
@@ -111,7 +111,7 @@ pub(crate) fn leaf_place(
                     array_len: None,
                 })
             }
-            (MemberKind::Array { element, len }, true) => {
+            (MemberKind::Array { element, len } | MemberKind::Text { element, len }, true) => {
                 return Ok(LeafPlace {
                     scale,
                     row: member.row,
@@ -192,7 +192,7 @@ pub(crate) fn instance_place<'a, Root>(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StructBlocks {
     layouts: StructBlockLayouts,
-    /// A struct type with an instance outside any block, and that instance.
+    /// Each struct type with an instance outside any block, and why it cannot be viewed.
     unplaced: BTreeMap<TypeId, String>,
 }
 
@@ -215,7 +215,16 @@ impl StructBlocks {
                 continue;
             };
             if instance_place(path, roots, analysis, types).is_none() {
-                unplaced.entry(struct_type).or_insert_with(|| path.clone());
+                unplaced.entry(struct_type).or_insert_with(|| {
+                    let name = types
+                        .type_info(struct_type)
+                        .map_or("?", |info| info.name.as_str());
+                    let reason = match analysis.struct_block_layouts.get(&struct_type) {
+                        Some(Err(reason)) => reason.clone(),
+                        _ => format!("'{path}' is not in a state block"),
+                    };
+                    format!("fields of struct '{name}' cannot be reached through a parameter or local: {reason}")
+                });
             }
         }
         Self {
@@ -226,9 +235,7 @@ impl StructBlocks {
 
     fn require_placed(&self, struct_type: TypeId) -> Result<(), String> {
         match self.unplaced.get(&struct_type) {
-            Some(path) => Err(format!(
-                "a view of struct type {struct_type} cannot be addressed: '{path}' is not in a state block"
-            )),
+            Some(reason) => Err(reason.clone()),
             None => Ok(()),
         }
     }

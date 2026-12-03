@@ -82,8 +82,8 @@ The following keep their own storage and are not addressable through a struct vi
 - storage the host binds (input tables, graphics command buffers);
 - typed collections (pools, maps, queues).
 
-A struct's text bytes (`hud: ascii[48]`) are a lane of its block, but the text cannot yet be reached
-through a struct view, because its `.length` cells are outside the block.
+A struct's text bytes (`hud: ascii[48]`) are a lane of its block, but its `.length` cells are outside
+the block. A struct view reaches the bytes (`self.hud[i]`), not the length.
 
 A struct that contains one of these is rejected as a view parameter with a clear diagnostic. There
 is no hashed fallback.

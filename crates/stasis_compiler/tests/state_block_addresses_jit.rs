@@ -208,3 +208,20 @@ fn returning_to_an_earlier_layout_keeps_current_values() {
     );
     assert_eq!(process.execute_i32_noarg_by_name("player_x"), Ok(7));
 }
+
+#[test]
+fn a_struct_outside_blocks_cannot_be_reached_through_a_parameter() {
+    let _lock = jit_test_lock();
+    let mut process = JitProcess::new();
+    process.set_required_emit_roots(&["main".to_string()]);
+    process.upsert_file(
+        "main.stasis",
+        "struct S { x: i32; pool: Pool<i32, 4>; }\nglobal s: S;\n\
+         function f(v: S): i32 { return v.x; }\nfunction main(): i32 { return f(s); }\n",
+    );
+    let error = format!("{:?}", process.compile().expect_err("a pool has no layout"));
+    assert!(
+        error.contains("fields of struct 'S' cannot be reached") && error.contains("'S.pool'"),
+        "{error}"
+    );
+}
