@@ -12608,7 +12608,6 @@ pub(crate) fn emit_simple_expression(
         }),
         SimpleExpr::StringLiteral(value) => {
             let literal_id = hash_string_literal(value);
-            stasis_dynload::upsert_jit_string_literal(literal_id, value);
             let string_type_id = if let Some(expected) = expected_type.filter(|expected| {
                 type_table.type_info(*expected).is_some_and(|info| {
                     matches!(
@@ -14629,7 +14628,6 @@ pub(crate) fn emit_constant_value(
         }),
         ConstantValue::String { value, type_id } => {
             let literal_id = hash_string_literal(value);
-            stasis_dynload::upsert_jit_string_literal(literal_id, value);
             Ok(ValueBinding {
                 value: builder.ins().iconst(types::I32, i64::from(literal_id)),
                 type_id: *type_id,
