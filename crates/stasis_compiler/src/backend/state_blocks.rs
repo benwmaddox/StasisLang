@@ -529,7 +529,6 @@ pub(crate) fn plan_block_places(
         }
         true
     };
-    let host_owned = |path: &str| path.contains("gfx_cmd") || path.starts_with("host_");
 
     fn walk_whole(
         layouts: &StructBlockLayouts,
@@ -629,7 +628,7 @@ pub(crate) fn plan_block_places(
 
     let mut blocks = Vec::new();
     for (path, type_id) in global_path_types {
-        if !is_root(path) || host_owned(path) {
+        if !is_root(path) {
             continue;
         }
         let mut leaves = Vec::new();
