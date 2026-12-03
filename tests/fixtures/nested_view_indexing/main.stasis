@@ -17,7 +17,8 @@ struct Title {
 }
 
 global app: App;
-global title: Title;
+// A game may use the `host_` prefix for its own structs.
+global host_title: Title;
 
 function fill_title(target: Title, width: i32): void {
     target.width = width;
@@ -26,9 +27,9 @@ function fill_title(target: Title, width: i32): void {
 }
 
 function title_is_intact(): bool {
-    title.text[0] = 72;
-    fill_title(title, 7);
-    return title.width == 7 && title.marks[0] == 0 && title.marks[1] == 8 && title.text[0] == 72 && title.text[5] == 33;
+    host_title.text[0] = 72;
+    fill_title(host_title, 7);
+    return host_title.width == 7 && host_title.marks[0] == 0 && host_title.marks[1] == 8 && host_title.text[0] == 72 && host_title.text[5] == 33;
 }
 
 function selected_column(): i32 {
