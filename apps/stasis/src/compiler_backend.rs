@@ -7625,9 +7625,7 @@ mod tests {
     #[cfg(windows)]
     use object::{Object, ObjectSection};
     #[cfg(unix)]
-    use stasis_dynload::{
-        invoke_i32_i32_i32_to_i32, invoke_i32_to_i32, invoke_noarg_i32, Library as DynamicLibrary,
-    };
+    use stasis_dynload::{invoke_noarg_i32, Library as DynamicLibrary};
     #[cfg(windows)]
     use stasis_dynload::{invoke_noarg_u64, Library as DynamicLibrary};
     use stasis_runner::swap::contracts::{CompileRequest, CompileStatus, RequestId, TargetMode};
