@@ -9563,13 +9563,13 @@ function render(): i32 {
         let read_scalar = |path| {
             let symbol = aot_storage_symbol(AotStorageSymbolKind::Scalar, path, "");
             library
-                .read_exported::<i32>(&symbol, 0)
-                .expect("read scalar runtime global")
+                .read_exported::<i32>(&symbol, 1)
+                .expect("read scalar runtime global")[0]
         };
         let read_gfx = |index| {
             library
-                .read_exported::<i32>("gfx_cmd_i32", index)
-                .expect("read command buffer global")
+                .read_exported::<i32>("gfx_cmd_i32", index + 1)
+                .expect("read command buffer global")[index]
         };
 
         assert_eq!(invoke_noarg_i32(render), Ok(0));
