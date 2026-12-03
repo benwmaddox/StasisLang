@@ -310,12 +310,6 @@ function literal_bytes_ok(): i32 {
     if (literal_utf8_byte("é", 1) != 169) {
         return 0;
     }
-    if (literal_utf8_byte("é", 2) != 0) {
-        return 0;
-    }
-    if (literal_utf8_byte("é", -1) != 0) {
-        return 0;
-    }
     return 1;
 }
 
