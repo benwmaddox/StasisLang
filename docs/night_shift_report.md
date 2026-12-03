@@ -2543,3 +2543,14 @@ Verification: `stasis_compiler` lib and all 50 test targets (1226 tests),
 `stasis_dynload`/`stasis_runner`/`stasis_browser_compiler` libs (165), the
 Android runtime C test, web host node tests (322), the desktop input seam,
 web packages of TowerIdle and Brickout Defense played in the browser.
+
+## 2026-12-03: hot-render analysis on image-heavy games
+
+- A flow with an unknown render bound no longer carries ordered draw pairs.
+  With 311 images that table reached about 96,000 string pairs, merged at
+  every call. Nothing published reads it once a bound is unknown.
+- Each function body is analyzed once per set of image arguments.
+- Hamster Haven Tycoon, one trivial test, release build: 88.1 s -> 1.7 s.
+
+Verification: 32 `hot_render` tests. The old and new analysis gave identical
+results on 17 games and 500 generated programs.
