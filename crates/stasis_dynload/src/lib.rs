@@ -19,6 +19,11 @@ pub use atlas_native_bridge::*;
 pub use atlas_placement::*;
 pub use dynamic_library::{atomic_rename_no_replace, Library};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod jit_unwind;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use jit_unwind::register_jit_unwind_table;
+
 #[cfg(windows)]
 mod aot_probe_session;
 #[cfg(windows)]
