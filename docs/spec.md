@@ -1326,6 +1326,8 @@ Ordinary floating-point replay retains the same-target profile from section 4.3.
 - No dynamic allocation.
 - No hidden copies (no implicit copy temporaries inserted by language semantics).
 - Struct arrays lower from AoS syntax to SoA backing storage.
+- An array of structs cannot hold a text field (`ascii[N]` or `utf8[N]`, directly or in a nested
+  struct); that is a compile error. A single struct may hold text.
 - Layout is deterministic and compile-time known.
 - Every global struct and every global array of structs is one contiguous block. Its members
   are ordered by alignment, largest first, then by name, so no member needs padding; a struct's
