@@ -10,6 +10,7 @@ use crate::backend::compile_analysis::{
     is_i32_numeric_type, is_nested_fixed_array_collection_path,
     resolve_extern_call_signatures_with, ConstantValue,
 };
+use crate::backend::emit::text_comparison_error;
 use crate::backend::hash::{hash_global_path, hash_string_literal};
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
@@ -8187,6 +8188,24 @@ fn encode_condition(
 ) -> Result<(), String> {
     match value {
         SimpleCondition::Comparison { lhs, op, rhs } => {
+            let operand_types = [lhs, rhs].map(|operand| comparison_operand_type(operand, context));
+            if operand_types
+                .iter()
+                .flatten()
+                .any(|type_id| is_text_collection_type(*type_id, context.types))
+            {
+                let [lhs_type, rhs_type] =
+                    operand_types.map(|type_id| type_id.unwrap_or(TYPE_ID_VOID));
+                if let Some(error) = text_comparison_error(*op, lhs_type, rhs_type, context.types) {
+                    return Err(error);
+                }
+                return encode_text_comparison(
+                    *op,
+                    [(lhs, lhs_type), (rhs, rhs_type)],
+                    context,
+                    out,
+                );
+            }
             if is_wide_literal(lhs) {
                 // `4294967296 < value`: the literal takes the `i64` lane of
                 // the other side. Both are encoded in order into buffers, so
@@ -8224,6 +8243,105 @@ fn encode_condition(
             out.push(0x45);
         }
     }
+    Ok(())
+}
+
+/// The type of a comparison operand, when it is known without encoding it.
+fn comparison_operand_type(value: &SimpleExpr, context: &EncodeContext<'_>) -> Option<TypeId> {
+    let SimpleExpr::Call {
+        target,
+        args,
+        resolved_target,
+        ..
+    } = value
+    else {
+        return infer_web_call_argument_type(value, context);
+    };
+    match resolved_target {
+        Some(ResolvedCallTarget::Function(id)) => context
+            .resolved_function_indices
+            .get(id)
+            .and_then(|index| context.signatures.get(*index as usize))
+            .map(|signature| signature.result),
+        None if asset_path_call(target, args).is_some() => context.types.string_literal_type_id(),
+        _ => None,
+    }
+}
+
+/// `==` or `!=` on two texts: equal `.length`, then byte by byte.
+fn encode_text_comparison(
+    op: ComparisonOp,
+    operands: [(&SimpleExpr, TypeId); 2],
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    const BLOCK: u8 = 0x02;
+    const LOOP: u8 = 0x03;
+    const VOID: u8 = 0x40;
+    const END: u8 = 0x0b;
+    const BR: u8 = 0x0c;
+    const BR_IF: u8 = 0x0d;
+    const I32_NE: u8 = 0x47;
+    const I32_GT_U: u8 = 0x4b;
+    const I32_GE_U: u8 = 0x4f;
+    const I32_ADD: u8 = 0x6a;
+    let words = context
+        .inline
+        .add_locals(&[I32; 2 * ARRAY_WORDS as usize + 3])?;
+    let sides = [words, words + ARRAY_WORDS];
+    let lengths = [words + 2 * ARRAY_WORDS, words + 2 * ARRAY_WORDS + 1];
+    let index = words + 2 * ARRAY_WORDS + 2;
+    let get = |local: u32, out: &mut Vec<u8>| {
+        out.push(0x20);
+        uleb(local, out);
+    };
+    let set = |local: u32, out: &mut Vec<u8>| {
+        out.push(0x21);
+        uleb(local, out);
+    };
+    for ((operand, type_id), first) in operands.into_iter().zip(sides) {
+        encode_array_words(operand, type_id, context, out)?;
+        set_array_words(first, out);
+    }
+    for (first, length) in sides.into_iter().zip(lengths) {
+        encode_array_meta_load(first, "length", out)?;
+        set(length, out);
+        // `.length` is writable, so it must not reach past the text's storage.
+        get(length, out);
+        get(first + ARRAY_LEN, out);
+        out.extend([I32_GT_U, 0x04, VOID, 0x00, END]);
+    }
+    // The outer block yields the answer; the inner one is left when they differ.
+    let (equal, different) = match op {
+        ComparisonOp::Eq => (1, 0),
+        _ => (0, 1),
+    };
+    out.extend([BLOCK, I32, BLOCK, VOID]);
+    get(lengths[0], out);
+    get(lengths[1], out);
+    out.extend([I32_NE, BR_IF, 0]);
+    push_i32(0, out);
+    set(index, out);
+    out.extend([BLOCK, VOID, LOOP, VOID]);
+    get(index, out);
+    get(lengths[0], out);
+    out.extend([I32_GE_U, BR_IF, 1]);
+    for first in sides {
+        get(first + ARRAY_DATA, out);
+        get(index, out);
+        out.push(I32_ADD);
+        encode_memory_load(TYPE_ID_U8, out)?;
+    }
+    out.extend([I32_NE, BR_IF, 2]);
+    get(index, out);
+    push_i32(1, out);
+    out.push(I32_ADD);
+    set(index, out);
+    out.extend([BR, 0, END, END]);
+    push_i32(equal, out);
+    out.extend([BR, 1, END]);
+    push_i32(different, out);
+    out.push(END);
     Ok(())
 }
 
