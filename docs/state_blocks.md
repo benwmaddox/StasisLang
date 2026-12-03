@@ -71,15 +71,19 @@ field by name. Only compiled guest code changes.
   migration does now. Every function that bakes an offset or a block address depends on the layout
   digest, so the swap re-lowers it.
 
+Packaged games register nothing at startup and contain no registry. The mobile runtime gets the
+globals it uses every frame as addresses, in `StasisHostGlobals`. In development builds, seeding,
+migration, inspect, replay and the Android Workshop find a global by its exact name (`StateName`).
+
 ## Not in blocks
 
 The following keep their own storage and are not addressable through a struct view:
 
 - storage the host binds (input tables, graphics command buffers);
-- typed collections (pools, maps, queues);
-- text arrays in native builds, until their `.length` cells have offsets. Wasm blocks hold a
-  struct's text bytes (`hud: ascii[48]`) as a lane; the text cannot yet be reached through a
-  struct view.
+- typed collections (pools, maps, queues).
+
+A struct's text bytes (`hud: ascii[48]`) are a lane of its block, but its `.length` cells are outside
+the block. A struct view reaches the bytes (`self.hud[i]`), not the length.
 
 A struct that contains one of these is rejected as a view parameter with a clear diagnostic. There
 is no hashed fallback.
@@ -90,16 +94,15 @@ is no hashed fallback.
    activates it with defaults when the generation goes live. A fresh block takes over each field's
    current values, so growth keeps the old rows. Snapshot and rollback copy whole blocks.
    Activation checks that every block field's registry entry and slot point into the block.
-   Compiled code uses block addresses as constants, and JIT view descriptor entries hold the
-   field's address in the block instead of its slot.
+   Compiled code uses block addresses as constants.
 2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<instance>_<digest>`) holding
    the defaults at their offsets. A covered field binds to `block symbol + offset`. Standalone executables define the blocks in their storage
    object. Bundle and Android builds define them in the generated C storage, from
    `ProgramSnapshot::state_blocks()`, with the same bytes. The replay snapshot bridge reads and
    writes a block-held field at its place inside the block.
-3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
-   removed. Not done for native code yet: a field access still loads the field's address from the
-   descriptor first.
+3. Done: base + offset lowering. A native view is `{base, index, len}`, and an array-of-structs
+   parameter is `{base, len}`. The descriptor tables are deleted. Native and Wasm code take every
+   offset from the same layout code (`state_blocks.rs`).
 4. Array parameters by address. Done for arrays of `u8`, `u16`, `i32`, `bool`, `u32`, `f32`,
    `f64` and enums (an enum value is an `i32`) and for text (`ascii[]`, `utf8[]`): the parameter is
    `{data, len, length, char_length}`. The callee loads and stores at
@@ -118,8 +121,7 @@ is no hashed fallback.
    test runner reads a test's returned message from that record. Such
    a function is never expanded inline. Any other array expression is a compile error. The
    emitter no longer imports any runtime helper that finds storage by name hash: a global, array
-   element or field without direct storage is a compile error, and a `foreach` over a global
-   struct array finds its descriptor by path at compile time.
+   element or field without direct storage is a compile error.
    `crates/stasis_compiler/tests/no_name_hash_lookups.rs` checks the AOT objects of the Brickout
    Defense and Swarm Field samples for such calls.
 5. Done: Wasm struct views. Wasm lays each root struct instance and struct collection out as a

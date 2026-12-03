@@ -298,13 +298,19 @@ impl AotProcess {
         );
         bind_aot_fields_to_blocks(&mut direct_storage, &block_plans)
             .map_err(crate::compiler::CompileError::Backend)?;
-        crate::backend::emit::attach_view_descriptor_plans(
-            &mut direct_storage,
-            &analysis.global_path_types,
-            &analysis.collection_infos,
-            &analysis.named_struct_field_types,
-            &analysis_type_table,
-        );
+        let block_addresses = block_plans
+            .iter()
+            .map(|plan| {
+                let address = crate::backend::emit::BlockAddress::Symbol(plan.symbol());
+                (plan.path.clone(), address)
+            })
+            .collect();
+        direct_storage.struct_views =
+            std::sync::Arc::new(crate::backend::emit::StructViewStorage::new(
+                analysis,
+                &analysis_type_table,
+                &block_addresses,
+            ));
         let compiled_body_hashes: HashMap<FunctionId, u64> = self
             .artifacts
             .iter()
@@ -3393,8 +3399,8 @@ mod tests {
                 // passes the struct array through the call ABI.
                 expected_clif_markers: &[
                     ("main", &["call fn"]),
-                    // Struct-array parameters read their collection descriptor; no runtime call.
-                    ("mutate", &["load.i64", "iadd"]),
+                    // A field is address arithmetic and one load of its value.
+                    ("mutate", &["load.i32", "iadd", "!load.i64"]),
                 ],
             },
             ParityCorpusCase {
@@ -3405,8 +3411,11 @@ mod tests {
                 expected_string_literals: &[],
                 expected_collection_max_lengths: &[("items", 1)],
                 // `middle` is expanded into main. `leaf` is large enough to stay a
-                // real call and reads its field through the view's descriptor.
-                expected_clif_markers: &[("main", &["call fn"]), ("leaf", &["load.i64"])],
+                // real call and reads its field with one load.
+                expected_clif_markers: &[
+                    ("main", &["call fn"]),
+                    ("leaf", &["load.i32", "!load.i64"]),
+                ],
             },
         ]
     }
@@ -3497,9 +3506,13 @@ mod tests {
                 panic!("missing captured CLIF for function '{}'", function_name)
             });
             for marker in *markers {
+                // A leading '!' marks text that must be absent.
+                let (marker, expected) = marker
+                    .strip_prefix('!')
+                    .map_or((*marker, true), |marker| (marker, false));
                 assert!(
-                    clif.contains(marker),
-                    "missing CLIF marker '{}' in fixture '{}' function '{}':\n{}",
+                    clif.contains(marker) == expected,
+                    "wrong CLIF marker '{}' in fixture '{}' function '{}':\n{}",
                     marker,
                     case.label,
                     function_name,

@@ -3653,32 +3653,6 @@ fn restore_state_blocks(snapshot: &HashMap<StateBlockKey, StateBlockSnapshot>) {
     }
 }
 
-fn view_descriptors() -> &'static Mutex<HashMap<Vec<u64>, Box<[u64]>>> {
-    static TABLE: OnceLock<Mutex<HashMap<Vec<u64>, Box<[u64]>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Words a view descriptor keeps before its first field entry: kind and length
-/// (see docs/view_slot_tables.md).
-pub const VIEW_DESCRIPTOR_HEADER_WORDS: usize = 2;
-
-/// Interns an immutable struct-view descriptor and returns the address of its
-/// first field entry. Identical words always return the same address, so code
-/// compiled for an unchanged layout keeps a valid descriptor; the table is only
-/// cleared together with the storage slots its entries point to.
-pub fn intern_view_descriptor(words: &[u64]) -> Result<usize, String> {
-    if words.len() < VIEW_DESCRIPTOR_HEADER_WORDS {
-        return Err("view descriptor is missing its header".to_string());
-    }
-    let mut table = view_descriptors()
-        .lock()
-        .expect("view descriptor table mutex poisoned");
-    let stored = table
-        .entry(words.to_vec())
-        .or_insert_with(|| words.to_vec().into_boxed_slice());
-    Ok(stored.as_ptr() as usize + VIEW_DESCRIPTOR_HEADER_WORDS * std::mem::size_of::<u64>())
-}
-
 /// Provision direct scalar storage, using `default_bits` only when this runtime
 /// first creates its owned backing. The bit pattern is interpreted according
 /// to `kind`; existing owned, fallback, and externally registered values are
@@ -4551,11 +4525,6 @@ fn clear_registered_global_storage_unlocked() {
     block_lane_keys()
         .lock()
         .expect("block lane key table mutex poisoned")
-        .clear();
-    // Descriptors hold slot addresses, so they share the slots' lifetime.
-    view_descriptors()
-        .lock()
-        .expect("view descriptor table mutex poisoned")
         .clear();
     direct_array_required_lengths()
         .lock()
@@ -10010,16 +9979,6 @@ mod tests {
         StateName::of(&format!("test_{id}"))
     }
     use std::sync::MutexGuard;
-
-    #[test]
-    fn a_view_descriptor_header_is_kind_and_len_only() {
-        let address = intern_view_descriptor(&[1, 4, 0xfeed]).expect("intern");
-        let entries = address as *const u64;
-        // SAFETY: the descriptor lives in the interned table for the whole test.
-        let [kind, len, first] = unsafe { [*entries.sub(2), *entries.sub(1), *entries] };
-        assert_eq!((kind, len, first), (1, 4, 0xfeed));
-        assert_eq!(VIEW_DESCRIPTOR_HEADER_WORDS, 2);
-    }
 
     /// Text as compiled code passes it: the bytes, their capacity, and the `.length` and
     /// `.char_length` cells.

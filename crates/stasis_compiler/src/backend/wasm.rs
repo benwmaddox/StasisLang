@@ -1130,144 +1130,8 @@ fn struct_view_base(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
 ) -> i32 {
-    struct_block_place(path, block_offsets, analysis, types).map_or(0, |(base, _)| base as i32)
-}
-
-/// A struct instance's sub-block: its offset and element count `N`. A member
-/// `k` of a block of `N` elements starts at `N * start_k`; an array of `m`
-/// structs inside a single struct is a sub-block of `m` elements.
-fn struct_block_place(
-    path: &str,
-    block_offsets: &BTreeMap<String, u32>,
-    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
-    types: &TypeTable,
-) -> Option<(u32, u64)> {
-    use crate::backend::state_blocks::MemberKind;
-    let (root, offset) = block_offsets.iter().find(|(root, _)| {
-        path == root.as_str()
-            || path
-                .strip_prefix(root.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-    })?;
-    let root_type = *analysis.global_path_types.get(root)?;
-    let (mut count, mut element) = match analysis.collection_infos.get(root) {
-        Some(info) => (
-            u64::try_from(info.len).ok()?,
-            types.indexed_element_type_id(root_type)?,
-        ),
-        None => (1, root_type),
-    };
-    let mut base = u64::from(*offset);
-    let rest = path[root.len()..].trim_start_matches('.');
-    for segment in rest.split('.').filter(|segment| !segment.is_empty()) {
-        let layout = analysis.struct_block_layouts.get(&element)?.as_ref().ok()?;
-        let member = layout.member(segment)?;
-        base += count * member.start;
-        match member.kind {
-            MemberKind::Struct(inner) => element = inner,
-            MemberKind::StructArray {
-                element: inner,
-                len,
-            } if count == 1 => {
-                element = inner;
-                count = len;
-            }
-            _ => return None,
-        }
-    }
-    Some((u32::try_from(base).ok()?, count))
-}
-
-/// Struct block layouts, for addressing struct views by offset.
-struct StructBlocks<'a> {
-    layouts: &'a crate::backend::state_blocks::StructBlockLayouts,
-    /// A struct type with an instance outside any block, and that instance.
-    unplaced: BTreeMap<TypeId, String>,
-}
-
-impl<'a> StructBlocks<'a> {
-    fn new(
-        analysis: &'a crate::backend::compile_analysis::CompileAnalysisCache,
-        types: &TypeTable,
-        block_offsets: &BTreeMap<String, u32>,
-    ) -> Self {
-        let mut unplaced = BTreeMap::new();
-        for (path, type_id) in &analysis.global_path_types {
-            let struct_type = if analysis.named_struct_field_types.contains_key(type_id) {
-                *type_id
-            } else if let Some(element) = types
-                .indexed_element_type_id(*type_id)
-                .filter(|element| analysis.named_struct_field_types.contains_key(element))
-            {
-                element
-            } else {
-                continue;
-            };
-            if struct_block_place(path, block_offsets, analysis, types).is_none() {
-                unplaced.entry(struct_type).or_insert_with(|| path.clone());
-            }
-        }
-        Self {
-            layouts: &analysis.struct_block_layouts,
-            unplaced,
-        }
-    }
-
-    /// Where `suffix` (a field path) sits in a view of `struct_type`.
-    fn place(
-        &self,
-        struct_type: TypeId,
-        suffix: &str,
-    ) -> Result<crate::backend::state_blocks::LeafPlace, String> {
-        if let Some(path) = self.unplaced.get(&struct_type) {
-            return Err(format!(
-                "web struct view of type {struct_type} cannot be addressed: '{path}' is not in a state block"
-            ));
-        }
-        crate::backend::state_blocks::leaf_place(self.layouts, struct_type, suffix)
-    }
-
-    /// An array of `len` structs that is member `field` of `struct_type`:
-    /// the member's start, `len`, the element type and its size.
-    fn struct_array_member(
-        &self,
-        struct_type: TypeId,
-        field: &str,
-    ) -> Result<Option<(u64, u64, TypeId, u64)>, String> {
-        use crate::backend::state_blocks::MemberKind;
-        let Some(Ok(mut layout)) = self.layouts.get(&struct_type).map(|layout| layout.as_ref())
-        else {
-            return Ok(None);
-        };
-        let mut start = 0u64;
-        let mut segments = field.split('.').peekable();
-        while let Some(segment) = segments.next() {
-            let Some(member) = layout.member(segment) else {
-                return Ok(None);
-            };
-            start += member.start;
-            match (&member.kind, segments.peek().is_none()) {
-                (MemberKind::StructArray { element, len }, true) => {
-                    if let Some(path) = self.unplaced.get(&struct_type) {
-                        return Err(format!(
-                            "web struct view of type {struct_type} cannot be addressed: '{path}' is not in a state block"
-                        ));
-                    }
-                    let size = match self.layouts.get(element) {
-                        Some(Ok(inner)) => inner.size,
-                        _ => return Ok(None),
-                    };
-                    return Ok(Some((start, *len, *element, size)));
-                }
-                (MemberKind::Struct(inner), false) => match self.layouts.get(inner) {
-                    Some(Ok(inner)) => layout = inner,
-                    _ => return Ok(None),
-                },
-                _ => return Ok(None),
-            }
-        }
-        Ok(None)
-    }
+    crate::backend::state_blocks::instance_place(path, block_offsets, analysis, types)
+        .map_or(0, |place| (*place.root as u64 + place.offset) as i32)
 }
 
 /// Wasm linear memory: every state path's storage, and each struct instance's block.
@@ -1754,7 +1618,8 @@ fn encode_module(
             .as_ref()
             .is_some_and(|plan| plan.required_bytes > 0);
     let struct_scalars = build_struct_scalars(analysis, types, &block_offsets);
-    let struct_blocks = StructBlocks::new(analysis, types, &block_offsets);
+    let struct_blocks =
+        crate::backend::state_blocks::StructBlocks::new(analysis, types, &block_offsets);
 
     let mut wasm_signatures = Vec::new();
     let mut wasm_signature_indices = BTreeMap::new();
@@ -2742,7 +2607,7 @@ fn encode_function(
     signatures: &[Signature],
     inline_bodies: &InlineBodies,
     byte_ops: &BTreeMap<ByteOp, u32>,
-    struct_blocks: &StructBlocks<'_>,
+    struct_blocks: &crate::backend::state_blocks::StructBlocks,
 ) -> Result<Vec<u8>, String> {
     crate::backend::compile_analysis::validate_owned_local_fixed_array_contract(hir, types)?;
     let mut local_declarations = Vec::new();
@@ -3133,7 +2998,7 @@ fn collect_local(
 
 #[derive(Clone)]
 struct EncodeContext<'a> {
-    struct_blocks: &'a StructBlocks<'a>,
+    struct_blocks: &'a crate::backend::state_blocks::StructBlocks,
     /// Function index of each generated bulk byte operation.
     byte_ops: &'a BTreeMap<ByteOp, u32>,
     locals: BTreeMap<String, LocalBinding>,

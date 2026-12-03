@@ -992,48 +992,38 @@ Reference/view bindings for struct/element parameters are not rebindable inside 
 
 #### 7.1.1 Struct View ABI (Lowering Model)
 
-Struct and struct-element parameters lower to an explicit "struct view" ABI. On native backends
-(JIT and AOT) a view is three words:
-- `desc: i64`, the address of the backing instance's view descriptor
+Struct and struct-element parameters lower to an explicit "struct view" ABI of three words:
+- `base`, the address of the block that holds the instance (a pointer in native code, a memory
+  offset in Wasm)
 - `index: i32`
-- `len: i32`
-
-Every global struct instance and every global collection of structs has one immutable descriptor,
-built from the state layout. It holds one entry per leaf field of the struct type, in sorted field
-order. Each entry is that field's storage (a scalar, a lane of a struct collection, or a fixed-array
-field), or the descriptor of an array-of-structs field. Its header records the instance kind and its
-element count. `docs/view_slot_tables.md` gives the layout.
+- `len: i32`, the block's element count
 
 Interpretation:
 - Single struct view (for example a global `pipe: Pipe` passed as `read_active(pipe)`):
-  `desc = pipe's descriptor`, `index = 0`, `len = 1`. A whole struct is a collection of one.
+  `base = pipe's address`, `index = 0`, `len = 1`. A whole struct is a block of one element.
 - Array element view (for example `enemies[i]` passed as `damage(enemies[i], 5)`):
-  `desc = enemies' descriptor`, `index = i`, `len = enemies.max_length`.
+  `base = enemies' address`, `index = i`, `len = enemies.max_length`.
 
 Field access on a struct view:
-- A field is reached by address: the field's descriptor entry gives its storage, and the element
-  is `index` values along it. No field is looked up by name at run time, and there is no runtime
-  branch between whole-struct and element views.
+- A field is at `base + len * scale + index * row`, where `scale` and `row` are compile-time
+  constants of the struct type (`docs/state_blocks.md`). An access is one load or store. Nothing
+  is looked up by name or through a table.
 - `index` is checked against `len` unless lowering has proven it.
-- A fixed-array field `self.items[j]` is row `index` of the field's lane, checked against the
-  array's fixed length. An array-of-structs field `self.items[j].f` goes through the nested
-  collection's descriptor; it is addressable through a whole-struct view.
-- An array-of-structs parameter (`all: Enemy[]`) is passed as its collection descriptor's
-  address. Element access, `foreach` and `.max_length` read through that descriptor.
+- A fixed-array field `self.items[j]` is checked against the array's fixed length. An
+  array-of-structs field `self.items[j].f` is a block inside the instance, addressed the same way.
+- An array-of-structs parameter (`all: Enemy[]`) is the array's address and element count.
+- A struct type with an instance outside any block, such as one that holds a pool, cannot be
+  accessed through a view. That is a compile error.
 - Creating an alias to an arbitrarily indexed element of a statically named fixed collection
   performs the fatal bounds check once. Every field load or store through that unchanged alias
-  reuses the validated `{desc, index, len}` instead of repeating the check. A compiler-proven
+  reuses the validated `{base, index, len}` instead of repeating the check. A compiler-proven
   index omits even the alias-creation check.
 
-A host extern's struct parameter is one address per field (`docs/host_extern_arrays.md`). Wasm keeps its own view lowering; its field accesses are already linear-memory
-addresses.
+A host extern's struct parameter is one address per field (`docs/host_extern_arrays.md`).
 
 Rationale:
 - One signature accepts either a single global struct or an element of a struct array.
-- Descriptor addresses are fixed when the code is compiled, so a field access costs a few loads
-  rather than a hash and a runtime lookup.
-- A layout change rebuilds the descriptors, and re-lowers every function that bakes their field
-  positions or addresses.
+- A layout change re-lowers every function that bakes the changed offsets.
 
 ### 7.2 Receiver-Scoped Resolution
 
