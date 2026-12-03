@@ -3165,94 +3165,13 @@ fn runtime_library_file_names() -> &'static [&'static str] {
     &["libstasis_graphics.so", "stasis_graphics.so"]
 }
 
-pub fn clear_jit_string_literal_table() {
-    let table = jit_string_literal_table();
-    let mut guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return;
-    }
-    guard.clear();
-}
-
-pub fn begin_jit_string_literal_staging() -> Result<(), String> {
-    JIT_STRING_LITERAL_STAGE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_some() {
-            return Err("JIT string literal staging is already active on this thread".to_string());
-        }
-        *slot = Some(JitStringLiteralStage::default());
-        Ok(())
-    })
-}
-
-pub fn finish_jit_string_literal_staging() -> Result<HashMap<i32, String>, String> {
-    JIT_STRING_LITERAL_STAGE.with(|slot| {
-        let stage = slot
-            .borrow_mut()
-            .take()
-            .ok_or_else(|| "JIT string literal staging is not active".to_string())?;
-        if let Some(error) = stage.collision {
-            Err(error)
-        } else {
-            Ok(stage.literals)
-        }
-    })
-}
-
-pub fn replace_jit_string_literal_table(literals: &HashMap<i32, String>) {
-    let table = jit_string_literal_table();
-    let mut guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return;
-    }
-    guard.clear();
-    guard.extend(literals.iter().map(|(id, value)| (*id, value.clone())));
-}
-
-pub fn upsert_jit_string_literal(id: i32, value: &str) {
-    let staged = JIT_STRING_LITERAL_STAGE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(stage) = slot.as_mut() else {
-            return false;
-        };
-        if let Some(previous) = stage.literals.get(&id) {
-            if previous != value && stage.collision.is_none() {
-                stage.collision = Some(format!(
-                    "JIT string literal hash collision for id {id}: '{previous}' vs '{value}'"
-                ));
-            }
-        } else {
-            stage.literals.insert(id, value.to_string());
-        }
-        true
-    });
-    if staged {
-        return;
-    }
-    let table = jit_string_literal_table();
-    let mut guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return;
-    }
-    guard.insert(id, value.to_string());
-}
-
 /// Stops the process, with a message, on an x86-64 CPU that lacks SSE4.1.
 ///
 /// Ahead-of-time compiled Stasis code for x86-64 uses SSE4.1 instructions
-/// (`AOT_X86_64_FEATURES` in the compiler). Every such program registers its
-/// state or its string literals with this runtime before it runs guest code,
-/// so the first registration is where an unsupported CPU is reported, instead
-/// of the program dying later on an illegal instruction.
+/// (`AOT_X86_64_FEATURES` in the compiler). Such a program registers its state
+/// or calls `stasis_aot_require_cpu` before it runs guest code, so an
+/// unsupported CPU is reported there, instead of the program dying later on an
+/// illegal instruction.
 fn require_aot_cpu_features() {
     #[cfg(target_arch = "x86_64")]
     {
@@ -3268,32 +3187,10 @@ fn require_aot_cpu_features() {
     }
 }
 
+/// The CPU check for an ahead-of-time program that may register no state.
 #[no_mangle]
-pub extern "C" fn stasis_jit_clear_string_literal_table() {
+pub extern "C" fn stasis_aot_require_cpu() {
     require_aot_cpu_features();
-    clear_jit_string_literal_table();
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_upsert_string_literal(id: i32, value: *const c_char) {
-    if value.is_null() {
-        return;
-    }
-    #[cfg(windows)]
-    let text = unsafe { std::ffi::CStr::from_ptr(value) };
-    #[cfg(not(windows))]
-    let text = unsafe { std::ffi::CStr::from_ptr(value) };
-    if let Ok(text) = text.to_str() {
-        upsert_jit_string_literal(id, text);
-    }
-}
-
-pub fn jit_string_literal_value(id: i32) -> Option<String> {
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard.get(&id).cloned()
 }
 
 // ============================================================
@@ -8934,18 +8831,7 @@ pub extern "C" fn stasis_jit_collection_i32_load(collection_hash: i32, meta_kind
     if jit_i32_slot_is_registered(derived) {
         return stasis_jit_global_i32_load(derived);
     }
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    let Some(text) = guard.get(&collection_hash) else {
-        return 0;
-    };
-    match meta_kind {
-        1 | 2 => i32::try_from(text.len()).unwrap_or(i32::MAX),
-        3 => i32::try_from(text.chars().count()).unwrap_or(i32::MAX),
-        _ => 0,
-    }
+    0
 }
 
 #[no_mangle]
@@ -9080,39 +8966,12 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
             return 0;
         }
     }
-    let (runtime_value, runtime_array_exists) = {
-        let table = jit_i32_array_global_table();
-        let guard = table.lock().expect("jit global table mutex poisoned");
-        (
-            guard.get(&(collection_hash, field_hash, index)).copied(),
-            guard.keys().any(|(collection, field, _)| {
-                *collection == collection_hash && *field == field_hash
-            }),
-        )
-    };
-    if let Some(value) = runtime_value {
-        return value;
-    }
-    if runtime_array_exists {
-        return 0;
-    }
-
-    // A string literal is represented by its hash while lowering text-view
-    // indexing. Registered/dynamic runtime arrays above must win when they
-    // use the same hash; only an unbound byte view can fall back to the
-    // literal table.
-    if field_hash != 0 {
-        return 0;
-    }
-    let table = jit_string_literal_table();
-    let guard = table
+    jit_i32_array_global_table()
         .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard
-        .get(&collection_hash)
-        .and_then(|text| text.as_bytes().get(idx))
-        .map(|byte| i32::from(*byte))
-        .unwrap_or_default()
+        .expect("jit global table mutex poisoned")
+        .get(&(collection_hash, field_hash, index))
+        .copied()
+        .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -10322,17 +10181,6 @@ type JitF64GlobalMap = std::collections::HashMap<i32, f64>;
 type JitI32ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), i32>;
 type JitF32ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), f32>;
 type JitF64ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), f64>;
-type JitStringLiteralMap = std::collections::HashMap<i32, String>;
-
-#[derive(Default)]
-struct JitStringLiteralStage {
-    literals: JitStringLiteralMap,
-    collision: Option<String>,
-}
-
-thread_local! {
-    static JIT_STRING_LITERAL_STAGE: RefCell<Option<JitStringLiteralStage>> = const { RefCell::new(None) };
-}
 
 fn jit_i32_global_table() -> &'static Mutex<JitI32GlobalMap> {
     static TABLE: OnceLock<Mutex<JitI32GlobalMap>> = OnceLock::new();
@@ -10361,11 +10209,6 @@ fn jit_f32_array_global_table() -> &'static Mutex<JitF32ArrayGlobalMap> {
 
 fn jit_f64_array_global_table() -> &'static Mutex<JitF64ArrayGlobalMap> {
     static TABLE: OnceLock<Mutex<JitF64ArrayGlobalMap>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-fn jit_string_literal_table() -> &'static Mutex<JitStringLiteralMap> {
-    static TABLE: OnceLock<Mutex<JitStringLiteralMap>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -10912,7 +10755,6 @@ mod tests {
     impl Drop for AudioHostReset {
         fn drop(&mut self) {
             install_audio_host_api(None);
-            clear_jit_string_literal_table();
         }
     }
 
@@ -11097,7 +10939,6 @@ mod tests {
         clear_registered_global_memory();
         clear_jit_i32_global_table();
         clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
         TEST_SPRITE_RELEASES.store(0, Ordering::SeqCst);
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
@@ -11129,14 +10970,12 @@ mod tests {
         clear_registered_global_memory();
         clear_jit_i32_global_table();
         clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
     }
 
     #[test]
     fn jit_text_run_replacement_publishes_only_after_host_success() {
         let _guard = test_lock();
         clear_registered_global_memory();
-        clear_jit_string_literal_table();
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
@@ -11181,7 +11020,6 @@ mod tests {
         assert_eq!(replace(0), 0);
         assert_eq!((fonts[0], handles[0], widths[0], heights[0]), before);
         clear_registered_global_memory();
-        clear_jit_string_literal_table();
     }
 
     #[test]
@@ -12014,21 +11852,6 @@ mod tests {
     }
 
     #[test]
-    fn jit_collection_meta_load_reads_string_literal_lengths() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-
-        upsert_jit_string_literal(1234, "hello");
-
-        assert_eq!(stasis_jit_collection_i32_load(1234, 1), 5);
-        assert_eq!(stasis_jit_collection_i32_load(1234, 2), 5);
-        assert_eq!(stasis_jit_collection_i32_load(1234, 3), 5);
-    }
-
-    #[test]
     fn external_url_validates_before_host_dispatch_and_bounds_guest_copy() {
         let _lock = test_lock();
         // A deterministic embedded host never launches a browser.
@@ -12079,45 +11902,13 @@ mod tests {
     }
 
     #[test]
-    fn jit_global_i32_array_load_reads_string_literal_bytes_with_safe_bounds() {
+    fn jit_global_i32_array_load_prefers_registered_arrays_over_runtime_values() {
         let _lock = test_lock();
         clear_registered_global_memory();
         clear_jit_i32_global_table();
         clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-
-        let literal_id = 0x1357_2468i32;
-        upsert_jit_string_literal(literal_id, "52%");
-
-        assert_eq!(
-            stasis_jit_global_i32_array_load(literal_id, 0, 0),
-            i32::from(b'5')
-        );
-        assert_eq!(
-            stasis_jit_global_i32_array_load(literal_id, 0, 1),
-            i32::from(b'2')
-        );
-        assert_eq!(
-            stasis_jit_global_i32_array_load(literal_id, 0, 2),
-            i32::from(b'%')
-        );
-        assert_eq!(stasis_jit_global_i32_array_load(literal_id, 0, 3), 0);
-        assert_eq!(stasis_jit_global_i32_array_load(literal_id, 0, -1), 0);
-
-        clear_jit_string_literal_table();
-    }
-
-    #[test]
-    fn jit_global_i32_array_load_prefers_runtime_arrays_over_literal_hash_collisions() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
 
         let shared_id = 0x2468_1357i32;
-        upsert_jit_string_literal(shared_id, "literal");
-
         stasis_jit_global_i32_array_store(shared_id, 0, 0, 81);
         let mut registered = [91i32, 92];
         register_global_i32_array(shared_id, 0, registered.as_mut_ptr(), registered.len());
@@ -12130,7 +11921,6 @@ mod tests {
         assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 1), 0);
 
         clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
     }
 
     #[test]
@@ -12209,31 +11999,6 @@ mod tests {
         let packed = packed_pixels_to_rgba(&palette, 1, 2, 1).expect("valid pixels");
         assert_eq!(packed, [0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0]);
         assert!(packed_pixels_to_rgba(&palette, 2, 2, 1).is_err());
-    }
-
-    #[test]
-    fn staged_string_literals_do_not_mutate_live_table_before_publish() {
-        let _lock = test_lock();
-        clear_jit_string_literal_table();
-        upsert_jit_string_literal(1, "live");
-
-        begin_jit_string_literal_staging().expect("begin staging");
-        upsert_jit_string_literal(2, "candidate");
-        assert_eq!(jit_string_literal_value(1).as_deref(), Some("live"));
-        assert_eq!(jit_string_literal_value(2), None);
-        let staged = finish_jit_string_literal_staging().expect("finish staging");
-
-        replace_jit_string_literal_table(&staged);
-        assert_eq!(jit_string_literal_value(1), None);
-        assert_eq!(jit_string_literal_value(2).as_deref(), Some("candidate"));
-
-        begin_jit_string_literal_staging().expect("begin collision staging");
-        upsert_jit_string_literal(3, "first");
-        upsert_jit_string_literal(3, "second");
-        assert!(finish_jit_string_literal_staging()
-            .expect_err("hash collision")
-            .contains("collision"));
-        assert_eq!(jit_string_literal_value(3), None);
     }
 
     #[test]

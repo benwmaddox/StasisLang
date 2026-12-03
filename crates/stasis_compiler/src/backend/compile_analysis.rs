@@ -2,7 +2,6 @@
 #![allow(clippy::type_complexity)]
 
 #[cfg(feature = "native")]
-use crate::backend::hash::hash_string_literal;
 use crate::backend::runtime_exports::is_aot_runtime_export_symbol;
 use crate::compiler::{FunctionId, FunctionMeta, SourceFile};
 use crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME;
@@ -2662,8 +2661,6 @@ pub(crate) fn parse_top_level_constant_literal(
         TypeCategory::AsciiView | TypeCategory::Utf8View
     ) {
         let value = parse_constant_string_initializer(name, initializer)?;
-        #[cfg(feature = "native")]
-        stasis_dynload::upsert_jit_string_literal(hash_string_literal(&value), &value);
         return Ok(Some(ConstantValue::String { value, type_id }));
     }
     Ok(None)

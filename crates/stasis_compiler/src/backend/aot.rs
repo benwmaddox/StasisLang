@@ -687,11 +687,6 @@ impl AotProcess {
             }
         }
 
-        let standalone_literal_ids: BTreeSet<i32> = self
-            .referenced_string_literals
-            .values()
-            .flat_map(|ids| ids.iter().copied())
-            .collect();
         let layout = self.state_layout();
         let initialization_plan = self
             .program_snapshot
@@ -699,9 +694,13 @@ impl AotProcess {
             .map(|snapshot| snapshot.state_initialization_plan());
         let exits_windows_process =
             cfg!(windows) && matches!(self.target, stasis_jit::AotTarget::Native);
+        let uses_string_literals = self
+            .referenced_string_literals
+            .values()
+            .any(|ids| !ids.is_empty());
         if layout.scalars.is_empty()
             && layout.collections.is_empty()
-            && standalone_literal_ids.is_empty()
+            && !uses_string_literals
             && !exits_windows_process
         {
             return Ok(None);
@@ -732,18 +731,6 @@ impl AotProcess {
         let mut module = ObjectModule::new(builder);
         let pointer_type = module.target_config().pointer_type();
         let mut registrations = Vec::new();
-        let mut literal_registrations = Vec::new();
-
-        for id in standalone_literal_ids {
-            let value = self.string_literals.get(&id).ok_or_else(|| {
-                format!("standalone AOT string literal {id} is missing from the program table")
-            })?;
-            let mut bytes = value.as_bytes().to_vec();
-            bytes.push(0);
-            let symbol = format!("__stasis_string_literal_{:08x}", id as u32);
-            let data_id = define_standalone_storage_data(&mut module, &symbol, bytes, 1)?;
-            literal_registrations.push((data_id, id));
-        }
 
         // Every field a state block covers lives inside that block's data object.
         let block_plans = self
@@ -922,30 +909,17 @@ impl AotProcess {
         } else {
             None
         };
-        let (clear_literals_id, upsert_literal_id) = if literal_registrations.is_empty() {
-            (None, None)
+        // Registering state checks the CPU. A program with text but no state asks
+        // for the check itself; one with neither may link without the runtime.
+        let require_cpu_id = if uses_string_literals {
+            let signature = module.make_signature();
+            Some(
+                module
+                    .declare_function("stasis_aot_require_cpu", Linkage::Import, &signature)
+                    .map_err(|error| format!("failed to declare CPU check: {error}"))?,
+            )
         } else {
-            let clear_signature = module.make_signature();
-            let clear_id = module
-                .declare_function(
-                    "stasis_jit_clear_string_literal_table",
-                    Linkage::Import,
-                    &clear_signature,
-                )
-                .map_err(|error| format!("failed to declare literal-table reset: {error}"))?;
-            let mut upsert_signature = module.make_signature();
-            upsert_signature.params.push(AbiParam::new(types::I32));
-            upsert_signature.params.push(AbiParam::new(pointer_type));
-            let upsert_id = module
-                .declare_function(
-                    "stasis_jit_upsert_string_literal",
-                    Linkage::Import,
-                    &upsert_signature,
-                )
-                .map_err(|error| {
-                    format!("failed to declare literal-table registration: {error}")
-                })?;
-            (Some(clear_id), Some(upsert_id))
+            None
         };
         let wrapper_symbol = "stasis_aot_standalone_entry".to_string();
         let wrapper_id = module
@@ -994,10 +968,8 @@ impl AotProcess {
         let entry_ref = module.declare_func_in_func(entry_id, &mut context.func);
         let exit_process_ref =
             exit_process_id.map(|id| module.declare_func_in_func(id, &mut context.func));
-        let clear_literals_ref =
-            clear_literals_id.map(|id| module.declare_func_in_func(id, &mut context.func));
-        let upsert_literal_ref =
-            upsert_literal_id.map(|id| module.declare_func_in_func(id, &mut context.func));
+        let require_cpu_ref =
+            require_cpu_id.map(|id| module.declare_func_in_func(id, &mut context.func));
         let register_refs: BTreeMap<_, _> = register_functions
             .into_iter()
             .map(|(key, id)| (key, module.declare_func_in_func(id, &mut context.func)))
@@ -1015,23 +987,14 @@ impl AotProcess {
                 )
             })
             .collect();
-        let literal_registration_refs: Vec<_> = literal_registrations
-            .into_iter()
-            .map(|(data_id, id)| (module.declare_data_in_func(data_id, &mut context.func), id))
-            .collect();
         let mut builder_context = FunctionBuilderContext::new();
         {
             let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
             let block = builder.create_block();
             builder.switch_to_block(block);
             builder.seal_block(block);
-            if let (Some(clear_ref), Some(upsert_ref)) = (clear_literals_ref, upsert_literal_ref) {
-                builder.ins().call(clear_ref, &[]);
-                for (data, id) in literal_registration_refs {
-                    let literal_id = builder.ins().iconst(types::I32, i64::from(id));
-                    let pointer = builder.ins().global_value(pointer_type, data);
-                    builder.ins().call(upsert_ref, &[literal_id, pointer]);
-                }
+            if let Some(require_cpu) = require_cpu_ref {
+                builder.ins().call(require_cpu, &[]);
             }
             for (data, offset, type_name, path_hash, field_hash, len) in registration_refs {
                 let lane = if type_name == "f32" {
@@ -4032,6 +3995,47 @@ function main(): i32 { values[0] = 2; let text: string = label(); return total(v
         assert!(
             symbols.contains("ExitProcess"),
             "native Windows wrapper must terminate with the Stasis result: {symbols:?}"
+        );
+    }
+
+    /// Text is reached at its address, so startup registers no literal. A program
+    /// with text and no state only asks for the CPU check; one with neither may
+    /// link without the runtime.
+    #[test]
+    fn standalone_aot_startup_registers_no_string_literals() {
+        fn runtime_imports(source: &str) -> BTreeSet<String> {
+            let mut process = AotProcess::new();
+            process.upsert_file("main.stasis", source);
+            process.compile().expect("compile");
+            let Some((bytes, _)) = process
+                .compile_standalone_storage_object("aot_fn_0")
+                .expect("storage object")
+            else {
+                return BTreeSet::new();
+            };
+            let object = File::parse(bytes.as_slice()).expect("parse storage object");
+            object
+                .symbols()
+                .filter(|symbol| symbol.is_undefined())
+                .filter_map(|symbol| symbol.name().ok().map(str::to_string))
+                .filter(|name| name.starts_with("stasis_"))
+                .collect()
+        }
+
+        assert_eq!(
+            runtime_imports(
+                "function size(text: ascii[]): i32 { return text.length; }
+function main(): i32 { return size(\"hello\"); }
+"
+            ),
+            BTreeSet::from(["stasis_aot_require_cpu".to_string()])
+        );
+        assert_eq!(
+            runtime_imports(
+                "function main(): i32 { return 0; }
+"
+            ),
+            BTreeSet::new()
         );
     }
 

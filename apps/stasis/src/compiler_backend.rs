@@ -130,12 +130,6 @@ struct EngineBundleManifestFunctionRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct EngineBundleManifestStringLiteralRow {
-    id: i32,
-    value: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct EngineBundleManifestCollectionMaxLengthRow {
     path: String,
     max_length: i32,
@@ -286,8 +280,6 @@ struct EngineBundleManifest {
     #[serde(default)]
     render_construction_lifecycle_version: u32,
     functions: Vec<EngineBundleManifestFunctionRow>,
-    #[serde(default)]
-    string_literals: Option<Vec<EngineBundleManifestStringLiteralRow>>,
     #[serde(default)]
     collection_max_lengths: Option<Vec<EngineBundleManifestCollectionMaxLengthRow>>,
     #[serde(default)]
@@ -1335,15 +1327,6 @@ impl IncrementalCompilerBackend {
                 };
                 // Parsed for manifest forward-compatibility, but not used for behavior today.
                 let _ = manifest.optimization_profile.as_deref();
-                if let Some(literals) = manifest.string_literals.as_ref() {
-                    // AOT code references string literals by hashed ID at runtime. Unlike the JIT path,
-                    // AOT compilation happens out of band from execution, so the runtime table must be
-                    // populated from the bundle manifest before tick/render are called.
-                    stasis_dynload::clear_jit_string_literal_table();
-                    for literal in literals {
-                        stasis_dynload::upsert_jit_string_literal(literal.id, &literal.value);
-                    }
-                }
                 if let Some(entries) = manifest.collection_max_lengths.as_ref() {
                     // Fixed-size arrays/strings rely on .max_length headers stored in the global i32
                     // table. The JIT path seeds these during compilation; AOT must seed them when
@@ -3642,22 +3625,6 @@ fn append_runtime_bridge_field_source(
     Ok(())
 }
 
-fn escape_c_string_literal(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
-            c => out.push_str(&format!("\\x{:02X}", c as u32)),
-        }
-    }
-    out
-}
-
 fn replay_snapshot_c_storage_type(storage_type: &str) -> Option<&'static str> {
     match storage_type {
         "bool" | "i32" => Some("int32_t"),
@@ -4114,7 +4081,6 @@ fn build_engine_bundle_runtime_bridge_source(
     function_symbols: &[String],
     function_aliases: &[PackagedFunctionAlias],
     render_alias: Option<&PackagedRenderAlias>,
-    string_literals: &[EngineBundleManifestStringLiteralRow],
 ) -> Result<String, String> {
     build_engine_bundle_runtime_bridge_source_with_snapshot(
         target,
@@ -4122,7 +4088,6 @@ fn build_engine_bundle_runtime_bridge_source(
         function_symbols,
         function_aliases,
         render_alias,
-        string_literals,
         None,
         &[],
     )
@@ -4134,7 +4099,6 @@ fn build_engine_bundle_runtime_bridge_source_with_snapshot(
     function_symbols: &[String],
     function_aliases: &[PackagedFunctionAlias],
     render_alias: Option<&PackagedRenderAlias>,
-    string_literals: &[EngineBundleManifestStringLiteralRow],
     replay_state_snapshot: Option<&ProgramReplayStateSnapshot>,
     state_blocks: &[stasis_compiler::backend::program_snapshot::StateBlockExport],
 ) -> Result<String, String> {
@@ -4185,19 +4149,11 @@ void stasis_jit_register_global_f32_array(int32_t collection_hash, int32_t field
 void stasis_jit_register_global_f64_array(int32_t collection_hash, int32_t field_hash, double* ptr, int32_t len);\n\
 void stasis_jit_register_global_u8_array(int32_t collection_hash, int32_t field_hash, uint8_t* ptr, int32_t len);\n\
 void stasis_jit_register_global_u16_array(int32_t collection_hash, int32_t field_hash, uint16_t* ptr, int32_t len);\n\
-void stasis_jit_clear_string_literal_table(void);\n\
-void stasis_jit_upsert_string_literal(int32_t id, const char* value);\n",
+void stasis_aot_require_cpu(void);\n",
     );
 
     for symbol in function_symbols {
         source.push_str(&format!("void {}(void);\n", symbol));
-    }
-    for literal in string_literals {
-        source.push_str(&format!(
-            "static const char stasis_literal_{}[] = \"{}\";\n",
-            literal.id.unsigned_abs(),
-            escape_c_string_literal(&literal.value)
-        ));
     }
 
     source.push_str(
@@ -4310,14 +4266,7 @@ STASIS_EXPORT int32_t host_req_window_h_px = 0;\n",
     ];
 
     append_runtime_fields_with_blocks(&mut source, &mut register_lines, runtime_fields, &covered)?;
-    register_lines.push("stasis_jit_clear_string_literal_table();".to_string());
-    for literal in string_literals {
-        register_lines.push(format!(
-            "stasis_jit_upsert_string_literal({id}, stasis_literal_{name});",
-            id = literal.id,
-            name = literal.id.unsigned_abs()
-        ));
-    }
+    register_lines.push("stasis_aot_require_cpu();".to_string());
 
     for alias in function_aliases {
         if alias.returns_i32 {
@@ -4422,7 +4371,6 @@ fn emit_engine_bundle_runtime_bridge_object(
     function_symbols: &[String],
     function_aliases: &[PackagedFunctionAlias],
     render_alias: Option<&PackagedRenderAlias>,
-    string_literals: &[EngineBundleManifestStringLiteralRow],
     host_exports: Option<&stasis_compiler::host_exports::HostExports>,
 ) -> Result<PathBuf, String> {
     let source_path = backend
@@ -4458,7 +4406,6 @@ fn emit_engine_bundle_runtime_bridge_object(
         &function_symbols,
         function_aliases,
         render_alias,
-        string_literals,
         replay_compatibility
             .as_ref()
             .map(|compatibility| &compatibility.state_snapshot)
@@ -6121,14 +6068,12 @@ fn package_engine_bundle_release(
         .iter()
         .map(|row| row.symbol.clone())
         .collect();
-    let string_literals = manifest.string_literals.clone().unwrap_or_default();
     let bridge_object = emit_engine_bundle_runtime_bridge_object(
         backend,
         &runtime_fields,
         &function_symbols,
         &function_aliases,
         render_alias.as_ref(),
-        &string_literals,
         Some(&host_exports),
     )?;
     let mut object_paths: Vec<PathBuf> = bundle.object_paths().cloned().collect();
@@ -7240,7 +7185,6 @@ mod tests {
             ],
             &[],
             Some(&render),
-            &[],
         )
         .expect("build render bridge source");
         let wrapper = source
@@ -7272,7 +7216,6 @@ mod tests {
             ],
             &[],
             Some(&render),
-            &[],
         )
         .expect("build void render bridge source");
         let wrapper = source
@@ -7295,7 +7238,6 @@ mod tests {
             &["aot_render".to_string()],
             &[],
             Some(&legacy),
-            &[],
         )
         .expect("build legacy void render bridge source");
         let wrapper = source
@@ -8195,7 +8137,6 @@ mod tests {
             &[],
             &[],
             None,
-            &[],
         )
         .expect("build runtime bridge");
 
@@ -8276,7 +8217,6 @@ mod tests {
             &[],
             &[],
             None,
-            &[],
             Some(&snapshot),
             &[],
         )
@@ -8329,7 +8269,6 @@ mod tests {
             &[],
             &[],
             None,
-            &[],
             Some(&large_snapshot),
             &[],
         )
@@ -8386,7 +8325,6 @@ mod tests {
             &[],
             &[],
             None,
-            &[],
             Some(&empty_snapshot),
             &[],
         )
@@ -8435,7 +8373,6 @@ mod tests {
             &[],
             &[],
             None,
-            &[],
             Some(&snapshot),
             &[],
         )
@@ -8491,7 +8428,6 @@ mod tests {
             &[],
             &[],
             None,
-            &[],
         )
         .expect("build runtime bridge");
         let aliases = [
@@ -8555,9 +8491,8 @@ mod tests {
             stasis_jit::AotTarget::ios_arm64_default(),
             stasis_jit::AotTarget::ios_simulator_arm64_default(),
         ] {
-            let source =
-                build_engine_bundle_runtime_bridge_source(&target, &[], &[], &[], None, &[])
-                    .expect("build Apple mobile runtime bridge");
+            let source = build_engine_bundle_runtime_bridge_source(&target, &[], &[], &[], None)
+                .expect("build Apple mobile runtime bridge");
             let qualified = aot_storage_symbol(AotStorageSymbolKind::Array, "gfx_cmd_i32", "");
             assert!(source.contains(&format!(
                 "__asm__(\".globl _{qualified}\\n_{qualified} = _gfx_cmd_i32\");"
@@ -8769,7 +8704,6 @@ mod tests {
             &[],
             &[],
             None,
-            &[],
         )
         .expect("build embedded data bridge");
         assert!(source.contains("int32_t balance__hp[3] = {70, 110, 85};"));
@@ -8816,7 +8750,6 @@ mod tests {
                 },
             ],
             None,
-            &[],
         )
         .expect("build android bridge source");
 
@@ -8865,7 +8798,6 @@ mod tests {
                 reset_symbol: Some("aot_reset".to_string()),
                 finish_symbol: Some("aot_finish".to_string()),
             }),
-            &[],
         )
         .expect("build bridge source");
         assert!(source.contains("typedef signed int int32_t;"));
@@ -9163,13 +9095,6 @@ mod tests {
 
         assert!(
             manifest
-                .string_literals
-                .as_ref()
-                .is_some_and(|values| !values.is_empty()),
-            "expected Brickout engine bundle manifest to include string_literals"
-        );
-        assert!(
-            manifest
                 .collection_max_lengths
                 .as_ref()
                 .is_some_and(|values| !values.is_empty()),
@@ -9268,7 +9193,6 @@ mod tests {
             &function_symbols,
             &function_aliases,
             None,
-            manifest.string_literals.as_deref().unwrap_or_default(),
             None,
         )
         .expect("compile Brickout runtime bridge");
@@ -9871,7 +9795,6 @@ function render(): i32 {
             &function_symbols,
             &aliases,
             Some(&render_alias),
-            manifest.string_literals.as_deref().unwrap_or_default(),
             None,
         )
         .expect("compile production AOT lifecycle bridge");
@@ -10357,7 +10280,6 @@ function render(): i32 {
             &function_symbols,
             &aliases,
             None,
-            &[],
             None,
         )
         .expect("compile direct storage bridge");
@@ -10465,7 +10387,6 @@ function render(): i32 {
             &function_symbols,
             &aliases,
             None,
-            &[],
             None,
         )
         .expect("compile runtime bridge");

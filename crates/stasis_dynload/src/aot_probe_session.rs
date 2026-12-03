@@ -64,7 +64,6 @@ pub extern "C" fn stasis_jit_aot_probe_session_end() -> i32 {
         Err(_) => return 0,
     };
     clear_registered_global_storage_unlocked();
-    clear_jit_string_literal_table();
     if let Ok(mut owner) = session_owner().lock() {
         *owner = None;
     } else {
@@ -97,7 +96,6 @@ fn runtime_probe_state_is_empty() -> bool {
         && empty(owned_u16_arrays(), HashMap::is_empty)
         && empty(direct_storage_slots(), HashMap::is_empty)
         && empty(direct_array_required_lengths(), HashMap::is_empty)
-        && empty(jit_string_literal_table(), HashMap::is_empty)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -212,8 +210,6 @@ impl AotProbeStorageDescriptor {
 struct RegistryApi {
     begin: unsafe extern "C" fn() -> i32,
     end: unsafe extern "C" fn() -> i32,
-    clear_literals: unsafe extern "C" fn(),
-    upsert_literal: unsafe extern "C" fn(i32, *const c_char),
     register_i32_ptr: unsafe extern "C" fn(i32, *mut i32),
     register_f32_ptr: unsafe extern "C" fn(i32, *mut f32),
     register_f64_ptr: unsafe extern "C" fn(i32, *mut f64),
@@ -241,14 +237,6 @@ impl RegistryApi {
             end: symbol!(
                 "stasis_jit_aot_probe_session_end",
                 unsafe extern "C" fn() -> i32
-            ),
-            clear_literals: symbol!(
-                "stasis_jit_clear_string_literal_table",
-                unsafe extern "C" fn()
-            ),
-            upsert_literal: symbol!(
-                "stasis_jit_upsert_string_literal",
-                unsafe extern "C" fn(i32, *const c_char)
             ),
             register_i32_ptr: symbol!(
                 "stasis_jit_register_global_i32_ptr",
@@ -333,11 +321,7 @@ impl AotProbeSession {
     }
 
     /// Validates all compiler-owned descriptors before publishing any registry pointer.
-    pub fn bootstrap(
-        &mut self,
-        literals: &[(i32, String)],
-        descriptors: &[AotProbeStorageDescriptor],
-    ) -> Result<(), String> {
+    pub fn bootstrap(&mut self, descriptors: &[AotProbeStorageDescriptor]) -> Result<(), String> {
         if self.bootstrapped {
             return Err("AOT probe session is already bootstrapped".into());
         }
@@ -354,15 +338,6 @@ impl AotProbeSession {
             len.checked_mul(storage_element_size(kind))
                 .ok_or_else(|| format!("AOT storage byte length overflow for {symbol}"))?;
         }
-        let c_literals = literals
-            .iter()
-            .map(|(id, value)| {
-                CString::new(value.as_str())
-                    .map(|value| (*id, value))
-                    .map_err(|_| format!("AOT string literal {id} contains an interior NUL"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
         let guest = self.guest.as_ref().expect("session owns guest library");
         let mut resolved = HashMap::new();
         for descriptor in descriptors {
@@ -377,12 +352,6 @@ impl AotProbeSession {
             resolved.insert(symbol.to_string(), ResolvedStorage { kind, address, len });
         }
 
-        // SAFETY: this thread owns the registry and retains its runtime DLL.
-        unsafe { (self.registry.clear_literals)() };
-        for (id, value) in &c_literals {
-            // SAFETY: the owned CString remains valid for the callback, which copies its bytes.
-            unsafe { (self.registry.upsert_literal)(*id, value.as_ptr()) };
-        }
         for descriptor in descriptors {
             let (symbol, kind, collection_hash, field_hash, len, is_array) =
                 descriptor.details()?;
@@ -677,52 +646,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_lifecycle_rejects_occupied_state_and_serializes_literal_mutations() {
+    fn session_lifecycle_rejects_occupied_state() {
         let collection_hash = 0x5a71_5101;
-        let occupied_literal_id = 0x5a71_5102;
         provision_direct_array_storage(JitStorageKind::I32, collection_hash, 0, 2)
             .expect("provision owned registry storage");
-        upsert_jit_string_literal(occupied_literal_id, "occupied sentinel");
 
         assert_eq!(stasis_jit_aot_probe_session_begin(), 0);
         let (_, registered_len) = registered_storage(JitStorageKind::I32, collection_hash, 0)
             .expect("occupied storage remains registered after rejection");
         assert_eq!(registered_len, 2);
-        assert_eq!(
-            jit_string_literal_value(occupied_literal_id).as_deref(),
-            Some("occupied sentinel"),
-            "occupied literal remains after rejection"
-        );
 
         clear_registered_global_memory();
-        clear_jit_string_literal_table();
         assert_eq!(stasis_jit_aot_probe_session_begin(), 1);
-        let owner_id = 0x5a71_5110;
-        let foreign_id = 0x5a71_5111;
-        upsert_jit_string_literal(owner_id, "owner sentinel");
-
-        std::thread::spawn(move || {
-            clear_jit_string_literal_table();
-            upsert_jit_string_literal(foreign_id, "foreign upsert");
-            let mut replacement = HashMap::new();
-            replacement.insert(foreign_id, "foreign replacement".to_string());
-            replace_jit_string_literal_table(&replacement);
-        })
-        .join()
-        .expect("foreign literal mutations finish");
-
-        assert_eq!(
-            jit_string_literal_value(owner_id).as_deref(),
-            Some("owner sentinel"),
-            "foreign clear and replacement preserve the session owner's literal"
-        );
-        assert_eq!(
-            jit_string_literal_value(foreign_id),
-            None,
-            "foreign upsert and replacement are rejected"
-        );
         assert_eq!(stasis_jit_aot_probe_session_end(), 1);
-        assert_eq!(jit_string_literal_value(owner_id), None);
         assert_eq!(stasis_jit_aot_probe_session_begin(), 1);
         assert_eq!(stasis_jit_aot_probe_session_end(), 1);
     }
