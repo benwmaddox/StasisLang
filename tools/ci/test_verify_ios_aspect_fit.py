@@ -194,7 +194,7 @@ class VerifyIosAspectFitTests(unittest.TestCase):
             "#if defined(__ANDROID__) || defined(STASIS_PLATFORM_IOS)", runtime
         )
         self.assertIn("STASIS_RENDER_FLAG_CLEAR | STASIS_RENDER_FLAG_PRESENT", fixture)
-        self.assertIn("hash_path(\"gfx_cmd_i32\")", fixture)
+        self.assertIn("stasis_mobile_bind_host_globals", fixture)
         self.assertIn("frame == 91 && !write_receipt(\"pointer\")", fixture)
         self.assertIn("frame == 600", fixture)
         self.assertIn("frame == 630 && !write_receipt(\"landscape-right\")", fixture)

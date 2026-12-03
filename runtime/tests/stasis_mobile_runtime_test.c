@@ -389,6 +389,12 @@ static void bind_runtime(void) {
         hash_path("host_req_window_w_px"), &game_host_req_window_w_px);
     stasis_jit_register_global_i32_ptr(
         hash_path("host_req_window_h_px"), &game_host_req_window_h_px);
+    stasis_mobile_bind_host_globals(&(StasisHostGlobals){
+        game_host_i32, game_host_f32,
+        game_gfx_cmd_i32, game_gfx_cmd_f32, game_gfx_cmd_u8,
+        &game_host_req_seq, &game_host_req_flags,
+        &game_host_req_window_w_px, &game_host_req_window_h_px,
+    });
     stasis_jit_profile_register_function(77, "render");
     stasis_jit_profile_configure(1, 2);
 }
