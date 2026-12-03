@@ -246,7 +246,8 @@ test("index shell contract is safe-area aware and has one fitter", () => {
 function integratedRuntime({
   logical = [640, 360], viewport = [393, 650], layout = [393, 844],
   safe = { top: 24, bottom: 34, left: 0, right: 0 }, desktop = [393, 844],
-  backing = [640, 360], metadata = logical, dpr = 1, requestFromMain = null
+  backing = [640, 360], metadata = logical, dpr = 1, requestFromMain = null,
+  requestInMemory = false
 } = {}) {
   const listeners = new Map();
   const visualListeners = new Map();
@@ -310,17 +311,24 @@ function integratedRuntime({
     host_i32: { offset: 0, length: 768 },
     host_f32: { offset: 768 * 4, length: 64 }
   }, strings: {}, assets: {} };
-  const request = {
-    host_req_seq: { value: 0 },
-    host_req_flags: { value: 0 },
-    host_req_window_w_px: { value: logical[0] },
-    host_req_window_h_px: { value: logical[1] }
-  };
+  // Request globals are exported Wasm globals, or i32 cells in linear memory
+  // that the host reads at their layout offset.
+  const request = {};
+  ["host_req_seq", "host_req_flags", "host_req_window_w_px", "host_req_window_h_px"].forEach((name, index) => {
+    const offset = 4096 + index * 4;
+    const cell = () => new Int32Array(memory.buffer, offset, 1);
+    request[name] = requestInMemory
+      ? { get value() { return cell()[0]; }, set value(next) { cell()[0] = next; } }
+      : { value: 0 };
+    if (requestInMemory) game.memory[name] = { offset, length: 1 };
+  });
+  request.host_req_window_w_px.value = logical[0];
+  request.host_req_window_h_px.value = logical[1];
   const ticks = [];
   const mainFrames = [];
   const instance = { exports: {
     memory,
-    ...request,
+    ...(requestInMemory ? {} : request),
     main: () => {
       const i32 = new Int32Array(memory.buffer, 0, 768);
       const f32 = new Float32Array(memory.buffer, 768 * 4, 64);
@@ -513,6 +521,18 @@ test("portrait guest observes landscape availability before main and settles wit
   });
   fixture.raf.shift()(80);
   assert.deepEqual(fixture.ticks.at(-1).pointer, [360, 180], "CSS center maps to the landscape logical center");
+});
+
+test("window request globals in linear memory are read at their layout offsets", async () => {
+  const fixture = integratedRuntime({
+    logical: [360, 720], viewport: [1280, 720], layout: [1280, 720],
+    safe: {}, desktop: [2560, 1440], requestFromMain: [720, 360], requestInMemory: true
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  fixture.raf.shift()(16);
+  assert.deepEqual(fixture.ticks.at(-1).logical, [720, 360]);
+  assert.equal(fixture.ticks.at(-1).resized, 1);
 });
 
 test("pointer and touch map through a fitted Sheep Herder viewport", async () => {

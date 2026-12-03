@@ -23,7 +23,7 @@ through JIT, linked AOT, raw Wasm, and the packaged Web runtime. All targets
 execute the same generic collection workload and expose the same deterministic
 post-run state digest through `generics_collections_state_digest()`, while
 `tick()` retains its zero-success lifecycle contract. Packaged Web reads the
-captured digest through the supported global accessor. The Web acceptance also verifies the
+captured digest from its exported Wasm global. The Web acceptance also verifies the
 real browser's WebGL2 frame and the fixed-array bounds trap. Android uses this
 same full entry and valid frame lifecycle on an x86_64 emulator. Its bounded
 test seam reads the digest global as `507`, verifies the digest-gated teal frame,

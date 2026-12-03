@@ -90,7 +90,6 @@ export async function loadRuntime(game, options = {}) {
     exports: {
       memory,
       ...options.exports,
-      __stasis_global_get_i32: hash => options.globalGetI32?.(hash) ?? 0,
       main: () => { options.main?.(env, memory, words); return 0; },
       tick: () => { options.tick?.(env, memory, words); return 0; },
       render: () => { options.render?.(env, memory, words); return 0; },

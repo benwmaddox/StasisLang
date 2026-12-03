@@ -4837,11 +4837,13 @@
   }
 
   function exportedI32(name) {
+    // A Wasm global is exported under its path; one in linear memory is read
+    // at its layout offset.
     const value = instance?.exports[name];
     if (value && typeof value.value === "number") return value.value;
-    const metadata = game.globals?.[name];
-    const getter = instance?.exports?.__stasis_global_get_i32;
-    return metadata && typeof getter === "function" ? getter(metadata.hash) : undefined;
+    const layout = game.memory?.[name];
+    const memory = instance?.exports.memory;
+    return layout && memory ? new DataView(memory.buffer).getInt32(layout.offset, true) : undefined;
   }
 
   function setCanvasSize(width, height) {

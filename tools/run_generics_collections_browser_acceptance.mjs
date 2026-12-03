@@ -130,47 +130,20 @@ try {
   assert.deepEqual(protocolFailures, []);
   assert.equal(await evaluate("genericsProof.guest.tick()"), 0);
   const stateDigest = await evaluate(`(() => {
-    const globalHash = path => {
-      let hash = 2166136261;
-      for (const byte of new TextEncoder().encode(path)) {
-        hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-      }
-      return hash | 0;
-    };
-    const hash = STASIS_GAME.globals.generics_collections_digest_value?.hash
-      ?? globalHash("generics_collections_digest_value");
-    return genericsProof.guest.__stasis_global_get_i32(hash);
+    return genericsProof.guest.generics_collections_digest_value.value;
   })()`);
   assert.equal(stateDigest, 507);
   const mathRawDigest = await evaluate(`(() => {
-    const globalHash = path => {
-      let hash = 2166136261;
-      for (const byte of new TextEncoder().encode(path)) {
-        hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-      }
-      return hash | 0;
-    };
-    const hash = STASIS_GAME.globals.math_oracle_raw_digest_value?.hash
-      ?? globalHash("math_oracle_raw_digest_value");
-    return genericsProof.guest.__stasis_global_get_i32(hash);
+    return genericsProof.guest.math_oracle_raw_digest_value.value;
   })()`);
   assert.equal(mathRawDigest, -1430176193);
   const bounds = await evaluate(`(() => {
     const e = genericsProof.guest;
-    const globalHash = path => {
-      let hash = 2166136261;
-      for (const byte of new TextEncoder().encode(path)) {
-        hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-      }
-      return hash | 0;
-    };
-    const hash = STASIS_GAME.globals.web_bounds_probe_index?.hash
-      ?? globalHash("web_bounds_probe_index");
     const trapped = index => {
-      e.__stasis_global_set_i32(hash, index);
+      e.web_bounds_probe_index.value = index;
       try { e.tick(); return false; }
       catch (error) { return error instanceof WebAssembly.RuntimeError; }
-      finally { e.__stasis_global_set_i32(hash, 0); }
+      finally { e.web_bounds_probe_index.value = 0; }
     };
     return { low: trapped(-1), high: trapped(2) };
   })()`);
