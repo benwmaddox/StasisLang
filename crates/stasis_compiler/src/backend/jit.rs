@@ -2454,7 +2454,7 @@ impl JitProcess {
         let artifact = self
             .artifact_for_function_id(function.id)
             .ok_or_else(|| format!("compiled artifact missing for function '{name}'"))?;
-        let raw = stasis_dynload::invoke_noarg_u64(artifact.code_ptr as usize)?;
+        let raw = stasis_dynload::invoke_noarg_u64_guarded(artifact.code_ptr as usize)?;
         Ok((raw as u32) != 0)
     }
 

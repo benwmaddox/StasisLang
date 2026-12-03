@@ -31,6 +31,10 @@ including `@effects(...)`, through ordinary function compilation. The scenario
 examples below require project-defined structs and helpers; they are not
 self-contained programs.
 
+A test that traps, for example on an integer division by zero, fails with the cause
+in its message, and the remaining tests still run. They see whatever state the trapped
+test had already written.
+
 For string-result tests, the contract is an empty string for success
 and a non-empty string describing the first meaningful failure. Prefer explicit
 control flow rather than a mandatory assertion framework:
