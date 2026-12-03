@@ -181,6 +181,27 @@ impl Library {
         }
     }
 
+    /// Reads element `index` of the array or scalar the library exports as `symbol`.
+    pub fn read_exported<T: Copy>(&self, symbol: &str, index: usize) -> Result<T, String> {
+        let data = self.symbol_address(symbol)? as *const T;
+        // SAFETY: the library keeps its exported data alive while it is loaded,
+        // and the caller names a symbol of type T with more than `index` elements.
+        Ok(unsafe { data.add(index).read() })
+    }
+
+    /// Writes element `index` of the array or scalar the library exports as `symbol`.
+    pub fn write_exported<T: Copy>(
+        &self,
+        symbol: &str,
+        index: usize,
+        value: T,
+    ) -> Result<(), String> {
+        let data = self.symbol_address(symbol)? as *mut T;
+        // SAFETY: as for `read_exported`.
+        unsafe { data.add(index).write(value) };
+        Ok(())
+    }
+
     pub fn symbol_address(&self, symbol: &str) -> Result<usize, String> {
         #[cfg(windows)]
         {

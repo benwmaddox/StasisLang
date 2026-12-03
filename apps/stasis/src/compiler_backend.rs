@@ -130,12 +130,6 @@ struct EngineBundleManifestFunctionRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct EngineBundleManifestCollectionMaxLengthRow {
-    path: String,
-    max_length: i32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct EngineBundleManifestHotRenderImageRow {
     #[serde(default)]
     identity: String,
@@ -280,8 +274,6 @@ struct EngineBundleManifest {
     #[serde(default)]
     render_construction_lifecycle_version: u32,
     functions: Vec<EngineBundleManifestFunctionRow>,
-    #[serde(default)]
-    collection_max_lengths: Option<Vec<EngineBundleManifestCollectionMaxLengthRow>>,
     #[serde(default)]
     hot_render_metadata_version: Option<u32>,
     #[serde(default)]
@@ -1327,18 +1319,6 @@ impl IncrementalCompilerBackend {
                 };
                 // Parsed for manifest forward-compatibility, but not used for behavior today.
                 let _ = manifest.optimization_profile.as_deref();
-                if let Some(entries) = manifest.collection_max_lengths.as_ref() {
-                    // Fixed-size arrays/strings rely on .max_length headers stored in the global i32
-                    // table. The JIT path seeds these during compilation; AOT must seed them when
-                    // the bundle is loaded.
-                    for entry in entries {
-                        let max_length_path = format!("{}.max_length", entry.path);
-                        stasis_dynload::stasis_jit_global_i32_store(
-                            crate::hash_global_path(&max_length_path),
-                            entry.max_length,
-                        );
-                    }
-                }
                 manifest_rows = manifest.functions;
                 emitted_function_ids =
                     Some(manifest_rows.iter().map(|row| row.function_id).collect());
@@ -3134,15 +3114,14 @@ pub fn build_aot_direct_storage_source(
     let covered = append_state_block_definitions(&mut source, &blocks);
     append_runtime_fields_with_blocks(
         &mut source,
-        &mut Vec::new(),
         &state_layout_runtime_fields(layout, true, defaults)?,
         &covered,
     )?;
     Ok(source)
 }
 
-/// Registry key -> (block symbol, byte offset) for every field a block holds.
-pub(crate) type StateBlockPlaces = BTreeMap<(i32, i32), (String, usize)>;
+/// (path, lane) -> (block symbol, byte offset) for every field a block holds.
+pub(crate) type StateBlockPlaces = BTreeMap<(String, String), (String, usize)>;
 
 /// Defines each state block as one aligned C byte array.
 fn append_state_block_definitions(
@@ -3176,96 +3155,49 @@ fn append_state_block_definitions(
     state_block_places(blocks)
 }
 
-/// Where each block-held field lives: registry key -> (block symbol, offset).
+/// Where each block-held field lives.
 pub(crate) fn state_block_places(
     blocks: &[stasis_compiler::backend::program_snapshot::StateBlockExport],
 ) -> StateBlockPlaces {
     let mut covered = BTreeMap::new();
     for block in blocks {
         for field in &block.fields {
-            let key = match field.field.as_deref() {
-                None | Some("") => (crate::hash_global_path(&field.path), 0),
-                Some(lane) => (
-                    crate::hash_global_path(&field.path),
-                    crate::hash_global_path(lane),
-                ),
-            };
-            covered.insert(key, (block.symbol.clone(), field.offset));
+            covered.insert(
+                (field.path.clone(), field.field.clone().unwrap_or_default()),
+                (block.symbol.clone(), field.offset),
+            );
         }
     }
     covered
 }
 
-/// Emits storage for each field; a block-held field registers inside its block.
+/// Emits storage for each field that no state block holds.
 fn append_runtime_fields_with_blocks(
     source: &mut String,
-    register_lines: &mut Vec<String>,
     fields: &[PackagedRuntimeField],
     covered: &StateBlockPlaces,
 ) -> Result<(), String> {
     for field in fields {
-        if let Some((symbol, offset)) = covered.get(&runtime_bridge_field_key(field)) {
-            register_lines.push(block_field_register_line(field, symbol, *offset)?);
-            continue;
+        if !covered.contains_key(&runtime_field_place(field)) {
+            append_runtime_bridge_field_source(source, field)?;
         }
-        append_runtime_bridge_field_source(source, register_lines, field)?;
     }
     Ok(())
 }
 
-/// The registry key a generated field registers under: `(path hash, 0)` for a
-/// scalar or plain array, `(collection hash, field hash)` for a lane.
-fn runtime_bridge_field_key(field: &PackagedRuntimeField) -> (i32, i32) {
-    let runtime_path = field
-        .runtime_path
-        .clone()
-        .unwrap_or_else(|| field.name.replace("__", "."));
-    match (&field.collection_path, &field.collection_field) {
-        (Some(collection), Some(lane)) if !lane.is_empty() => (
-            crate::hash_global_path(collection),
-            crate::hash_global_path(lane),
-        ),
-        (Some(collection), _) => (crate::hash_global_path(collection), 0),
-        (None, _) => (crate::hash_global_path(&runtime_path), 0),
-    }
-}
-
-/// Registers a field stored `offset` bytes into a state block's C array.
-fn block_field_register_line(
-    field: &PackagedRuntimeField,
-    block: &str,
-    offset: usize,
-) -> Result<String, String> {
-    let (lane, c_type) = match field.field_type.as_str() {
-        "u8" => ("u8", "uint8_t"),
-        "u16" => ("u16", "uint16_t"),
-        "u32" | "bool" | "i32" => ("i32", "int32_t"),
-        "f32" => ("f32", "float"),
-        "f64" => ("f64", "double"),
-        other => {
-            return Err(format!(
-                "state block field {} has unsupported storage type '{other}'",
-                field.name
-            ))
-        }
-    };
-    let (path_hash, field_hash) = runtime_bridge_field_key(field);
-    let pointer = format!("({c_type}*)({block} + {offset})");
-    let is_array = field.collection_path.is_some() || field.array_count > 1;
-    Ok(if is_array || matches!(lane, "u8" | "u16") {
-        // u8 and u16 scalars are one-element arrays, as in the JIT registry.
-        format!(
-            "stasis_jit_register_global_{lane}_array({path_hash}, {field_hash}, {pointer}, {len});",
-            len = field.array_count.max(1)
-        )
-    } else {
-        format!("stasis_jit_register_global_{lane}_ptr({path_hash}, {pointer});")
-    })
+/// The (path, lane) a generated field stores.
+fn runtime_field_place(field: &PackagedRuntimeField) -> (String, String) {
+    let path = field.collection_path.clone().unwrap_or_else(|| {
+        field
+            .runtime_path
+            .clone()
+            .unwrap_or_else(|| field.name.replace("__", "."))
+    });
+    (path, field.collection_field.clone().unwrap_or_default())
 }
 
 fn append_runtime_bridge_field_source(
     source: &mut String,
-    register_lines: &mut Vec<String>,
     field: &PackagedRuntimeField,
 ) -> Result<(), String> {
     fn values_for_field<'a>(
@@ -3335,21 +3267,6 @@ fn append_runtime_bridge_field_source(
         Ok(format!("{value:e}{suffix}"))
     }
 
-    let runtime_path = field
-        .runtime_path
-        .clone()
-        .unwrap_or_else(|| field.name.replace("__", "."));
-    let scalar_hash = crate::hash_global_path(&runtime_path);
-    let collection_hash = field
-        .collection_path
-        .as_deref()
-        .map(crate::hash_global_path)
-        .unwrap_or_else(|| crate::hash_global_path(&runtime_path));
-    let field_hash = field
-        .collection_field
-        .as_deref()
-        .map(crate::hash_global_path)
-        .unwrap_or(0);
     let is_array = field.collection_path.is_some() || field.array_count > 1;
     match field.field_type.as_str() {
         "u8" => {
@@ -3368,11 +3285,6 @@ fn append_runtime_bridge_field_source(
                 field.name,
                 if is_array { field.array_count } else { 1 },
             ));
-            register_lines.push(format!(
-                "stasis_jit_register_global_u8_array({collection_hash}, {field_hash}, {name}, {len});",
-                name = field.name,
-                len = if is_array { field.array_count } else { 1 }
-            ));
         }
         "u16" => {
             let values = values_for_field(field)?;
@@ -3389,11 +3301,6 @@ fn append_runtime_bridge_field_source(
                 "STASIS_EXPORT uint16_t {}[{}] = {{{initializer}}};\n",
                 field.name,
                 if is_array { field.array_count } else { 1 },
-            ));
-            register_lines.push(format!(
-                "stasis_jit_register_global_u16_array({collection_hash}, {field_hash}, {name}, {len});",
-                name = field.name,
-                len = if is_array { field.array_count } else { 1 }
             ));
         }
         "u32" => {
@@ -3412,19 +3319,10 @@ fn append_runtime_bridge_field_source(
                     "STASIS_EXPORT uint32_t {}[{}] = {{{initializer}}};\n",
                     field.name, field.array_count,
                 ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_i32_array({collection_hash}, {field_hash}, (int32_t*){name}, {len});",
-                    name = field.name,
-                    len = field.array_count
-                ));
             } else {
                 source.push_str(&format!(
                     "STASIS_EXPORT uint32_t {} = {initializer};\n",
                     field.name
-                ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_i32_ptr({scalar_hash}, (int32_t*)&{name});",
-                    name = field.name
                 ));
             }
         }
@@ -3444,11 +3342,6 @@ fn append_runtime_bridge_field_source(
                     "STASIS_EXPORT int32_t {}[{}] = {{{initializer}}};\n",
                     field.name, field.array_count,
                 ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_i32_array({collection_hash}, {field_hash}, {name}, {len});",
-                    name = field.name,
-                    len = field.array_count
-                ));
             } else {
                 let initializer = values
                     .first()
@@ -3458,10 +3351,6 @@ fn append_runtime_bridge_field_source(
                 source.push_str(&format!(
                     "STASIS_EXPORT int32_t {} = {initializer};\n",
                     field.name
-                ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_i32_ptr({scalar_hash}, &{name});",
-                    name = field.name
                 ));
             }
         }
@@ -3481,11 +3370,6 @@ fn append_runtime_bridge_field_source(
                     "STASIS_EXPORT float {}[{}] = {{{initializer}}};\n",
                     field.name, field.array_count,
                 ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_f32_array({collection_hash}, {field_hash}, {name}, {len});",
-                    name = field.name,
-                    len = field.array_count
-                ));
             } else {
                 let initializer = values
                     .first()
@@ -3495,10 +3379,6 @@ fn append_runtime_bridge_field_source(
                 source.push_str(&format!(
                     "STASIS_EXPORT float {} = {initializer};\n",
                     field.name
-                ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_f32_ptr({scalar_hash}, &{name});",
-                    name = field.name
                 ));
             }
         }
@@ -3518,11 +3398,6 @@ fn append_runtime_bridge_field_source(
                     "STASIS_EXPORT double {}[{}] = {{{initializer}}};\n",
                     field.name, field.array_count,
                 ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_f64_array({collection_hash}, {field_hash}, {name}, {len});",
-                    name = field.name,
-                    len = field.array_count
-                ));
             } else {
                 let initializer = values
                     .first()
@@ -3533,85 +3408,39 @@ fn append_runtime_bridge_field_source(
                     "STASIS_EXPORT double {} = {initializer};\n",
                     field.name
                 ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_f64_ptr({scalar_hash}, &{name});",
-                    name = field.name
-                ));
             }
         }
         "string" => {
-            let len = field.size.max(1);
-            let header_bytes = field.size.saturating_sub(field.array_count);
             let payload_len = field.array_count.max(1);
-            source.push_str(&format!(
-                "STASIS_EXPORT uint8_t {}[{}] = {{0}};\n",
-                field.name, len
-            ));
-            if let Some(value) = field.initial_value.as_ref() {
-                let text = value.as_str().ok_or_else(|| {
+            let text = match field.initial_value.as_ref() {
+                Some(value) => value.as_str().ok_or_else(|| {
                     format!("packaged data field {} requires a string", field.name)
-                })?;
-                let bytes = text.as_bytes();
-                if bytes.len() > payload_len {
-                    return Err(format!(
-                        "packaged data field {} exceeds string capacity {}",
-                        field.name, payload_len
-                    ));
-                }
-                if header_bytes >= 8 {
-                    register_lines.push(format!(
-                        "*((int32_t*){name}) = {len};",
-                        name = field.name,
-                        len = bytes.len()
-                    ));
-                }
-                if header_bytes >= 12 {
-                    register_lines.push(format!(
-                        "*((int32_t*)({name} + 8)) = {len};",
-                        name = field.name,
-                        len = text.chars().count()
-                    ));
-                }
-                for (index, byte) in bytes.iter().enumerate() {
-                    register_lines.push(format!(
-                        "{name}[{offset}] = {byte};",
-                        name = field.name,
-                        offset = header_bytes + index
-                    ));
-                }
-            }
-            if header_bytes >= 8 {
-                let max_length_hash =
-                    crate::hash_global_path(&format!("{}.max_length", runtime_path));
-                register_lines.push(format!(
-                    "*((int32_t*)({name} + 4)) = {payload_len};",
-                    name = field.name
-                ));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_i32_ptr({max_length_hash}, (int32_t*)({name} + 4));",
-                    name = field.name
+                })?,
+                None => "",
+            };
+            if text.len() > payload_len {
+                return Err(format!(
+                    "packaged data field {} exceeds string capacity {payload_len}",
+                    field.name
                 ));
             }
-            if header_bytes >= 8 {
-                let length_hash = crate::hash_global_path(&format!("{}.length", runtime_path));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_i32_ptr({length_hash}, (int32_t*){name});",
-                    name = field.name
-                ));
-            }
-            if header_bytes >= 12 {
-                let char_length_hash =
-                    crate::hash_global_path(&format!("{}.char_length", runtime_path));
-                register_lines.push(format!(
-                    "stasis_jit_register_global_i32_ptr({char_length_hash}, (int32_t*)({name} + 8));",
-                    name = field.name
-                ));
-            }
-            register_lines.push(format!(
-                "stasis_jit_register_global_u8_array({scalar_hash}, 0, {name} + {header_bytes}, {payload_len});",
-                name = field.name,
-                header_bytes = header_bytes,
-                payload_len = payload_len
+            // Up to three header words: byte length, capacity, character length.
+            let header = [text.len(), payload_len, text.chars().count()];
+            let mut bytes: Vec<u8> = header
+                .iter()
+                .flat_map(|word| (*word as u32).to_le_bytes())
+                .collect();
+            bytes.resize(field.size.saturating_sub(field.array_count), 0);
+            bytes.extend_from_slice(text.as_bytes());
+            let initializer = bytes
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            source.push_str(&format!(
+                "STASIS_EXPORT uint8_t {}[{}] = {{{initializer}}};\n",
+                field.name,
+                field.size.max(1)
             ));
         }
         other => {
@@ -3825,14 +3654,7 @@ pub(crate) fn append_replay_state_snapshot_bridge_source(
                 "replay state snapshot contains duplicate storage symbol '{symbol}'"
             ));
         }
-        let key = (
-            crate::hash_global_path(&entry.path),
-            if entry.field.is_empty() {
-                0
-            } else {
-                crate::hash_global_path(&entry.field)
-            },
-        );
+        let key = (entry.path.clone(), entry.field.clone());
         if let Some((block, offset)) = blocks.get(&key) {
             // The name stands for the field's place inside its state block.
             if entry.kind == "scalar" {
@@ -4101,16 +3923,6 @@ fn build_engine_bundle_runtime_bridge_source_with_snapshot(
     replay_state_snapshot: Option<&ProgramReplayStateSnapshot>,
     state_blocks: &[stasis_compiler::backend::program_snapshot::StateBlockExport],
 ) -> Result<String, String> {
-    let host_i32_hash = crate::hash_global_path("host_i32");
-    let host_f32_hash = crate::hash_global_path("host_f32");
-    let gfx_cmd_i32_hash = crate::hash_global_path("gfx_cmd_i32");
-    let gfx_cmd_f32_hash = crate::hash_global_path("gfx_cmd_f32");
-    let gfx_cmd_u8_hash = crate::hash_global_path("gfx_cmd_u8");
-    let host_req_seq_hash = crate::hash_global_path("host_req_seq");
-    let host_req_flags_hash = crate::hash_global_path("host_req_flags");
-    let host_req_window_w_px_hash = crate::hash_global_path("host_req_window_w_px");
-    let host_req_window_h_px_hash = crate::hash_global_path("host_req_window_h_px");
-
     let mut source = String::new();
     source.push_str(
         "#if defined(_WIN32)\n\
@@ -4139,17 +3951,7 @@ typedef unsigned long long uintptr_t;\n\
     {
         append_replay_state_snapshot_bridge_source(&mut source, snapshot, &covered)?;
     }
-    source.push_str(
-        "void stasis_jit_register_global_i32_ptr(int32_t path_hash, int32_t* ptr);\n\
-void stasis_jit_register_global_f32_ptr(int32_t path_hash, float* ptr);\n\
-void stasis_jit_register_global_f64_ptr(int32_t path_hash, double* ptr);\n\
-void stasis_jit_register_global_i32_array(int32_t collection_hash, int32_t field_hash, int32_t* ptr, int32_t len);\n\
-void stasis_jit_register_global_f32_array(int32_t collection_hash, int32_t field_hash, float* ptr, int32_t len);\n\
-void stasis_jit_register_global_f64_array(int32_t collection_hash, int32_t field_hash, double* ptr, int32_t len);\n\
-void stasis_jit_register_global_u8_array(int32_t collection_hash, int32_t field_hash, uint8_t* ptr, int32_t len);\n\
-void stasis_jit_register_global_u16_array(int32_t collection_hash, int32_t field_hash, uint16_t* ptr, int32_t len);\n\
-void stasis_aot_require_cpu(void);\n",
-    );
+    source.push_str("void stasis_aot_require_cpu(void);\n");
 
     for symbol in function_symbols {
         source.push_str(&format!("void {}(void);\n", symbol));
@@ -4234,38 +4036,7 @@ STASIS_EXPORT int32_t host_req_window_h_px = 0;\n",
         }
     }
 
-    let mut register_lines = vec![
-        format!(
-            "stasis_jit_register_global_i32_array({host_i32_hash}, 0, host_i32, 768);"
-        ),
-        format!(
-            "stasis_jit_register_global_f32_array({host_f32_hash}, 0, host_f32, 64);"
-        ),
-        format!(
-            "stasis_jit_register_global_i32_array({gfx_cmd_i32_hash}, 0, gfx_cmd_i32, 67888);"
-        ),
-        format!(
-            "stasis_jit_register_global_f32_array({gfx_cmd_f32_hash}, 0, gfx_cmd_f32, 146564);"
-        ),
-        format!(
-            "stasis_jit_register_global_u8_array({gfx_cmd_u8_hash}, 0, gfx_cmd_u8, 65536);"
-        ),
-        format!(
-            "stasis_jit_register_global_i32_ptr({host_req_seq_hash}, &host_req_seq);"
-        ),
-        format!(
-            "stasis_jit_register_global_i32_ptr({host_req_flags_hash}, &host_req_flags);"
-        ),
-        format!(
-            "stasis_jit_register_global_i32_ptr({host_req_window_w_px_hash}, &host_req_window_w_px);"
-        ),
-        format!(
-            "stasis_jit_register_global_i32_ptr({host_req_window_h_px_hash}, &host_req_window_h_px);"
-        ),
-    ];
-
-    append_runtime_fields_with_blocks(&mut source, &mut register_lines, runtime_fields, &covered)?;
-    register_lines.push("stasis_aot_require_cpu();".to_string());
+    append_runtime_fields_with_blocks(&mut source, runtime_fields, &covered)?;
 
     for alias in function_aliases {
         if alias.returns_i32 {
@@ -4354,13 +4125,9 @@ STASIS_EXPORT void stasis_on_input(int type, int a, int b) {\n\
 }\n",
         );
     }
-    source.push_str("STASIS_EXPORT void stasis_aot_bind_runtime_globals(void) {\n");
-    for line in register_lines {
-        source.push_str("    ");
-        source.push_str(&line);
-        source.push('\n');
-    }
-    source.push_str("}\n");
+    source.push_str(
+        "STASIS_EXPORT void stasis_aot_bind_runtime_globals(void) { stasis_aot_require_cpu(); }\n",
+    );
     Ok(source)
 }
 
@@ -8126,9 +7893,7 @@ mod tests {
         assert!(source.contains("uint8_t byte_value[1] = {255};"));
         assert!(source.contains("uint16_t word_values[2] = {1, 65535};"));
         assert!(source.contains("uint32_t wide_value = 4294967295;"));
-        assert!(source.contains("stasis_jit_register_global_u8_array"));
-        assert!(source.contains("stasis_jit_register_global_u16_array"));
-        assert!(source.contains("(int32_t*)&wide_value"));
+        assert!(!source.contains("stasis_jit_register_global"));
     }
 
     #[test]
@@ -8694,11 +8459,6 @@ mod tests {
         assert!(source.contains("int32_t level__rows__id[4] = {10, 20, 0, 0};"));
         assert!(source.contains("int32_t level__rows__hp[4] = {70, 110, 0, 0};"));
         assert!(source.contains("int32_t level__row_count = 2;"));
-        let rows_hash = crate::hash_global_path("level.rows");
-        let id_hash = crate::hash_global_path("id");
-        assert!(source.contains(&format!(
-            "stasis_jit_register_global_i32_array({rows_hash}, {id_hash}, level__rows__id, 4);"
-        )));
 
         let _ = fs::remove_dir_all(&temp_root);
     }
@@ -9074,14 +8834,6 @@ mod tests {
             );
         }
 
-        assert!(
-            manifest
-                .collection_max_lengths
-                .as_ref()
-                .is_some_and(|values| !values.is_empty()),
-            "expected Brickout engine bundle manifest to include collection_max_lengths"
-        );
-
         fs::remove_dir_all(&temp_root).ok();
     }
 
@@ -9089,15 +8841,6 @@ mod tests {
     #[test]
     fn aot_brickout_revenge_v1_engine_bundle_executes_two_ticks() {
         let _global_guard = crate::jit_test_support::lock();
-        fn hash_global_path(path: &str) -> i32 {
-            let mut hash: u32 = 2_166_136_261;
-            for byte in path.bytes() {
-                hash ^= u32::from(byte);
-                hash = hash.wrapping_mul(16_777_619);
-            }
-            hash as i32
-        }
-
         let _process_env_guard = stasis_process_env_lock().lock().expect("lock process env");
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -9186,12 +8929,7 @@ mod tests {
             link_config.linker_path = Some(wrapper);
         }
         let linked = temp_root.join("brickout_aot_bundle.dll");
-        let export_symbols = vec![
-            main_symbol.clone(),
-            tick_symbol.clone(),
-            "stasis_jit_global_i32_array_store".to_string(),
-            "stasis_jit_global_f32_array_store".to_string(),
-        ];
+        let export_symbols = vec![main_symbol.clone(), tick_symbol.clone()];
         let mut object_paths = bundle.object_paths().cloned().collect::<Vec<_>>();
         object_paths.push(bridge_object);
         link_objects_to_dynamic_library(&object_paths, &linked, &export_symbols, &link_config)
@@ -9205,24 +8943,18 @@ mod tests {
         let tick_ptr = library
             .symbol_address(&tick_symbol)
             .expect("resolve Brickout tick");
-        let store_i32 = library
-            .symbol_address("stasis_jit_global_i32_array_store")
-            .expect("resolve host i32 store");
-        let store_f32 = library
-            .symbol_address("stasis_jit_global_f32_array_store")
-            .expect("resolve host f32 store");
         let bind_runtime = library
             .symbol_address("stasis_aot_bind_runtime_globals")
             .expect("resolve runtime-global binding entrypoint");
         stasis_dynload::invoke_noarg_void(bind_runtime).expect("bind Brickout runtime globals");
-        let host_i32 = hash_global_path("host_i32");
-        let host_f32 = hash_global_path("host_f32");
-        let store = |index: i32, value: i32| {
-            stasis_dynload::invoke_i32_i32_i32_i32_to_void(store_i32, host_i32, 0, index, value)
+        let store = |index: usize, value: i32| {
+            library
+                .write_exported("host_i32", index, value)
                 .expect("store Brickout host i32");
         };
-        let store_float = |index: i32, value: f32| {
-            stasis_dynload::invoke_i32_i32_i32_f32_to_void(store_f32, host_f32, 0, index, value)
+        let store_float = |index: usize, value: f32| {
+            library
+                .write_exported("host_f32", index, value)
                 .expect("store Brickout host f32");
         };
 
@@ -9813,8 +9545,6 @@ function render(): i32 {
             &[
                 "render".to_string(),
                 "stasis_aot_bind_runtime_globals".to_string(),
-                "stasis_jit_global_i32_load".to_string(),
-                "stasis_jit_global_i32_array_load".to_string(),
             ],
             &AotLinkConfig {
                 linker_path: None,
@@ -9832,27 +9562,22 @@ function render(): i32 {
         let render = library
             .symbol_address("render")
             .expect("resolve production render alias");
-        let load_i32 = library
-            .symbol_address("stasis_jit_global_i32_load")
-            .expect("resolve scalar global accessor");
-        let load_i32_array = library
-            .symbol_address("stasis_jit_global_i32_array_load")
-            .expect("resolve array global accessor");
-        let render_calls_hash = stasis_dynload::global_path_hash("render_calls");
-        let generation_hash =
-            stasis_dynload::global_path_hash("gfx_sprite_writer_frame_generation");
-        let gfx_cmd_i32_hash = stasis_dynload::global_path_hash("gfx_cmd_i32");
-        let read_scalar =
-            |path_hash| invoke_i32_to_i32(load_i32, path_hash).expect("read scalar runtime global");
+        let read_scalar = |path| {
+            let symbol = aot_storage_symbol(AotStorageSymbolKind::Scalar, path, "");
+            library
+                .read_exported::<i32>(&symbol, 0)
+                .expect("read scalar runtime global")
+        };
         let read_gfx = |index| {
-            invoke_i32_i32_i32_to_i32(load_i32_array, gfx_cmd_i32_hash, 0, index)
+            library
+                .read_exported::<i32>("gfx_cmd_i32", index)
                 .expect("read command buffer global")
         };
 
         assert_eq!(invoke_noarg_i32(render), Ok(0));
-        assert_eq!(read_scalar(render_calls_hash), 1);
+        assert_eq!(read_scalar("render_calls"), 1);
         assert_eq!(
-            read_scalar(generation_hash),
+            read_scalar("gfx_sprite_writer_frame_generation"),
             1,
             "one wrapper reset starts generation one"
         );
@@ -9860,9 +9585,9 @@ function render(): i32 {
         assert_eq!(read_gfx(24), 1, "published frame contains one rectangle");
 
         assert_eq!(invoke_noarg_i32(render), Ok(0));
-        assert_eq!(read_scalar(render_calls_hash), 2);
+        assert_eq!(read_scalar("render_calls"), 2);
         assert_eq!(
-            read_scalar(generation_hash),
+            read_scalar("gfx_sprite_writer_frame_generation"),
             2,
             "each host-owned render invocation starts one construction generation"
         );
@@ -9919,7 +9644,7 @@ function render(): i32 {
         let source = temp_root.join("sample.stasis");
         fs::write(
             &source,
-            "function @extern(\"stasis_jit_global_i32_load\") host_load(path_hash: i32): i32;\nfunction main(): i32 { return host_load(123) + 10; }\n",
+            "function @extern(\"stasis_get_time_ms\") host_load(): i32;\nfunction main(): i32 { return host_load() + 10; }\n",
         )
         .expect("write source");
 
