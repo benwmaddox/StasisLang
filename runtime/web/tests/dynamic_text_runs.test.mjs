@@ -9,21 +9,16 @@ const ASSET_STATE_FAILED = 4;
 
 // dynamic_text: 32 bytes at 32 whose length cell is at 16 (text: char_length is the same cell).
 const dynamicText = [32, 32, 16, 16];
+// Field addresses in field-name order: font 64, handle 68, height 76, width 72.
+const TEXT_RUN = [64, 68, 76, 72];
 
 test("web dynamic text replacement reuses a bounded handle and ignores stale font work", async () => {
   const game = {
     memory: {
-      "run.font": { hash: 101, handle: 1101, offset: 0, length: 1, stride: 4, type_id: 1 },
-      "run.handle": { hash: 102, handle: 1102, offset: 4, length: 1, stride: 4, type_id: 1 },
-      "run.width": { hash: 103, handle: 1103, offset: 8, length: 1, stride: 4, type_id: 2 },
-      "run.height": { hash: 104, handle: 1104, offset: 12, length: 1, stride: 4, type_id: 2 },
       dynamic_text: { hash: 202, handle: 1202, offset: 32, length: 32, stride: 1, type_id: 5, byte_backed: true },
       "dynamic_text.length": { hash: 203, handle: 1203, offset: 16, length: 1, stride: 4, type_id: 1 },
     },
     globals: {},
-    views: {
-      "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" },
-    },
     strings: { "1": "assets/font.ttf", "2": "fixed" },
   };
   let stableHandle = 0;
@@ -32,36 +27,36 @@ test("web dynamic text replacement reuses a bounded handle and ignores stale fon
       const font = env.load_font(...words(1), 20);
       const fixed = env.stasis_jit_gfx_cache_text(font, ...words(2));
       assert.equal(env.stasis_jit_gfx_cache_text(font, ...words(2)), fixed);
-      assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, font, ...words(2)), 1);
+      assert.equal(env.stasis_jit_text_run_load(...TEXT_RUN, font, ...words(2)), 1);
       for (let value = 0; value < 5000; value += 1) {
         game.strings["2"] = `score ${value}`;
-        assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, ...words(2)), 1);
+        assert.equal(env.stasis_jit_text_run_replace(...TEXT_RUN, font, ...words(2)), 1);
       }
       const view = new DataView(memory.buffer);
-      stableHandle = view.getInt32(4, true);
+      stableHandle = view.getInt32(68, true);
       assert.notEqual(stableHandle, fixed);
       const dynamicBytes = new Uint8Array(memory.buffer, 32, 32);
       const localized = new TextEncoder().encode("Punktzahl 7");
       dynamicBytes.set(localized);
       new DataView(memory.buffer).setInt32(16, localized.length, true);
-      assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, ...dynamicText), 1);
-      assert.equal(view.getInt32(4, true), stableHandle);
+      assert.equal(env.stasis_jit_text_run_replace(...TEXT_RUN, font, ...dynamicText), 1);
+      assert.equal(view.getInt32(68, true), stableHandle);
       dynamicBytes.set(new TextEncoder().encode("OK"));
       new DataView(memory.buffer).setInt32(16, 2, true);
-      assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, ...dynamicText), 1);
-      assert.equal(view.getInt32(4, true), stableHandle);
-      const before = [view.getInt32(0, true), view.getInt32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)];
+      assert.equal(env.stasis_jit_text_run_replace(...TEXT_RUN, font, ...dynamicText), 1);
+      assert.equal(view.getInt32(68, true), stableHandle);
+      const before = [view.getInt32(64, true), view.getInt32(68, true), view.getFloat32(72, true), view.getFloat32(76, true)];
       dynamicBytes.set([0xc3, 0x28]);
       new DataView(memory.buffer).setInt32(16, 2, true);
-      assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, ...dynamicText), 0);
+      assert.equal(env.stasis_jit_text_run_replace(...TEXT_RUN, font, ...dynamicText), 0);
       assert.deepEqual(
-        [view.getInt32(0, true), view.getInt32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)],
+        [view.getInt32(64, true), view.getInt32(68, true), view.getFloat32(72, true), view.getFloat32(76, true)],
         before,
       );
       game.strings["2"] = "x".repeat(4097);
-      assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, font, ...words(2)), 0);
+      assert.equal(env.stasis_jit_text_run_replace(...TEXT_RUN, font, ...words(2)), 0);
       assert.deepEqual(
-        [view.getInt32(0, true), view.getInt32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)],
+        [view.getInt32(64, true), view.getInt32(68, true), view.getFloat32(72, true), view.getFloat32(76, true)],
         before,
       );
     },
@@ -72,9 +67,9 @@ test("web dynamic text replacement reuses a bounded handle and ignores stale fon
   const { memory } = result;
   await result.runtimePromise;
   const view = new DataView(memory.buffer);
-  assert.equal(view.getInt32(4, true), stableHandle);
-  assert.equal(view.getFloat32(8, true), 14);
-  assert.equal(view.getFloat32(12, true), 18);
+  assert.equal(view.getInt32(68, true), stableHandle);
+  assert.equal(view.getFloat32(72, true), 14);
+  assert.equal(view.getFloat32(76, true), 18);
   assert.ok(result.measurements.some(({ value }) => value === "OK"));
   assert.ok(result.measurements.every(({ value }) => value !== "OKnktzahl 7"));
 });
@@ -82,17 +77,10 @@ test("web dynamic text replacement reuses a bounded handle and ignores stale fon
 test("web stale immutable font readiness cannot overwrite a replacement receiver", async () => {
   const game = {
     memory: {
-      "run.font": { hash: 101, handle: 1101, offset: 0, length: 1, stride: 4, type_id: 1 },
-      "run.handle": { hash: 102, handle: 1102, offset: 4, length: 1, stride: 4, type_id: 1 },
-      "run.width": { hash: 103, handle: 1103, offset: 8, length: 1, stride: 4, type_id: 2 },
-      "run.height": { hash: 104, handle: 1104, offset: 12, length: 1, stride: 4, type_id: 2 },
       dynamic_text: { hash: 202, handle: 1202, offset: 32, length: 32, stride: 1, type_id: 5, byte_backed: true },
       "dynamic_text.length": { hash: 203, handle: 1203, offset: 16, length: 1, stride: 4, type_id: 1 },
     },
     globals: {},
-    views: {
-      "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" },
-    },
     strings: {
       "1": "assets/font-b.ttf",
       "2": "assets/font-a.ttf",
@@ -108,11 +96,11 @@ test("web stale immutable font readiness cannot overwrite a replacement receiver
     main: (env, memory, words) => {
       replacementFont = env.load_font(...words(1), 30);
       const staleFont = env.load_font(...words(2), 20);
-      assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, staleFont, ...words(3)), 1);
+      assert.equal(env.stasis_jit_text_run_load(...TEXT_RUN, staleFont, ...words(3)), 1);
       new Uint8Array(memory.buffer, 32, 32).set(replacement);
       new DataView(memory.buffer).setInt32(16, replacement.length, true);
-      assert.equal(env.stasis_jit_text_run_replace_from(101, 0, 1, replacementFont, ...dynamicText), 1);
-      replacementHandle = new DataView(memory.buffer).getInt32(4, true);
+      assert.equal(env.stasis_jit_text_run_replace(...TEXT_RUN, replacementFont, ...dynamicText), 1);
+      replacementHandle = new DataView(memory.buffer).getInt32(68, true);
     },
     measureText: ({ font, value }) => font.startsWith("1000px")
       ? { width: 500, fontBoundingBoxAscent: 800, fontBoundingBoxDescent: 200 }
@@ -128,16 +116,15 @@ test("web stale immutable font readiness cannot overwrite a replacement receiver
   await result.runtimePromise;
 
   const view = new DataView(result.memory.buffer);
-  assert.equal(view.getInt32(0, true), replacementFont);
-  assert.equal(view.getInt32(4, true), replacementHandle);
-  assert.equal(view.getFloat32(8, true), 222);
+  assert.equal(view.getInt32(64, true), replacementFont);
+  assert.equal(view.getInt32(68, true), replacementHandle);
+  assert.equal(view.getFloat32(72, true), 222);
 });
 
 test("web released font handles stay invalid and the allocator never aliases them", async () => {
   const game = {
     memory: {},
     globals: {},
-    views: {},
     strings: { "1": "assets/font.ttf", "2": "released" },
   };
   const releases = new Map();
@@ -242,13 +229,6 @@ test("web post-bootstrap font status gates prepared text until calibration", asy
 test("web post-bootstrap font rejection becomes a settled failure and clears pending runs", async () => {
   const game = {
     memory: {
-      "run.font": { hash: 101, handle: 1101, offset: 0, length: 1, stride: 4, type_id: 1 },
-      "run.handle": { hash: 102, handle: 1102, offset: 4, length: 1, stride: 4, type_id: 1 },
-      "run.width": { hash: 103, handle: 1103, offset: 8, length: 1, stride: 4, type_id: 2 },
-      "run.height": { hash: 104, handle: 1104, offset: 12, length: 1, stride: 4, type_id: 2 },
-    },
-    views: {
-      "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" },
     },
     strings: { "1": "assets/rejected-post-main.ttf", "2": "rejected" },
   };
@@ -264,7 +244,7 @@ test("web post-bootstrap font rejection becomes a settled failure and clears pen
       tick: (env, _memory, words) => {
         if (tickCount++ === 0) {
           fontHandle = env.load_font(...words(1), 20);
-          assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, fontHandle, ...words(2)), 1);
+          assert.equal(env.stasis_jit_text_run_load(...TEXT_RUN, fontHandle, ...words(2)), 1);
         }
       },
     });
@@ -280,16 +260,16 @@ test("web post-bootstrap font rejection becomes a settled failure and clears pen
     const view = new DataView(result.memory.buffer);
     assert.equal(result.env.font_status(fontHandle), ASSET_STATE_FAILED);
     assert.equal(result.document.body.dataset.fontStatus, "failed");
-    assert.equal(view.getFloat32(8, true), 0);
-    assert.equal(view.getFloat32(12, true), 0);
+    assert.equal(view.getFloat32(72, true), 0);
+    assert.equal(view.getFloat32(76, true), 0);
     assert.equal(result.addedFonts.length, 0);
 
-    assert.equal(result.env.stasis_jit_text_run_load_from(101, 0, 1, fontHandle, ...result.words(2)), 1);
-    assert.equal(view.getFloat32(8, true), 0);
-    assert.equal(view.getFloat32(12, true), 0);
-    assert.equal(result.env.stasis_jit_text_run_replace_from(101, 0, 1, fontHandle, ...result.words(2)), 1);
-    assert.equal(view.getFloat32(8, true), 0);
-    assert.equal(view.getFloat32(12, true), 0);
+    assert.equal(result.env.stasis_jit_text_run_load(...TEXT_RUN, fontHandle, ...result.words(2)), 1);
+    assert.equal(view.getFloat32(72, true), 0);
+    assert.equal(view.getFloat32(76, true), 0);
+    assert.equal(result.env.stasis_jit_text_run_replace(...TEXT_RUN, fontHandle, ...result.words(2)), 1);
+    assert.equal(view.getFloat32(72, true), 0);
+    assert.equal(view.getFloat32(76, true), 0);
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
@@ -358,13 +338,6 @@ test("web calibration failure restores Canvas state and settles the font failed"
 test("web pending run measurement failure restores both Canvas contexts", async () => {
   const game = {
     memory: {
-      "run.font": { hash: 101, handle: 1101, offset: 0, length: 1, stride: 4, type_id: 1 },
-      "run.handle": { hash: 102, handle: 1102, offset: 4, length: 1, stride: 4, type_id: 1 },
-      "run.width": { hash: 103, handle: 1103, offset: 8, length: 1, stride: 4, type_id: 2 },
-      "run.height": { hash: 104, handle: 1104, offset: 12, length: 1, stride: 4, type_id: 2 },
-    },
-    views: {
-      "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" },
     },
     strings: { "1": "assets/late-metrics.ttf", "2": "throws" },
   };
@@ -376,7 +349,7 @@ test("web pending run measurement failure restores both Canvas contexts", async 
     tick: (env, _memory, words) => {
       if (tickCount++ === 0) {
         fontHandle = env.load_font(...words(1), 20);
-        assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, fontHandle, ...words(2)), 1);
+        assert.equal(env.stasis_jit_text_run_load(...TEXT_RUN, fontHandle, ...words(2)), 1);
       }
     },
     measureText: ({ value }) => {
@@ -394,8 +367,25 @@ test("web pending run measurement failure restores both Canvas contexts", async 
 
   const view = new DataView(result.memory.buffer);
   assert.equal(result.env.font_status(fontHandle), ASSET_STATE_FAILED);
-  assert.equal(view.getFloat32(8, true), 0);
-  assert.equal(view.getFloat32(12, true), 0);
+  assert.equal(view.getFloat32(72, true), 0);
+  assert.equal(view.getFloat32(76, true), 0);
   assert.equal(result.contextState.saves - before.saves, 2);
   assert.equal(result.contextState.restores - before.restores, 2);
+});
+
+test("web text runs refuse a missing or out-of-range field address", async () => {
+  const game = { memory: {}, globals: {}, strings: { "1": "assets/font.ttf", "2": "hello" } };
+  await loadRuntime(game, {
+    main: (env, memory, words) => {
+      const font = env.load_font(...words(1), 20);
+      const end = memory.buffer.byteLength;
+      assert.equal(env.stasis_jit_text_run_load(0, 68, 76, 72, font, ...words(2)), 0);
+      assert.equal(env.stasis_jit_text_run_load(64, 68, end - 2, 72, font, ...words(2)), 0);
+      assert.equal(env.stasis_jit_text_run_replace(64, 0, 76, 72, font, ...words(2)), 0);
+      const view = new DataView(memory.buffer);
+      assert.deepEqual([view.getInt32(64, true), view.getInt32(68, true)], [0, 0]);
+      assert.equal(env.stasis_jit_text_run_load(...TEXT_RUN, font, ...words(2)), 1);
+      assert.equal(view.getInt32(64, true), font);
+    },
+  });
 });

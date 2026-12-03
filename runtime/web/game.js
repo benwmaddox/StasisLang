@@ -131,7 +131,7 @@
     "stasis_jit_sprite_load_path", "stasis_jit_sprite_from_indexed", "stasis_jit_sprite_from_rgba",
     "stasis_jit_gfx_published_generation",
     "stasis_jit_gfx_cache_text",
-    "stasis_jit_text_run_load_from", "stasis_jit_text_run_replace_from",
+    "stasis_jit_text_run_load", "stasis_jit_text_run_replace",
     "reject_code_swap", "stasis_jit_reject_code_swap",
   ]);
   let playgroundGeneration = 0;
@@ -1167,28 +1167,35 @@
   const sysMemcpyF32 = (dd, dl, _da, _dc, dstIndex, sd, sl, _sa, _sc, srcIndex, count) => {
     sysMemcpyTyped(2, [dd, dl], dstIndex, [sd, sl], srcIndex, count);
   };
-  const setViewField = (base, index, field, value) => {
-    const path = game.views?.[String(base)]?.[field];
-    if (!path) return false;
-    const layout = game.memory?.[path];
-    if (!layout || index < 0 || index >= layout.length || !instance?.exports.memory) return false;
-    const offset = layout.offset + index * layout.stride;
-    const view = new DataView(instance.exports.memory.buffer);
-    if (layout.type_id === 2) view.setFloat32(offset, value, true);
-    else if (layout.type_id === 4) view.setFloat64(offset, value, true);
-    else if (layout.type_id === 5 || layout.type_id === 3) view.setUint8(offset, value);
-    else if (layout.type_id === 6) view.setUint16(offset, value, true);
-    else view.setInt32(offset, value, true);
-    return true;
+  // A text run's cells are Wasm offsets of its font, handle, height, and width
+  // fields. They stay valid only for the instance and code generation that passed them.
+  const textRunCells = (fontAddr, handleAddr, heightAddr, widthAddr) => {
+    const memory = instance?.exports.memory;
+    if (!memory) return null;
+    const addrs = [fontAddr, handleAddr, heightAddr, widthAddr];
+    if (!addrs.every(addr => addr > 0 && addr + 4 <= memory.buffer.byteLength)) return null;
+    return { instance, swap: playgroundGeneration, fontAddr, handleAddr, heightAddr, widthAddr };
   };
-  const canWriteViewField = (base, index, field) => {
-    const path = game.views?.[String(base)]?.[field];
-    if (!path) return false;
-    const layout = game.memory?.[path];
-    return Boolean(layout && index < layout.length && instance?.exports.memory);
+  const textRunView = cells => (cells.instance === instance && cells.swap === playgroundGeneration
+    && instance?.exports.memory ? new DataView(instance.exports.memory.buffer) : null);
+  const storeTextRun = (cells, font, handle, width, height) => {
+    const view = textRunView(cells);
+    view.setInt32(cells.fontAddr, font, true);
+    view.setInt32(cells.handleAddr, handle, true);
+    view.setFloat32(cells.widthAddr, width, true);
+    view.setFloat32(cells.heightAddr, height, true);
   };
-  const canWriteTextRun = (base, index) => ["font", "handle", "width", "height"]
-    .every(field => canWriteViewField(base, index, field));
+  // Returns the run's view only while its cells still hold this font and handle.
+  const ownedTextRunView = run => {
+    const view = textRunView(run.cells);
+    if (!view) return null;
+    return view.getInt32(run.cells.fontAddr, true) === run.font
+      && view.getInt32(run.cells.handleAddr, true) === run.handle ? view : null;
+  };
+  const setTextRunSize = (view, run, width, height) => {
+    view.setFloat32(run.cells.widthAddr, width, true);
+    view.setFloat32(run.cells.heightAddr, height, true);
+  };
   const EXTERNAL_URL_MAX_BYTES = 2048;
   const publishExternalUrlResult = result => {
     if (document.body?.dataset) document.body.dataset.externalUrlResult = result;
@@ -1292,19 +1299,6 @@
       clearExternalActionGesture,
     });
   }
-  const getViewField = (base, index, field) => {
-    const path = game.views?.[String(base)]?.[field];
-    if (!path) return 0;
-    const layout = game.memory?.[path];
-    if (!layout || index < 0 || index >= layout.length || !instance?.exports.memory) return 0;
-    const offset = layout.offset + index * layout.stride;
-    const view = new DataView(instance.exports.memory.buffer);
-    if (layout.type_id === 2) return view.getFloat32(offset, true);
-    if (layout.type_id === 4) return view.getFloat64(offset, true);
-    if (layout.type_id === 5 || layout.type_id === 3) return view.getUint8(offset);
-    if (layout.type_id === 6) return view.getUint16(offset, true);
-    return view.getInt32(offset, true);
-  };
   const spriteDimensions = (width, height) => {
     const valid = value => Number.isFinite(value) && value > 0 && value <= DISPLAY_MAX_BACKING_WIDTH;
     if (!valid(width) || !valid(height)) return null;
@@ -1998,12 +1992,11 @@
     for (const run of font.pendingRuns) {
       const entry = cachedText.get(run.handle);
       if (!entry || entry.generation !== run.generation) continue;
-      if (getViewField(run.base, run.index, "font") !== run.font
-        || getViewField(run.base, run.index, "handle") !== run.handle) continue;
+      const view = ownedTextRunView(run);
+      if (!view) continue;
       entry.width = 0;
       entry.height = 0;
-      setViewField(run.base, run.index, "width", 0);
-      setViewField(run.base, run.index, "height", 0);
+      setTextRunSize(view, run, 0, 0);
     }
     font.pendingRuns.length = 0;
   };
@@ -2012,18 +2005,17 @@
     if (font?.status !== ASSET_STATE_LOADED || !font.ready) return;
     const entry = cachedText.get(run.handle);
     if (!entry || entry.generation !== run.generation) return;
-    if (getViewField(run.base, run.index, "font") !== run.font
-      || getViewField(run.base, run.index, "handle") !== run.handle) return;
+    const view = ownedTextRunView(run);
+    if (!view) return;
     const metrics = measureTextRun(font, run.text);
     entry.width = metrics.width;
     entry.height = metrics.height;
     entry.calibrationGeneration = font.calibrationGeneration;
-    setViewField(run.base, run.index, "width", metrics.width);
-    setViewField(run.base, run.index, "height", metrics.height);
+    setTextRunSize(view, run, metrics.width, metrics.height);
   };
   const queuePendingTextRun = (font, run) => {
     const prior = font.pendingRuns.findIndex(
-      pending => pending.base === run.base && pending.index === run.index,
+      pending => pending.cells.handleAddr === run.cells.handleAddr,
     );
     if (prior >= 0) font.pendingRuns[prior] = run;
     else font.pendingRuns.push(run);
@@ -2040,12 +2032,11 @@
     if (font.status !== ASSET_STATE_FAILED) return;
     const entry = cachedText.get(run.handle);
     if (!entry || entry.generation !== run.generation) return;
-    if (getViewField(run.base, run.index, "font") !== run.font
-      || getViewField(run.base, run.index, "handle") !== run.handle) return;
+    const view = ownedTextRunView(run);
+    if (!view) return;
     entry.width = 0;
     entry.height = 0;
-    setViewField(run.base, run.index, "width", 0);
-    setViewField(run.base, run.index, "height", 0);
+    setTextRunSize(view, run, 0, 0);
   };
   const calibrateFont = font => {
     if (font.status === ASSET_STATE_LOADED && font.ready) return true;
@@ -2822,10 +2813,13 @@
       cachedTextBytes += bytes;
       return handle;
     },
-    stasis_jit_text_run_load_from: (base, index, _len, font, data, dataLen, lengthAddr) => {
-      if (!canWriteTextRun(base, index)) return 0;
+    stasis_jit_text_run_load: (fontAddr, handleAddr, heightAddr, widthAddr, font, data, dataLen, lengthAddr) => {
+      const cells = textRunCells(fontAddr, handleAddr, heightAddr, widthAddr);
+      if (!cells) return 0;
       const value = textValue(data, dataLen, lengthAddr);
       if (!value) return 0;
+      const fontInfo = fonts.get(font);
+      if (!fontInfo) return 0;
       const { text } = value;
       const key = `${font}:${text}`;
       let handle = immutableTextHandles.get(key);
@@ -2837,25 +2831,21 @@
         immutableTextHandles.set(key, handle);
         cachedTextBytes += bytes;
       }
-      const fontInfo = fonts.get(font);
-      if (!fontInfo) return 0;
-      const run = { base, index, font, text, handle, generation: 0 };
-      const loaded = setViewField(base, index, "font", font)
-        && setViewField(base, index, "handle", handle)
-        && setViewField(base, index, "width", text.length * fontInfo.size * 0.6)
-        && setViewField(base, index, "height", fontInfo.size);
-      if (loaded) settleTextRun(fontInfo, run);
-      return loaded ? 1 : 0;
+      storeTextRun(cells, font, handle, text.length * fontInfo.size * 0.6, fontInfo.size);
+      settleTextRun(fontInfo, { cells, font, text, handle, generation: 0 });
+      return 1;
     },
-    stasis_jit_text_run_replace_from: (base, index, _len, font, data, dataLen, lengthAddr) => {
-      if (font <= 0 || !canWriteTextRun(base, index)) return 0;
+    stasis_jit_text_run_replace: (fontAddr, handleAddr, heightAddr, widthAddr, font, data, dataLen, lengthAddr) => {
+      if (font <= 0) return 0;
+      const cells = textRunCells(fontAddr, handleAddr, heightAddr, widthAddr);
+      if (!cells) return 0;
       const value = textValue(data, dataLen, lengthAddr);
       if (!value) return 0;
       const { text, bytes } = value;
       if (bytes === 0 || bytes > DYNAMIC_TEXT_MAX_BYTES) return 0;
       const fontInfo = fonts.get(font);
       if (!fontInfo) return 0;
-      const oldHandle = getViewField(base, index, "handle");
+      const oldHandle = textRunView(cells).getInt32(handleAddr, true);
       const old = cachedText.get(oldHandle);
       const reuse = old?.replaceable === true;
       if (!reuse && cachedText.size >= TEXT_RUN_MAX_ENTRIES) return 0;
@@ -2867,18 +2857,8 @@
         width: text.length * fontInfo.size * 0.6, height: fontInfo.size };
       cachedText.set(handle, entry);
       cachedTextBytes += bytes - priorBytes;
-      const loaded = setViewField(base, index, "font", font)
-        && setViewField(base, index, "handle", handle)
-        && setViewField(base, index, "width", entry.width)
-        && setViewField(base, index, "height", entry.height);
-      if (!loaded) {
-        if (reuse) cachedText.set(handle, old);
-        else cachedText.delete(handle);
-        cachedTextBytes -= bytes - priorBytes;
-        return 0;
-      }
-      const run = { base, index, font, text, handle, generation };
-      settleTextRun(fontInfo, run);
+      storeTextRun(cells, font, handle, entry.width, entry.height);
+      settleTextRun(fontInfo, { cells, font, text, handle, generation });
       return 1;
     },
     storage_load_i32: (sd, sl, sa, _sc, kd, kl, ka, _kc, fallback) => {

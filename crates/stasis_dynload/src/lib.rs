@@ -8495,41 +8495,6 @@ pub extern "C" fn stasis_jit_gfx_measure_text_cached_height(run_handle: i32) -> 
     callback(run_handle)
 }
 
-fn struct_field_path_hash(base_hash: i32, suffix: &str) -> i32 {
-    let mut hash = base_hash as u32;
-    hash ^= u32::from(b'.');
-    hash = hash.wrapping_mul(16_777_619);
-    for byte in suffix.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    hash as i32
-}
-
-fn struct_view_i32_load(base: i32, index: i32, suffix: &str) -> i32 {
-    if index < 0 {
-        stasis_jit_global_i32_load(struct_field_path_hash(base, suffix))
-    } else {
-        stasis_jit_global_i32_array_load(base, global_path_hash(suffix), index)
-    }
-}
-
-fn struct_view_i32_store(base: i32, index: i32, len: i32, suffix: &str, value: i32) {
-    if index < 0 {
-        stasis_jit_global_i32_store(struct_field_path_hash(base, suffix), value);
-    } else if index < len {
-        stasis_jit_global_i32_array_store(base, global_path_hash(suffix), index, value);
-    }
-}
-
-fn struct_view_f32_store(base: i32, index: i32, len: i32, suffix: &str, value: f32) {
-    if index < 0 {
-        stasis_jit_global_f32_store(struct_field_path_hash(base, suffix), value);
-    } else if index < len {
-        stasis_jit_global_f32_array_store(base, global_path_hash(suffix), index, value);
-    }
-}
-
 /// # Safety
 /// The path words must satisfy the host extern array contract
 /// (`docs/host_extern_arrays.md`) for the duration of the call.
@@ -8729,21 +8694,60 @@ pub unsafe extern "C" fn stasis_jit_sprite_from_rgba(
     publish_sprite_rgba(rgba, width, height)
 }
 
+/// A TextRun's field cells, in the host ABI's field-name order
+/// (`docs/host_extern_arrays.md`).
+struct TextRunCells {
+    font: *mut i32,
+    handle: *mut i32,
+    height: *mut f32,
+    width: *mut f32,
+}
+
+impl TextRunCells {
+    fn valid(&self) -> bool {
+        !(self.font.is_null()
+            || self.handle.is_null()
+            || self.height.is_null()
+            || self.width.is_null())
+    }
+
+    /// # Safety
+    /// Every cell must be valid for writes.
+    unsafe fn store(&self, font: i32, handle: i32) {
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            *self.font = font;
+            *self.handle = handle;
+            *self.width = stasis_jit_gfx_measure_text_cached(handle);
+            *self.height = stasis_jit_gfx_measure_text_cached_height(handle);
+        }
+    }
+}
+
 /// # Safety
-/// The text words must satisfy the host extern array contract
-/// (`docs/host_extern_arrays.md`) for the duration of the call.
+/// The field cells must be valid for reads and writes, and the text words must
+/// satisfy the host extern array contract (`docs/host_extern_arrays.md`), for
+/// the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn stasis_jit_text_run_load_from(
-    base: i32,
-    index: i32,
-    len: i32,
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn stasis_jit_text_run_load(
+    font_cell: *mut i32,
+    handle_cell: *mut i32,
+    height_cell: *mut f32,
+    width_cell: *mut f32,
     font: i32,
     text_data: *const u8,
     text_len: i32,
     text_length: *const i32,
     _text_char_length: *const i32,
 ) -> i32 {
-    if font <= 0 || (index >= 0 && index >= len) {
+    let cells = TextRunCells {
+        font: font_cell,
+        handle: handle_cell,
+        height: height_cell,
+        width: width_cell,
+    };
+    if font <= 0 || !cells.valid() {
         return 0;
     }
     // SAFETY: forwarded from this function's contract.
@@ -8754,57 +8758,49 @@ pub unsafe extern "C" fn stasis_jit_text_run_load_from(
     if loaded_handle <= 0 {
         return 0;
     }
-    struct_view_i32_store(base, index, len, "font", font);
-    struct_view_i32_store(base, index, len, "handle", loaded_handle);
-    struct_view_f32_store(
-        base,
-        index,
-        len,
-        "width",
-        stasis_jit_gfx_measure_text_cached(loaded_handle),
-    );
-    struct_view_f32_store(
-        base,
-        index,
-        len,
-        "height",
-        stasis_jit_gfx_measure_text_cached_height(loaded_handle),
-    );
+    // SAFETY: the cells were checked above and are live for the call.
+    unsafe { cells.store(font, loaded_handle) };
     1
 }
 
 /// # Safety
-/// The text words must satisfy the host extern array contract
-/// (`docs/host_extern_arrays.md`) for the duration of the call.
+/// The field cells must be valid for reads and writes, and the text words must
+/// satisfy the host extern array contract (`docs/host_extern_arrays.md`), for
+/// the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn stasis_jit_text_run_replace_from(
-    base: i32,
-    index: i32,
-    len: i32,
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn stasis_jit_text_run_replace(
+    font_cell: *mut i32,
+    handle_cell: *mut i32,
+    height_cell: *mut f32,
+    width_cell: *mut f32,
     font: i32,
     text_data: *const u8,
     text_len: i32,
     text_length: *const i32,
     _text_char_length: *const i32,
 ) -> i32 {
-    if font <= 0 || (index >= 0 && index >= len) {
+    let cells = TextRunCells {
+        font: font_cell,
+        handle: handle_cell,
+        height: height_cell,
+        width: width_cell,
+    };
+    if font <= 0 || !cells.valid() {
         return 0;
     }
     // SAFETY: forwarded from this function's contract.
     let Some(text) = (unsafe { text_arg(text_data, text_len, text_length) }) else {
         return 0;
     };
-    let old_handle = struct_view_i32_load(base, index, "handle");
+    // SAFETY: the cells were checked above and are live for the call.
+    let old_handle = unsafe { *cells.handle };
     let loaded_handle = replace_cached_text(old_handle, font, text);
     if loaded_handle <= 0 {
         return 0;
     }
-    let width = stasis_jit_gfx_measure_text_cached(loaded_handle);
-    let height = stasis_jit_gfx_measure_text_cached_height(loaded_handle);
-    struct_view_i32_store(base, index, len, "font", font);
-    struct_view_i32_store(base, index, len, "handle", loaded_handle);
-    struct_view_f32_store(base, index, len, "width", width);
-    struct_view_f32_store(base, index, len, "height", height);
+    // SAFETY: as above.
+    unsafe { cells.store(font, loaded_handle) };
     1
 }
 
@@ -11197,15 +11193,19 @@ mod tests {
         let mut handles = [1_i32];
         let mut widths = [7.0_f32];
         let mut heights = [8.0_f32];
-        register_global_i32_array(200, global_path_hash("font"), fonts.as_mut_ptr(), 1);
-        register_global_i32_array(200, global_path_hash("handle"), handles.as_mut_ptr(), 1);
-        register_global_f32_array(200, global_path_hash("width"), widths.as_mut_ptr(), 1);
-        register_global_f32_array(200, global_path_hash("height"), heights.as_mut_ptr(), 1);
+        let cells = (
+            fonts.as_mut_ptr(),
+            handles.as_mut_ptr(),
+            heights.as_mut_ptr(),
+            widths.as_mut_ptr(),
+        );
         let mut text = TextWords::new("score 1");
         let (td, tl, tn, tc) = text.words();
-        // SAFETY: the words describe the live buffer above (`text` outlives every call).
-        let replace =
-            |font| unsafe { stasis_jit_text_run_replace_from(200, 0, 1, font, td, tl, tn, tc) };
+        // SAFETY: the cells and words describe the live buffers above, which
+        // outlive every call.
+        let replace = |font| unsafe {
+            stasis_jit_text_run_replace(cells.0, cells.1, cells.2, cells.3, font, td, tl, tn, tc)
+        };
         assert_eq!(replace(1), 1);
         assert_eq!(
             (fonts[0], handles[0], widths[0], heights[0]),

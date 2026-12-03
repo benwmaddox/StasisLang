@@ -703,7 +703,7 @@ fn public_writer_contract_and_brickout_compile() {
 #[test]
 fn dynamic_text_run_api_and_pointer_pong_compile_for_jit_and_aot() {
     assert!(GRAPHICS.contains(
-        "function @effects(graphics)@extern(\"stasis_jit_text_run_replace_from\") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;"
+        "function @effects(graphics)@extern(\"stasis_jit_text_run_replace\") replace_text_from(self: TextRun, font: i32, text: utf8[]): bool;"
     ));
     assert!(POINTER_PONG.contains("left_score_run.replace_text_from"));
     assert!(!POINTER_PONG.contains("struct ScoreDigits"));

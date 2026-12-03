@@ -83,7 +83,7 @@ async function loadRuntime({ blocked = false, headless = false, recording = fals
   };
   const instance = { exports: { memory, main: () => 0, tick: () => 0, render: () => 0 } };
   const window = {
-    STASIS_GAME: { strings, memory: {}, globals: {}, views: {}, assets: {}, headless, recording },
+    STASIS_GAME: { strings, memory: {}, globals: {}, assets: {}, headless, recording },
     open(url, target) {
       opened.push({ url, target });
       return blocked ? null : popup();

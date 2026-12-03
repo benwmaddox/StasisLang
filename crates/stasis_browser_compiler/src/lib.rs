@@ -261,11 +261,6 @@ fn compile_project_json(input: &[u8]) -> Result<CompiledArtifact, String> {
             )
         })
         .collect::<Map<_, _>>();
-    let views = process
-        .struct_views()
-        .iter()
-        .map(|(base, fields)| (base.to_string(), json!(fields)))
-        .collect::<Map<_, _>>();
     let globals = process
         .global_types()
         .iter()
@@ -320,7 +315,6 @@ fn compile_project_json(input: &[u8]) -> Result<CompiledArtifact, String> {
         "stringLiteralTable": string_literal_table,
         "stringLiteralTableVersion": stasis_compiler::backend::wasm::STRING_LITERAL_TABLE_VERSION,
         "memory": memory,
-        "views": views,
         "globals": globals,
         "assets": {},
         "collectionViewAbiVersion": stasis_compiler::backend::wasm::COLLECTION_VIEW_ABI_VERSION,

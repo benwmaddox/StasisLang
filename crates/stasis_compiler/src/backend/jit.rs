@@ -3778,11 +3778,11 @@ fn builtin_host_symbol_address(symbol: &str) -> Option<usize> {
         "stasis_jit_sprite_from_rgba" => {
             function_address(stasis_dynload::stasis_jit_sprite_from_rgba as *const ())
         }
-        "stasis_jit_text_run_load_from" => {
-            function_address(stasis_dynload::stasis_jit_text_run_load_from as *const ())
+        "stasis_jit_text_run_load" => {
+            function_address(stasis_dynload::stasis_jit_text_run_load as *const ())
         }
-        "stasis_jit_text_run_replace_from" => {
-            function_address(stasis_dynload::stasis_jit_text_run_replace_from as *const ())
+        "stasis_jit_text_run_replace" => {
+            function_address(stasis_dynload::stasis_jit_text_run_replace as *const ())
         }
         "time" | "stasis_time" | "stasis_jit_time" | "stasis_get_time_ms" => {
             function_address(stasis_dynload::stasis_get_time_ms as *const ())

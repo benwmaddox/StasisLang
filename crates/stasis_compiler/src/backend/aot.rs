@@ -3372,8 +3372,8 @@ mod tests {
             ("gfx_font_status", "stasis_jit_font_status"),
             ("measure_text", "stasis_jit_measure_text"),
             ("sprite_load_path", "stasis_jit_sprite_load_path"),
-            ("load_text_from", "stasis_jit_text_run_load_from"),
-            ("replace_text_from", "stasis_jit_text_run_replace_from"),
+            ("load_text_from", "stasis_jit_text_run_load"),
+            ("replace_text_from", "stasis_jit_text_run_replace"),
         ] {
             assert_eq!(resolved.get(name).copied(), Some(symbol));
         }

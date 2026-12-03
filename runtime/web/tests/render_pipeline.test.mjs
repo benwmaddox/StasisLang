@@ -257,12 +257,7 @@ async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered
       gfx_cmd_f32: { offset: F32_OFFSET, length: F32_COUNT },
       host_i32: { offset: 900000, length: 768 },
       host_f32: { offset: 903072, length: 64 },
-      "run.font": { hash: 101, handle: 1101, offset: 910000, length: 1, stride: 4, type_id: 1 },
-      "run.handle": { hash: 102, handle: 1102, offset: 910004, length: 1, stride: 4, type_id: 1 },
-      "run.width": { hash: 103, handle: 1103, offset: 910008, length: 1, stride: 4, type_id: 2 },
-      "run.height": { hash: 104, handle: 1104, offset: 910012, length: 1, stride: 4, type_id: 2 },
     },
-    views: { "101": { font: "run.font", handle: "run.handle", width: "run.width", height: "run.height" } },
     strings: {}, assets, asset_metadata: assetMetadata,
     renderContractVersion,
     renderConstructionLifecycleVersion: renderContractVersion === 8 ? 1 : 0,
@@ -316,7 +311,7 @@ async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered
       textFixture = { font, handle: env.stasis_jit_gfx_cache_text(font, ...writeText(memory, text)) };
     },
     replaceTextFixture(font, text) {
-      const replaced = env.stasis_jit_text_run_replace_from(101, 0, 1, font, ...writeText(memory, text));
+      const replaced = env.stasis_jit_text_run_replace(910000, 910004, 910012, 910008, font, ...writeText(memory, text));
       textFixture = { font, handle: new DataView(memory.buffer).getInt32(910004, true) };
       return replaced;
     },

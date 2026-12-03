@@ -5,6 +5,9 @@ import vm from "node:vm";
 import { fakeWebGL2 } from "./fake_webgl2.mjs";
 import { COLLECTION_VIEW_ABI_VERSION, installCollectionViewAbi } from "./collection_view_abi.mjs";
 
+// TextRun field addresses in field-name order: font, handle, height, width.
+const TEXT_RUN = [64, 68, 76, 72];
+
 const source = fs.readFileSync(new URL("../game.js", import.meta.url), "utf8");
 
 export async function loadRuntime(game, options = {}) {
@@ -268,15 +271,6 @@ test("web measure_text uses the registered Canvas font and string handle", async
 test("web cached text matches native pixel-height metrics before the first frame", async () => {
   const game = {
     memory: {
-      "run.font": { offset: 0, length: 1, stride: 4, type_id: 1 },
-      "run.handle": { offset: 4, length: 1, stride: 4, type_id: 1 },
-      "run.width": { offset: 8, length: 1, stride: 4, type_id: 2 },
-      "run.height": { offset: 12, length: 1, stride: 4, type_id: 2 },
-    },
-    views: {
-      "101": {
-        font: "run.font", handle: "run.handle", width: "run.width", height: "run.height",
-      },
     },
     strings: { "1": "assets/font.ttf", "2": "GAMBIT GUARD" },
   };
@@ -284,7 +278,7 @@ test("web cached text matches native pixel-height metrics before the first frame
   const result = await loadRuntime(game, {
     main: (env, _memory, words) => {
       loadedFont = env.load_font(...words(1), 24);
-      assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, loadedFont, ...words(2)), 1);
+      assert.equal(env.stasis_jit_text_run_load(...TEXT_RUN, loadedFont, ...words(2)), 1);
     },
     measureText: metrics => {
       assert.equal(metrics.textBaseline, "alphabetic");
@@ -299,10 +293,10 @@ test("web cached text matches native pixel-height metrics before the first frame
   await result.runtimePromise;
 
   const view = new DataView(result.memory.buffer);
-  assert.equal(view.getInt32(0, true), loadedFont);
-  assert.ok(view.getInt32(4, true) > 0);
-  assert.equal(view.getFloat32(8, true), 139.25);
-  assert.ok(Math.abs(view.getFloat32(12, true) - 18.038856) < 0.0001);
+  assert.equal(view.getInt32(64, true), loadedFont);
+  assert.ok(view.getInt32(68, true) > 0);
+  assert.equal(view.getFloat32(72, true), 139.25);
+  assert.ok(Math.abs(view.getFloat32(76, true) - 18.038856) < 0.0001);
   assert.deepEqual(result.measurements.map(({ font, value }) => ({ font, value })), [
     { font: "1000px stasis-font-1", value: "Mg" },
     { font: "17.595307917888565px stasis-font-1", value: "GAMBIT GUARD" },
