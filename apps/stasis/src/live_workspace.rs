@@ -816,17 +816,17 @@ impl LiveWorkspace {
         const I_BASE: usize = 544;
         const I_STRIDE: usize = 4;
         const MAX_POINTERS: usize = 8;
-        let host_i32_hash = crate::hash_global_path("host_i32");
+        let host_i32_hash = stasis_dynload::StateName::of("host_i32");
         stasis_dynload::fill_registered_global_i32_array(
             host_i32_hash,
-            0,
+            stasis_dynload::StateName::NONE,
             I_BASE,
             MAX_POINTERS * I_STRIDE,
             0,
         )?;
         stasis_dynload::fill_registered_global_i32_array(
             host_i32_hash,
-            0,
+            stasis_dynload::StateName::NONE,
             I_COUNT,
             I_DROPPED - I_COUNT + 1,
             0,
@@ -5827,8 +5827,8 @@ mod tests {
         host_i32[545] = 1;
         host_i32[546] = 1;
         stasis_dynload::register_global_i32_array(
-            crate::hash_global_path("host_i32"),
-            0,
+            stasis_dynload::StateName::of("host_i32"),
+            stasis_dynload::StateName::NONE,
             host_i32.as_mut_ptr(),
             host_i32.len(),
         );
@@ -7089,8 +7089,8 @@ mod tests {
         let (mut jit, package) = compile(&config);
         let mut host_values = vec![11, 22];
         stasis_dynload::register_global_i32_array(
-            crate::hash_global_path("values"),
-            0,
+            stasis_dynload::StateName::of("values"),
+            stasis_dynload::StateName::NONE,
             host_values.as_mut_ptr(),
             host_values.len(),
         );

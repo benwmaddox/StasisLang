@@ -250,7 +250,6 @@ fn compile_project_json(input: &[u8]) -> Result<CompiledArtifact, String> {
             (
                 path.clone(),
                 json!({
-                    "handle": layout.handle,
                     "offset": layout.offset,
                     "type_id": layout.type_id,
                     "length": layout.length,

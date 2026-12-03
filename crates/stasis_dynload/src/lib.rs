@@ -3139,7 +3139,34 @@ pub extern "C" fn stasis_aot_require_cpu() {
 // Registered global memory (in-process engine)
 // ============================================================
 
-type ArrayKey = (i32, i32); // (collection_hash, field_hash)
+/// The exact name of a global, a collection or a field, as a small copyable id.
+/// Two ids are equal only when the names are, for the life of the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StateName(u32);
+
+impl StateName {
+    /// No field: the global or the whole collection itself.
+    pub const NONE: Self = Self(0);
+
+    pub fn of(name: &str) -> Self {
+        static NAMES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+        if name.is_empty() {
+            return Self::NONE;
+        }
+        let mut names = NAMES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("state name table mutex poisoned");
+        if let Some(id) = names.get(name) {
+            return Self(*id);
+        }
+        let id = names.len() as u32 + 1;
+        names.insert(name.to_string(), id);
+        Self(id)
+    }
+}
+
+type ArrayKey = (StateName, StateName); // (collection, field)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JitStorageKind {
@@ -3166,7 +3193,7 @@ impl JitStorageSlot {
 unsafe impl Send for JitStorageSlot {}
 unsafe impl Sync for JitStorageSlot {}
 
-type StorageKey = (JitStorageKind, i32, i32);
+type StorageKey = (JitStorageKind, StateName, StateName);
 
 fn direct_storage_slots() -> &'static Mutex<HashMap<StorageKey, Box<JitStorageSlot>>> {
     static TABLE: OnceLock<Mutex<HashMap<StorageKey, Box<JitStorageSlot>>>> = OnceLock::new();
@@ -3236,39 +3263,39 @@ fn update_direct_storage_slot(key: StorageKey, data: usize, len: usize) {
 
 pub fn direct_scalar_storage_slot_address(
     kind: JitStorageKind,
-    path_hash: i32,
+    name: StateName,
 ) -> Result<usize, String> {
-    direct_storage_slot_address(kind, path_hash, 0)
+    direct_storage_slot_address(kind, name, StateName::NONE)
 }
 
 pub fn direct_array_storage_slot_address(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<usize, String> {
-    direct_storage_slot_address(kind, collection_hash, field_hash)
+    direct_storage_slot_address(kind, collection, field)
 }
 
 #[doc(hidden)]
 pub fn direct_array_storage_slot_len_for_test(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Option<usize> {
     direct_storage_slots()
         .lock()
         .expect("direct storage slot table mutex poisoned")
-        .get(&(kind, collection_hash, field_hash))
+        .get(&(kind, collection, field))
         .map(|slot| slot.len)
 }
 
 fn direct_storage_slot_address(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<usize, String> {
-    let key = (kind, collection_hash, field_hash);
-    let current = registered_storage(kind, collection_hash, field_hash);
+    let key = (kind, collection, field);
+    let current = registered_storage(kind, collection, field);
     let (data, actual_len) = current.unwrap_or((0, 0));
     let mut slots = direct_storage_slots()
         .lock()
@@ -3283,22 +3310,22 @@ fn direct_storage_slot_address(
 }
 
 /// One field of a state block (docs/state_blocks.md), registered where per-field
-/// storage would be: scalars by path hash, lanes and arrays by
-/// `(collection_hash, field_hash)`.
+/// storage would be: scalars by name, lanes and arrays by
+/// `(collection, field)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StateBlockField {
     pub kind: JitStorageKind,
-    pub collection_hash: i32,
-    pub field_hash: i32,
+    pub collection: StateName,
+    pub field: StateName,
     /// Byte offset of the field's first value in the block.
     pub offset: usize,
     /// `None` for a scalar; `Some(n)` for an array or lane of `n` values.
     pub len: Option<usize>,
 }
 
-/// A block is identified by its instance path hash and layout digest, so a layout
+/// A block is identified by its instance's name and layout digest, so a layout
 /// change gets a new block while code compiled for the old layout keeps its own.
-pub type StateBlockKey = (i32, u64);
+pub type StateBlockKey = (StateName, u64);
 
 struct StateBlock {
     words: Box<[u64]>,
@@ -3313,8 +3340,9 @@ fn state_blocks() -> &'static Mutex<HashMap<StateBlockKey, StateBlock>> {
 
 /// Array keys whose storage is a state block lane. They never grow in place: a
 /// capacity change is a layout change and gets a new block.
-fn block_lane_keys() -> &'static Mutex<HashSet<(JitStorageKind, i32, i32)>> {
-    static TABLE: OnceLock<Mutex<HashSet<(JitStorageKind, i32, i32)>>> = OnceLock::new();
+fn block_lane_keys() -> &'static Mutex<HashSet<(JitStorageKind, StateName, StateName)>> {
+    static TABLE: OnceLock<Mutex<HashSet<(JitStorageKind, StateName, StateName)>>> =
+        OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
@@ -3378,8 +3406,7 @@ pub fn activate_state_block(
     if takes_over {
         for field in fields {
             let width = state_block_field_width(field.kind);
-            let Ok((address, len)) =
-                registered_storage(field.kind, field.collection_hash, field.field_hash)
+            let Ok((address, len)) = registered_storage(field.kind, field.collection, field.field)
             else {
                 continue;
             };
@@ -3411,17 +3438,17 @@ pub fn activate_state_block(
                     JitStorageKind::I32 => jit_i32_global_table()
                         .lock()
                         .expect("jit i32 global table mutex poisoned")
-                        .remove(&field.collection_hash)
+                        .remove(&field.collection)
                         .map(|value| value.to_le_bytes().to_vec()),
                     JitStorageKind::F32 => jit_f32_global_table()
                         .lock()
                         .expect("jit f32 global table mutex poisoned")
-                        .remove(&field.collection_hash)
+                        .remove(&field.collection)
                         .map(|value| value.to_le_bytes().to_vec()),
                     JitStorageKind::F64 => jit_f64_global_table()
                         .lock()
                         .expect("jit f64 global table mutex poisoned")
-                        .remove(&field.collection_hash)
+                        .remove(&field.collection)
                         .map(|value| value.to_le_bytes().to_vec()),
                     JitStorageKind::U8 | JitStorageKind::U16 => None,
                 };
@@ -3472,25 +3499,25 @@ fn register_state_block_fields(base: usize, fields: &[StateBlockField]) {
         .expect("block lane key table mutex poisoned");
     for field in fields {
         let address = base + field.offset;
-        let key = (field.collection_hash, field.field_hash);
+        let key = (field.collection, field.field);
         match (field.kind, field.len) {
             (JitStorageKind::I32, None) => {
                 registered_i32_ptrs()
                     .lock()
                     .expect("registered i32 ptr table mutex poisoned")
-                    .insert(field.collection_hash, address);
+                    .insert(field.collection, address);
             }
             (JitStorageKind::F32, None) => {
                 registered_f32_ptrs()
                     .lock()
                     .expect("registered f32 ptr table mutex poisoned")
-                    .insert(field.collection_hash, address);
+                    .insert(field.collection, address);
             }
             (JitStorageKind::F64, None) => {
                 registered_f64_ptrs()
                     .lock()
                     .expect("registered f64 ptr table mutex poisoned")
-                    .insert(field.collection_hash, address);
+                    .insert(field.collection, address);
             }
             (kind, len) => {
                 // u8 and u16 scalars are one-element arrays.
@@ -3509,7 +3536,7 @@ fn register_state_block_fields(base: usize, fields: &[StateBlockField]) {
                 lanes.insert((kind, key.0, key.1));
             }
         }
-        let slot_key = (field.kind, field.collection_hash, field.field_hash);
+        let slot_key = (field.kind, field.collection, field.field);
         let len = field.len.unwrap_or(1);
         update_direct_storage_slot(slot_key, address, len);
     }
@@ -3529,11 +3556,11 @@ pub fn verify_state_block(key: StateBlockKey) -> Result<(), String> {
     };
     for field in fields {
         let expected = (base + field.offset, field.len.unwrap_or(1));
-        let actual = registered_storage(field.kind, field.collection_hash, field.field_hash)?;
+        let actual = registered_storage(field.kind, field.collection, field.field)?;
         let slot = direct_storage_slots()
             .lock()
             .expect("direct storage slot table mutex poisoned")
-            .get(&(field.kind, field.collection_hash, field.field_hash))
+            .get(&(field.kind, field.collection, field.field))
             .map(|slot| (slot.data, slot.len));
         if actual.0 != expected.0 || slot.is_some_and(|slot| slot.0 != expected.0) {
             return Err(format!(
@@ -3550,7 +3577,7 @@ pub fn verify_state_block(key: StateBlockKey) -> Result<(), String> {
 fn state_block_is_registered(base: usize, fields: &[StateBlockField]) -> bool {
     !fields.is_empty()
         && fields.iter().all(|field| {
-            registered_storage(field.kind, field.collection_hash, field.field_hash)
+            registered_storage(field.kind, field.collection, field.field)
                 .is_ok_and(|(address, _)| address == base + field.offset)
         })
 }
@@ -3658,52 +3685,52 @@ pub fn intern_view_descriptor(words: &[u64]) -> Result<usize, String> {
 /// preserved.
 pub fn provision_direct_scalar_storage_with_default(
     kind: JitStorageKind,
-    path_hash: i32,
+    name: StateName,
     default_bits: Option<u64>,
 ) -> Result<(), String> {
     let _rebind = acquire_rebind_guard()?;
     match kind {
         JitStorageKind::I32 => ensure_owned_i32_scalar_with_initial(
-            path_hash,
+            name,
             default_bits
                 .map(|bits| bits as u32 as i32)
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F32 => ensure_owned_f32_scalar_with_initial(
-            path_hash,
+            name,
             default_bits
                 .map(|bits| f32::from_bits(bits as u32))
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F64 => ensure_owned_f64_scalar_with_initial(
-            path_hash,
+            name,
             default_bits.map(f64::from_bits).unwrap_or_default(),
         )?,
         JitStorageKind::U8 => ensure_jit_u8_array_capacity_unlocked_with_initial(
-            path_hash,
-            0,
+            name,
+            StateName::NONE,
             1,
             default_bits.map(|bits| bits as u8).unwrap_or_default(),
         )?,
         JitStorageKind::U16 => ensure_jit_u16_array_capacity_unlocked_with_initial(
-            path_hash,
-            0,
+            name,
+            StateName::NONE,
             1,
             default_bits.map(|bits| bits as u16).unwrap_or_default(),
         )?,
     }
-    let (data, len) = registered_storage(kind, path_hash, 0)?;
-    update_direct_storage_slot((kind, path_hash, 0), data, len);
+    let (data, len) = registered_storage(kind, name, StateName::NONE)?;
+    update_direct_storage_slot((kind, name, StateName::NONE), data, len);
     Ok(())
 }
 
 pub fn provision_direct_array_storage(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     len: usize,
 ) -> Result<(), String> {
-    provision_direct_array_storage_with_default(kind, collection_hash, field_hash, len, None)
+    provision_direct_array_storage_with_default(kind, collection, field, len, None)
 }
 
 /// Provision a direct array lane, using `default_bits` only for its new
@@ -3711,50 +3738,50 @@ pub fn provision_direct_array_storage(
 /// remain untouched.
 pub fn provision_direct_array_storage_with_default(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     len: usize,
     default_bits: Option<u64>,
 ) -> Result<(), String> {
     let _rebind = acquire_rebind_guard()?;
-    let key = (kind, collection_hash, field_hash);
+    let key = (kind, collection, field);
     match kind {
         JitStorageKind::I32 => ensure_jit_i32_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits
                 .map(|bits| bits as u32 as i32)
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F32 => ensure_jit_f32_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits
                 .map(|bits| f32::from_bits(bits as u32))
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F64 => ensure_jit_f64_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits.map(f64::from_bits).unwrap_or_default(),
         )?,
         JitStorageKind::U8 => ensure_jit_u8_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits.map(|bits| bits as u8).unwrap_or_default(),
         )?,
         JitStorageKind::U16 => ensure_jit_u16_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits.map(|bits| bits as u16).unwrap_or_default(),
         )?,
     }
-    let (data, actual_len) = registered_storage(kind, collection_hash, field_hash)?;
+    let (data, actual_len) = registered_storage(kind, collection, field)?;
     direct_array_required_lengths()
         .lock()
         .expect("direct array required-length table mutex poisoned")
@@ -3763,18 +3790,18 @@ pub fn provision_direct_array_storage_with_default(
     Ok(())
 }
 
-fn registered_i32_ptrs() -> &'static Mutex<HashMap<i32, usize>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, usize>>> = OnceLock::new();
+fn registered_i32_ptrs() -> &'static Mutex<HashMap<StateName, usize>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, usize>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn registered_f32_ptrs() -> &'static Mutex<HashMap<i32, usize>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, usize>>> = OnceLock::new();
+fn registered_f32_ptrs() -> &'static Mutex<HashMap<StateName, usize>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, usize>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn registered_f64_ptrs() -> &'static Mutex<HashMap<i32, usize>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, usize>>> = OnceLock::new();
+fn registered_f64_ptrs() -> &'static Mutex<HashMap<StateName, usize>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, usize>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -3828,32 +3855,32 @@ fn owned_f64_arrays() -> &'static Mutex<HashMap<ArrayKey, Vec<f64>>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn owned_i32_scalars() -> &'static Mutex<HashMap<i32, Box<i32>>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, Box<i32>>>> = OnceLock::new();
+fn owned_i32_scalars() -> &'static Mutex<HashMap<StateName, Box<i32>>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, Box<i32>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn owned_f32_scalars() -> &'static Mutex<HashMap<i32, Box<f32>>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, Box<f32>>>> = OnceLock::new();
+fn owned_f32_scalars() -> &'static Mutex<HashMap<StateName, Box<f32>>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, Box<f32>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn owned_f64_scalars() -> &'static Mutex<HashMap<i32, Box<f64>>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, Box<f64>>>> = OnceLock::new();
+fn owned_f64_scalars() -> &'static Mutex<HashMap<StateName, Box<f64>>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, Box<f64>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn ensure_owned_scalar<T: Copy>(
-    path_hash: i32,
+    name: StateName,
     initial: T,
-    owned: &Mutex<HashMap<i32, Box<T>>>,
-    registered: &Mutex<HashMap<i32, usize>>,
-    fallback: &Mutex<HashMap<i32, T>>,
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
+    registered: &Mutex<HashMap<StateName, usize>>,
+    fallback: &Mutex<HashMap<StateName, T>>,
 ) -> Result<(), String> {
     if registered
         .lock()
         .expect("registered scalar table mutex poisoned")
-        .contains_key(&path_hash)
+        .contains_key(&name)
     {
         return Ok(());
     }
@@ -3861,21 +3888,21 @@ fn ensure_owned_scalar<T: Copy>(
     let initial = fallback
         .lock()
         .expect("fallback scalar table mutex poisoned")
-        .remove(&path_hash)
+        .remove(&name)
         .unwrap_or(initial);
     let mut owned = owned.lock().expect("owned scalar table mutex poisoned");
-    let value = owned.entry(path_hash).or_insert_with(|| Box::new(initial));
+    let value = owned.entry(name).or_insert_with(|| Box::new(initial));
     let address = value.as_mut() as *mut T as usize;
     registered
         .lock()
         .expect("registered scalar table mutex poisoned")
-        .insert(path_hash, address);
+        .insert(name, address);
     Ok(())
 }
 
-fn ensure_owned_i32_scalar_with_initial(path_hash: i32, initial: i32) -> Result<(), String> {
+fn ensure_owned_i32_scalar_with_initial(name: StateName, initial: i32) -> Result<(), String> {
     ensure_owned_scalar(
-        path_hash,
+        name,
         initial,
         owned_i32_scalars(),
         registered_i32_ptrs(),
@@ -3883,9 +3910,9 @@ fn ensure_owned_i32_scalar_with_initial(path_hash: i32, initial: i32) -> Result<
     )
 }
 
-fn ensure_owned_f32_scalar_with_initial(path_hash: i32, initial: f32) -> Result<(), String> {
+fn ensure_owned_f32_scalar_with_initial(name: StateName, initial: f32) -> Result<(), String> {
     ensure_owned_scalar(
-        path_hash,
+        name,
         initial,
         owned_f32_scalars(),
         registered_f32_ptrs(),
@@ -3893,9 +3920,9 @@ fn ensure_owned_f32_scalar_with_initial(path_hash: i32, initial: f32) -> Result<
     )
 }
 
-fn ensure_owned_f64_scalar_with_initial(path_hash: i32, initial: f64) -> Result<(), String> {
+fn ensure_owned_f64_scalar_with_initial(name: StateName, initial: f64) -> Result<(), String> {
     ensure_owned_scalar(
-        path_hash,
+        name,
         initial,
         owned_f64_scalars(),
         registered_f64_ptrs(),
@@ -3905,73 +3932,73 @@ fn ensure_owned_f64_scalar_with_initial(path_hash: i32, initial: f64) -> Result<
 
 fn registered_storage(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<(usize, usize), String> {
     let value = match kind {
-        JitStorageKind::I32 if field_hash == 0 => registered_i32_ptrs()
+        JitStorageKind::I32 if field == StateName::NONE => registered_i32_ptrs()
             .lock()
             .expect("registered i32 ptr table mutex poisoned")
-            .get(&collection_hash)
+            .get(&collection)
             .copied()
             .map(|ptr| (ptr, 1))
             .or_else(|| {
                 registered_i32_arrays()
                     .lock()
                     .expect("registered i32 array table mutex poisoned")
-                    .get(&(collection_hash, field_hash))
+                    .get(&(collection, field))
                     .copied()
             }),
         JitStorageKind::I32 => registered_i32_arrays()
             .lock()
             .expect("registered i32 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
-        JitStorageKind::F32 if field_hash == 0 => registered_f32_ptrs()
+        JitStorageKind::F32 if field == StateName::NONE => registered_f32_ptrs()
             .lock()
             .expect("registered f32 ptr table mutex poisoned")
-            .get(&collection_hash)
+            .get(&collection)
             .copied()
             .map(|ptr| (ptr, 1))
             .or_else(|| {
                 registered_f32_arrays()
                     .lock()
                     .expect("registered f32 array table mutex poisoned")
-                    .get(&(collection_hash, field_hash))
+                    .get(&(collection, field))
                     .copied()
             }),
         JitStorageKind::F32 => registered_f32_arrays()
             .lock()
             .expect("registered f32 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
-        JitStorageKind::F64 if field_hash == 0 => registered_f64_ptrs()
+        JitStorageKind::F64 if field == StateName::NONE => registered_f64_ptrs()
             .lock()
             .expect("registered f64 ptr table mutex poisoned")
-            .get(&collection_hash)
+            .get(&collection)
             .copied()
             .map(|ptr| (ptr, 1))
             .or_else(|| {
                 registered_f64_arrays()
                     .lock()
                     .expect("registered f64 array table mutex poisoned")
-                    .get(&(collection_hash, field_hash))
+                    .get(&(collection, field))
                     .copied()
             }),
         JitStorageKind::F64 => registered_f64_arrays()
             .lock()
             .expect("registered f64 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
         JitStorageKind::U8 => registered_u8_arrays()
             .lock()
             .expect("registered u8 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
         JitStorageKind::U16 => registered_u16_arrays()
             .lock()
             .expect("registered u16 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
     };
     value.ok_or_else(|| "direct storage backing was not provisioned".to_string())
@@ -4075,12 +4102,12 @@ fn preflight_owned_array_capacity<T>(
 }
 
 pub fn preflight_jit_i32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_i32_arrays(),
         registered_i32_arrays(),
@@ -4089,11 +4116,11 @@ pub fn preflight_jit_i32_array_capacity(
 
 /// Returns the registered/owned capacity without growing or mutating a JIT
 /// collection. Realtime ABI wrappers use this before every bounded load/store.
-pub fn jit_i32_array_capacity(collection_hash: i32, field_hash: i32) -> Option<usize> {
+pub fn jit_i32_array_capacity(collection: StateName, field: StateName) -> Option<usize> {
     if let Some((_, len)) = registered_i32_arrays()
         .lock()
         .expect("registered i32 array table mutex poisoned")
-        .get(&(collection_hash, field_hash))
+        .get(&(collection, field))
         .copied()
     {
         return Some(len);
@@ -4101,7 +4128,7 @@ pub fn jit_i32_array_capacity(collection_hash: i32, field_hash: i32) -> Option<u
     if let Some(len) = owned_i32_arrays()
         .lock()
         .expect("owned i32 array table mutex poisoned")
-        .get(&(collection_hash, field_hash))
+        .get(&(collection, field))
         .map(Vec::len)
     {
         return Some(len);
@@ -4111,19 +4138,19 @@ pub fn jit_i32_array_capacity(collection_hash: i32, field_hash: i32) -> Option<u
         .expect("jit i32 array table mutex poisoned");
     let max_index = fallback
         .keys()
-        .filter(|(collection, field, _)| *collection == collection_hash && *field == field_hash)
+        .filter(|(owner, lane, _)| *owner == collection && *lane == field)
         .map(|(_, _, index)| *index)
         .max()?;
     usize::try_from(max_index).ok()?.checked_add(1)
 }
 
 pub fn preflight_jit_f32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_f32_arrays(),
         registered_f32_arrays(),
@@ -4131,12 +4158,12 @@ pub fn preflight_jit_f32_array_capacity(
 }
 
 pub fn preflight_jit_f64_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_f64_arrays(),
         registered_f64_arrays(),
@@ -4146,7 +4173,7 @@ pub fn preflight_jit_f64_array_capacity(
 fn migrate_fallback_array<T: Copy>(
     key: ArrayKey,
     owned: &Mutex<HashMap<ArrayKey, Vec<T>>>,
-    fallback: &Mutex<HashMap<(i32, i32, i32), T>>,
+    fallback: &Mutex<HashMap<(StateName, StateName, i32), T>>,
 ) {
     let mut owned_guard = owned.lock().expect("owned array table mutex poisoned");
     let Some(array) = owned_guard.get_mut(&key) else {
@@ -4165,7 +4192,7 @@ fn migrate_fallback_array<T: Copy>(
 fn migrate_integer_fallback_array<T: Copy>(
     key: ArrayKey,
     owned: &Mutex<HashMap<ArrayKey, Vec<T>>>,
-    fallback: &Mutex<HashMap<(i32, i32, i32), i32>>,
+    fallback: &Mutex<HashMap<(StateName, StateName, i32), i32>>,
     convert: impl Fn(i32) -> T,
 ) {
     let mut owned_guard = owned.lock().expect("owned array table mutex poisoned");
@@ -4185,45 +4212,40 @@ fn migrate_integer_fallback_array<T: Copy>(
 
 fn direct_array_rebind_guard(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<Option<MutexGuard<'static, ()>>, String> {
     let has_direct_slot = direct_storage_slots()
         .lock()
         .expect("direct storage slot table mutex poisoned")
-        .contains_key(&(kind, collection_hash, field_hash));
+        .contains_key(&(kind, collection, field));
     has_direct_slot.then(acquire_rebind_guard).transpose()
 }
 
 pub fn ensure_jit_i32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::I32, collection_hash, field_hash)?;
-    ensure_jit_i32_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::I32, collection, field)?;
+    ensure_jit_i32_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_i32_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_i32_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0,
-    )
+    ensure_jit_i32_array_capacity_unlocked_with_initial(collection, field, requested_len, 0)
 }
 
 fn ensure_jit_i32_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: i32,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::I32);
     ensure_owned_array_capacity(
         key,
@@ -4245,34 +4267,29 @@ fn ensure_jit_i32_array_capacity_unlocked_with_initial(
 }
 
 pub fn ensure_jit_f32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::F32, collection_hash, field_hash)?;
-    ensure_jit_f32_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::F32, collection, field)?;
+    ensure_jit_f32_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_f32_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_f32_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0.0,
-    )
+    ensure_jit_f32_array_capacity_unlocked_with_initial(collection, field, requested_len, 0.0)
 }
 
 fn ensure_jit_f32_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: f32,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     ensure_owned_array_capacity(
         key,
         requested_len,
@@ -4293,34 +4310,29 @@ fn ensure_jit_f32_array_capacity_unlocked_with_initial(
 }
 
 pub fn ensure_jit_f64_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::F64, collection_hash, field_hash)?;
-    ensure_jit_f64_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::F64, collection, field)?;
+    ensure_jit_f64_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_f64_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_f64_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0.0,
-    )
+    ensure_jit_f64_array_capacity_unlocked_with_initial(collection, field, requested_len, 0.0)
 }
 
 fn ensure_jit_f64_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: f64,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     ensure_owned_array_capacity(
         key,
         requested_len,
@@ -4341,34 +4353,29 @@ fn ensure_jit_f64_array_capacity_unlocked_with_initial(
 }
 
 pub fn ensure_jit_u8_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::U8, collection_hash, field_hash)?;
-    ensure_jit_u8_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::U8, collection, field)?;
+    ensure_jit_u8_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_u8_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_u8_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0,
-    )
+    ensure_jit_u8_array_capacity_unlocked_with_initial(collection, field, requested_len, 0)
 }
 
 fn ensure_jit_u8_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: u8,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U8);
     ensure_owned_array_capacity(
         key,
@@ -4394,12 +4401,12 @@ fn ensure_jit_u8_array_capacity_unlocked_with_initial(
 }
 
 pub fn preflight_jit_u8_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_u8_arrays(),
         registered_u8_arrays(),
@@ -4407,12 +4414,12 @@ pub fn preflight_jit_u8_array_capacity(
 }
 
 pub fn preflight_jit_u16_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_u16_arrays(),
         registered_u16_arrays(),
@@ -4420,34 +4427,29 @@ pub fn preflight_jit_u16_array_capacity(
 }
 
 pub fn ensure_jit_u16_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::U16, collection_hash, field_hash)?;
-    ensure_jit_u16_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::U16, collection, field)?;
+    ensure_jit_u16_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_u16_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_u16_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0,
-    )
+    ensure_jit_u16_array_capacity_unlocked_with_initial(collection, field, requested_len, 0)
 }
 
 fn ensure_jit_u16_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: u16,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U16);
     ensure_owned_array_capacity(
         key,
@@ -4577,9 +4579,9 @@ pub struct JitRuntimeStateSnapshot {
     i32_array_globals: JitI32ArrayGlobalMap,
     f32_array_globals: JitF32ArrayGlobalMap,
     f64_array_globals: JitF64ArrayGlobalMap,
-    owned_i32_scalars: HashMap<i32, i32>,
-    owned_f32_scalars: HashMap<i32, f32>,
-    owned_f64_scalars: HashMap<i32, f64>,
+    owned_i32_scalars: HashMap<StateName, i32>,
+    owned_f32_scalars: HashMap<StateName, f32>,
+    owned_f64_scalars: HashMap<StateName, f64>,
     owned_i32_arrays: HashMap<ArrayKey, Vec<i32>>,
     owned_f32_arrays: HashMap<ArrayKey, Vec<f32>>,
     owned_f64_arrays: HashMap<ArrayKey, Vec<f64>>,
@@ -4644,9 +4646,9 @@ pub fn snapshot_jit_runtime_state_bounded(
 }
 
 fn snapshot_owned_scalars<T: Copy>(
-    owned: &Mutex<HashMap<i32, Box<T>>>,
-    registered: &Mutex<HashMap<i32, usize>>,
-) -> HashMap<i32, T> {
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
+    registered: &Mutex<HashMap<StateName, usize>>,
+) -> HashMap<StateName, T> {
     let owned = owned.lock().expect("owned scalar table mutex poisoned");
     let registered = registered
         .lock()
@@ -4741,7 +4743,7 @@ fn runtime_snapshot_bytes() -> Result<usize, String> {
 
 fn add_owned_scalar_bytes<T>(
     add: &mut impl FnMut(usize, usize) -> Result<(), String>,
-    table: &Mutex<HashMap<i32, Box<T>>>,
+    table: &Mutex<HashMap<StateName, Box<T>>>,
     item_bytes: usize,
 ) -> Result<(), String> {
     add(
@@ -4844,16 +4846,16 @@ fn refresh_direct_storage_slots() {
         .keys()
         .copied()
         .collect::<Vec<_>>();
-    for (kind, collection_hash, field_hash) in keys {
-        let (data, len) = registered_storage(kind, collection_hash, field_hash).unwrap_or((0, 0));
-        update_direct_storage_slot((kind, collection_hash, field_hash), data, len);
+    for (kind, collection, field) in keys {
+        let (data, len) = registered_storage(kind, collection, field).unwrap_or((0, 0));
+        update_direct_storage_slot((kind, collection, field), data, len);
     }
 }
 
 fn restore_owned_scalars<T: Copy>(
-    snapshot: &HashMap<i32, T>,
-    owned: &Mutex<HashMap<i32, Box<T>>>,
-    registered: &Mutex<HashMap<i32, usize>>,
+    snapshot: &HashMap<StateName, T>,
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
+    registered: &Mutex<HashMap<StateName, usize>>,
 ) {
     let mut owned = owned.lock().expect("owned scalar table mutex poisoned");
     let previous_addresses = owned
@@ -4902,65 +4904,82 @@ fn restore_owned_arrays<T: Clone>(
     }
 }
 
-pub fn register_global_i32_ptr(path_hash: i32, ptr: *mut i32) {
+pub fn register_global_i32_ptr(name: StateName, ptr: *mut i32) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    remove_replaced_owned_scalar(path_hash, ptr as usize, owned_i32_scalars());
+    remove_replaced_owned_scalar(name, ptr as usize, owned_i32_scalars());
     let table = registered_i32_ptrs();
     let mut guard = table
         .lock()
         .expect("registered i32 ptr table mutex poisoned");
-    guard.insert(path_hash, ptr as usize);
-    update_direct_storage_slot((JitStorageKind::I32, path_hash, 0), ptr as usize, 1);
+    guard.insert(name, ptr as usize);
+    update_direct_storage_slot(
+        (JitStorageKind::I32, name, StateName::NONE),
+        ptr as usize,
+        1,
+    );
 }
 
-pub fn register_global_f32_ptr(path_hash: i32, ptr: *mut f32) {
+pub fn register_global_f32_ptr(name: StateName, ptr: *mut f32) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    remove_replaced_owned_scalar(path_hash, ptr as usize, owned_f32_scalars());
+    remove_replaced_owned_scalar(name, ptr as usize, owned_f32_scalars());
     let table = registered_f32_ptrs();
     let mut guard = table
         .lock()
         .expect("registered f32 ptr table mutex poisoned");
-    guard.insert(path_hash, ptr as usize);
-    update_direct_storage_slot((JitStorageKind::F32, path_hash, 0), ptr as usize, 1);
+    guard.insert(name, ptr as usize);
+    update_direct_storage_slot(
+        (JitStorageKind::F32, name, StateName::NONE),
+        ptr as usize,
+        1,
+    );
 }
 
-pub fn register_global_f64_ptr(path_hash: i32, ptr: *mut f64) {
+pub fn register_global_f64_ptr(name: StateName, ptr: *mut f64) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    remove_replaced_owned_scalar(path_hash, ptr as usize, owned_f64_scalars());
+    remove_replaced_owned_scalar(name, ptr as usize, owned_f64_scalars());
     let table = registered_f64_ptrs();
     let mut guard = table
         .lock()
         .expect("registered f64 ptr table mutex poisoned");
-    guard.insert(path_hash, ptr as usize);
-    update_direct_storage_slot((JitStorageKind::F64, path_hash, 0), ptr as usize, 1);
+    guard.insert(name, ptr as usize);
+    update_direct_storage_slot(
+        (JitStorageKind::F64, name, StateName::NONE),
+        ptr as usize,
+        1,
+    );
 }
 
-pub fn register_global_i32_array(collection_hash: i32, field_hash: i32, ptr: *mut i32, len: usize) {
+pub fn register_global_i32_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut i32,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::I32, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::I32, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::I32);
     remove_replaced_owned_array(key, ptr as usize, owned_i32_arrays());
     let table = registered_i32_arrays();
@@ -4968,16 +4987,12 @@ pub fn register_global_i32_array(collection_hash: i32, field_hash: i32, ptr: *mu
         .lock()
         .expect("registered i32 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::I32, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::I32, collection, field), ptr as usize, len);
 }
 
 pub fn fill_registered_global_i32_array(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     start: usize,
     len: usize,
     value: i32,
@@ -4990,7 +5005,7 @@ pub fn fill_registered_global_i32_array(
         .lock()
         .map_err(|_| "registered i32 array table mutex poisoned".to_string())?;
     let (ptr, registered_len) = guard
-        .get(&(collection_hash, field_hash))
+        .get(&(collection, field))
         .copied()
         .ok_or_else(|| "registered i32 array was not found".to_string())?;
     if end > registered_len {
@@ -5005,52 +5020,54 @@ pub fn fill_registered_global_i32_array(
     Ok(())
 }
 
-pub fn register_global_f32_array(collection_hash: i32, field_hash: i32, ptr: *mut f32, len: usize) {
+pub fn register_global_f32_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut f32,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::F32, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::F32, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     remove_replaced_owned_array(key, ptr as usize, owned_f32_arrays());
     let table = registered_f32_arrays();
     let mut guard = table
         .lock()
         .expect("registered f32 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::F32, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::F32, collection, field), ptr as usize, len);
 }
 
-pub fn register_global_f64_array(collection_hash: i32, field_hash: i32, ptr: *mut f64, len: usize) {
+pub fn register_global_f64_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut f64,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::F64, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::F64, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     remove_replaced_owned_array(key, ptr as usize, owned_f64_arrays());
     let table = registered_f64_arrays();
     let mut guard = table
         .lock()
         .expect("registered f64 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::F64, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::F64, collection, field), ptr as usize, len);
 }
 
 fn remove_replaced_owned_array<T>(
@@ -5068,9 +5085,9 @@ fn remove_replaced_owned_array<T>(
 }
 
 fn remove_replaced_owned_scalar<T>(
-    key: i32,
+    key: StateName,
     registered_ptr: usize,
-    owned: &Mutex<HashMap<i32, Box<T>>>,
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
 ) {
     let mut guard = owned.lock().expect("owned scalar table mutex poisoned");
     if guard
@@ -5114,41 +5131,42 @@ fn discard_integer_array_lane(key: ArrayKey, retained: JitStorageKind) {
     }
 }
 
-pub fn register_global_u16_array(collection_hash: i32, field_hash: i32, ptr: *mut u16, len: usize) {
+pub fn register_global_u16_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut u16,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::U16, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::U16, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U16);
     remove_replaced_owned_array(key, ptr as usize, owned_u16_arrays());
     registered_u16_arrays()
         .lock()
         .expect("registered u16 array table mutex poisoned")
         .insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::U16, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::U16, collection, field), ptr as usize, len);
 }
 
-pub fn register_global_u8_array(collection_hash: i32, field_hash: i32, ptr: *mut u8, len: usize) {
+pub fn register_global_u8_array(collection: StateName, field: StateName, ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::U8, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::U8, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U8);
     remove_replaced_owned_array(key, ptr as usize, owned_u8_arrays());
     let table = registered_u8_arrays();
@@ -5156,17 +5174,12 @@ pub fn register_global_u8_array(collection_hash: i32, field_hash: i32, ptr: *mut
         .lock()
         .expect("registered u8 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::U8, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::U8, collection, field), ptr as usize, len);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_array_ptr(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_i32_array_ptr(
+    collection: StateName,
+    field: StateName,
     len: i32,
 ) -> *mut i32 {
     if len <= 0 {
@@ -5174,7 +5187,7 @@ pub extern "C" fn stasis_jit_global_i32_array_ptr(
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_i32_arrays()
         .lock()
         .expect("registered i32 array table mutex poisoned")
@@ -5185,7 +5198,7 @@ pub extern "C" fn stasis_jit_global_i32_array_ptr(
             return ptr as *mut i32;
         }
     }
-    if ensure_jit_i32_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_i32_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_i32_arrays()
@@ -5195,10 +5208,9 @@ pub extern "C" fn stasis_jit_global_i32_array_ptr(
         .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut i32)
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_array_ptr(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f32_array_ptr(
+    collection: StateName,
+    field: StateName,
     len: i32,
 ) -> *mut f32 {
     if len <= 0 {
@@ -5206,7 +5218,7 @@ pub extern "C" fn stasis_jit_global_f32_array_ptr(
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_f32_arrays()
         .lock()
         .expect("registered f32 array table mutex poisoned")
@@ -5217,7 +5229,7 @@ pub extern "C" fn stasis_jit_global_f32_array_ptr(
             return ptr as *mut f32;
         }
     }
-    if ensure_jit_f32_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_f32_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_f32_arrays()
@@ -5266,13 +5278,13 @@ fn literal_text_copy(id: i32, text: String) -> *mut u8 {
     header
 }
 
-fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut u8 {
+fn global_u8_array_ptr(collection: StateName, field: StateName, len: i32) -> *mut u8 {
     if len <= 0 {
         return std::ptr::null_mut();
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_u8_arrays()
         .lock()
         .expect("registered u8 array table mutex poisoned")
@@ -5283,7 +5295,7 @@ fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut 
             return ptr as *mut u8;
         }
     }
-    if ensure_jit_u8_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_u8_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_u8_arrays()
@@ -5293,10 +5305,9 @@ fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut 
         .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut u8)
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_array_ptr(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f64_array_ptr(
+    collection: StateName,
+    field: StateName,
     len: i32,
 ) -> *mut f64 {
     if len <= 0 {
@@ -5304,7 +5315,7 @@ pub extern "C" fn stasis_jit_global_f64_array_ptr(
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_f64_arrays()
         .lock()
         .expect("registered f64 array table mutex poisoned")
@@ -5315,7 +5326,7 @@ pub extern "C" fn stasis_jit_global_f64_array_ptr(
             return ptr as *mut f64;
         }
     }
-    if ensure_jit_f64_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_f64_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_f64_arrays()
@@ -5400,16 +5411,6 @@ pub struct RenderActiveCounts {
     pub clips: usize,
 }
 
-/// Returns the stable identifier used by JIT global registration and lookup.
-pub fn global_path_hash(path: &str) -> i32 {
-    let mut hash = 2_166_136_261u32;
-    for byte in path.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    hash as i32
-}
-
 /// Copies only the active spans of the canonical JIT render buffers.
 ///
 /// The destination retains production offsets so the Android GLES adapter consumes the exact
@@ -5425,8 +5426,8 @@ pub fn copy_jit_render_active(
     {
         return Err("production render destination has the wrong capacity".to_string());
     }
-    let i32_id = global_path_hash("gfx_cmd_i32");
-    let i32_header_ptr = stasis_jit_global_i32_array_ptr(i32_id, 0, 2);
+    let i32_id = StateName::of("gfx_cmd_i32");
+    let i32_header_ptr = stasis_jit_global_i32_array_ptr(i32_id, StateName::NONE, 2);
     if i32_header_ptr.is_null() {
         return Err("production render buffers were not registered by the JIT".to_string());
     }
@@ -5436,15 +5437,16 @@ pub fn copy_jit_render_active(
             "JIT frame has unsupported gfx_cmd version {version}; expected {STASIS_RENDER_VERSION}"
         ));
     }
-    let i32_ptr = stasis_jit_global_i32_array_ptr(i32_id, 0, STASIS_RENDER_I32_COUNT as i32);
+    let i32_ptr =
+        stasis_jit_global_i32_array_ptr(i32_id, StateName::NONE, STASIS_RENDER_I32_COUNT as i32);
     let f32_ptr = stasis_jit_global_f32_array_ptr(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        StateName::NONE,
         STASIS_RENDER_F32_COUNT as i32,
     );
     let u8_ptr = global_u8_array_ptr(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        StateName::NONE,
         STASIS_RENDER_U8_COUNT as i32,
     );
     if i32_ptr.is_null() || f32_ptr.is_null() || u8_ptr.is_null() {
@@ -8603,31 +8605,29 @@ fn jit_dispatch_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_load(path_hash: i32) -> i32 {
+pub fn stasis_jit_global_i32_load(name: StateName) -> i32 {
     {
         let table = registered_i32_ptrs();
         let guard = table
             .lock()
             .expect("registered i32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             return unsafe { *(ptr as *mut i32) };
         }
     }
     let table = jit_i32_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
-    guard.get(&path_hash).copied().unwrap_or_default()
+    guard.get(&name).copied().unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_store(path_hash: i32, value: i32) {
+pub fn stasis_jit_global_i32_store(name: StateName, value: i32) {
     {
         let table = registered_i32_ptrs();
         let guard = table
             .lock()
             .expect("registered i32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             unsafe { *(ptr as *mut i32) = value };
             return;
@@ -8635,93 +8635,32 @@ pub extern "C" fn stasis_jit_global_i32_store(path_hash: i32, value: i32) {
     }
     let table = jit_i32_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert(path_hash, value);
+    guard.insert(name, value);
 }
 
-fn fnv1a_extend_u32(mut hash: u32, suffix: &[u8]) -> u32 {
-    for byte in suffix {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(16777619);
-    }
-    hash
-}
-
-fn jit_i32_slot_is_registered(path_hash: i32) -> bool {
-    if registered_i32_ptrs()
-        .lock()
-        .expect("registered i32 ptr table mutex poisoned")
-        .contains_key(&path_hash)
-    {
-        return true;
-    }
-    jit_i32_global_table()
-        .lock()
-        .expect("jit global table mutex poisoned")
-        .contains_key(&path_hash)
-}
-
-fn stasis_meta_suffix_bytes(meta_kind: i32) -> Option<&'static [u8]> {
-    // NOTE: These are intentionally hardcoded so Stasis can access collection header-like
-    // fields (length/max_length/char_length) via a simple i32 handle (the base path hash)
-    // without exposing negative indexing in Stasis source.
-    match meta_kind {
-        1 => Some(b".length"),
-        2 => Some(b".max_length"),
-        3 => Some(b".char_length"),
-        _ => None,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_collection_i32_load(collection_hash: i32, meta_kind: i32) -> i32 {
-    let Some(suffix) = stasis_meta_suffix_bytes(meta_kind) else {
-        return 0;
-    };
-    let derived = fnv1a_extend_u32(collection_hash as u32, suffix) as i32;
-    if jit_i32_slot_is_registered(derived) {
-        return stasis_jit_global_i32_load(derived);
-    }
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_collection_i32_store(
-    collection_hash: i32,
-    meta_kind: i32,
-    value: i32,
-) {
-    let Some(suffix) = stasis_meta_suffix_bytes(meta_kind) else {
-        return;
-    };
-    let derived = fnv1a_extend_u32(collection_hash as u32, suffix) as i32;
-    stasis_jit_global_i32_store(derived, value);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_load(path_hash: i32) -> f32 {
+pub fn stasis_jit_global_f32_load(name: StateName) -> f32 {
     {
         let table = registered_f32_ptrs();
         let guard = table
             .lock()
             .expect("registered f32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             return unsafe { *(ptr as *mut f32) };
         }
     }
     let table = jit_f32_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
-    guard.get(&path_hash).copied().unwrap_or_default()
+    guard.get(&name).copied().unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_store(path_hash: i32, value: f32) {
+pub fn stasis_jit_global_f32_store(name: StateName, value: f32) {
     {
         let table = registered_f32_ptrs();
         let guard = table
             .lock()
             .expect("registered f32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             unsafe { *(ptr as *mut f32) = value };
             return;
@@ -8729,34 +8668,32 @@ pub extern "C" fn stasis_jit_global_f32_store(path_hash: i32, value: f32) {
     }
     let table = jit_f32_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert(path_hash, value);
+    guard.insert(name, value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_load(path_hash: i32) -> f64 {
+pub fn stasis_jit_global_f64_load(name: StateName) -> f64 {
     {
         let table = registered_f64_ptrs();
         let guard = table
             .lock()
             .expect("registered f64 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             return unsafe { *(ptr as *mut f64) };
         }
     }
     let table = jit_f64_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
-    guard.get(&path_hash).copied().unwrap_or_default()
+    guard.get(&name).copied().unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_store(path_hash: i32, value: f64) {
+pub fn stasis_jit_global_f64_store(name: StateName, value: f64) {
     {
         let table = registered_f64_ptrs();
         let guard = table
             .lock()
             .expect("registered f64 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             unsafe { *(ptr as *mut f64) = value };
             return;
@@ -8764,13 +8701,12 @@ pub extern "C" fn stasis_jit_global_f64_store(path_hash: i32, value: f64) {
     }
     let table = jit_f64_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert(path_hash, value);
+    guard.insert(name, value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_array_load(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_i32_array_load(
+    collection: StateName,
+    field: StateName,
     index: i32,
 ) -> i32 {
     if index < 0 {
@@ -8783,7 +8719,7 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
         let guard = table
             .lock()
             .expect("registered i32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return unsafe { *((ptr as *mut i32).add(idx)) };
@@ -8796,7 +8732,7 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
         let guard = table
             .lock()
             .expect("registered u8 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return i32::from(unsafe { *((ptr as *mut u8).add(idx)) });
@@ -8809,7 +8745,7 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
         let guard = table
             .lock()
             .expect("registered u16 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 return i32::from(unsafe { *((ptr as *mut u16).add(idx)) });
             }
@@ -8819,15 +8755,14 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
     jit_i32_array_global_table()
         .lock()
         .expect("jit global table mutex poisoned")
-        .get(&(collection_hash, field_hash, index))
+        .get(&(collection, field, index))
         .copied()
         .unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_array_store(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_i32_array_store(
+    collection: StateName,
+    field: StateName,
     index: i32,
     value: i32,
 ) {
@@ -8841,7 +8776,7 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
         let guard = table
             .lock()
             .expect("registered i32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut i32).add(idx)) = value };
@@ -8854,7 +8789,7 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
         let guard = table
             .lock()
             .expect("registered u8 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut u8).add(idx)) = value as u8 };
@@ -8867,7 +8802,7 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
         let guard = table
             .lock()
             .expect("registered u16 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 unsafe { *((ptr as *mut u16).add(idx)) = value as u16 };
             }
@@ -8876,13 +8811,12 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
     }
     let table = jit_i32_array_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert((collection_hash, field_hash, index), value);
+    guard.insert((collection, field, index), value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_array_load(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f32_array_load(
+    collection: StateName,
+    field: StateName,
     index: i32,
 ) -> f32 {
     if index < 0 {
@@ -8895,7 +8829,7 @@ pub extern "C" fn stasis_jit_global_f32_array_load(
         let guard = table
             .lock()
             .expect("registered f32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return unsafe { *((ptr as *mut f32).add(idx)) };
@@ -8906,15 +8840,14 @@ pub extern "C" fn stasis_jit_global_f32_array_load(
     let table = jit_f32_array_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
     guard
-        .get(&(collection_hash, field_hash, index))
+        .get(&(collection, field, index))
         .copied()
         .unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_array_store(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f32_array_store(
+    collection: StateName,
+    field: StateName,
     index: i32,
     value: f32,
 ) {
@@ -8928,7 +8861,7 @@ pub extern "C" fn stasis_jit_global_f32_array_store(
         let guard = table
             .lock()
             .expect("registered f32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut f32).add(idx)) = value };
@@ -8938,13 +8871,12 @@ pub extern "C" fn stasis_jit_global_f32_array_store(
     }
     let table = jit_f32_array_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert((collection_hash, field_hash, index), value);
+    guard.insert((collection, field, index), value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_array_load(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f64_array_load(
+    collection: StateName,
+    field: StateName,
     index: i32,
 ) -> f64 {
     if index < 0 {
@@ -8957,7 +8889,7 @@ pub extern "C" fn stasis_jit_global_f64_array_load(
         let guard = table
             .lock()
             .expect("registered f64 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return unsafe { *((ptr as *mut f64).add(idx)) };
@@ -8968,15 +8900,14 @@ pub extern "C" fn stasis_jit_global_f64_array_load(
     let table = jit_f64_array_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
     guard
-        .get(&(collection_hash, field_hash, index))
+        .get(&(collection, field, index))
         .copied()
         .unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_array_store(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f64_array_store(
+    collection: StateName,
+    field: StateName,
     index: i32,
     value: f64,
 ) {
@@ -8990,7 +8921,7 @@ pub extern "C" fn stasis_jit_global_f64_array_store(
         let guard = table
             .lock()
             .expect("registered f64 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut f64).add(idx)) = value };
@@ -9000,7 +8931,7 @@ pub extern "C" fn stasis_jit_global_f64_array_store(
     }
     let table = jit_f64_array_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert((collection_hash, field_hash, index), value);
+    guard.insert((collection, field, index), value);
 }
 
 pub fn clear_jit_i32_global_table() {
@@ -10025,12 +9956,12 @@ pub extern "C" fn stasis_jit_audio_play_effect(asset_handle: i32, volume: f32) -
     callback(asset_handle, volume)
 }
 
-type JitI32GlobalMap = std::collections::HashMap<i32, i32>;
-type JitF32GlobalMap = std::collections::HashMap<i32, f32>;
-type JitF64GlobalMap = std::collections::HashMap<i32, f64>;
-type JitI32ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), i32>;
-type JitF32ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), f32>;
-type JitF64ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), f64>;
+type JitI32GlobalMap = std::collections::HashMap<StateName, i32>;
+type JitF32GlobalMap = std::collections::HashMap<StateName, f32>;
+type JitF64GlobalMap = std::collections::HashMap<StateName, f64>;
+type JitI32ArrayGlobalMap = std::collections::HashMap<(StateName, StateName, i32), i32>;
+type JitF32ArrayGlobalMap = std::collections::HashMap<(StateName, StateName, i32), f32>;
+type JitF64ArrayGlobalMap = std::collections::HashMap<(StateName, StateName, i32), f64>;
 
 fn jit_i32_global_table() -> &'static Mutex<JitI32GlobalMap> {
     static TABLE: OnceLock<Mutex<JitI32GlobalMap>> = OnceLock::new();
@@ -10074,6 +10005,10 @@ mod tests {
     }
 
     use super::*;
+
+    fn test_name(id: i32) -> StateName {
+        StateName::of(&format!("test_{id}"))
+    }
     use std::sync::MutexGuard;
 
     #[test]
@@ -11046,25 +10981,25 @@ mod tests {
         clear_registered_global_memory();
         clear_jit_i32_array_global_table();
 
-        let collection_hash = 0x1357_2468i32;
-        let field_hash = 0x2468_1357i32;
-        stasis_jit_global_i32_array_store(collection_hash, field_hash, 0, 11);
-        stasis_jit_global_i32_array_store(collection_hash, field_hash, 1, 22);
-        stasis_jit_global_i32_array_store(collection_hash, field_hash, 2, 33);
+        let collection = 0x1357_2468i32;
+        let field = 0x2468_1357i32;
+        stasis_jit_global_i32_array_store(test_name(collection), test_name(field), 0, 11);
+        stasis_jit_global_i32_array_store(test_name(collection), test_name(field), 1, 22);
+        stasis_jit_global_i32_array_store(test_name(collection), test_name(field), 2, 33);
 
-        let ptr = stasis_jit_global_i32_array_ptr(collection_hash, field_hash, 4);
+        let ptr = stasis_jit_global_i32_array_ptr(test_name(collection), test_name(field), 4);
         assert!(!ptr.is_null());
 
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 0),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 0),
             11
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 1),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 1),
             22
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 2),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 2),
             33
         );
 
@@ -11073,11 +11008,11 @@ mod tests {
             *ptr.add(3) = 44;
         }
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 3),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 3),
             44
         );
 
-        let ptr2 = stasis_jit_global_i32_array_ptr(collection_hash, field_hash, 4);
+        let ptr2 = stasis_jit_global_i32_array_ptr(test_name(collection), test_name(field), 4);
         assert_eq!(ptr, ptr2);
     }
 
@@ -11087,15 +11022,23 @@ mod tests {
         clear_registered_global_memory();
         let key = 0x2468_1357i32;
         let mut values = [1, 2, 3, 4, 5, 6];
-        register_global_i32_array(key, 0, values.as_mut_ptr(), values.len());
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            values.as_mut_ptr(),
+            values.len(),
+        );
 
-        fill_registered_global_i32_array(key, 0, 2, 3, 0).expect("fill registered range");
+        fill_registered_global_i32_array(test_name(key), StateName::NONE, 2, 3, 0)
+            .expect("fill registered range");
         assert_eq!(values, [1, 2, 0, 0, 0, 6]);
 
         let before_rejection = values;
-        assert!(fill_registered_global_i32_array(key, 0, 5, 2, 9)
-            .expect_err("reject out-of-bounds fill")
-            .contains("exceeds length"));
+        assert!(
+            fill_registered_global_i32_array(test_name(key), StateName::NONE, 5, 2, 9)
+                .expect_err("reject out-of-bounds fill")
+                .contains("exceeds length")
+        );
         assert_eq!(values, before_rejection);
         clear_registered_global_memory();
     }
@@ -11288,17 +11231,17 @@ mod tests {
             9.0, 10.0, 11.0, 12.0, 0.5, 0.6, 0.7, 0.8, 1.0, 2.0, 3.0, 4.0, 0.2, 0.3, 0.4, 0.5,
         ]);
 
-        let i32_id = global_path_hash("gfx_cmd_i32");
-        register_global_i32_array(i32_id, 0, i32s.as_mut_ptr(), i32s.len());
+        let i32_id = StateName::of("gfx_cmd_i32");
+        register_global_i32_array(i32_id, StateName::NONE, i32s.as_mut_ptr(), i32s.len());
         register_global_f32_array(
-            global_path_hash("gfx_cmd_f32"),
-            0,
+            StateName::of("gfx_cmd_f32"),
+            StateName::NONE,
             f32s.as_mut_ptr(),
             f32s.len(),
         );
         register_global_u8_array(
-            global_path_hash("gfx_cmd_u8"),
-            0,
+            StateName::of("gfx_cmd_u8"),
+            StateName::NONE,
             u8s.as_mut_ptr(),
             u8s.len(),
         );
@@ -11334,20 +11277,20 @@ mod tests {
         i32s[1] = STASIS_RENDER_VERSION;
         i32s[3] = 1;
         register_global_i32_array(
-            global_path_hash("gfx_cmd_i32"),
-            0,
+            StateName::of("gfx_cmd_i32"),
+            StateName::NONE,
             i32s.as_mut_ptr(),
             i32s.len(),
         );
         register_global_f32_array(
-            global_path_hash("gfx_cmd_f32"),
-            0,
+            StateName::of("gfx_cmd_f32"),
+            StateName::NONE,
             f32s.as_mut_ptr(),
             f32s.len(),
         );
         register_global_u8_array(
-            global_path_hash("gfx_cmd_u8"),
-            0,
+            StateName::of("gfx_cmd_u8"),
+            StateName::NONE,
             u8s.as_mut_ptr(),
             u8s.len(),
         );
@@ -11399,15 +11342,20 @@ mod tests {
         clear_jit_f32_array_global_table();
         clear_jit_f64_array_global_table();
 
-        register_global_i32_ptr(1, std::ptr::null_mut());
-        register_global_u8_array(2, 0, std::ptr::null_mut(), 4);
+        register_global_i32_ptr(test_name(1), std::ptr::null_mut());
+        register_global_u8_array(test_name(2), StateName::NONE, std::ptr::null_mut(), 4);
         let mut scalar = 7i32;
         let mut bytes = vec![1u8, 2, 3, 4];
-        register_global_i32_ptr(10, &mut scalar);
-        register_global_u8_array(20, 0, bytes.as_mut_ptr(), bytes.len());
-        register_global_i32_array(21, 0, 1usize as *mut i32, 4);
-        stasis_jit_global_i32_store(30, 9);
-        stasis_jit_global_f32_array_store(40, 2, 0, 1.5);
+        register_global_i32_ptr(test_name(10), &mut scalar);
+        register_global_u8_array(
+            test_name(20),
+            StateName::NONE,
+            bytes.as_mut_ptr(),
+            bytes.len(),
+        );
+        register_global_i32_array(test_name(21), StateName::NONE, 1usize as *mut i32, 4);
+        stasis_jit_global_i32_store(test_name(30), 9);
+        stasis_jit_global_f32_array_store(test_name(40), test_name(2), 0, 1.5);
         assert!(snapshot_jit_runtime_state_bounded(1)
             .expect_err("snapshot should be bounded")
             .contains("limit"));
@@ -11415,16 +11363,19 @@ mod tests {
 
         scalar = 70;
         bytes.copy_from_slice(&[9, 9, 9, 9]);
-        stasis_jit_global_i32_store(30, 90);
-        stasis_jit_global_i32_store(31, 100);
-        stasis_jit_global_f32_array_store(40, 2, 0, 8.5);
+        stasis_jit_global_i32_store(test_name(30), 90);
+        stasis_jit_global_i32_store(test_name(31), 100);
+        stasis_jit_global_f32_array_store(test_name(40), test_name(2), 0, 8.5);
         restore_jit_runtime_state(&snapshot);
 
         assert_eq!(scalar, 70);
         assert_eq!(bytes, vec![9, 9, 9, 9]);
-        assert_eq!(stasis_jit_global_i32_load(30), 9);
-        assert_eq!(stasis_jit_global_i32_load(31), 0);
-        assert_eq!(stasis_jit_global_f32_array_load(40, 2, 0), 1.5);
+        assert_eq!(stasis_jit_global_i32_load(test_name(30)), 9);
+        assert_eq!(stasis_jit_global_i32_load(test_name(31)), 0);
+        assert_eq!(
+            stasis_jit_global_f32_array_load(test_name(40), test_name(2), 0),
+            1.5
+        );
     }
 
     #[test]
@@ -11432,17 +11383,17 @@ mod tests {
         let _lock = test_lock();
         clear_registered_global_memory();
         let key = 76;
-        ensure_owned_i32_scalar_with_initial(key, 0).expect("provision owned scalar");
-        stasis_jit_global_i32_store(key, 7);
+        ensure_owned_i32_scalar_with_initial(test_name(key), 0).expect("provision owned scalar");
+        stasis_jit_global_i32_store(test_name(key), 7);
 
         let mut borrowed = 11;
-        register_global_i32_ptr(key, &mut borrowed);
+        register_global_i32_ptr(test_name(key), &mut borrowed);
         let snapshot = snapshot_jit_runtime_state();
         borrowed = 13;
         restore_jit_runtime_state(&snapshot);
 
         assert_eq!(borrowed, 13);
-        assert_eq!(stasis_jit_global_i32_load(key), 13);
+        assert_eq!(stasis_jit_global_i32_load(test_name(key)), 13);
         clear_registered_global_memory();
     }
 
@@ -11452,44 +11403,64 @@ mod tests {
         clear_registered_global_memory();
 
         let bool_path = 0x6400_0001;
-        provision_direct_scalar_storage_with_default(JitStorageKind::I32, bool_path, Some(1))
-            .expect("provision bool-backed scalar with true default");
-        assert_eq!(stasis_jit_global_i32_load(bool_path), 1);
-        stasis_jit_global_i32_store(bool_path, 0);
-        provision_direct_scalar_storage_with_default(JitStorageKind::I32, bool_path, Some(1))
-            .expect("reprovision existing bool-backed scalar");
-        assert_eq!(stasis_jit_global_i32_load(bool_path), 0);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::I32,
+            test_name(bool_path),
+            Some(1),
+        )
+        .expect("provision bool-backed scalar with true default");
+        assert_eq!(stasis_jit_global_i32_load(test_name(bool_path)), 1);
+        stasis_jit_global_i32_store(test_name(bool_path), 0);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::I32,
+            test_name(bool_path),
+            Some(1),
+        )
+        .expect("reprovision existing bool-backed scalar");
+        assert_eq!(stasis_jit_global_i32_load(test_name(bool_path)), 0);
 
         let fallback_path = 0x6400_0006;
-        stasis_jit_global_i32_store(fallback_path, 37);
-        provision_direct_scalar_storage_with_default(JitStorageKind::I32, fallback_path, Some(19))
-            .expect("provision scalar with fallback value");
+        stasis_jit_global_i32_store(test_name(fallback_path), 37);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::I32,
+            test_name(fallback_path),
+            Some(19),
+        )
+        .expect("provision scalar with fallback value");
         assert_eq!(
-            stasis_jit_global_i32_load(fallback_path),
+            stasis_jit_global_i32_load(test_name(fallback_path)),
             37,
             "a preexisting fallback value must take precedence over a declaration default"
         );
 
         let byte_path = 0x6400_0002;
-        provision_direct_scalar_storage_with_default(JitStorageKind::U8, byte_path, Some(0xa5))
-            .expect("provision u8 scalar with default");
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U8,
+            test_name(byte_path),
+            Some(0xa5),
+        )
+        .expect("provision u8 scalar with default");
         assert_eq!(
             owned_u8_arrays()
                 .lock()
                 .expect("owned u8 array table")
-                .get(&(byte_path, 0))
+                .get(&(test_name(byte_path), StateName::NONE))
                 .cloned(),
             Some(vec![0xa5])
         );
 
         let short_path = 0x6400_0003;
-        provision_direct_scalar_storage_with_default(JitStorageKind::U16, short_path, Some(0x1234))
-            .expect("provision u16 scalar with default");
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U16,
+            test_name(short_path),
+            Some(0x1234),
+        )
+        .expect("provision u16 scalar with default");
         assert_eq!(
             owned_u16_arrays()
                 .lock()
                 .expect("owned u16 array table")
-                .get(&(short_path, 0))
+                .get(&(test_name(short_path), StateName::NONE))
                 .cloned(),
             Some(vec![0x1234])
         );
@@ -11498,8 +11469,8 @@ mod tests {
         let lane = 0x64;
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            collection,
-            lane,
+            test_name(collection),
+            test_name(lane),
             2,
             Some(0x31),
         )
@@ -11507,13 +11478,13 @@ mod tests {
         owned_u8_arrays()
             .lock()
             .expect("owned u8 array table")
-            .get_mut(&(collection, lane))
+            .get_mut(&(test_name(collection), test_name(lane)))
             .expect("new u8 lane")
             .copy_from_slice(&[0x11, 0x22]);
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            collection,
-            lane,
+            test_name(collection),
+            test_name(lane),
             4,
             Some(0x77),
         )
@@ -11522,7 +11493,7 @@ mod tests {
             owned_u8_arrays()
                 .lock()
                 .expect("owned u8 array table")
-                .get(&(collection, lane))
+                .get(&(test_name(collection), test_name(lane)))
                 .cloned(),
             Some(vec![0x11, 0x22, 0x77, 0x77])
         );
@@ -11531,12 +11502,12 @@ mod tests {
         let float_bits = 0x3dcccccd;
         provision_direct_scalar_storage_with_default(
             JitStorageKind::F32,
-            float_path,
+            test_name(float_path),
             Some(float_bits),
         )
         .expect("provision f32 scalar from exact bits");
         assert_eq!(
-            stasis_jit_global_f32_load(float_path).to_bits(),
+            stasis_jit_global_f32_load(test_name(float_path)).to_bits(),
             float_bits as u32
         );
 
@@ -11549,101 +11520,173 @@ mod tests {
         clear_registered_global_memory();
 
         let byte_path = 0x6500_0001;
-        stasis_jit_global_i32_array_store(byte_path, 0, 0, 0x1a5);
-        provision_direct_scalar_storage_with_default(JitStorageKind::U8, byte_path, Some(0x22))
-            .expect("provision u8 scalar over an existing i32 fallback");
-        assert_eq!(stasis_jit_global_i32_array_load(byte_path, 0, 0), 0xa5);
-        assert_eq!(stasis_jit_global_i32_array_load(byte_path, 0, -1), 0);
+        stasis_jit_global_i32_array_store(test_name(byte_path), StateName::NONE, 0, 0x1a5);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U8,
+            test_name(byte_path),
+            Some(0x22),
+        )
+        .expect("provision u8 scalar over an existing i32 fallback");
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(byte_path), StateName::NONE, 0),
+            0xa5
+        );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(byte_path), StateName::NONE, -1),
+            0
+        );
 
         let short_path = 0x6500_0002;
-        stasis_jit_global_i32_array_store(short_path, 0, 0, 0x1_2345);
-        provision_direct_scalar_storage_with_default(JitStorageKind::U16, short_path, Some(0x22))
-            .expect("provision u16 scalar over an existing i32 fallback");
-        assert_eq!(stasis_jit_global_i32_array_load(short_path, 0, 0), 0x2345);
-        assert_eq!(stasis_jit_global_i32_array_load(short_path, 0, 1), 0);
+        stasis_jit_global_i32_array_store(test_name(short_path), StateName::NONE, 0, 0x1_2345);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U16,
+            test_name(short_path),
+            Some(0x22),
+        )
+        .expect("provision u16 scalar over an existing i32 fallback");
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(short_path), StateName::NONE, 0),
+            0x2345
+        );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(short_path), StateName::NONE, 1),
+            0
+        );
 
         let byte_collection = 0x6500_0003;
         let byte_lane = 0x65;
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, 0, 0x111);
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, 1, 0x222);
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, 3, 0x444);
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, -1, 0x555);
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            0,
+            0x111,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            1,
+            0x222,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            3,
+            0x444,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            -1,
+            0x555,
+        );
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            byte_collection,
-            byte_lane,
+            test_name(byte_collection),
+            test_name(byte_lane),
             2,
             Some(0x31),
         )
         .expect("provision u8 lane over existing fallback entries");
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, 0),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), 0),
             0x11
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, 1),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), 1),
             0x22
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, 2),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), 2),
             0,
             "out-of-range loads stay zero before the lane grows"
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, -1),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), -1),
             0,
             "negative indices stay guarded"
         );
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            byte_collection,
-            byte_lane,
+            test_name(byte_collection),
+            test_name(byte_lane),
             4,
             Some(0x77),
         )
         .expect("grow u8 lane and apply a new default only to the tail");
         assert_eq!(
             (0..4)
-                .map(|index| stasis_jit_global_i32_array_load(byte_collection, byte_lane, index))
+                .map(|index| stasis_jit_global_i32_array_load(
+                    test_name(byte_collection),
+                    test_name(byte_lane),
+                    index
+                ))
                 .collect::<Vec<_>>(),
             vec![0x11, 0x22, 0x77, 0x44]
         );
 
         let short_collection = 0x6500_0004;
         let short_lane = 0x66;
-        stasis_jit_global_i32_array_store(short_collection, short_lane, 0, 0x1_0001);
-        stasis_jit_global_i32_array_store(short_collection, short_lane, 2, 0x2_0003);
-        stasis_jit_global_i32_array_store(short_collection, short_lane, 4, 0x4_0005);
-        stasis_jit_global_i32_array_store(short_collection, short_lane, -1, 0x6_0007);
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            0,
+            0x1_0001,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            2,
+            0x2_0003,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            4,
+            0x4_0005,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            -1,
+            0x6_0007,
+        );
         provision_direct_array_storage_with_default(
             JitStorageKind::U16,
-            short_collection,
-            short_lane,
+            test_name(short_collection),
+            test_name(short_lane),
             3,
             Some(0x51),
         )
         .expect("provision u16 lane over existing fallback entries");
         assert_eq!(
-            stasis_jit_global_i32_array_load(short_collection, short_lane, 3),
+            stasis_jit_global_i32_array_load(test_name(short_collection), test_name(short_lane), 3),
             0,
             "u16 lane out-of-range loads stay zero"
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(short_collection, short_lane, -1),
+            stasis_jit_global_i32_array_load(
+                test_name(short_collection),
+                test_name(short_lane),
+                -1
+            ),
             0,
             "u16 lane negative indices stay guarded"
         );
         provision_direct_array_storage_with_default(
             JitStorageKind::U16,
-            short_collection,
-            short_lane,
+            test_name(short_collection),
+            test_name(short_lane),
             5,
             Some(0x77),
         )
         .expect("grow u16 lane and migrate newly in-range fallback values");
         assert_eq!(
             (0..5)
-                .map(|index| stasis_jit_global_i32_array_load(short_collection, short_lane, index))
+                .map(|index| stasis_jit_global_i32_array_load(
+                    test_name(short_collection),
+                    test_name(short_lane),
+                    index
+                ))
                 .collect::<Vec<_>>(),
             vec![1, 0x51, 3, 0x77, 5]
         );
@@ -11657,13 +11700,24 @@ mod tests {
         clear_registered_global_memory();
         let key = 77;
         let mut original = [3, 5];
-        register_global_i32_array(key, 0, original.as_mut_ptr(), original.len());
-        let slot_address = direct_array_storage_slot_address(JitStorageKind::I32, key, 0)
-            .expect("reserve direct slot");
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            original.as_mut_ptr(),
+            original.len(),
+        );
+        let slot_address =
+            direct_array_storage_slot_address(JitStorageKind::I32, test_name(key), StateName::NONE)
+                .expect("reserve direct slot");
         let snapshot = snapshot_jit_runtime_state();
 
         let mut replacement = [9, 8, 7, 6];
-        register_global_i32_array(key, 0, replacement.as_mut_ptr(), replacement.len());
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            replacement.as_mut_ptr(),
+            replacement.len(),
+        );
         let slot = unsafe { &*(slot_address as *const JitStorageSlot) };
         assert_eq!(slot.data, replacement.as_ptr() as usize);
         assert_eq!(slot.len, replacement.len());
@@ -11682,16 +11736,22 @@ mod tests {
         clear_registered_global_memory();
         let key = 78;
         let mut values = [3, 5];
-        register_global_i32_array(key, 0, values.as_mut_ptr(), values.len());
-        let slot_address = direct_array_storage_slot_address(JitStorageKind::I32, key, 0)
-            .expect("reserve direct slot");
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            values.as_mut_ptr(),
+            values.len(),
+        );
+        let slot_address =
+            direct_array_storage_slot_address(JitStorageKind::I32, test_name(key), StateName::NONE)
+                .expect("reserve direct slot");
 
         {
             let _execution = JitExecutionGuard::enter();
-            let error = ensure_jit_i32_array_capacity(key, 0, 4)
+            let error = ensure_jit_i32_array_capacity(test_name(key), StateName::NONE, 4)
                 .expect_err("growth must not rebind direct storage during guest execution");
             assert!(error.contains("between guest execution windows"));
-            assert!(stasis_jit_global_i32_array_ptr(key, 0, 4).is_null());
+            assert!(stasis_jit_global_i32_array_ptr(test_name(key), StateName::NONE, 4).is_null());
         }
 
         let slot = unsafe { &*(slot_address as *const JitStorageSlot) };
@@ -11759,16 +11819,33 @@ mod tests {
         clear_jit_i32_array_global_table();
 
         let shared_id = 0x2468_1357i32;
-        stasis_jit_global_i32_array_store(shared_id, 0, 0, 81);
+        stasis_jit_global_i32_array_store(test_name(shared_id), StateName::NONE, 0, 81);
         let mut registered = [91i32, 92];
-        register_global_i32_array(shared_id, 0, registered.as_mut_ptr(), registered.len());
+        register_global_i32_array(
+            test_name(shared_id),
+            StateName::NONE,
+            registered.as_mut_ptr(),
+            registered.len(),
+        );
 
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 0), 91);
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 1), 92);
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 0),
+            91
+        );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 1),
+            92
+        );
 
         clear_registered_global_memory();
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 0), 81);
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 1), 0);
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 0),
+            81
+        );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 1),
+            0
+        );
 
         clear_jit_i32_array_global_table();
     }

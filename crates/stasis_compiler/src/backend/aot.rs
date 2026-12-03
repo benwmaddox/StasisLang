@@ -2576,20 +2576,20 @@ mod tests {
         u8_storage[U8_COUNT + 1] = 0xa5;
         let u8s = Box::leak(u8_storage.into_boxed_slice());
         stasis_dynload::register_global_i32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_i32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_i32"),
+            stasis_dynload::StateName::NONE,
             i32s[1..=I32_COUNT].as_mut_ptr(),
             I32_COUNT,
         );
         stasis_dynload::register_global_f32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_f32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_f32"),
+            stasis_dynload::StateName::NONE,
             f32s[1..=F32_COUNT].as_mut_ptr(),
             F32_COUNT,
         );
         stasis_dynload::register_global_u8_array(
-            stasis_dynload::global_path_hash("gfx_cmd_u8"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_u8"),
+            stasis_dynload::StateName::NONE,
             u8s[1..=U8_COUNT].as_mut_ptr(),
             U8_COUNT,
         );
@@ -3146,20 +3146,20 @@ mod tests {
         let mut gfx_f32 = vec![0.0; 146_564];
         let mut gfx_u8 = vec![0; 65_536];
         stasis_dynload::register_global_i32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_i32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_i32"),
+            stasis_dynload::StateName::NONE,
             gfx_i32.as_mut_ptr(),
             gfx_i32.len(),
         );
         stasis_dynload::register_global_f32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_f32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_f32"),
+            stasis_dynload::StateName::NONE,
             gfx_f32.as_mut_ptr(),
             gfx_f32.len(),
         );
         stasis_dynload::register_global_u8_array(
-            stasis_dynload::global_path_hash("gfx_cmd_u8"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_u8"),
+            stasis_dynload::StateName::NONE,
             gfx_u8.as_mut_ptr(),
             gfx_u8.len(),
         );

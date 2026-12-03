@@ -10,7 +10,7 @@ use crate::backend::compile_analysis::{
     is_i32_numeric_type, is_nested_fixed_array_collection_path,
     resolve_extern_call_signatures_with, ConstantValue,
 };
-use crate::backend::hash::{hash_global_path, hash_string_literal};
+use crate::backend::hash::hash_string_literal;
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
 use crate::backend::state_blocks::LeafDefault;
@@ -226,8 +226,7 @@ impl WasmProcess {
         let MemoryLayout {
             bindings: memory_bindings,
             ..
-        } = build_memory_bindings(&analysis, &types, &self.string_literals)
-            .map_err(CompileError::Backend)?;
+        } = build_memory_bindings(&analysis, &types).map_err(CompileError::Backend)?;
         self.memory_layout = memory_bindings
             .into_iter()
             .map(|(path, binding)| {
@@ -236,7 +235,6 @@ impl WasmProcess {
                 (
                     path,
                     WasmMemoryLayout {
-                        handle: binding.handle,
                         offset: binding.offset,
                         type_id: binding.type_id,
                         length: binding.len,
@@ -294,7 +292,7 @@ struct Signature {
     params: Vec<TypeId>,
     result: TypeId,
     extern_identity: Option<ExternCallIdentity>,
-    /// A host import: arrays cross as their handle alone.
+    /// A host import: arrays cross as their address alone.
     import: bool,
 }
 
@@ -522,7 +520,6 @@ fn is_host_export(function: &FunctionMeta, policy: ReachabilityPolicy) -> bool {
 
 #[derive(Debug, Clone)]
 struct MemoryBinding {
-    handle: i32,
     offset: u32,
     type_id: TypeId,
     len: i32,
@@ -807,7 +804,6 @@ fn build_struct_scalars(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmMemoryLayout {
-    pub handle: i32,
     pub offset: u32,
     pub type_id: TypeId,
     pub length: i32,
@@ -915,7 +911,6 @@ fn struct_memory_scalar_paths(
 fn build_memory_bindings(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
-    string_literals: &BTreeMap<i32, String>,
 ) -> Result<MemoryLayout, String> {
     // Offset 0 never holds state: hosts read a zero base as "none".
     let mut offset = 8u32;
@@ -940,7 +935,6 @@ fn build_memory_bindings(
             bindings.insert(
                 path.clone(),
                 MemoryBinding {
-                    handle: 0,
                     offset: offset
                         .checked_add(
                             u32::try_from(leaf.offset)
@@ -978,7 +972,6 @@ fn build_memory_bindings(
             bindings.insert(
                 path.clone(),
                 MemoryBinding {
-                    handle: 0,
                     offset,
                     type_id,
                     len: collection.len,
@@ -1025,7 +1018,6 @@ fn build_memory_bindings(
             bindings.insert(
                 field_path,
                 MemoryBinding {
-                    handle: 0,
                     offset,
                     type_id,
                     len: field_len,
@@ -1076,7 +1068,6 @@ fn build_memory_bindings(
         bindings.insert(
             path.clone(),
             MemoryBinding {
-                handle: 0,
                 offset,
                 type_id,
                 len: 1,
@@ -1110,7 +1101,6 @@ fn build_memory_bindings(
             bindings.insert(
                 cell,
                 MemoryBinding {
-                    handle: 0,
                     offset,
                     type_id: TYPE_ID_I32,
                     len: 1,
@@ -1124,32 +1114,6 @@ fn build_memory_bindings(
                 .ok_or_else(|| "web memory layout overflow".to_string())?;
         }
     }
-    let mut reserved_handles = string_literals.keys().copied().collect::<BTreeSet<_>>();
-    reserved_handles.extend(
-        analysis
-            .global_path_types
-            .keys()
-            .map(|path| hash_global_path(path)),
-    );
-    reserved_handles.extend(
-        analysis
-            .collection_infos
-            .keys()
-            .map(|path| hash_global_path(path)),
-    );
-    let mut next_handle = i32::MIN;
-    for binding in bindings.values_mut().filter(|binding| !binding.scalar) {
-        while reserved_handles.contains(&next_handle) {
-            next_handle = next_handle
-                .checked_add(1)
-                .ok_or_else(|| "web collection handle space exhausted".to_string())?;
-        }
-        binding.handle = next_handle;
-        reserved_handles.insert(next_handle);
-        next_handle = next_handle
-            .checked_add(1)
-            .ok_or_else(|| "web collection handle space exhausted".to_string())?;
-    }
     Ok(MemoryLayout {
         bindings,
         block_offsets,
@@ -1158,16 +1122,15 @@ fn build_memory_bindings(
 }
 
 /// The base a struct view of `path` carries: its sub-block's offset in linear
-/// memory. An instance outside any block keeps its path hash.
+/// memory. Fields of an instance outside any block cannot be reached through a
+/// view (`StructBlocks::place` rejects them), so its base is never read.
 fn struct_view_base(
     path: &str,
     block_offsets: &BTreeMap<String, u32>,
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
 ) -> i32 {
-    struct_block_place(path, block_offsets, analysis, types)
-        .map(|(base, _)| base as i32)
-        .unwrap_or_else(|| hash_global_path(path))
+    struct_block_place(path, block_offsets, analysis, types).map_or(0, |(base, _)| base as i32)
 }
 
 /// A struct instance's sub-block: its offset and element count `N`. A member
@@ -1719,7 +1682,7 @@ fn encode_module(
         bindings: memory_bindings,
         block_offsets,
         bytes: memory_bytes,
-    } = build_memory_bindings(analysis, types, string_literals)?;
+    } = build_memory_bindings(analysis, types)?;
     let (string_literal_memory, total_memory_bytes) =
         build_string_literal_memory(string_literals, memory_bytes)?;
     let string_literal_metadata = string_literal_memory
@@ -4409,11 +4372,6 @@ fn encode_local_struct_array_address(
     )
 }
 
-struct ReceiverArrayCandidate<'a> {
-    base: i32,
-    memory: &'a MemoryBinding,
-}
-
 struct ReceiverArrayBinding<'a> {
     receiver: &'a LocalBinding,
     element_type: TypeId,
@@ -4421,7 +4379,7 @@ struct ReceiverArrayBinding<'a> {
     field_name: String,
     /// For an array of structs, the element field accessed.
     suffix: String,
-    candidates: Vec<ReceiverArrayCandidate<'a>>,
+    candidates: Vec<&'a MemoryBinding>,
 }
 
 fn receiver_array_binding<'a>(
@@ -4513,27 +4471,7 @@ fn receiver_array_binding<'a>(
                 "web receiver array storage '{memory_path}' has incompatible layout for element type {element_type} and length {declared_len}"
             ));
         }
-        let base = context
-            .struct_scalars
-            .get(instance_path)
-            .map(|scalar| scalar.base)
-            .or_else(|| {
-                context
-                    .struct_collections
-                    .get(instance_path)
-                    .map(|collection| collection.base)
-            })
-            .unwrap_or_else(|| hash_global_path(instance_path));
-        if candidates
-            .iter()
-            .any(|candidate: &ReceiverArrayCandidate<'_>| candidate.base == base)
-        {
-            return Err(format!(
-                "web struct array field '{}.{field_name}' has ambiguous caller identity {base}",
-                receiver.type_id
-            ));
-        }
-        candidates.push(ReceiverArrayCandidate { base, memory });
+        candidates.push(memory);
     }
     if candidates.is_empty() {
         return Err(format!(
@@ -4670,7 +4608,7 @@ fn collection_len(context: &EncodeContext<'_>, collection_path: &str) -> Result<
         return Ok(len);
     }
     if let Some(binding) = receiver_array_binding(context, collection_path, "")? {
-        return Ok(binding.candidates[0].memory.len);
+        return Ok(binding.candidates[0].len);
     }
     context
         .memory
@@ -4804,7 +4742,7 @@ fn receiver_array_meta_len(
         return Ok(None);
     };
     Ok(receiver_array_binding(context, collection_path, "")?
-        .map(|binding| binding.candidates[0].memory.len))
+        .map(|binding| binding.candidates[0].len))
 }
 
 fn receiver_struct_array_field_type(
@@ -5485,7 +5423,6 @@ fn emit_view_field_address(
 fn place_binding(place: crate::backend::state_blocks::LeafPlace) -> MemoryBinding {
     let width = block_leaf_width(place.kind_element);
     MemoryBinding {
-        handle: 0,
         offset: 0,
         type_id: place.kind_element,
         len: place.array_len.map_or(1, |len| len as i32),
@@ -9502,7 +9439,7 @@ function render(): i32 { return consume(""); }
     }
 
     #[test]
-    fn publishes_opaque_collection_handles_for_array_view_host_imports() {
+    fn passes_arrays_to_host_imports() {
         let mut process = WasmProcess::new();
         process.set_required_emit_roots(&["main".into(), "tick".into(), "render".into()]);
         process.upsert_file(
@@ -9511,10 +9448,6 @@ function render(): i32 { return consume(""); }
         );
         process.compile().expect("compile web audio view module");
         assert_eq!(process.memory_layout()["samples"].offset, 8);
-        assert_ne!(
-            process.memory_layout()["samples"].handle,
-            process.memory_layout()["samples"].offset as i32
-        );
         assert!(process
             .module_bytes()
             .windows("audio_push_f32_interleaved".len())
@@ -9526,7 +9459,7 @@ function render(): i32 { return consume(""); }
     }
 
     #[test]
-    fn zero_extent_collections_share_no_identity_or_storage_bytes() {
+    fn zero_extent_collections_use_no_storage_bytes() {
         let mut process = WasmProcess::new();
         process.set_required_emit_roots(&["main".into()]);
         process.upsert_file(
@@ -9540,16 +9473,10 @@ function render(): i32 { return consume(""); }
         let values = &process.memory_layout()["values"];
         assert_eq!((first.offset, second.offset, values.offset), (8, 8, 8));
         assert_eq!((first.length, second.length, values.length), (0, 0, 2));
-        assert_ne!(first.handle, 0);
-        assert_ne!(second.handle, 0);
-        assert_ne!(values.handle, 0);
-        assert_ne!(first.handle, second.handle);
-        assert_ne!(first.handle, values.handle);
-        assert_ne!(second.handle, values.handle);
     }
 
     #[test]
-    fn zero_extent_only_module_keeps_handles_and_snapshot_memory() {
+    fn zero_extent_only_module_keeps_snapshot_memory() {
         let mut process = WasmProcess::new();
         process.set_required_emit_roots(&["main".into()]);
         process.upsert_file(
@@ -9564,10 +9491,6 @@ function render(): i32 { return consume(""); }
             section_entry_count(process.module_bytes(), 5),
             1,
             "snapshot output requires an exported memory even when collection lanes are zero-sized"
-        );
-        assert_ne!(
-            process.memory_layout()["first"].handle,
-            process.memory_layout()["second"].handle
         );
     }
 

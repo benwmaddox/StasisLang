@@ -1728,16 +1728,6 @@ pub fn run_with_default_backend(config: RunnerConfig) -> RunnerSummary {
     run_with_backend(config, backend)
 }
 
-fn hash_global_path(path: &str) -> i32 {
-    // Must match `crates/stasis_compiler/src/backend/jit.rs::hash_global_path`.
-    let mut hash: u32 = 2166136261;
-    for byte in path.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16777619);
-    }
-    hash as i32
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct PlayStructMetadata {
     version: i32,
@@ -2441,10 +2431,23 @@ fn play_integer_bits(value: &Value, type_name: &str) -> Option<i32> {
     }
 }
 
+/// A collection's `.length`, `.max_length` or `.char_length`.
+fn collection_cell(path: &str, cell: &str) -> stasis_dynload::StateName {
+    stasis_dynload::StateName::of(&format!("{path}.{cell}"))
+}
+
+fn load_collection_cell(path: &str, cell: &str) -> i32 {
+    stasis_dynload::stasis_jit_global_i32_load(collection_cell(path, cell))
+}
+
+fn store_collection_cell(path: &str, cell: &str, value: i32) {
+    stasis_dynload::stasis_jit_global_i32_store(collection_cell(path, cell), value);
+}
+
 fn apply_play_bound_table_array(
     field: &PlayStructFieldMetadata,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: stasis_dynload::StateName,
+    field_name: stasis_dynload::StateName,
     value: &Value,
 ) {
     let Some(items) = value.as_array() else {
@@ -2460,8 +2463,8 @@ fn apply_play_bound_table_array(
                 };
                 if let Some(value) = value {
                     stasis_dynload::stasis_jit_global_i32_array_store(
-                        collection_hash,
-                        field_hash,
+                        collection,
+                        field_name,
                         index as i32,
                         value,
                     );
@@ -2472,8 +2475,8 @@ fn apply_play_bound_table_array(
             for (index, item) in items.iter().enumerate() {
                 if let Some(value) = item.as_f64() {
                     stasis_dynload::stasis_jit_global_f32_array_store(
-                        collection_hash,
-                        field_hash,
+                        collection,
+                        field_name,
                         index as i32,
                         value as f32,
                     );
@@ -2484,8 +2487,8 @@ fn apply_play_bound_table_array(
             for (index, item) in items.iter().enumerate() {
                 if let Some(value) = item.as_f64() {
                     stasis_dynload::stasis_jit_global_f64_array_store(
-                        collection_hash,
-                        field_hash,
+                        collection,
+                        field_name,
                         index as i32,
                         value,
                     );
@@ -2502,7 +2505,7 @@ fn apply_play_csv_table_value(
     table: &CsvTableMetadata,
 ) -> Result<(), String> {
     let collection_path = format!("{}.{}", metadata.global_name, table.rows_path);
-    let collection_hash = hash_global_path(&collection_path);
+    let collection = stasis_dynload::StateName::of(&collection_path);
     let prefix = format!("{}.", table.rows_path);
     for field in &metadata.fields {
         let suffix = field.json_path.strip_prefix(&prefix).ok_or_else(|| {
@@ -2513,20 +2516,28 @@ fn apply_play_csv_table_value(
         })?;
         let value = json_value_by_path(root, &field.json_path)
             .ok_or_else(|| format!("CSV table is missing target {}", field.json_path))?;
-        apply_play_bound_table_array(field, collection_hash, hash_global_path(suffix), value);
+        apply_play_bound_table_array(
+            field,
+            collection,
+            stasis_dynload::StateName::of(suffix),
+            value,
+        );
     }
     let row_count = json_value_by_path(root, &table.row_count_path)
         .and_then(Value::as_u64)
         .and_then(|value| i32::try_from(value).ok())
         .ok_or_else(|| "CSV table row_count is invalid".to_string())?;
-    stasis_dynload::stasis_jit_collection_i32_store(collection_hash, 1, row_count);
-    stasis_dynload::stasis_jit_collection_i32_store(
-        collection_hash,
-        2,
+    store_collection_cell(&collection_path, "length", row_count);
+    store_collection_cell(
+        &collection_path,
+        "max_length",
         i32::try_from(table.capacity).map_err(|_| "CSV table capacity exceeds i32".to_string())?,
     );
     let row_count_path = format!("{}.{}", metadata.global_name, table.row_count_path);
-    stasis_dynload::stasis_jit_global_i32_store(hash_global_path(&row_count_path), row_count);
+    stasis_dynload::stasis_jit_global_i32_store(
+        stasis_dynload::StateName::of(&row_count_path),
+        row_count,
+    );
     Ok(())
 }
 
@@ -2546,8 +2557,8 @@ fn truncate_utf8_to_capacity(value: &str, max_bytes: usize) -> (Vec<u8>, i32) {
 }
 
 fn apply_play_bound_string(path: &str, fallback_capacity: i32, value: &str) {
-    let collection_hash = hash_global_path(path);
-    let seeded_capacity = stasis_dynload::stasis_jit_collection_i32_load(collection_hash, 2);
+    let collection = stasis_dynload::StateName::of(path);
+    let seeded_capacity = load_collection_cell(path, "max_length");
     let capacity = if seeded_capacity > 0 {
         seeded_capacity as usize
     } else if fallback_capacity > 0 {
@@ -2562,28 +2573,33 @@ fn apply_play_bound_string(path: &str, fallback_capacity: i32, value: &str) {
     let max_copy = capacity.saturating_sub(1);
     let (bytes, char_count) = truncate_utf8_to_capacity(value, max_copy);
     for index in 0..capacity {
-        stasis_dynload::stasis_jit_global_i32_array_store(collection_hash, 0, index as i32, 0);
+        stasis_dynload::stasis_jit_global_i32_array_store(
+            collection,
+            stasis_dynload::StateName::NONE,
+            index as i32,
+            0,
+        );
     }
     for (index, byte) in bytes.iter().enumerate() {
         stasis_dynload::stasis_jit_global_i32_array_store(
-            collection_hash,
-            0,
+            collection,
+            stasis_dynload::StateName::NONE,
             index as i32,
             i32::from(*byte),
         );
     }
-    stasis_dynload::stasis_jit_collection_i32_store(collection_hash, 1, bytes.len() as i32);
+    store_collection_cell(path, "length", bytes.len() as i32);
     if seeded_capacity <= 0 {
-        stasis_dynload::stasis_jit_collection_i32_store(collection_hash, 2, capacity as i32);
+        store_collection_cell(path, "max_length", capacity as i32);
     }
-    stasis_dynload::stasis_jit_collection_i32_store(collection_hash, 3, char_count);
+    store_collection_cell(path, "char_length", char_count);
 }
 
 fn apply_play_bound_array(field: &PlayStructFieldMetadata, path: &str, value: &Value) {
     let Some(items) = value.as_array() else {
         return;
     };
-    let collection_hash = hash_global_path(path);
+    let collection = stasis_dynload::StateName::of(path);
     let capacity = usize::try_from(field.array_count.max(0)).unwrap_or(0);
     let count = capacity.min(items.len());
     if capacity == 0 {
@@ -2601,8 +2617,8 @@ fn apply_play_bound_array(field: &PlayStructFieldMetadata, path: &str, value: &V
                     continue;
                 };
                 stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection_hash,
-                    0,
+                    collection,
+                    stasis_dynload::StateName::NONE,
                     index as i32,
                     value,
                 );
@@ -2614,8 +2630,8 @@ fn apply_play_bound_array(field: &PlayStructFieldMetadata, path: &str, value: &V
                     continue;
                 };
                 stasis_dynload::stasis_jit_global_f32_array_store(
-                    collection_hash,
-                    0,
+                    collection,
+                    stasis_dynload::StateName::NONE,
                     index as i32,
                     value as f32,
                 );
@@ -2627,8 +2643,8 @@ fn apply_play_bound_array(field: &PlayStructFieldMetadata, path: &str, value: &V
                     continue;
                 };
                 stasis_dynload::stasis_jit_global_f64_array_store(
-                    collection_hash,
-                    0,
+                    collection,
+                    stasis_dynload::StateName::NONE,
                     index as i32,
                     value,
                 );
@@ -2637,8 +2653,8 @@ fn apply_play_bound_array(field: &PlayStructFieldMetadata, path: &str, value: &V
         _ => {}
     }
 
-    stasis_dynload::stasis_jit_collection_i32_store(collection_hash, 1, count as i32);
-    stasis_dynload::stasis_jit_collection_i32_store(collection_hash, 2, capacity as i32);
+    store_collection_cell(path, "length", count as i32);
+    store_collection_cell(path, "max_length", capacity as i32);
 }
 
 fn apply_play_bound_value(field: &PlayStructFieldMetadata, value: &Value, full_path: &str) {
@@ -2653,31 +2669,31 @@ fn apply_play_bound_value(field: &PlayStructFieldMetadata, value: &Value, full_p
         return;
     }
 
-    let path_hash = hash_global_path(full_path);
+    let name = stasis_dynload::StateName::of(full_path);
     match field.type_name.as_str() {
         "bool" => {
             let Some(flag) = value.as_bool() else {
                 return;
             };
-            stasis_dynload::stasis_jit_global_i32_store(path_hash, if flag { 1 } else { 0 });
+            stasis_dynload::stasis_jit_global_i32_store(name, if flag { 1 } else { 0 });
         }
         "u8" | "u16" | "u32" | "i32" => {
             let Some(number) = play_integer_bits(value, &field.type_name) else {
                 return;
             };
-            stasis_dynload::stasis_jit_global_i32_store(path_hash, number);
+            stasis_dynload::stasis_jit_global_i32_store(name, number);
         }
         "f32" => {
             let Some(number) = value.as_f64() else {
                 return;
             };
-            stasis_dynload::stasis_jit_global_f32_store(path_hash, number as f32);
+            stasis_dynload::stasis_jit_global_f32_store(name, number as f32);
         }
         "f64" => {
             let Some(number) = value.as_f64() else {
                 return;
             };
-            stasis_dynload::stasis_jit_global_f64_store(path_hash, number);
+            stasis_dynload::stasis_jit_global_f64_store(name, number);
         }
         _ => {}
     }
@@ -3729,47 +3745,50 @@ fn run_play_in_process_inner(
     let mut host_req_window_h_px: i32 = 0;
 
     stasis_dynload::register_global_i32_array(
-        hash_global_path("host_i32"),
-        0,
+        stasis_dynload::StateName::of("host_i32"),
+        stasis_dynload::StateName::NONE,
         host_i32.as_mut_ptr(),
         host_i32.len(),
     );
     stasis_dynload::register_global_f32_array(
-        hash_global_path("host_f32"),
-        0,
+        stasis_dynload::StateName::of("host_f32"),
+        stasis_dynload::StateName::NONE,
         host_f32.as_mut_ptr(),
         host_f32.len(),
     );
     stasis_dynload::register_global_i32_array(
-        hash_global_path("gfx_cmd_i32"),
-        0,
+        stasis_dynload::StateName::of("gfx_cmd_i32"),
+        stasis_dynload::StateName::NONE,
         gfx_cmd_i32.as_mut_ptr(),
         gfx_cmd_i32.len(),
     );
     stasis_dynload::register_global_f32_array(
-        hash_global_path("gfx_cmd_f32"),
-        0,
+        stasis_dynload::StateName::of("gfx_cmd_f32"),
+        stasis_dynload::StateName::NONE,
         gfx_cmd_f32.as_mut_ptr(),
         gfx_cmd_f32.len(),
     );
     stasis_dynload::register_global_u8_array(
-        hash_global_path("gfx_cmd_u8"),
-        0,
+        stasis_dynload::StateName::of("gfx_cmd_u8"),
+        stasis_dynload::StateName::NONE,
         gfx_cmd_u8.as_mut_ptr(),
         gfx_cmd_u8.len(),
     );
 
-    stasis_dynload::register_global_i32_ptr(hash_global_path("host_req_seq"), &mut host_req_seq);
     stasis_dynload::register_global_i32_ptr(
-        hash_global_path("host_req_flags"),
+        stasis_dynload::StateName::of("host_req_seq"),
+        &mut host_req_seq,
+    );
+    stasis_dynload::register_global_i32_ptr(
+        stasis_dynload::StateName::of("host_req_flags"),
         &mut host_req_flags,
     );
     stasis_dynload::register_global_i32_ptr(
-        hash_global_path("host_req_window_w_px"),
+        stasis_dynload::StateName::of("host_req_window_w_px"),
         &mut host_req_window_w_px,
     );
     stasis_dynload::register_global_i32_ptr(
-        hash_global_path("host_req_window_h_px"),
+        stasis_dynload::StateName::of("host_req_window_h_px"),
         &mut host_req_window_h_px,
     );
 
@@ -7009,12 +7028,12 @@ function render(): void {{ {draws} return; }}
         ));
     }
 
-    static REJECTING_HOOK_PATH_HASH: std::sync::atomic::AtomicI32 =
-        std::sync::atomic::AtomicI32::new(0);
+    static REJECTING_HOOK_GLOBAL: std::sync::Mutex<stasis_dynload::StateName> =
+        std::sync::Mutex::new(stasis_dynload::StateName::NONE);
 
     extern "C" fn mutating_rejecting_hook() {
-        let path_hash = REJECTING_HOOK_PATH_HASH.load(std::sync::atomic::Ordering::Relaxed);
-        stasis_dynload::stasis_jit_global_i32_store(path_hash, 99);
+        let name = *REJECTING_HOOK_GLOBAL.lock().expect("hook global");
+        stasis_dynload::stasis_jit_global_i32_store(name, 99);
         stasis_dynload::stasis_jit_reject_code_swap();
     }
 
@@ -8504,11 +8523,11 @@ function render(): void {{ {draws} return; }}
         let mut background_red = 0.0f32;
         let mut font_bytes = vec![0u8; 64];
 
-        let json_loaded_hash = hash_global_path("state.config.json_loaded");
-        let screen_width_hash = hash_global_path("state.config.screen_width");
-        let wide_value_hash = hash_global_path("state.config.wide_value");
-        let background_red_hash = hash_global_path("state.config.background_red");
-        let font_path_hash = hash_global_path("state.config.font_path");
+        let json_loaded_hash = stasis_dynload::StateName::of("state.config.json_loaded");
+        let screen_width_hash = stasis_dynload::StateName::of("state.config.screen_width");
+        let wide_value_hash = stasis_dynload::StateName::of("state.config.wide_value");
+        let background_red_hash = stasis_dynload::StateName::of("state.config.background_red");
+        let font_path_hash = stasis_dynload::StateName::of("state.config.font_path");
 
         stasis_dynload::register_global_i32_ptr(json_loaded_hash, &mut json_loaded);
         stasis_dynload::register_global_i32_ptr(screen_width_hash, &mut screen_width);
@@ -8516,7 +8535,7 @@ function render(): void {{ {draws} return; }}
         stasis_dynload::register_global_f32_ptr(background_red_hash, &mut background_red);
         stasis_dynload::register_global_u8_array(
             font_path_hash,
-            0,
+            stasis_dynload::StateName::NONE,
             font_bytes.as_mut_ptr(),
             font_bytes.len(),
         );
@@ -8579,11 +8598,11 @@ function render(): void {{ {draws} return; }}
             "C:/Windows/Fonts/consola.ttf"
         );
         assert_eq!(
-            stasis_dynload::stasis_jit_collection_i32_load(font_path_hash, 1),
+            load_collection_cell("state.config.font_path", "length"),
             "C:/Windows/Fonts/consola.ttf".len() as i32
         );
         assert_eq!(
-            stasis_dynload::stasis_jit_collection_i32_load(font_path_hash, 3),
+            load_collection_cell("state.config.font_path", "char_length"),
             "C:/Windows/Fonts/consola.ttf".chars().count() as i32
         );
 
@@ -8735,24 +8754,24 @@ function render(): void {{ {draws} return; }}
         let _global_guard = crate::jit_test_support::lock();
         stasis_dynload::clear_registered_global_memory();
         stasis_dynload::clear_jit_i32_global_table();
-        let collection_hash = hash_global_path("level.rows");
+        let collection = stasis_dynload::StateName::of("level.rows");
         let mut ids = [99i32; 4];
         let mut hp = [99i32; 4];
         let mut row_count = 0i32;
         stasis_dynload::register_global_i32_array(
-            collection_hash,
-            hash_global_path("id"),
+            collection,
+            stasis_dynload::StateName::of("id"),
             ids.as_mut_ptr(),
             ids.len(),
         );
         stasis_dynload::register_global_i32_array(
-            collection_hash,
-            hash_global_path("hp"),
+            collection,
+            stasis_dynload::StateName::of("hp"),
             hp.as_mut_ptr(),
             hp.len(),
         );
         stasis_dynload::register_global_i32_ptr(
-            hash_global_path("level.row_count"),
+            stasis_dynload::StateName::of("level.row_count"),
             &mut row_count,
         );
 
@@ -8878,8 +8897,8 @@ function render(): void {{ {draws} return; }}
         stasis_dynload::clear_jit_i32_global_table();
         let mut hp = [0i32; 3];
         stasis_dynload::register_global_i32_array(
-            hash_global_path("state.hp"),
-            0,
+            stasis_dynload::StateName::of("state.hp"),
+            stasis_dynload::StateName::NONE,
             hp.as_mut_ptr(),
             hp.len(),
         );
@@ -8914,7 +8933,10 @@ function render(): void {{ {draws} return; }}
         stasis_dynload::clear_registered_global_memory();
         stasis_dynload::clear_jit_i32_global_table();
         let mut value = 5i32;
-        stasis_dynload::register_global_i32_ptr(hash_global_path("state.value"), &mut value);
+        stasis_dynload::register_global_i32_ptr(
+            stasis_dynload::StateName::of("state.value"),
+            &mut value,
+        );
 
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -8961,7 +8983,10 @@ function render(): void {{ {draws} return; }}
         stasis_dynload::clear_registered_global_memory();
         stasis_dynload::clear_jit_i32_global_table();
         let mut value = 5i32;
-        stasis_dynload::register_global_i32_ptr(hash_global_path("state.value"), &mut value);
+        stasis_dynload::register_global_i32_ptr(
+            stasis_dynload::StateName::of("state.value"),
+            &mut value,
+        );
 
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -9129,7 +9154,7 @@ function render(): void {{ {draws} return; }}
         )
         .expect("write source");
 
-        let max_length_hash = hash_global_path("values.max_length");
+        let max_length_hash = stasis_dynload::StateName::of("values.max_length");
         stasis_dynload::stasis_jit_global_i32_store(max_length_hash, 99);
         let (prepared_tx, prepared_rx) = std::sync::mpsc::sync_channel(1);
         let mut backend = IncrementalCompilerBackend::new_with_prepared_jit_swaps(prepared_tx);
@@ -9668,7 +9693,7 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
     fn runner_rejects_missing_jit_candidate_without_mutating_state() {
         let _global_guard = crate::jit_test_support::lock();
         stasis_dynload::clear_jit_i32_global_table();
-        let score_hash = hash_global_path("score");
+        let score_hash = stasis_dynload::StateName::of("score");
         stasis_dynload::stasis_jit_global_i32_store(score_hash, 7);
         let mut active = None;
         let mut applied = false;
@@ -9723,9 +9748,9 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
         let mut candidate = active.staged_candidate();
         candidate.compile_staged().expect("candidate compile");
         stasis_dynload::clear_jit_i32_global_table();
-        let path_hash = hash_global_path("WatchRollback.score");
-        REJECTING_HOOK_PATH_HASH.store(path_hash, std::sync::atomic::Ordering::Relaxed);
-        stasis_dynload::stasis_jit_global_i32_store(path_hash, 7);
+        let name = stasis_dynload::StateName::of("WatchRollback.score");
+        *REJECTING_HOOK_GLOBAL.lock().expect("hook global") = name;
+        stasis_dynload::stasis_jit_global_i32_store(name, 7);
 
         let preview = plan_state_migration(
             &active.state_layout(),
@@ -9747,7 +9772,7 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
         .expect_err("hook should reject");
 
         assert!(error.contains("rejection"));
-        assert_eq!(stasis_dynload::stasis_jit_global_i32_load(path_hash), 7);
+        assert_eq!(stasis_dynload::stasis_jit_global_i32_load(name), 7);
         stasis_dynload::clear_jit_i32_global_table();
     }
 
@@ -9761,8 +9786,12 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
         candidate.upsert_file("watch_large.stasis", "function main(): i32 { return 1; }");
         candidate.compile_staged().expect("candidate compile");
         let oversized_len = MAX_STATE_SNAPSHOT_BYTES / std::mem::size_of::<i32>() + 1;
-        stasis_dynload::ensure_jit_i32_array_capacity(9002, 0, oversized_len)
-            .expect("oversized test storage should allocate");
+        stasis_dynload::ensure_jit_i32_array_capacity(
+            stasis_dynload::StateName::of("test_9002"),
+            stasis_dynload::StateName::NONE,
+            oversized_len,
+        )
+        .expect("oversized test storage should allocate");
         assert!(
             stasis_dynload::snapshot_jit_runtime_state_bounded(MAX_STATE_SNAPSHOT_BYTES).is_err()
         );
@@ -9812,9 +9841,9 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
                 stasis_compiler::backend::jit::JitScalarValue::I32(7),
             )
             .expect("seed active score");
-        let added_hash = hash_global_path("added");
+        let added_hash = stasis_dynload::StateName::of("added");
         stasis_dynload::stasis_jit_global_i32_store(added_hash, 3);
-        REJECTING_HOOK_PATH_HASH.store(added_hash, std::sync::atomic::Ordering::Relaxed);
+        *REJECTING_HOOK_GLOBAL.lock().expect("hook global") = added_hash;
         let request_id = RequestId(90);
         let hook_fn_id = FnId(2);
         let mut request = stasis_runner::swap::contracts::SwapCommitRequest::new(
@@ -9896,8 +9925,12 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
         let _global_guard = crate::jit_test_support::lock();
         let _jit = JitProcess::new();
         let oversized_len = MAX_STATE_SNAPSHOT_BYTES / std::mem::size_of::<i32>() + 1;
-        stasis_dynload::ensure_jit_i32_array_capacity(9001, 0, oversized_len)
-            .expect("oversized test storage should allocate");
+        stasis_dynload::ensure_jit_i32_array_capacity(
+            stasis_dynload::StateName::of("test_9001"),
+            stasis_dynload::StateName::NONE,
+            oversized_len,
+        )
+        .expect("oversized test storage should allocate");
         assert!(
             stasis_dynload::snapshot_jit_runtime_state_bounded(MAX_STATE_SNAPSHOT_BYTES).is_err()
         );
@@ -12017,8 +12050,9 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
         assert_eq!(summary.hook_runs, 1);
         assert_eq!(summary.hook_failures, 0);
 
-        let hook_runs =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("State.hook_runs"));
+        let hook_runs = stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::StateName::of(
+            "State.hook_runs",
+        ));
         assert_eq!(hook_runs, 1);
 
         stasis_dynload::clear_jit_i32_global_table();
@@ -12221,14 +12255,17 @@ function capacity(self: Buffer<N>): i32 { return N + 1; }\n";
         assert_eq!(hook_runs, 2);
         assert_eq!(hook_failures, 0);
 
-        let hook_runs =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("State.hook_runs"));
+        let hook_runs = stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::StateName::of(
+            "State.hook_runs",
+        ));
         assert_eq!(hook_runs, 11);
-        let hook_branch =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("State.hook_branch"));
+        let hook_branch = stasis_dynload::stasis_jit_global_i32_load(
+            stasis_dynload::StateName::of("State.hook_branch"),
+        );
         assert_eq!(hook_branch, 2);
-        let hook_sin =
-            stasis_dynload::stasis_jit_global_f32_load(hash_global_path("State.hook_sin"));
+        let hook_sin = stasis_dynload::stasis_jit_global_f32_load(stasis_dynload::StateName::of(
+            "State.hook_sin",
+        ));
         assert!(
             hook_sin.abs() < 0.0001,
             "expected sin_fast(0.0) to be near 0.0, got {hook_sin}"

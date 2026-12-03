@@ -92,13 +92,14 @@ is no hashed fallback.
    Activation checks that every block field's registry entry and slot point into the block.
    Compiled code uses block addresses as constants, and JIT view descriptor entries hold the
    field's address in the block instead of its slot.
-2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<hash>_<digest>`) holding
+2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<instance>_<digest>`) holding
    the defaults at their offsets. A covered field binds to `block symbol + offset`. Standalone executables define the blocks in their storage
    object. Bundle and Android builds define them in the generated C storage, from
    `ProgramSnapshot::state_blocks()`, with the same bytes. The replay snapshot bridge reads and
    writes a block-held field at its place inside the block.
 3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
-   removed. Host-bound externs look the instance's path hash up from the base address.
+   removed. Not done for native code yet: a field access still loads the field's address from the
+   descriptor first.
 4. Array parameters by address. Done for arrays of `u8`, `u16`, `i32`, `bool`, `u32`, `f32`,
    `f64` and enums (an enum value is an `i32`) and for text (`ascii[]`, `utf8[]`): the parameter is
    `{data, len, length, char_length}`. The callee loads and stores at

@@ -7,7 +7,7 @@ use crate::backend::compile_analysis::{
     ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
     NamedStructFieldTypeMap,
 };
-pub(crate) use crate::backend::hash::{hash_global_path, hash_string_literal};
+pub(crate) use crate::backend::hash::hash_string_literal;
 use crate::backend::jit_unwind::{define_jit_function, JitUnwindEntry};
 use crate::compiler::{FunctionId, FunctionMeta};
 use crate::data_flow::{FunctionDataFlowSummary, ParameterStorageKind};
@@ -1039,8 +1039,7 @@ pub(crate) struct LocalBinding {
     pub(crate) type_id: TypeId,
     pub(crate) struct_view: Option<StructViewBinding>,
     pub(crate) owned_fixed: Option<OwnedFixedArrayBinding>,
-    /// A numeric array reached by address. `var` still holds its name hash,
-    /// which only host externs use.
+    /// A numeric array or text, as its address words. `var` holds the data pointer.
     pub(crate) array_view: Option<ArrayViewBinding>,
     pub(crate) proven_index_upper: Option<usize>,
 }
@@ -1384,8 +1383,7 @@ fn emit_array_view_element_address(
     builder.ins().iadd(data, offset)
 }
 
-/// Stores one element of a local array: at its address when the array is
-/// reached by address, otherwise through the runtime by name hash.
+/// Stores one element of a local array at its address.
 fn emit_local_array_element_store(
     builder: &mut FunctionBuilder<'_>,
     address: Value,
@@ -15433,14 +15431,6 @@ pub(crate) fn resolve_foreach_binding_value_type(
         .get(suffix)
         .copied()
         .ok_or_else(|| format!("unknown foreach field path '{}'", suffix))
-}
-
-pub(crate) fn hash_foreach_field_suffix(suffix: &str) -> i32 {
-    if suffix.is_empty() {
-        0
-    } else {
-        hash_global_path(suffix)
-    }
 }
 
 /// Position of `suffix` among the struct type's sorted leaf fields: its entry in a

@@ -263,13 +263,12 @@ fn compile_wasm_fixture(
 }
 
 fn run_wasm_node(module: &WasmProcess, script: &str, label: &str) -> String {
+    // Tests run in parallel, and two can read the same clock value.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let wasm_path = std::env::temp_dir().join(format!(
         "stasis_generics_focused_{}_{}.wasm",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&wasm_path, module.module_bytes()).expect("write focused Wasm fixture");
     let output = Command::new("node")
@@ -1082,7 +1081,7 @@ fn generic_collection_sample_tests_pass_in_the_production_jit_shape() {
         507
     );
     assert_eq!(
-        stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::global_path_hash(
+        stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::StateName::of(
             "math_oracle_raw_digest_value"
         )),
         EXPECTED_MATH_ORACLE_RAW_DIGEST,
