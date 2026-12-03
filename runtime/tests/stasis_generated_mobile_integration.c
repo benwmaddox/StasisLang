@@ -21,6 +21,20 @@ extern int32_t stasis_mobile_tick_entry(void);
 extern int32_t stasis_mobile_render_entry(void);
 extern int32_t stasis_state_scalar__fixed_walls__length;
 extern int32_t stasis_state_scalar__generic_walls__runs__length;
+extern int32_t stasis_state_scalar__entry_trace;
+extern int32_t stasis_state_scalar__fixed_walls__max_length;
+extern int32_t stasis_state_scalar__forwarded_byte_length;
+extern int32_t stasis_state_scalar__forwarded_char_length;
+extern int32_t stasis_state_scalar__generic_walls__runs__max_length;
+extern int32_t stasis_state_scalar__gfx_sprite_writer_frame_generation;
+extern int32_t stasis_state_scalar__host_req_flags;
+extern int32_t stasis_state_scalar__host_req_seq;
+extern int32_t stasis_state_scalar__host_req_window_h_px;
+extern int32_t stasis_state_scalar__host_req_window_w_px;
+extern int32_t stasis_state_scalar__lifecycle_mode;
+extern int32_t stasis_state_scalar__render_score;
+extern int32_t stasis_state_scalar__score;
+extern int32_t stasis_state_scalar__tick_host_marker;
 
 static int32_t submitted_frames;
 static int32_t rejected_frames;
@@ -49,15 +63,6 @@ static int32_t submit_render_score;
 static int32_t published_i32[STASIS_RENDER_I32_COUNT];
 static float published_f32[STASIS_RENDER_F32_COUNT];
 static uint8_t published_u8[STASIS_RENDER_U8_COUNT];
-
-static int32_t hash_path(const char *text) {
-    uint32_t hash = 2166136261u;
-    while (*text != '\0') {
-        hash ^= (uint8_t)*text++;
-        hash *= 16777619u;
-    }
-    return (int32_t)hash;
-}
 
 int stasis_init_window(int width, int height, const char *title) {
     return width == 320 && height == 180 && title != NULL;
@@ -114,8 +119,8 @@ void stasis_gfx_submit_u8(int32_t *i32s, const float *f32s, const uint8_t *u8s) 
     if (submitted_text_bytes_used > 0 && submitted_text_bytes_used <= STASIS_RENDER_TEXT_MAX_BYTES) {
         memcpy(submitted_text_bytes, u8s, (size_t)submitted_text_bytes_used);
     }
-    submit_tick_marker = stasis_jit_global_i32_load(hash_path("tick_host_marker"));
-    submit_render_score = stasis_jit_global_i32_load(hash_path("render_score"));
+    submit_tick_marker = stasis_state_scalar__tick_host_marker;
+    submit_render_score = stasis_state_scalar__render_score;
 }
 uint64_t stasis_host_performance_counter(void) { return 100; }
 int stasis_host_performance_metrics_enabled(void) { return 1; }
@@ -206,7 +211,7 @@ int stasis_clipboard_save_ascii(const char *value, int length) {
 
 static void bind_runtime_with_mode(void) {
     stasis_aot_bind_runtime_globals();
-    stasis_jit_global_i32_store(hash_path("lifecycle_mode"), next_bind_mode);
+    stasis_state_scalar__lifecycle_mode = next_bind_mode;
 }
 
 static void reset_frame_observations(void) {
@@ -318,9 +323,9 @@ int main(void) {
     };
     next_bind_mode = 0;
     CHECK(stasis_mobile_runtime_initialize(&config, &entries) == STASIS_MOBILE_RUNTIME_OK);
-    CHECK(stasis_jit_global_i32_load(hash_path("score")) == 10);
-    CHECK(stasis_jit_global_i32_load(hash_path("entry_trace")) == 1);
-    CHECK(stasis_jit_global_i32_array_load(hash_path("host_i32"), 0, 10) == 0);
+    CHECK(stasis_state_scalar__score == 10);
+    CHECK(stasis_state_scalar__entry_trace == 1);
+    CHECK(stasis_mobile_host_globals()->host_i32[10] == 0);
     /*
      * The synthetic collection count cells and the user-defined struct
      * length fields must remain independently addressable after native link.
@@ -332,35 +337,31 @@ int main(void) {
     stasis_state_scalar__generic_walls__runs__length = 202;
     CHECK(stasis_state_scalar__fixed_walls__length == 101);
     CHECK(stasis_state_scalar__generic_walls__runs__length == 202);
-    /* A struct field named `length` lives in its collection's state block. */
-    CHECK(stasis_jit_global_i32_array_load(hash_path("fixed_walls"), hash_path("length"), 0) == 3);
-    CHECK(stasis_jit_global_i32_array_load(hash_path("generic_walls.runs"), hash_path("length"), 0) == 4);
-    CHECK(stasis_jit_global_i32_load(hash_path("fixed_walls.max_length")) == 2);
-    CHECK(stasis_jit_global_i32_load(hash_path("generic_walls.runs.max_length")) == 2);
+    CHECK(stasis_state_scalar__fixed_walls__max_length == 2);
+    CHECK(stasis_state_scalar__generic_walls__runs__max_length == 2);
     stasis_mobile_runtime_set_paused(1);
     CHECK(pause_transitions == 1);
     CHECK(last_pause_value == 1);
     CHECK(stasis_mobile_runtime_step() == STASIS_MOBILE_RUNTIME_OK);
     CHECK(polled_events == 1);
-    CHECK(stasis_jit_global_i32_load(hash_path("entry_trace")) == 1);
-    CHECK(stasis_jit_global_i32_load(hash_path("score")) == 10);
+    CHECK(stasis_state_scalar__entry_trace == 1);
+    CHECK(stasis_state_scalar__score == 10);
     CHECK(submitted_frames == 0);
     stasis_mobile_runtime_set_paused(0);
     CHECK(pause_transitions == 2);
     CHECK(last_pause_value == 0);
-    stasis_jit_global_i32_store(hash_path("host_req_seq"), 41);
-    stasis_jit_global_i32_store(hash_path("host_req_flags"), 5);
-    stasis_jit_global_i32_store(hash_path("host_req_window_w_px"), 640);
-    stasis_jit_global_i32_store(hash_path("host_req_window_h_px"), 360);
+    stasis_state_scalar__host_req_seq = 41;
+    stasis_state_scalar__host_req_flags = 5;
+    stasis_state_scalar__host_req_window_w_px = 640;
+    stasis_state_scalar__host_req_window_h_px = 360;
     record_step_order = 1;
-    const int32_t generation_before_render =
-        stasis_jit_global_i32_load(hash_path("gfx_sprite_writer_frame_generation"));
+    const int32_t generation_before_render = stasis_state_scalar__gfx_sprite_writer_frame_generation;
     CHECK(stasis_mobile_runtime_step() == STASIS_MOBILE_RUNTIME_OK);
     record_step_order = 0;
-    CHECK(stasis_jit_global_i32_load(hash_path("score")) == 15);
-    CHECK(stasis_jit_global_i32_load(hash_path("entry_trace")) == 123);
-    CHECK(stasis_jit_global_i32_load(hash_path("tick_host_marker")) == 77);
-    CHECK(stasis_jit_global_i32_load(hash_path("render_score")) == 15);
+    CHECK(stasis_state_scalar__score == 15);
+    CHECK(stasis_state_scalar__entry_trace == 123);
+    CHECK(stasis_state_scalar__tick_host_marker == 77);
+    CHECK(stasis_state_scalar__render_score == 15);
     CHECK(step_order == 123);
     CHECK(applied_seq == 41 && applied_flags == 5);
     CHECK(applied_width == 640 && applied_height == 360);
@@ -368,7 +369,7 @@ int main(void) {
     CHECK(submitted_frames == 1);
     CHECK(rejected_frames == 0);
     CHECK(
-        stasis_jit_global_i32_load(hash_path("gfx_sprite_writer_frame_generation")) ==
+        stasis_state_scalar__gfx_sprite_writer_frame_generation ==
         generation_before_render + 1);
     CHECK(submitted_rects == 1);
     CHECK(submitted_text_count == 1);
@@ -382,8 +383,8 @@ int main(void) {
     CHECK(submitted_text_bytes[3] == 195);
     CHECK(submitted_text_bytes[4] == 169);
     CHECK(submitted_text_bytes[5] == 0);
-    CHECK(stasis_jit_global_i32_load(hash_path("forwarded_byte_length")) == 5);
-    CHECK(stasis_jit_global_i32_load(hash_path("forwarded_char_length")) == 4);
+    CHECK(stasis_state_scalar__forwarded_byte_length == 5);
+    CHECK(stasis_state_scalar__forwarded_char_length == 4);
     const uint32_t expected_trace = it012_expected_frame_trace();
     if (submitted_trace != expected_trace) {
         fprintf(
@@ -403,9 +404,9 @@ int main(void) {
     CHECK(shutdowns == 1);
     reset_frame_observations();
     CHECK(stasis_mobile_runtime_initialize(&config, &entries) == STASIS_MOBILE_RUNTIME_OK);
-    CHECK(stasis_jit_global_i32_load(hash_path("score")) == 10);
-    CHECK(stasis_jit_global_i32_load(hash_path("entry_trace")) == 1);
-    CHECK(stasis_jit_global_i32_array_load(hash_path("host_i32"), 0, 10) == 0);
+    CHECK(stasis_state_scalar__score == 10);
+    CHECK(stasis_state_scalar__entry_trace == 1);
+    CHECK(stasis_mobile_host_globals()->host_i32[10] == 0);
     CHECK(submitted_frames == 0);
     stasis_mobile_runtime_shutdown();
 
@@ -415,7 +416,7 @@ int main(void) {
     CHECK(stasis_mobile_runtime_step() == STASIS_MOBILE_RUNTIME_STOP_REQUESTED);
     CHECK(stasis_mobile_runtime_last_entry_result() == 22);
     CHECK(stasis_mobile_runtime_last_entry() == STASIS_MOBILE_RUNTIME_ENTRY_TICK);
-    CHECK(stasis_jit_global_i32_load(hash_path("entry_trace")) == 12);
+    CHECK(stasis_state_scalar__entry_trace == 12);
     CHECK(submitted_frames == 0);
     stasis_mobile_runtime_shutdown();
 
@@ -425,7 +426,7 @@ int main(void) {
     CHECK(stasis_mobile_runtime_step() == STASIS_MOBILE_RUNTIME_STOP_REQUESTED);
     CHECK(stasis_mobile_runtime_last_entry_result() == 33);
     CHECK(stasis_mobile_runtime_last_entry() == STASIS_MOBILE_RUNTIME_ENTRY_RENDER);
-    CHECK(stasis_jit_global_i32_load(hash_path("entry_trace")) == 123);
+    CHECK(stasis_state_scalar__entry_trace == 123);
     CHECK(submitted_frames == 0);
     stasis_mobile_runtime_shutdown();
 
@@ -451,12 +452,11 @@ int main(void) {
     memcpy(accepted_i32, published_i32, sizeof(accepted_i32));
     memcpy(accepted_f32, published_f32, sizeof(accepted_f32));
     memcpy(accepted_u8, published_u8, sizeof(accepted_u8));
-    stasis_jit_global_i32_store(hash_path("lifecycle_mode"), 4);
-    const int32_t generation_before_open_writer =
-        stasis_jit_global_i32_load(hash_path("gfx_sprite_writer_frame_generation"));
+    stasis_state_scalar__lifecycle_mode = 4;
+    const int32_t generation_before_open_writer = stasis_state_scalar__gfx_sprite_writer_frame_generation;
     CHECK(stasis_mobile_runtime_step() == STASIS_MOBILE_RUNTIME_OK);
     CHECK(
-        stasis_jit_global_i32_load(hash_path("gfx_sprite_writer_frame_generation")) ==
+        stasis_state_scalar__gfx_sprite_writer_frame_generation ==
         generation_before_open_writer + 2);
     CHECK(submitted_frames == accepted_frames_before_abort);
     CHECK(nonpublication_frames == 1);
@@ -476,17 +476,17 @@ int main(void) {
     CHECK(stasis_mobile_runtime_initialize(&config, &entries) == STASIS_MOBILE_RUNTIME_STOP_REQUESTED);
     CHECK(stasis_mobile_runtime_last_entry_result() == 11);
     CHECK(stasis_mobile_runtime_last_entry() == STASIS_MOBILE_RUNTIME_ENTRY_MAIN);
-    CHECK(stasis_jit_global_i32_load(hash_path("entry_trace")) == 1);
+    CHECK(stasis_state_scalar__entry_trace == 1);
     CHECK(submitted_frames == 0);
     stasis_mobile_runtime_shutdown();
     CHECK(shutdowns == 6);
     next_bind_mode = 0;
     CHECK(stasis_mobile_runtime_initialize(&config, &entries) == STASIS_MOBILE_RUNTIME_OK);
-    CHECK(stasis_jit_global_i32_load(hash_path("score")) == 10);
+    CHECK(stasis_state_scalar__score == 10);
     stasis_host_v1_set_access(20, 22, 1);
-    CHECK(stasis_jit_global_i32_load(hash_path("score")) == 42);
+    CHECK(stasis_state_scalar__score == 42);
     CHECK(stasis_mobile_runtime_step() == STASIS_MOBILE_RUNTIME_OK);
-    CHECK(stasis_jit_global_i32_load(hash_path("score")) == 47);
+    CHECK(stasis_state_scalar__score == 47);
     stasis_mobile_runtime_shutdown();
     printf("host export observed by first mobile tick: 47\n");
     printf("stasis.seam_test.v1 IT-013 order=123 paused_poll=1 reinit=1 main_stop=11 tick_stop=22 render_stop=33 frames_after_failures=0\n");

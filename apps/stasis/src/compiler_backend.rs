@@ -3115,7 +3115,7 @@ fn merge_runtime_fields(
 pub fn build_aot_direct_storage_source(
     layout: &StateLayout,
     defaults: Option<&ProgramSnapshot>,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<String, String> {
     let mut source = String::from(
         "#ifndef STASIS_EXPORT\n\
 #if defined(_WIN32)\n\
@@ -3125,9 +3125,8 @@ pub fn build_aot_direct_storage_source(
 #endif\n\
 #endif\n",
     );
-    let mut register_lines = Vec::new();
     // Struct state lives in one block per instance (docs/state_blocks.md); the
-    // compiled code addresses fields inside it, so its fields register there.
+    // compiled code addresses fields inside it.
     let blocks = match defaults {
         Some(snapshot) => snapshot.state_blocks()?,
         None => Vec::new(),
@@ -3135,11 +3134,11 @@ pub fn build_aot_direct_storage_source(
     let covered = append_state_block_definitions(&mut source, &blocks);
     append_runtime_fields_with_blocks(
         &mut source,
-        &mut register_lines,
+        &mut Vec::new(),
         &state_layout_runtime_fields(layout, true, defaults)?,
         &covered,
     )?;
-    Ok((source, register_lines))
+    Ok(source)
 }
 
 /// Registry key -> (block symbol, byte offset) for every field a block holds.
@@ -7952,10 +7951,10 @@ mod tests {
             .last_program_snapshot
             .clone()
             .expect("program snapshot");
-        let (with_defaults, register_lines) =
+        let with_defaults =
             build_aot_direct_storage_source(snapshot.state_layout(), Some(&snapshot))
                 .expect("storage with defaults");
-        let (zeroed, _) = build_aot_direct_storage_source(snapshot.state_layout(), None)
+        let zeroed = build_aot_direct_storage_source(snapshot.state_layout(), None)
             .expect("storage without defaults");
         // Struct fields live in one state block per instance; each default is
         // written into the block's initial bytes at the field's offset.
@@ -7985,16 +7984,13 @@ mod tests {
             bytes("units", Some("hp"), 12),
             [9i32.to_le_bytes(), 9i32.to_le_bytes(), 9i32.to_le_bytes()].concat()
         );
-        let (tuning, lives_offset) = place("tuning.lives", None);
+        let (tuning, _) = place("tuning.lives", None);
         assert!(with_defaults.contains(&format!(
             "STASIS_ALIGN8 uint8_t {}[{}]",
             tuning.symbol,
             tuning.bytes.len()
         )));
         assert!(!with_defaults.contains("stasis_state_scalar__tuning__lives"));
-        assert!(register_lines
-            .iter()
-            .any(|line| line.contains(&format!("(int32_t*)({} + {lives_offset})", tuning.symbol))));
         assert!(zeroed.contains("stasis_state_scalar__tuning__lives = 0;"));
         fs::remove_dir_all(&temp_root).ok();
     }
@@ -8027,19 +8023,13 @@ mod tests {
             opaque: Vec::new(),
         };
 
-        let (source, register_lines) =
+        let source =
             build_aot_direct_storage_source(&layout, None).expect("build enum storage source");
 
         assert!(source.contains("STASIS_EXPORT int32_t stasis_state_scalar__game__phase = 0;"));
         assert!(
             source.contains("STASIS_EXPORT int32_t stasis_state_array__game__samples[2] = {0};")
         );
-        assert!(register_lines
-            .iter()
-            .any(|line| line.contains("stasis_jit_register_global_i32_ptr")));
-        assert!(register_lines
-            .iter()
-            .any(|line| line.contains("stasis_jit_register_global_i32_array")));
     }
 
     #[test]
@@ -8077,7 +8067,7 @@ mod tests {
             opaque: Vec::new(),
         };
 
-        let (source, register_lines) =
+        let source =
             build_aot_direct_storage_source(&layout, None).expect("build length storage source");
         assert!(
             source.contains("STASIS_EXPORT int32_t stasis_state_scalar__game__walls__length = 0;")
@@ -8086,15 +8076,6 @@ mod tests {
             .contains("STASIS_EXPORT int32_t stasis_state_scalar__game__walls__max_length = 2;"));
         assert!(source
             .contains("STASIS_EXPORT int32_t stasis_state_array__game__walls__length[2] = {0};"));
-        assert!(register_lines.iter().any(|line| {
-            line.contains("stasis_jit_register_global_i32_ptr")
-                && line.contains(&crate::hash_global_path("game.walls.length").to_string())
-        }));
-        assert!(register_lines.iter().any(|line| {
-            line.contains("stasis_jit_register_global_i32_array")
-                && line.contains(&crate::hash_global_path("game.walls").to_string())
-                && line.contains(&crate::hash_global_path("length").to_string())
-        }));
     }
 
     #[test]

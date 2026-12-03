@@ -8062,21 +8062,6 @@ function render(): void {{ {draws} return; }}
     }
 
     #[test]
-    fn mobile_aot_runtime_supports_u16_storage() {
-        assert!(STASIS_MOBILE_AOT_RUNTIME_HEADER.contains("stasis_jit_register_global_u16_array"));
-        for required in [
-            "STASIS_VALUE_U16",
-            "sizeof(uint16_t)",
-            "((uint16_t *)entry->data)[i]",
-        ] {
-            assert!(
-                STASIS_MOBILE_AOT_RUNTIME_SOURCE.contains(required),
-                "mobile AOT runtime should contain {required}"
-            );
-        }
-    }
-
-    #[test]
     fn shipping_renderers_share_one_versioned_sdl_command_process() {
         let runtime_cmake = STASIS_RUNTIME_CMAKE.replace("\r\n", "\n");
         for required in [
