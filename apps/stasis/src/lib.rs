@@ -6831,14 +6831,6 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../../mobile/shells/common/stasis_mobile_main.c"
     ));
-    const STASIS_MOBILE_AOT_RUNTIME_SOURCE: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../runtime/stasis_mobile_aot_runtime.c"
-    ));
-    const STASIS_MOBILE_AOT_RUNTIME_HEADER: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../runtime/stasis_mobile_aot_runtime.h"
-    ));
     const STASIS_RUNTIME_CMAKE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../runtime/CMakeLists.txt"
@@ -8059,21 +8051,6 @@ function render(): void {{ {draws} return; }}
             ),
             "ordinary foreground resume must not invalidate a surviving SDL renderer"
         );
-    }
-
-    #[test]
-    fn mobile_aot_runtime_supports_u16_storage() {
-        assert!(STASIS_MOBILE_AOT_RUNTIME_HEADER.contains("stasis_jit_register_global_u16_array"));
-        for required in [
-            "STASIS_VALUE_U16",
-            "sizeof(uint16_t)",
-            "((uint16_t *)entry->data)[i]",
-        ] {
-            assert!(
-                STASIS_MOBILE_AOT_RUNTIME_SOURCE.contains(required),
-                "mobile AOT runtime should contain {required}"
-            );
-        }
     }
 
     #[test]

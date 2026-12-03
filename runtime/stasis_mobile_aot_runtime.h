@@ -8,21 +8,6 @@
 extern "C" {
 #endif
 
-void stasis_jit_register_global_i32_ptr(int32_t path_hash, int32_t *ptr);
-void stasis_jit_register_global_f32_ptr(int32_t path_hash, float *ptr);
-void stasis_jit_register_global_f64_ptr(int32_t path_hash, double *ptr);
-void stasis_jit_register_global_i32_array(
-    int32_t collection_hash, int32_t field_hash, int32_t *ptr, int32_t len);
-void stasis_jit_register_global_f32_array(
-    int32_t collection_hash, int32_t field_hash, float *ptr, int32_t len);
-void stasis_jit_register_global_f64_array(
-    int32_t collection_hash, int32_t field_hash, double *ptr, int32_t len);
-void stasis_jit_register_global_u8_array(
-    int32_t collection_hash, int32_t field_hash, uint8_t *ptr, int32_t len);
-void stasis_jit_register_global_u16_array(
-    int32_t collection_hash, int32_t field_hash, uint16_t *ptr, int32_t len);
-int stasis_mobile_aot_registration_succeeded(void);
-
 /* Where the game keeps the globals the host reads and writes every frame. */
 typedef struct StasisHostGlobals {
     int32_t *host_i32;
@@ -38,8 +23,6 @@ typedef struct StasisHostGlobals {
 void stasis_mobile_bind_host_globals(const StasisHostGlobals *globals);
 const StasisHostGlobals *stasis_mobile_host_globals(void);
 void stasis_jit_register_code_ptr(int32_t fn_id, int64_t code_ptr);
-void stasis_jit_clear_string_literal_table(void);
-void stasis_jit_upsert_string_literal(int32_t id, const char *value);
 typedef int (*StasisMobileExternalUrlOpener)(const char *url, int32_t length);
 void stasis_mobile_set_external_url_opener(StasisMobileExternalUrlOpener opener);
 int32_t stasis_jit_open_external_url(uint8_t *url, int32_t url_len, int32_t *url_length, int32_t *url_chars);
@@ -50,24 +33,6 @@ void stasis_jit_profile_frame_end(void);
 void stasis_jit_profile_frame_enter(int32_t function_id);
 void stasis_jit_profile_frame_leave(int32_t function_id);
 int64_t stasis_jit_lookup_code_ptr(int32_t fn_id);
-int32_t stasis_jit_global_i32_load(int32_t hash);
-void stasis_jit_global_i32_store(int32_t hash, int32_t value);
-float stasis_jit_global_f32_load(int32_t hash);
-void stasis_jit_global_f32_store(int32_t hash, float value);
-double stasis_jit_global_f64_load(int32_t hash);
-void stasis_jit_global_f64_store(int32_t hash, double value);
-int32_t stasis_jit_global_i32_array_load(int32_t c, int32_t f, int32_t i);
-void stasis_jit_global_i32_array_store(int32_t c, int32_t f, int32_t i, int32_t value);
-int32_t *stasis_jit_global_i32_array_ptr(int32_t c, int32_t f, int32_t len);
-uint8_t *stasis_jit_global_u8_array_ptr(int32_t c, int32_t f, int32_t len);
-float stasis_jit_global_f32_array_load(int32_t c, int32_t f, int32_t i);
-void stasis_jit_global_f32_array_store(int32_t c, int32_t f, int32_t i, float value);
-float *stasis_jit_global_f32_array_ptr(int32_t c, int32_t f, int32_t len);
-double stasis_jit_global_f64_array_load(int32_t c, int32_t f, int32_t i);
-void stasis_jit_global_f64_array_store(int32_t c, int32_t f, int32_t i, double value);
-double *stasis_jit_global_f64_array_ptr(int32_t c, int32_t f, int32_t len);
-int32_t stasis_jit_collection_i32_load(int32_t hash, int32_t kind);
-void stasis_jit_collection_i32_store(int32_t hash, int32_t kind, int32_t value);
 int32_t stasis_jit_call_i32_0(int32_t fn);
 int32_t stasis_jit_call_i32_1(int32_t fn, int32_t a0);
 int32_t stasis_jit_call_i32_2(int32_t fn, int32_t a0, int32_t a1);

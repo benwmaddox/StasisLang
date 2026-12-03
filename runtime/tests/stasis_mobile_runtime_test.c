@@ -344,8 +344,6 @@ int stasis_clipboard_save_ascii(const char *value, int length) {
     return 1;
 }
 
-static int32_t hash_path(const char *path);
-
 static int32_t game_main(void) {
 #if defined(STASIS_NETWORK_ENABLED)
     assert(network_host.active == 1);
@@ -367,28 +365,7 @@ static int32_t game_main(void) {
 }
 
 static void bind_runtime(void) {
-    int literal_index;
     bind_runtime_calls += 1;
-    stasis_jit_clear_string_literal_table();
-    for (literal_index = 0; literal_index < 640; literal_index += 1) {
-        snprintf(game_string_literals[literal_index], sizeof(game_string_literals[literal_index]),
-            "asset/path/%d.ttf", literal_index);
-        stasis_jit_upsert_string_literal(1000 + literal_index, game_string_literals[literal_index]);
-    }
-    stasis_jit_register_global_i32_array(hash_path("host_i32"), 0, game_host_i32, 768);
-    stasis_jit_register_global_f32_array(hash_path("host_f32"), 0, game_host_f32, 64);
-    stasis_jit_register_global_i32_array(
-        hash_path("gfx_cmd_i32"), 0, game_gfx_cmd_i32, STASIS_RENDER_I32_COUNT);
-    stasis_jit_register_global_f32_array(
-        hash_path("gfx_cmd_f32"), 0, game_gfx_cmd_f32, STASIS_RENDER_F32_COUNT);
-    stasis_jit_register_global_u8_array(
-        hash_path("gfx_cmd_u8"), 0, game_gfx_cmd_u8, STASIS_RENDER_U8_COUNT);
-    stasis_jit_register_global_i32_ptr(hash_path("host_req_seq"), &game_host_req_seq);
-    stasis_jit_register_global_i32_ptr(hash_path("host_req_flags"), &game_host_req_flags);
-    stasis_jit_register_global_i32_ptr(
-        hash_path("host_req_window_w_px"), &game_host_req_window_w_px);
-    stasis_jit_register_global_i32_ptr(
-        hash_path("host_req_window_h_px"), &game_host_req_window_h_px);
     stasis_mobile_bind_host_globals(&(StasisHostGlobals){
         game_host_i32, game_host_f32,
         game_gfx_cmd_i32, game_gfx_cmd_f32, game_gfx_cmd_u8,
@@ -397,14 +374,6 @@ static void bind_runtime(void) {
     });
     stasis_jit_profile_register_function(77, "render");
     stasis_jit_profile_configure(1, 2);
-}
-
-static void bind_runtime_overflow(void) {
-    int index;
-    for (index = 0; index <= 512; index += 1) {
-        stasis_jit_register_global_i32_array(
-            200000 + index, 0, &overflow_binding_value, 1);
-    }
 }
 
 static int32_t game_tick(void) {
@@ -558,15 +527,6 @@ static StasisMobileGameEntries entries(void) {
     return value;
 }
 
-static int32_t hash_path(const char *path) {
-    uint32_t hash = 2166136261U;
-    while (*path != '\0') {
-        hash ^= (uint8_t)*path++;
-        hash *= 16777619U;
-    }
-    return (int32_t)hash;
-}
-
 static void reset_fakes(void) {
     init_window_result = 1;
     should_quit_result = 0;
@@ -628,27 +588,6 @@ static void test_rejects_invalid_configuration(void) {
     assert(stasis_mobile_runtime_initialize(&valid_config, &missing_render) ==
         STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT);
     assert(init_window_calls == 0);
-}
-
-static void test_rejects_incomplete_global_registration(void) {
-    StasisMobileRuntimeConfig valid_config = config();
-    StasisMobileGameEntries overflow_entries = entries();
-    StasisMobileGameEntries valid_entries = entries();
-    overflow_entries.bind_runtime_entry = bind_runtime_overflow;
-
-    assert(stasis_mobile_runtime_initialize(&valid_config, &overflow_entries) ==
-        STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT);
-    assert(init_window_calls == 1);
-    assert(shutdown_calls == 1);
-    assert(main_calls == 0);
-    assert(stasis_mobile_runtime_is_initialized() == 0);
-    assert(stasis_mobile_aot_registration_succeeded());
-
-    assert(stasis_mobile_runtime_initialize(&valid_config, &valid_entries) ==
-        STASIS_MOBILE_RUNTIME_OK);
-    assert(init_window_calls == 2);
-    assert(main_calls == 1);
-    stasis_mobile_runtime_shutdown();
 }
 
 static void test_runs_mobile_lifecycle(void) {
@@ -765,10 +704,10 @@ static void test_rejects_duplicate_initialization(void) {
         STASIS_MOBILE_RUNTIME_ALREADY_INITIALIZED);
     assert(init_window_calls == 1);
     assert(main_calls == 1);
-    stasis_jit_global_i32_array_store(hash_path("host_i32"), 0, 0, 77);
+    game_host_i32[0] = 77;
     stasis_mobile_runtime_shutdown();
     assert(stasis_mobile_runtime_initialize(&valid_config, &valid_entries) == 0);
-    assert(stasis_jit_global_i32_array_load(hash_path("host_i32"), 0, 0) == 0);
+    assert(game_host_i32[0] == 0);
     assert(main_calls == 2);
     stasis_mobile_runtime_shutdown();
 }
@@ -846,7 +785,6 @@ int main(void) {
 #endif
     reset_fakes();
     test_rejects_invalid_configuration();
-    test_rejects_incomplete_global_registration();
     reset_fakes();
     test_runs_mobile_lifecycle();
     reset_fakes();

@@ -121,17 +121,14 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
         .ok_or_else(|| "mobile AOT manifest missing functions array".to_string())?;
     let render_lifecycle_version = mobile_aot_render_lifecycle_version(manifest, functions)?;
     let host_exports = stasis_compiler::host_exports::HostExports::from_manifest(manifest)?;
-    let literals = manifest
-        .get("string_literals")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "mobile AOT manifest missing string_literals array".to_string())?;
     let mut out = String::from(
         "#include <stdint.h>\n#include <string.h>\n#include \"stasis_mobile_aot_runtime.h\"\n\n\
 #if defined(_WIN32)\n#define STASIS_EXPORT __declspec(dllexport)\n#else\n#define STASIS_EXPORT __attribute__((visibility(\"default\")))\n#endif\n\n",
     );
-    let (direct_storage_source, direct_storage_register_lines) =
-        build_aot_direct_storage_source(state_layout, Some(program))?;
-    out.push_str(&direct_storage_source);
+    out.push_str(&build_aot_direct_storage_source(
+        state_layout,
+        Some(program),
+    )?);
     if let Some(snapshot) =
         replay_state_snapshot.filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot))
     {
@@ -206,21 +203,6 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
             ));
         }
     }
-    for literal in literals {
-        let id = literal
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| "mobile AOT string literal missing id".to_string())?;
-        let value = literal
-            .get("value")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "mobile AOT string literal missing value".to_string())?;
-        out.push_str(&format!(
-            "static const char stasis_mobile_literal_{}[] = \"{}\";\n",
-            id.unsigned_abs(),
-            escape_mobile_c_string_literal(value)
-        ));
-    }
     out.push_str("\ntypedef struct { const char *path; int32_t handle; } StasisPublishedSprite;\n");
     out.push_str("static const StasisPublishedSprite stasis_published_sprites[] = {\n");
     for asset in assets
@@ -251,20 +233,6 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
     out.push_str(&format!(
         "    stasis_mobile_bind_host_globals(&(StasisHostGlobals){{{host_globals}}});\n"
     ));
-    for line in direct_storage_register_lines {
-        out.push_str(&format!("    {line}\n"));
-    }
-    out.push_str("    stasis_jit_clear_string_literal_table();\n");
-    for literal in literals {
-        let id = literal
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| "mobile AOT string literal missing id".to_string())?;
-        out.push_str(&format!(
-            "    stasis_jit_upsert_string_literal({id}, stasis_mobile_literal_{});\n",
-            id.unsigned_abs()
-        ));
-    }
     for name in profile_functions {
         let function = functions
             .iter()

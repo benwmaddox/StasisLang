@@ -14,11 +14,7 @@
 #include <windows.h>
 #endif
 
-#define STASIS_MOBILE_INITIAL_SCALAR_CAPACITY 2048
-#define STASIS_MOBILE_MAX_ARRAYS 512
 #define STASIS_MOBILE_MAX_FUNCTIONS 1024
-#define STASIS_MOBILE_INITIAL_STRING_CAPACITY 512
-#define STASIS_MOBILE_MAX_ARRAY_LENGTH 1048576
 #define STASIS_MOBILE_MAX_PROFILE_FUNCTIONS 64
 #define STASIS_MOBILE_MAX_PROFILE_DEPTH 256
 
@@ -87,51 +83,13 @@ typedef union StasisScalarValue {
     void *ptr;
 } StasisScalarValue;
 
-typedef struct StasisScalar {
-    int32_t hash;
-    int kind;
-    int external;
-    StasisScalarValue value;
-} StasisScalar;
-
-typedef struct StasisArray {
-    int32_t collection_hash;
-    int32_t field_hash;
-    int kind;
-    int external;
-    size_t length;
-    void *data;
-} StasisArray;
-
 typedef struct StasisCodePtr {
     int32_t fn_id;
     int64_t code_ptr;
 } StasisCodePtr;
 
-typedef struct StasisStringLiteral {
-    int32_t id;
-    const char *value;
-} StasisStringLiteral;
-
-enum {
-    STASIS_VALUE_I32 = 1,
-    STASIS_VALUE_F32 = 2,
-    STASIS_VALUE_F64 = 3,
-    STASIS_VALUE_U8 = 4,
-    STASIS_VALUE_U16 = 5
-};
-
-static StasisScalar *scalars;
-static size_t scalar_count;
-static size_t scalar_capacity;
-static int registration_failed;
-static StasisArray arrays[STASIS_MOBILE_MAX_ARRAYS];
-static size_t array_count;
 static StasisCodePtr code_ptrs[STASIS_MOBILE_MAX_FUNCTIONS];
 static size_t code_ptr_count;
-static StasisStringLiteral *strings;
-static size_t string_count;
-static size_t string_capacity;
 
 typedef struct StasisProfileAggregate {
     int32_t function_id;
@@ -354,130 +312,6 @@ int stasis_mobile_json_escape(const char *input, char *output, size_t capacity) 
     return 1;
 }
 
-static size_t value_size(int kind) {
-    if (kind == STASIS_VALUE_I32) return sizeof(int32_t);
-    if (kind == STASIS_VALUE_F32) return sizeof(float);
-    if (kind == STASIS_VALUE_F64) return sizeof(double);
-    if (kind == STASIS_VALUE_U8) return sizeof(uint8_t);
-    if (kind == STASIS_VALUE_U16) return sizeof(uint16_t);
-    return 0;
-}
-
-static void record_registration_failure(const char *storage, size_t required) {
-    if (!registration_failed) {
-        fprintf(stderr,
-            "Stasis mobile AOT could not provision %s registration %zu\n",
-            storage, required);
-    }
-    registration_failed = 1;
-}
-
-static int ensure_scalar_capacity(size_t required) {
-    size_t next_capacity;
-    StasisScalar *next;
-    if (required <= scalar_capacity) return 1;
-    next_capacity = scalar_capacity == 0
-        ? STASIS_MOBILE_INITIAL_SCALAR_CAPACITY
-        : scalar_capacity;
-    while (next_capacity < required) {
-        if (next_capacity > SIZE_MAX / 2) {
-            record_registration_failure("scalar", required);
-            return 0;
-        }
-        next_capacity *= 2;
-    }
-    if (next_capacity > SIZE_MAX / sizeof(*scalars)) {
-        record_registration_failure("scalar", required);
-        return 0;
-    }
-    next = (StasisScalar *)realloc(scalars, next_capacity * sizeof(*scalars));
-    if (next == NULL) {
-        record_registration_failure("scalar", required);
-        return 0;
-    }
-    memset(next + scalar_capacity, 0,
-        (next_capacity - scalar_capacity) * sizeof(*next));
-    scalars = next;
-    scalar_capacity = next_capacity;
-    return 1;
-}
-
-static StasisScalar *find_scalar(int32_t hash, int kind, int create) {
-    size_t index;
-    for (index = 0; index < scalar_count; index += 1) {
-        if (scalars[index].hash == hash && scalars[index].kind == kind) {
-            return &scalars[index];
-        }
-    }
-    if (!create) return NULL;
-    if (scalar_count == SIZE_MAX) {
-        record_registration_failure("scalar", SIZE_MAX);
-        return NULL;
-    }
-    if (!ensure_scalar_capacity(scalar_count + 1)) return NULL;
-    scalars[scalar_count].hash = hash;
-    scalars[scalar_count].kind = kind;
-    return &scalars[scalar_count++];
-}
-
-static StasisArray *find_array(
-    int32_t collection_hash, int32_t field_hash, int kind, int create
-) {
-    size_t index;
-    for (index = 0; index < array_count; index += 1) {
-        StasisArray *entry = &arrays[index];
-        if (entry->collection_hash == collection_hash &&
-            entry->field_hash == field_hash && entry->kind == kind) {
-            return entry;
-        }
-    }
-    if (!create) return NULL;
-    if (array_count >= STASIS_MOBILE_MAX_ARRAYS) {
-        record_registration_failure("array", array_count + 1);
-        return NULL;
-    }
-    arrays[array_count].collection_hash = collection_hash;
-    arrays[array_count].field_hash = field_hash;
-    arrays[array_count].kind = kind;
-    return &arrays[array_count++];
-}
-
-static void *ensure_array(StasisArray *entry, size_t length) {
-    size_t bytes;
-    void *next;
-    if (entry == NULL || length == 0 || length > STASIS_MOBILE_MAX_ARRAY_LENGTH) return NULL;
-    if (entry->external) return length <= entry->length ? entry->data : NULL;
-    if (length <= entry->length) return entry->data;
-    bytes = length * value_size(entry->kind);
-    next = realloc(entry->data, bytes);
-    if (next == NULL) return NULL;
-    memset((unsigned char *)next + entry->length * value_size(entry->kind),
-        0, (length - entry->length) * value_size(entry->kind));
-    entry->data = next;
-    entry->length = length;
-    return next;
-}
-
-static void register_scalar_ptr(int32_t hash, int kind, void *ptr) {
-    StasisScalar *entry = find_scalar(hash, kind, 1);
-    if (entry == NULL) return;
-    entry->external = 1;
-    entry->value.ptr = ptr;
-}
-
-static void register_array(
-    int32_t collection_hash, int32_t field_hash, int kind, void *ptr, int32_t len
-) {
-    StasisArray *entry;
-    if (ptr == NULL || len <= 0) return;
-    entry = find_array(collection_hash, field_hash, kind, 1);
-    if (entry == NULL) return;
-    if (!entry->external) free(entry->data);
-    entry->external = 1;
-    entry->data = ptr;
-    entry->length = (size_t)len;
-}
-
 static StasisHostGlobals host_globals;
 
 void stasis_mobile_bind_host_globals(const StasisHostGlobals *globals) {
@@ -489,55 +323,11 @@ const StasisHostGlobals *stasis_mobile_host_globals(void) {
 }
 
 void stasis_mobile_aot_reset(void) {
-    size_t index;
     host_globals = (StasisHostGlobals){0};
     stasis_profile_reset();
-    for (index = 0; index < array_count; index += 1) {
-        if (!arrays[index].external) free(arrays[index].data);
-    }
-    free(scalars);
-    scalars = NULL;
-    memset(arrays, 0, sizeof(arrays));
     memset(code_ptrs, 0, sizeof(code_ptrs));
-    free(strings);
-    strings = NULL;
-    scalar_count = 0;
-    scalar_capacity = 0;
-    registration_failed = 0;
-    array_count = 0;
     code_ptr_count = 0;
-    string_count = 0;
-    string_capacity = 0;
     stasis_platform_service_reset();
-}
-
-int stasis_mobile_aot_registration_succeeded(void) {
-    return !registration_failed;
-}
-
-void stasis_jit_register_global_i32_ptr(int32_t hash, int32_t *ptr) {
-    register_scalar_ptr(hash, STASIS_VALUE_I32, ptr);
-}
-void stasis_jit_register_global_f32_ptr(int32_t hash, float *ptr) {
-    register_scalar_ptr(hash, STASIS_VALUE_F32, ptr);
-}
-void stasis_jit_register_global_f64_ptr(int32_t hash, double *ptr) {
-    register_scalar_ptr(hash, STASIS_VALUE_F64, ptr);
-}
-void stasis_jit_register_global_i32_array(int32_t c, int32_t f, int32_t *p, int32_t n) {
-    register_array(c, f, STASIS_VALUE_I32, p, n);
-}
-void stasis_jit_register_global_f32_array(int32_t c, int32_t f, float *p, int32_t n) {
-    register_array(c, f, STASIS_VALUE_F32, p, n);
-}
-void stasis_jit_register_global_f64_array(int32_t c, int32_t f, double *p, int32_t n) {
-    register_array(c, f, STASIS_VALUE_F64, p, n);
-}
-void stasis_jit_register_global_u8_array(int32_t c, int32_t f, uint8_t *p, int32_t n) {
-    register_array(c, f, STASIS_VALUE_U8, p, n);
-}
-void stasis_jit_register_global_u16_array(int32_t c, int32_t f, uint16_t *p, int32_t n) {
-    register_array(c, f, STASIS_VALUE_U16, p, n);
 }
 
 void stasis_jit_register_code_ptr(int32_t fn_id, int64_t code_ptr) {
@@ -622,47 +412,6 @@ float stasis_jit_call_f32_6(int32_t fn, float a0, float a1, float a2, float a3, 
 float stasis_jit_call_f32_7(int32_t fn, float a0, float a1, float a2, float a3, float a4, float a5, float a6) { CALL_OR_ZERO(fn, F32Call7, target(a0,a1,a2,a3,a4,a5,a6)); }
 float stasis_jit_call_f32_8(int32_t fn, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7) { CALL_OR_ZERO(fn, F32Call8, target(a0,a1,a2,a3,a4,a5,a6,a7)); }
 float stasis_jit_call_f32_i32_1(int32_t fn, int32_t a0) { CALL_OR_ZERO(fn, F32I32Call1, target(a0)); }
-
-void stasis_jit_clear_string_literal_table(void) {
-    if (strings != NULL && string_count > 0) {
-        memset(strings, 0, string_count * sizeof(*strings));
-    }
-    string_count = 0;
-}
-
-void stasis_jit_upsert_string_literal(int32_t id, const char *value) {
-    size_t index;
-    size_t next_capacity;
-    StasisStringLiteral *next;
-    for (index = 0; index < string_count; index += 1) {
-        if (strings[index].id == id) {
-            strings[index].value = value;
-            return;
-        }
-    }
-    if (string_count >= string_capacity) {
-        next_capacity = string_capacity == 0
-            ? STASIS_MOBILE_INITIAL_STRING_CAPACITY
-            : string_capacity * 2;
-        if (next_capacity <= string_capacity ||
-            next_capacity > SIZE_MAX / sizeof(*strings)) {
-            return;
-        }
-        next = (StasisStringLiteral *)realloc(strings, next_capacity * sizeof(*strings));
-        if (next == NULL) return;
-        strings = next;
-        string_capacity = next_capacity;
-    }
-    strings[string_count++] = (StasisStringLiteral){id, value};
-}
-
-static const char *find_string(int32_t id) {
-    size_t index;
-    for (index = 0; index < string_count; index += 1) {
-        if (strings[index].id == id) return strings[index].value;
-    }
-    return NULL;
-}
 
 /* Text and array arguments of host externs arrive as four words
  * (data, len, length, chars); see docs/host_extern_arrays.md. */
@@ -1612,189 +1361,6 @@ int32_t stasis_web_network_last_sequence(void) {
 #else
     return 0;
 #endif
-}
-
-#define DEFINE_SCALAR_ACCESSORS(name, type, kind, member) \
-type stasis_jit_global_##name##_load(int32_t hash) { \
-    StasisScalar *entry = find_scalar(hash, kind, 0); \
-    if (entry == NULL) return (type)0; \
-    return entry->external ? *(type *)entry->value.ptr : entry->value.member; \
-} \
-void stasis_jit_global_##name##_store(int32_t hash, type value) { \
-    StasisScalar *entry = find_scalar(hash, kind, 1); \
-    if (entry == NULL) return; \
-    if (entry->external) *(type *)entry->value.ptr = value; \
-    else entry->value.member = value; \
-}
-
-DEFINE_SCALAR_ACCESSORS(i32, int32_t, STASIS_VALUE_I32, i32_value)
-DEFINE_SCALAR_ACCESSORS(f32, float, STASIS_VALUE_F32, f32_value)
-DEFINE_SCALAR_ACCESSORS(f64, double, STASIS_VALUE_F64, f64_value)
-
-#define DEFINE_ARRAY_ACCESSORS(name, type, kind) \
-type stasis_jit_global_##name##_array_load(int32_t c, int32_t f, int32_t i) { \
-    StasisArray *entry; \
-    if (i < 0) return (type)0; \
-    entry = find_array(c, f, kind, 0); \
-    return entry != NULL && (size_t)i < entry->length ? ((type *)entry->data)[i] : (type)0; \
-} \
-void stasis_jit_global_##name##_array_store(int32_t c, int32_t f, int32_t i, type value) { \
-    StasisArray *entry; \
-    if (i < 0) return; \
-    entry = find_array(c, f, kind, 1); \
-    if (ensure_array(entry, (size_t)i + 1) != NULL) ((type *)entry->data)[i] = value; \
-} \
-type *stasis_jit_global_##name##_array_ptr(int32_t c, int32_t f, int32_t len) { \
-    StasisArray *entry; \
-    if (len <= 0) return NULL; \
-    entry = find_array(c, f, kind, 1); \
-    return (type *)ensure_array(entry, (size_t)len); \
-}
-
-DEFINE_ARRAY_ACCESSORS(f32, float, STASIS_VALUE_F32)
-DEFINE_ARRAY_ACCESSORS(f64, double, STASIS_VALUE_F64)
-
-int32_t stasis_jit_global_i32_array_load(int32_t c, int32_t f, int32_t i) {
-    StasisArray *entry;
-    const char *literal;
-    if (i < 0) return 0;
-    entry = find_array(c, f, STASIS_VALUE_I32, 0);
-    if (entry != NULL) {
-        if ((size_t)i < entry->length) return ((int32_t *)entry->data)[i];
-        return 0;
-    }
-    entry = find_array(c, f, STASIS_VALUE_U8, 0);
-    if (entry != NULL) {
-        if ((size_t)i < entry->length) return ((uint8_t *)entry->data)[i];
-        return 0;
-    }
-    entry = find_array(c, f, STASIS_VALUE_U16, 0);
-    if (entry != NULL) {
-        if ((size_t)i < entry->length) return ((uint16_t *)entry->data)[i];
-        return 0;
-    }
-    if (f != 0) return 0;
-    literal = find_string(c);
-    if (literal != NULL && (size_t)i < strlen(literal)) {
-        return (unsigned char)literal[i];
-    }
-    return 0;
-}
-
-void stasis_jit_global_i32_array_store(
-    int32_t c, int32_t f, int32_t i, int32_t value
-) {
-    StasisArray *entry;
-    if (i < 0) return;
-    entry = find_array(c, f, STASIS_VALUE_I32, 0);
-    if (entry != NULL) {
-        if (ensure_array(entry, (size_t)i + 1) != NULL) ((int32_t *)entry->data)[i] = value;
-        return;
-    }
-    entry = find_array(c, f, STASIS_VALUE_U8, 0);
-    if (entry != NULL) {
-        if ((size_t)i < entry->length) ((uint8_t *)entry->data)[i] = (uint8_t)value;
-        return;
-    }
-    entry = find_array(c, f, STASIS_VALUE_U16, 0);
-    if (entry != NULL) {
-        if ((size_t)i < entry->length) ((uint16_t *)entry->data)[i] = (uint16_t)value;
-        return;
-    }
-    entry = find_array(c, f, STASIS_VALUE_I32, 1);
-    if (ensure_array(entry, (size_t)i + 1) != NULL) ((int32_t *)entry->data)[i] = value;
-}
-
-int32_t *stasis_jit_global_i32_array_ptr(int32_t c, int32_t f, int32_t len) {
-    StasisArray *entry;
-    if (len <= 0) return NULL;
-    entry = find_array(c, f, STASIS_VALUE_I32, 1);
-    return (int32_t *)ensure_array(entry, (size_t)len);
-}
-
-uint8_t *stasis_jit_global_u8_array_ptr(int32_t c, int32_t f, int32_t len) {
-    StasisArray *entry;
-    if (len <= 0) return NULL;
-    entry = find_array(c, f, STASIS_VALUE_U8, 1);
-    return (uint8_t *)ensure_array(entry, (size_t)len);
-}
-
-static int32_t collection_meta_hash(int32_t hash, int32_t kind) {
-    const char *suffix = kind == 1 ? ".length" : kind == 2 ? ".max_length" :
-        kind == 3 ? ".char_length" : NULL;
-    uint32_t value = (uint32_t)hash;
-    if (suffix == NULL) return 0;
-    while (*suffix != '\0') {
-        value ^= (uint8_t)*suffix++;
-        value *= 16777619U;
-    }
-    return (int32_t)value;
-}
-
-static int utf8_continuation(unsigned char value) {
-    return value >= 0x80 && value <= 0xbf;
-}
-
-static size_t utf8_sequence_length(const unsigned char *cursor, size_t remaining) {
-    const unsigned char first = cursor[0];
-    if (first <= 0x7f) return 1;
-    if (remaining >= 2 && first >= 0xc2 && first <= 0xdf &&
-        utf8_continuation(cursor[1])) return 2;
-    if (remaining >= 3 && first == 0xe0 && cursor[1] >= 0xa0 && cursor[1] <= 0xbf &&
-        utf8_continuation(cursor[2])) return 3;
-    if (remaining >= 3 && first >= 0xe1 && first <= 0xec && utf8_continuation(cursor[1]) &&
-        utf8_continuation(cursor[2])) return 3;
-    if (remaining >= 3 && first == 0xed && cursor[1] >= 0x80 && cursor[1] <= 0x9f &&
-        utf8_continuation(cursor[2])) return 3;
-    if (remaining >= 3 && first >= 0xee && first <= 0xef && utf8_continuation(cursor[1]) &&
-        utf8_continuation(cursor[2])) return 3;
-    if (remaining >= 4 && first == 0xf0 && cursor[1] >= 0x90 && cursor[1] <= 0xbf &&
-        utf8_continuation(cursor[2]) && utf8_continuation(cursor[3])) return 4;
-    if (remaining >= 4 && first >= 0xf1 && first <= 0xf3 && utf8_continuation(cursor[1]) &&
-        utf8_continuation(cursor[2]) && utf8_continuation(cursor[3])) return 4;
-    if (remaining >= 4 && first == 0xf4 && cursor[1] >= 0x80 && cursor[1] <= 0x8f &&
-        utf8_continuation(cursor[2]) && utf8_continuation(cursor[3])) return 4;
-    return 1;
-}
-
-static int32_t utf8_char_length(const char *text) {
-    const unsigned char *cursor = (const unsigned char *)text;
-    const size_t byte_length = strlen(text);
-    size_t offset = 0;
-    size_t count = 0;
-    while (offset < byte_length) {
-        const size_t remaining = byte_length - offset;
-        const size_t sequence_length = utf8_sequence_length(cursor, remaining);
-        if (count >= (size_t)INT32_MAX) return INT32_MAX;
-        count += 1;
-        cursor += sequence_length;
-        offset += sequence_length;
-    }
-    return (int32_t)count;
-}
-
-static int32_t saturated_i32_length(size_t length) {
-    return length > (size_t)INT32_MAX ? INT32_MAX : (int32_t)length;
-}
-
-int32_t stasis_jit_collection_i32_load(int32_t hash, int32_t kind) {
-    int32_t derived = collection_meta_hash(hash, kind);
-    StasisScalar *metadata;
-    const char *literal;
-
-    if (derived == 0) return 0;
-    metadata = find_scalar(derived, STASIS_VALUE_I32, 0);
-    if (metadata != NULL) return stasis_jit_global_i32_load(derived);
-
-    literal = find_string(hash);
-    if (literal == NULL) return 0;
-    if (kind == 1 || kind == 2) return saturated_i32_length(strlen(literal));
-    if (kind == 3) return utf8_char_length(literal);
-    return 0;
-}
-void stasis_jit_collection_i32_store(int32_t hash, int32_t kind, int32_t value) {
-    int32_t derived = collection_meta_hash(hash, kind);
-    if (derived != 0) stasis_jit_global_i32_store(derived, value);
 }
 
 void stasis_jit_print_i32(int32_t value) { printf("%d", value); }
