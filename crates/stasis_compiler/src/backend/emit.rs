@@ -1038,8 +1038,7 @@ pub(crate) struct LocalBinding {
     pub(crate) type_id: TypeId,
     pub(crate) struct_view: Option<StructViewBinding>,
     pub(crate) owned_fixed: Option<OwnedFixedArrayBinding>,
-    /// A numeric array reached by address. `var` still holds its name hash,
-    /// which only host externs use.
+    /// A numeric array or text, as its address words. `var` holds the data pointer.
     pub(crate) array_view: Option<ArrayViewBinding>,
     pub(crate) proven_index_upper: Option<usize>,
 }
@@ -1383,8 +1382,7 @@ fn emit_array_view_element_address(
     builder.ins().iadd(data, offset)
 }
 
-/// Stores one element of a local array: at its address when the array is
-/// reached by address, otherwise through the runtime by name hash.
+/// Stores one element of a local array at its address.
 fn emit_local_array_element_store(
     builder: &mut FunctionBuilder<'_>,
     address: Value,
