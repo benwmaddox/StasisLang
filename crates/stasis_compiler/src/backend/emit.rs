@@ -1155,10 +1155,9 @@ pub(crate) fn is_address_array_type(type_id: TypeId, type_table: &TypeTable) -> 
     }
 }
 
-/// Bytes one element of an address array occupies. Text is always bytes,
-/// whatever element type the table resolves for it.
-fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
-    let text = type_table.type_info(type_id).is_some_and(|info| {
+/// `ascii` and `utf8` text, including `string`.
+pub(crate) fn is_text_type(type_id: TypeId, type_table: &TypeTable) -> bool {
+    type_table.type_info(type_id).is_some_and(|info| {
         matches!(
             info.category,
             TypeCategory::AsciiFixed
@@ -1166,8 +1165,96 @@ fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
                 | TypeCategory::Utf8Fixed
                 | TypeCategory::Utf8View
         )
-    });
-    if text {
+    })
+}
+
+/// Why a comparison with text on at least one side cannot compile, if it cannot.
+pub(crate) fn text_comparison_error(
+    op: ComparisonOp,
+    lhs: TypeId,
+    rhs: TypeId,
+    type_table: &TypeTable,
+) -> Option<String> {
+    if !matches!(op, ComparisonOp::Eq | ComparisonOp::Ne) {
+        return Some("text can only be compared with '==' or '!='".to_string());
+    }
+    if is_text_type(lhs, type_table) && is_text_type(rhs, type_table) {
+        return None;
+    }
+    let name = |type_id: TypeId| {
+        type_table
+            .type_info(type_id)
+            .map_or_else(|| type_id.to_string(), |info| info.name.clone())
+    };
+    Some(format!(
+        "text can only be compared with text, found {} and {}",
+        name(lhs),
+        name(rhs)
+    ))
+}
+
+/// Whether two texts hold the same bytes: equal `.length`, then byte by byte.
+fn emit_text_equality(
+    builder: &mut FunctionBuilder<'_>,
+    lhs: ArrayViewWords,
+    rhs: ArrayViewWords,
+) -> Value {
+    let lhs_length = builder
+        .ins()
+        .load(types::I32, MemFlags::new(), lhs.length, 0);
+    let rhs_length = builder
+        .ins()
+        .load(types::I32, MemFlags::new(), rhs.length, 0);
+    // `.length` is writable, so it must not reach past the text's storage.
+    for (length, words) in [(lhs_length, lhs), (rhs_length, rhs)] {
+        let outside = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, length, words.len);
+        builder.ins().trapnz(outside, TrapCode::HEAP_OUT_OF_BOUNDS);
+    }
+    let same_length = builder.ins().icmp(IntCC::Equal, lhs_length, rhs_length);
+    let count = builder.ins().uextend(types::I64, lhs_length);
+    let first = builder.ins().iconst(types::I64, 0);
+
+    let check = builder.create_block();
+    let compare = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(check, types::I64);
+    builder.append_block_param(done, types::I8);
+    builder
+        .ins()
+        .brif(same_length, check, &[first], done, &[same_length]);
+
+    builder.switch_to_block(check);
+    let index = builder.block_params(check)[0];
+    let more = builder.ins().icmp(IntCC::UnsignedLessThan, index, count);
+    // Every byte matched when none is left, so the result is `same_length`: 1.
+    builder.ins().brif(more, compare, &[], done, &[same_length]);
+
+    builder.switch_to_block(compare);
+    let byte_at = |builder: &mut FunctionBuilder<'_>, data: Value| {
+        let address = builder.ins().iadd(data, index);
+        builder.ins().load(types::I8, MemFlags::new(), address, 0)
+    };
+    let lhs_byte = byte_at(builder, lhs.data);
+    let rhs_byte = byte_at(builder, rhs.data);
+    let same_byte = builder.ins().icmp(IntCC::Equal, lhs_byte, rhs_byte);
+    let next = builder.ins().iadd_imm(index, 1);
+    builder
+        .ins()
+        .brif(same_byte, check, &[next], done, &[same_byte]);
+
+    builder.seal_block(check);
+    builder.seal_block(compare);
+    builder.seal_block(done);
+    builder.switch_to_block(done);
+    builder.block_params(done)[0]
+}
+
+/// Bytes one element of an address array occupies. Text is always bytes,
+/// whatever element type the table resolves for it.
+fn address_array_element_bytes(type_id: TypeId, type_table: &TypeTable) -> u8 {
+    if is_text_type(type_id, type_table) {
         return 1;
     }
     match type_table.indexed_element_type_id(type_id) {
@@ -17170,6 +17257,7 @@ pub(crate) fn emit_simple_condition(
 ) -> Result<Value, String> {
     match condition {
         SimpleCondition::Comparison { lhs, op, rhs } => {
+            let operands = [lhs, rhs];
             let (lhs, rhs) = if matches!(lhs, SimpleExpr::Int(_)) || is_negated_int_literal(lhs) {
                 let rhs_value = emit_simple_expression(
                     builder,
@@ -17248,6 +17336,34 @@ pub(crate) fn emit_simple_condition(
                 )?;
                 (lhs_value, rhs_value)
             };
+            if is_text_type(lhs.type_id, type_table) || is_text_type(rhs.type_id, type_table) {
+                if let Some(error) =
+                    text_comparison_error(*op, lhs.type_id, rhs.type_id, type_table)
+                {
+                    return Err(error);
+                }
+                let mut words = |expression: &SimpleExpr, binding: ValueBinding| {
+                    emit_array_view_words(
+                        builder,
+                        expression,
+                        binding.type_id,
+                        binding.value,
+                        values_by_name,
+                        runtime_call_refs,
+                        internal_calls,
+                        constant_values,
+                        type_table,
+                    )
+                };
+                let lhs_words = words(operands[0], lhs)?;
+                let rhs_words = words(operands[1], rhs)?;
+                let equal = emit_text_equality(builder, lhs_words, rhs_words);
+                return Ok(if *op == ComparisonOp::Eq {
+                    equal
+                } else {
+                    builder.ins().icmp_imm(IntCC::Equal, equal, 0)
+                });
+            }
             if lhs.type_id == TYPE_ID_I64 || rhs.type_id == TYPE_ID_I64 {
                 if lhs.type_id != rhs.type_id {
                     return Err(mixed_i64_operands_error(
