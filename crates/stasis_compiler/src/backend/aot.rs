@@ -298,13 +298,19 @@ impl AotProcess {
         );
         bind_aot_fields_to_blocks(&mut direct_storage, &block_plans)
             .map_err(crate::compiler::CompileError::Backend)?;
-        crate::backend::emit::attach_view_descriptor_plans(
-            &mut direct_storage,
-            &analysis.global_path_types,
-            &analysis.collection_infos,
-            &analysis.named_struct_field_types,
-            &analysis_type_table,
-        );
+        let block_addresses = block_plans
+            .iter()
+            .map(|plan| {
+                let address = crate::backend::emit::BlockAddress::Symbol(plan.symbol());
+                (plan.path.clone(), address)
+            })
+            .collect();
+        direct_storage.struct_views =
+            std::sync::Arc::new(crate::backend::emit::StructViewStorage::new(
+                analysis,
+                &analysis_type_table,
+                &block_addresses,
+            ));
         let compiled_body_hashes: HashMap<FunctionId, u64> = self
             .artifacts
             .iter()
@@ -729,8 +735,6 @@ impl AotProcess {
         )
         .map_err(|error| format!("failed to construct storage object builder: {error}"))?;
         let mut module = ObjectModule::new(builder);
-        let pointer_type = module.target_config().pointer_type();
-        let mut registrations = Vec::new();
 
         // Every field a state block covers lives inside that block's data object.
         let block_plans = self
@@ -745,10 +749,10 @@ impl AotProcess {
                 )
             })
             .unwrap_or_default();
-        let mut covered: BTreeMap<(String, String), (DataId, usize)> = BTreeMap::new();
+        let mut covered: BTreeSet<(String, String)> = BTreeSet::new();
         for plan in &block_plans {
             let bytes = aot_state_block_bytes(plan, &layout, initialization_plan)?;
-            let data_id = define_standalone_storage_data(&mut module, &plan.symbol(), bytes, 8)?;
+            define_standalone_storage_data(&mut module, &plan.symbol(), bytes, 8)?;
             for leaf in &plan.leaves {
                 let key = match &leaf.default {
                     crate::backend::state_blocks::LeafDefault::Scalar(path) => {
@@ -758,23 +762,13 @@ impl AotProcess {
                         (collection.clone(), field.clone())
                     }
                 };
-                covered.insert(key, (data_id, leaf.field.offset));
+                covered.insert(key);
             }
         }
 
         for scalar in &layout.scalars {
             let storage_type_name = scalar.storage_type_name();
-            if let Some((data_id, offset)) =
-                covered.get(&(scalar.path.clone(), String::new())).copied()
-            {
-                registrations.push((
-                    data_id,
-                    offset,
-                    storage_type_name.to_string(),
-                    hash_global_path(&scalar.path),
-                    0,
-                    matches!(storage_type_name, "u8" | "u16").then_some(1),
-                ));
+            if covered.contains(&(scalar.path.clone(), String::new())) {
                 continue;
             }
             let width = storage_width(storage_type_name)?;
@@ -798,16 +792,7 @@ impl AotProcess {
                 bytes = aot_typed_default_bytes(default, storage_type_name, width, &scalar.path)?;
             }
             let symbol = aot_storage_symbol(AotStorageSymbolKind::Scalar, &scalar.path, "");
-            let data_id =
-                define_standalone_storage_data(&mut module, &symbol, bytes, width as u64)?;
-            registrations.push((
-                data_id,
-                0,
-                storage_type_name.to_string(),
-                hash_global_path(&scalar.path),
-                0,
-                matches!(storage_type_name, "u8" | "u16").then_some(1),
-            ));
+            define_standalone_storage_data(&mut module, &symbol, bytes, width as u64)?;
         }
         for collection in &layout.collections {
             let collection_len = usize::try_from(collection.capacity).map_err(|_| {
@@ -829,23 +814,7 @@ impl AotProcess {
                     )
                 })?;
                 let storage_type_name = field.storage_type_name();
-                if let Some((data_id, offset)) = covered
-                    .get(&(collection.path.clone(), field.field.clone()))
-                    .copied()
-                {
-                    registrations.push((
-                        data_id,
-                        offset,
-                        storage_type_name.to_string(),
-                        hash_global_path(&collection.path),
-                        hash_foreach_field_suffix(&field.field),
-                        Some(i32::try_from(element_count).map_err(|_| {
-                            format!(
-                                "standalone AOT field element count {element_count} for '{}.{}' exceeds i32",
-                                collection.path, field.field
-                            )
-                        })?),
-                    ));
+                if covered.contains(&(collection.path.clone(), field.field.clone())) {
                     continue;
                 }
                 let width = storage_width(storage_type_name)?;
@@ -871,25 +840,7 @@ impl AotProcess {
                         element.copy_from_slice(&value);
                     }
                 }
-                let data_id = define_standalone_storage_data(
-                    &mut module,
-                    &symbol,
-                    initial_bytes,
-                    width as u64,
-                )?;
-                registrations.push((
-                    data_id,
-                    0,
-                    storage_type_name.to_string(),
-                    hash_global_path(&collection.path),
-                    hash_foreach_field_suffix(&field.field),
-                    Some(i32::try_from(element_count).map_err(|_| {
-                        format!(
-                            "standalone AOT field element count {element_count} for '{}.{}' exceeds i32",
-                            collection.path, field.field
-                        )
-                    })?),
-                ));
+                define_standalone_storage_data(&mut module, &symbol, initial_bytes, width as u64)?;
             }
         }
 
@@ -909,9 +860,10 @@ impl AotProcess {
         } else {
             None
         };
-        // Registering state checks the CPU. A program with text but no state asks
-        // for the check itself; one with neither may link without the runtime.
-        let require_cpu_id = if uses_string_literals {
+        // A program with neither state nor text may link without the runtime.
+        let needs_runtime =
+            uses_string_literals || !layout.scalars.is_empty() || !layout.collections.is_empty();
+        let require_cpu_id = if needs_runtime {
             let signature = module.make_signature();
             Some(
                 module
@@ -926,43 +878,6 @@ impl AotProcess {
             .declare_function(&wrapper_symbol, Linkage::Export, &entry_signature)
             .map_err(|error| format!("failed to declare standalone wrapper: {error}"))?;
 
-        let mut register_functions = BTreeMap::new();
-        for (_, _, type_name, _, _, len) in &registrations {
-            let lane = if type_name == "f32" {
-                "f32"
-            } else if type_name == "f64" {
-                "f64"
-            } else if type_name == "u8" {
-                "u8"
-            } else if type_name == "u16" {
-                "u16"
-            } else {
-                "i32"
-            };
-            let key = (lane, len.is_some());
-            if register_functions.contains_key(&key) {
-                continue;
-            }
-            let symbol = if len.is_some() {
-                format!("stasis_jit_register_global_{lane}_array")
-            } else {
-                format!("stasis_jit_register_global_{lane}_ptr")
-            };
-            let mut signature = module.make_signature();
-            signature.params.push(AbiParam::new(types::I32));
-            if len.is_some() {
-                signature.params.push(AbiParam::new(types::I32));
-            }
-            signature.params.push(AbiParam::new(pointer_type));
-            if len.is_some() {
-                signature.params.push(AbiParam::new(types::I32));
-            }
-            let function_id = module
-                .declare_function(&symbol, Linkage::Import, &signature)
-                .map_err(|error| format!("failed to declare '{symbol}': {error}"))?;
-            register_functions.insert(key, function_id);
-        }
-
         let mut context = module.make_context();
         context.func.signature = entry_signature;
         let entry_ref = module.declare_func_in_func(entry_id, &mut context.func);
@@ -970,23 +885,6 @@ impl AotProcess {
             exit_process_id.map(|id| module.declare_func_in_func(id, &mut context.func));
         let require_cpu_ref =
             require_cpu_id.map(|id| module.declare_func_in_func(id, &mut context.func));
-        let register_refs: BTreeMap<_, _> = register_functions
-            .into_iter()
-            .map(|(key, id)| (key, module.declare_func_in_func(id, &mut context.func)))
-            .collect();
-        let registration_refs: Vec<_> = registrations
-            .into_iter()
-            .map(|(data_id, offset, type_name, path_hash, field_hash, len)| {
-                (
-                    module.declare_data_in_func(data_id, &mut context.func),
-                    offset,
-                    type_name,
-                    path_hash,
-                    field_hash,
-                    len,
-                )
-            })
-            .collect();
         let mut builder_context = FunctionBuilderContext::new();
         {
             let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
@@ -995,37 +893,6 @@ impl AotProcess {
             builder.seal_block(block);
             if let Some(require_cpu) = require_cpu_ref {
                 builder.ins().call(require_cpu, &[]);
-            }
-            for (data, offset, type_name, path_hash, field_hash, len) in registration_refs {
-                let lane = if type_name == "f32" {
-                    "f32"
-                } else if type_name == "f64" {
-                    "f64"
-                } else if type_name == "u8" {
-                    "u8"
-                } else if type_name == "u16" {
-                    "u16"
-                } else {
-                    "i32"
-                };
-                let function_ref = register_refs[&(lane, len.is_some())];
-                let path = builder.ins().iconst(types::I32, i64::from(path_hash));
-                let base = builder.ins().global_value(pointer_type, data);
-                // A state block field registers at its offset inside the block.
-                let pointer = if offset == 0 {
-                    base
-                } else {
-                    builder.ins().iadd_imm(base, offset as i64)
-                };
-                if let Some(len) = len {
-                    let field = builder.ins().iconst(types::I32, i64::from(field_hash));
-                    let length = builder.ins().iconst(types::I32, i64::from(len));
-                    builder
-                        .ins()
-                        .call(function_ref, &[path, field, pointer, length]);
-                } else {
-                    builder.ins().call(function_ref, &[path, pointer]);
-                }
             }
             let call = builder.ins().call(entry_ref, &[]);
             let result = builder.inst_results(call)[0];
@@ -2715,20 +2582,20 @@ mod tests {
         u8_storage[U8_COUNT + 1] = 0xa5;
         let u8s = Box::leak(u8_storage.into_boxed_slice());
         stasis_dynload::register_global_i32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_i32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_i32"),
+            stasis_dynload::StateName::NONE,
             i32s[1..=I32_COUNT].as_mut_ptr(),
             I32_COUNT,
         );
         stasis_dynload::register_global_f32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_f32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_f32"),
+            stasis_dynload::StateName::NONE,
             f32s[1..=F32_COUNT].as_mut_ptr(),
             F32_COUNT,
         );
         stasis_dynload::register_global_u8_array(
-            stasis_dynload::global_path_hash("gfx_cmd_u8"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_u8"),
+            stasis_dynload::StateName::NONE,
             u8s[1..=U8_COUNT].as_mut_ptr(),
             U8_COUNT,
         );
@@ -3285,20 +3152,20 @@ mod tests {
         let mut gfx_f32 = vec![0.0; 146_564];
         let mut gfx_u8 = vec![0; 65_536];
         stasis_dynload::register_global_i32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_i32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_i32"),
+            stasis_dynload::StateName::NONE,
             gfx_i32.as_mut_ptr(),
             gfx_i32.len(),
         );
         stasis_dynload::register_global_f32_array(
-            stasis_dynload::global_path_hash("gfx_cmd_f32"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_f32"),
+            stasis_dynload::StateName::NONE,
             gfx_f32.as_mut_ptr(),
             gfx_f32.len(),
         );
         stasis_dynload::register_global_u8_array(
-            stasis_dynload::global_path_hash("gfx_cmd_u8"),
-            0,
+            stasis_dynload::StateName::of("gfx_cmd_u8"),
+            stasis_dynload::StateName::NONE,
             gfx_u8.as_mut_ptr(),
             gfx_u8.len(),
         );
@@ -3532,8 +3399,8 @@ mod tests {
                 // passes the struct array through the call ABI.
                 expected_clif_markers: &[
                     ("main", &["call fn"]),
-                    // Struct-array parameters read their collection descriptor; no runtime call.
-                    ("mutate", &["load.i64", "iadd"]),
+                    // A field is address arithmetic and one load of its value.
+                    ("mutate", &["load.i32", "iadd", "!load.i64"]),
                 ],
             },
             ParityCorpusCase {
@@ -3544,8 +3411,11 @@ mod tests {
                 expected_string_literals: &[],
                 expected_collection_max_lengths: &[("items", 1)],
                 // `middle` is expanded into main. `leaf` is large enough to stay a
-                // real call and reads its field through the view's descriptor.
-                expected_clif_markers: &[("main", &["call fn"]), ("leaf", &["load.i64"])],
+                // real call and reads its field with one load.
+                expected_clif_markers: &[
+                    ("main", &["call fn"]),
+                    ("leaf", &["load.i32", "!load.i64"]),
+                ],
             },
         ]
     }
@@ -3636,9 +3506,13 @@ mod tests {
                 panic!("missing captured CLIF for function '{}'", function_name)
             });
             for marker in *markers {
+                // A leading '!' marks text that must be absent.
+                let (marker, expected) = marker
+                    .strip_prefix('!')
+                    .map_or((*marker, true), |marker| (marker, false));
                 assert!(
-                    clif.contains(marker),
-                    "missing CLIF marker '{}' in fixture '{}' function '{}':\n{}",
+                    clif.contains(marker) == expected,
+                    "wrong CLIF marker '{}' in fixture '{}' function '{}':\n{}",
                     marker,
                     case.label,
                     function_name,
@@ -3958,7 +3832,7 @@ function main(): i32 { values[0] = 2; let text: string = label(); return total(v
     }
 
     #[test]
-    fn standalone_aot_storage_defines_and_registers_direct_symbols() {
+    fn standalone_aot_storage_defines_direct_symbols() {
         let mut process = AotProcess::new();
         process.upsert_file(
             "storage.stasis",
@@ -3981,9 +3855,6 @@ function main(): i32 { values[0] = 2; let text: string = label(); return total(v
             "stasis_state_array__ints",
             "stasis_state_array__bytes",
             "stasis_aot_standalone_entry",
-            "stasis_jit_register_global_i32_ptr",
-            "stasis_jit_register_global_i32_array",
-            "stasis_jit_register_global_u8_array",
             "aot_fn_0",
         ] {
             assert!(
@@ -3998,11 +3869,10 @@ function main(): i32 { values[0] = 2; let text: string = label(); return total(v
         );
     }
 
-    /// Text is reached at its address, so startup registers no literal. A program
-    /// with text and no state only asks for the CPU check; one with neither may
-    /// link without the runtime.
+    /// State and text are reached at their addresses, so startup registers
+    /// nothing. A program with neither may link without the runtime.
     #[test]
-    fn standalone_aot_startup_registers_no_string_literals() {
+    fn standalone_aot_startup_only_checks_the_cpu() {
         fn runtime_imports(source: &str) -> BTreeSet<String> {
             let mut process = AotProcess::new();
             process.upsert_file("main.stasis", source);
@@ -4026,6 +3896,15 @@ function main(): i32 { values[0] = 2; let text: string = label(); return total(v
             runtime_imports(
                 "function size(text: ascii[]): i32 { return text.length; }
 function main(): i32 { return size(\"hello\"); }
+"
+            ),
+            BTreeSet::from(["stasis_aot_require_cpu".to_string()])
+        );
+        assert_eq!(
+            runtime_imports(
+                "global count: i32;
+global xs: f64[3];
+function main(): i32 { count = 1; xs[0] = 2.0; return count; }
 "
             ),
             BTreeSet::from(["stasis_aot_require_cpu".to_string()])
@@ -4387,8 +4266,6 @@ function main(): i32 { return size(\"hello\"); }
             for expected in [
                 aot_storage_symbol(AotStorageSymbolKind::Scalar, "actors.count", ""),
                 aot_storage_symbol(AotStorageSymbolKind::Array, "actors", "values"),
-                "stasis_jit_register_global_i32_ptr".to_string(),
-                "stasis_jit_register_global_i32_array".to_string(),
             ] {
                 assert!(
                     symbols.contains(&expected),
@@ -4607,14 +4484,6 @@ function main(): i32 { return size(\"hello\"); }
                             "typed {kind} {field} symbol missing capacity {capacity}: {symbols:?}"
                         );
                     }
-                    assert!(
-                        symbols.contains("stasis_jit_register_global_u8_array"),
-                        "typed {kind} occupancy registration symbol missing: {symbols:?}"
-                    );
-                    assert!(
-                        symbols.contains("stasis_jit_register_global_i32_array"),
-                        "typed {kind} i32 array registration symbol missing: {symbols:?}"
-                    );
                 }
             }
         }
@@ -4791,10 +4660,6 @@ function main(): i32 { return size(\"hello\"); }
                         "typed priority-queue storage object missing '{expected}' capacity {capacity}: {symbols:?}"
                     );
                 }
-                assert!(
-                    symbols.contains("stasis_jit_register_global_i32_array"),
-                    "typed priority-queue i32 array registration symbol missing: {symbols:?}"
-                );
             }
         }
     }

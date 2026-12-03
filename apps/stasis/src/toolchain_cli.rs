@@ -8212,7 +8212,6 @@ fn web_runtime_config(
             (
                 path.clone(),
                 json!({
-                    "handle": layout.handle,
                     "offset": layout.offset,
                     "type_id": layout.type_id,
                     "length": layout.length,
@@ -15660,6 +15659,29 @@ mod tests {
             "the logical relative path must remain part of snapshot identity"
         );
         remove_temp(&root);
+    }
+
+    #[test]
+    fn bundled_projects_record_the_hash_of_their_vendored_library() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut projects = vec![root.join("mobile/android/app/src/main/assets/workshop_sample")];
+        for entry in fs::read_dir(root.join("samples")).expect("read samples") {
+            projects.push(entry.expect("read sample").path());
+        }
+        projects.retain(|project| project.join("vendor/stasis").is_dir());
+        assert!(
+            projects.len() > 1,
+            "no bundled project has a vendored library"
+        );
+        for project in projects {
+            let workspace = load_workspace(Some(&project)).expect("load bundled project");
+            validate_read_only_vendor(&project, &workspace.manifest).unwrap_or_else(|error| {
+                panic!(
+                    "run 'stasis vendor update' in {}: {error}",
+                    project.display()
+                )
+            });
+        }
     }
 
     #[test]

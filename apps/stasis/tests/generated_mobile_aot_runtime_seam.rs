@@ -187,7 +187,9 @@ fn generated_aot_objects_and_bindings_run_through_real_mobile_runtime() {
     assert!(bindings.contains("stasis_state_scalar__generic_walls__runs__length"));
     assert!(bindings.contains("stasis_state_scalar__generic_walls__runs__max_length"));
     assert!(!bindings.contains("stasis_state_array__generic_walls__runs__length"));
-    assert!(bindings.contains("(int32_t*)(stasis_state_block_"));
+    assert!(bindings.contains("uint8_t stasis_state_block_"));
+    // Compiled code holds every address; nothing is registered at startup.
+    assert!(!bindings.contains("stasis_jit_register_global"));
 
     let (tick_symbol, _) = mobile_aot_function_for(&manifest, "tick").expect("tick symbol");
     let declaration = format!("extern int32_t {tick_symbol}(void);");

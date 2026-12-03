@@ -145,16 +145,6 @@ fn write_fixture(path: &Path, version: i32) -> Result<(), String> {
         .map_err(|error| format!("failed to write fixture {}: {error}", path.display()))
 }
 
-fn hash_global_path(path: &str) -> i32 {
-    // Must match `crates/stasis_compiler/src/backend/jit.rs::hash_global_path`.
-    let mut hash: u32 = 2166136261;
-    for byte in path.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16777619);
-    }
-    hash as i32
-}
-
 struct WatchService {
     _watcher: RecommendedWatcher,
     rx: Receiver<notify::Result<Event>>,
@@ -381,11 +371,11 @@ fn main() -> Result<(), String> {
     let mut tick_version_host: i32 = -1;
     let mut render_version_host: i32 = -1;
     stasis_dynload::register_global_i32_ptr(
-        hash_global_path("State.tick_version"),
+        stasis_dynload::StateName::of("State.tick_version"),
         &mut tick_version_host,
     );
     stasis_dynload::register_global_i32_ptr(
-        hash_global_path("State.render_version"),
+        stasis_dynload::StateName::of("State.render_version"),
         &mut render_version_host,
     );
 

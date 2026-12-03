@@ -5,13 +5,12 @@
 //! target-specific substitute implementation.
 
 use crate::backend::compile_analysis::{
-    are_call_argument_and_param_compatible, build_compile_analysis_cache,
+    are_call_argument_and_param_compatible, array_comparison_error, build_compile_analysis_cache,
     compute_files_fingerprint, enum_member_ranges, fixed_array_lane_type_and_len, is_enum_type,
     is_i32_numeric_type, is_nested_fixed_array_collection_path,
     resolve_extern_call_signatures_with, ConstantValue,
 };
-use crate::backend::emit::text_comparison_error;
-use crate::backend::hash::{hash_global_path, hash_string_literal};
+use crate::backend::hash::hash_string_literal;
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
 use crate::backend::state_blocks::LeafDefault;
@@ -227,8 +226,7 @@ impl WasmProcess {
         let MemoryLayout {
             bindings: memory_bindings,
             ..
-        } = build_memory_bindings(&analysis, &types, &self.string_literals)
-            .map_err(CompileError::Backend)?;
+        } = build_memory_bindings(&analysis, &types).map_err(CompileError::Backend)?;
         self.memory_layout = memory_bindings
             .into_iter()
             .map(|(path, binding)| {
@@ -237,7 +235,6 @@ impl WasmProcess {
                 (
                     path,
                     WasmMemoryLayout {
-                        handle: binding.handle,
                         offset: binding.offset,
                         type_id: binding.type_id,
                         length: binding.len,
@@ -295,7 +292,7 @@ struct Signature {
     params: Vec<TypeId>,
     result: TypeId,
     extern_identity: Option<ExternCallIdentity>,
-    /// A host import: arrays cross as their handle alone.
+    /// A host import: arrays cross as their address alone.
     import: bool,
 }
 
@@ -523,7 +520,6 @@ fn is_host_export(function: &FunctionMeta, policy: ReachabilityPolicy) -> bool {
 
 #[derive(Debug, Clone)]
 struct MemoryBinding {
-    handle: i32,
     offset: u32,
     type_id: TypeId,
     len: i32,
@@ -808,7 +804,6 @@ fn build_struct_scalars(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmMemoryLayout {
-    pub handle: i32,
     pub offset: u32,
     pub type_id: TypeId,
     pub length: i32,
@@ -916,7 +911,6 @@ fn struct_memory_scalar_paths(
 fn build_memory_bindings(
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
-    string_literals: &BTreeMap<i32, String>,
 ) -> Result<MemoryLayout, String> {
     // Offset 0 never holds state: hosts read a zero base as "none".
     let mut offset = 8u32;
@@ -941,7 +935,6 @@ fn build_memory_bindings(
             bindings.insert(
                 path.clone(),
                 MemoryBinding {
-                    handle: 0,
                     offset: offset
                         .checked_add(
                             u32::try_from(leaf.offset)
@@ -979,7 +972,6 @@ fn build_memory_bindings(
             bindings.insert(
                 path.clone(),
                 MemoryBinding {
-                    handle: 0,
                     offset,
                     type_id,
                     len: collection.len,
@@ -1026,7 +1018,6 @@ fn build_memory_bindings(
             bindings.insert(
                 field_path,
                 MemoryBinding {
-                    handle: 0,
                     offset,
                     type_id,
                     len: field_len,
@@ -1077,7 +1068,6 @@ fn build_memory_bindings(
         bindings.insert(
             path.clone(),
             MemoryBinding {
-                handle: 0,
                 offset,
                 type_id,
                 len: 1,
@@ -1111,7 +1101,6 @@ fn build_memory_bindings(
             bindings.insert(
                 cell,
                 MemoryBinding {
-                    handle: 0,
                     offset,
                     type_id: TYPE_ID_I32,
                     len: 1,
@@ -1125,32 +1114,6 @@ fn build_memory_bindings(
                 .ok_or_else(|| "web memory layout overflow".to_string())?;
         }
     }
-    let mut reserved_handles = string_literals.keys().copied().collect::<BTreeSet<_>>();
-    reserved_handles.extend(
-        analysis
-            .global_path_types
-            .keys()
-            .map(|path| hash_global_path(path)),
-    );
-    reserved_handles.extend(
-        analysis
-            .collection_infos
-            .keys()
-            .map(|path| hash_global_path(path)),
-    );
-    let mut next_handle = i32::MIN;
-    for binding in bindings.values_mut().filter(|binding| !binding.scalar) {
-        while reserved_handles.contains(&next_handle) {
-            next_handle = next_handle
-                .checked_add(1)
-                .ok_or_else(|| "web collection handle space exhausted".to_string())?;
-        }
-        binding.handle = next_handle;
-        reserved_handles.insert(next_handle);
-        next_handle = next_handle
-            .checked_add(1)
-            .ok_or_else(|| "web collection handle space exhausted".to_string())?;
-    }
     Ok(MemoryLayout {
         bindings,
         block_offsets,
@@ -1159,153 +1122,16 @@ fn build_memory_bindings(
 }
 
 /// The base a struct view of `path` carries: its sub-block's offset in linear
-/// memory. An instance outside any block keeps its path hash.
+/// memory. Fields of an instance outside any block cannot be reached through a
+/// view (`StructBlocks::place` rejects them), so its base is never read.
 fn struct_view_base(
     path: &str,
     block_offsets: &BTreeMap<String, u32>,
     analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
     types: &TypeTable,
 ) -> i32 {
-    struct_block_place(path, block_offsets, analysis, types)
-        .map(|(base, _)| base as i32)
-        .unwrap_or_else(|| hash_global_path(path))
-}
-
-/// A struct instance's sub-block: its offset and element count `N`. A member
-/// `k` of a block of `N` elements starts at `N * start_k`; an array of `m`
-/// structs inside a single struct is a sub-block of `m` elements.
-fn struct_block_place(
-    path: &str,
-    block_offsets: &BTreeMap<String, u32>,
-    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
-    types: &TypeTable,
-) -> Option<(u32, u64)> {
-    use crate::backend::state_blocks::MemberKind;
-    let (root, offset) = block_offsets.iter().find(|(root, _)| {
-        path == root.as_str()
-            || path
-                .strip_prefix(root.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-    })?;
-    let root_type = *analysis.global_path_types.get(root)?;
-    let (mut count, mut element) = match analysis.collection_infos.get(root) {
-        Some(info) => (
-            u64::try_from(info.len).ok()?,
-            types.indexed_element_type_id(root_type)?,
-        ),
-        None => (1, root_type),
-    };
-    let mut base = u64::from(*offset);
-    let rest = path[root.len()..].trim_start_matches('.');
-    for segment in rest.split('.').filter(|segment| !segment.is_empty()) {
-        let layout = analysis.struct_block_layouts.get(&element)?.as_ref().ok()?;
-        let member = layout.member(segment)?;
-        base += count * member.start;
-        match member.kind {
-            MemberKind::Struct(inner) => element = inner,
-            MemberKind::StructArray {
-                element: inner,
-                len,
-            } if count == 1 => {
-                element = inner;
-                count = len;
-            }
-            _ => return None,
-        }
-    }
-    Some((u32::try_from(base).ok()?, count))
-}
-
-/// Struct block layouts, for addressing struct views by offset.
-struct StructBlocks<'a> {
-    layouts: &'a crate::backend::state_blocks::StructBlockLayouts,
-    /// A struct type with an instance outside any block, and that instance.
-    unplaced: BTreeMap<TypeId, String>,
-}
-
-impl<'a> StructBlocks<'a> {
-    fn new(
-        analysis: &'a crate::backend::compile_analysis::CompileAnalysisCache,
-        types: &TypeTable,
-        block_offsets: &BTreeMap<String, u32>,
-    ) -> Self {
-        let mut unplaced = BTreeMap::new();
-        for (path, type_id) in &analysis.global_path_types {
-            let struct_type = if analysis.named_struct_field_types.contains_key(type_id) {
-                *type_id
-            } else if let Some(element) = types
-                .indexed_element_type_id(*type_id)
-                .filter(|element| analysis.named_struct_field_types.contains_key(element))
-            {
-                element
-            } else {
-                continue;
-            };
-            if struct_block_place(path, block_offsets, analysis, types).is_none() {
-                unplaced.entry(struct_type).or_insert_with(|| path.clone());
-            }
-        }
-        Self {
-            layouts: &analysis.struct_block_layouts,
-            unplaced,
-        }
-    }
-
-    /// Where `suffix` (a field path) sits in a view of `struct_type`.
-    fn place(
-        &self,
-        struct_type: TypeId,
-        suffix: &str,
-    ) -> Result<crate::backend::state_blocks::LeafPlace, String> {
-        if let Some(path) = self.unplaced.get(&struct_type) {
-            return Err(format!(
-                "web struct view of type {struct_type} cannot be addressed: '{path}' is not in a state block"
-            ));
-        }
-        crate::backend::state_blocks::leaf_place(self.layouts, struct_type, suffix)
-    }
-
-    /// An array of `len` structs that is member `field` of `struct_type`:
-    /// the member's start, `len`, the element type and its size.
-    fn struct_array_member(
-        &self,
-        struct_type: TypeId,
-        field: &str,
-    ) -> Result<Option<(u64, u64, TypeId, u64)>, String> {
-        use crate::backend::state_blocks::MemberKind;
-        let Some(Ok(mut layout)) = self.layouts.get(&struct_type).map(|layout| layout.as_ref())
-        else {
-            return Ok(None);
-        };
-        let mut start = 0u64;
-        let mut segments = field.split('.').peekable();
-        while let Some(segment) = segments.next() {
-            let Some(member) = layout.member(segment) else {
-                return Ok(None);
-            };
-            start += member.start;
-            match (&member.kind, segments.peek().is_none()) {
-                (MemberKind::StructArray { element, len }, true) => {
-                    if let Some(path) = self.unplaced.get(&struct_type) {
-                        return Err(format!(
-                            "web struct view of type {struct_type} cannot be addressed: '{path}' is not in a state block"
-                        ));
-                    }
-                    let size = match self.layouts.get(element) {
-                        Some(Ok(inner)) => inner.size,
-                        _ => return Ok(None),
-                    };
-                    return Ok(Some((start, *len, *element, size)));
-                }
-                (MemberKind::Struct(inner), false) => match self.layouts.get(inner) {
-                    Some(Ok(inner)) => layout = inner,
-                    _ => return Ok(None),
-                },
-                _ => return Ok(None),
-            }
-        }
-        Ok(None)
-    }
+    crate::backend::state_blocks::instance_place(path, block_offsets, analysis, types)
+        .map_or(0, |place| (*place.root as u64 + place.offset) as i32)
 }
 
 /// Wasm linear memory: every state path's storage, and each struct instance's block.
@@ -1720,7 +1546,7 @@ fn encode_module(
         bindings: memory_bindings,
         block_offsets,
         bytes: memory_bytes,
-    } = build_memory_bindings(analysis, types, string_literals)?;
+    } = build_memory_bindings(analysis, types)?;
     let (string_literal_memory, total_memory_bytes) =
         build_string_literal_memory(string_literals, memory_bytes)?;
     let string_literal_metadata = string_literal_memory
@@ -1792,7 +1618,8 @@ fn encode_module(
             .as_ref()
             .is_some_and(|plan| plan.required_bytes > 0);
     let struct_scalars = build_struct_scalars(analysis, types, &block_offsets);
-    let struct_blocks = StructBlocks::new(analysis, types, &block_offsets);
+    let struct_blocks =
+        crate::backend::state_blocks::StructBlocks::new(analysis, types, &block_offsets);
 
     let mut wasm_signatures = Vec::new();
     let mut wasm_signature_indices = BTreeMap::new();
@@ -2780,7 +2607,7 @@ fn encode_function(
     signatures: &[Signature],
     inline_bodies: &InlineBodies,
     byte_ops: &BTreeMap<ByteOp, u32>,
-    struct_blocks: &StructBlocks<'_>,
+    struct_blocks: &crate::backend::state_blocks::StructBlocks,
 ) -> Result<Vec<u8>, String> {
     crate::backend::compile_analysis::validate_owned_local_fixed_array_contract(hir, types)?;
     let mut local_declarations = Vec::new();
@@ -3171,7 +2998,7 @@ fn collect_local(
 
 #[derive(Clone)]
 struct EncodeContext<'a> {
-    struct_blocks: &'a StructBlocks<'a>,
+    struct_blocks: &'a crate::backend::state_blocks::StructBlocks,
     /// Function index of each generated bulk byte operation.
     byte_ops: &'a BTreeMap<ByteOp, u32>,
     locals: BTreeMap<String, LocalBinding>,
@@ -4410,11 +4237,6 @@ fn encode_local_struct_array_address(
     )
 }
 
-struct ReceiverArrayCandidate<'a> {
-    base: i32,
-    memory: &'a MemoryBinding,
-}
-
 struct ReceiverArrayBinding<'a> {
     receiver: &'a LocalBinding,
     element_type: TypeId,
@@ -4422,7 +4244,7 @@ struct ReceiverArrayBinding<'a> {
     field_name: String,
     /// For an array of structs, the element field accessed.
     suffix: String,
-    candidates: Vec<ReceiverArrayCandidate<'a>>,
+    candidates: Vec<&'a MemoryBinding>,
 }
 
 fn receiver_array_binding<'a>(
@@ -4514,27 +4336,7 @@ fn receiver_array_binding<'a>(
                 "web receiver array storage '{memory_path}' has incompatible layout for element type {element_type} and length {declared_len}"
             ));
         }
-        let base = context
-            .struct_scalars
-            .get(instance_path)
-            .map(|scalar| scalar.base)
-            .or_else(|| {
-                context
-                    .struct_collections
-                    .get(instance_path)
-                    .map(|collection| collection.base)
-            })
-            .unwrap_or_else(|| hash_global_path(instance_path));
-        if candidates
-            .iter()
-            .any(|candidate: &ReceiverArrayCandidate<'_>| candidate.base == base)
-        {
-            return Err(format!(
-                "web struct array field '{}.{field_name}' has ambiguous caller identity {base}",
-                receiver.type_id
-            ));
-        }
-        candidates.push(ReceiverArrayCandidate { base, memory });
+        candidates.push(memory);
     }
     if candidates.is_empty() {
         return Err(format!(
@@ -4671,7 +4473,7 @@ fn collection_len(context: &EncodeContext<'_>, collection_path: &str) -> Result<
         return Ok(len);
     }
     if let Some(binding) = receiver_array_binding(context, collection_path, "")? {
-        return Ok(binding.candidates[0].memory.len);
+        return Ok(binding.candidates[0].len);
     }
     context
         .memory
@@ -4805,7 +4607,7 @@ fn receiver_array_meta_len(
         return Ok(None);
     };
     Ok(receiver_array_binding(context, collection_path, "")?
-        .map(|binding| binding.candidates[0].memory.len))
+        .map(|binding| binding.candidates[0].len))
 }
 
 fn receiver_struct_array_field_type(
@@ -5486,7 +5288,6 @@ fn emit_view_field_address(
 fn place_binding(place: crate::backend::state_blocks::LeafPlace) -> MemoryBinding {
     let width = block_leaf_width(place.kind_element);
     MemoryBinding {
-        handle: 0,
         offset: 0,
         type_id: place.kind_element,
         len: place.array_len.map_or(1, |len| len as i32),
@@ -6217,7 +6018,7 @@ fn encode_array_words(
             value: ResolvedConstantValue::String(text),
             ..
         } => {
-            encode_literal_words(text, context, out)?;
+            encode_literal_words(text, expected, context, out)?;
             Ok(expected)
         }
         SimpleExpr::Call {
@@ -6250,7 +6051,7 @@ fn encode_array_words(
             }
             if !context.locals.contains_key(name) {
                 if let Some(ConstantValue::String { value, .. }) = context.constants.get(name) {
-                    encode_literal_words(value, context, out)?;
+                    encode_literal_words(value, expected, context, out)?;
                     return Ok(expected);
                 }
             }
@@ -6285,12 +6086,26 @@ fn encode_array_words(
     }
 }
 
+fn text_as_value_error() -> String {
+    "web text cannot be used as a single value".to_string()
+}
+
 /// Pushes a string literal's words: its bytes, length, and header cells.
 fn encode_literal_words(
     text: &str,
+    expected: TypeId,
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    let ascii = context.types.type_info(expected).is_some_and(|info| {
+        matches!(
+            info.category,
+            TypeCategory::AsciiFixed | TypeCategory::AsciiView
+        )
+    });
+    if ascii && !text.is_ascii() {
+        return Err("non-ASCII string literal cannot initialize an ASCII buffer".to_string());
+    }
     let handle = hash_string_literal(text);
     let literal = context
         .string_literal_memory
@@ -7188,24 +7003,7 @@ fn encode_expr_as(
             out.extend([0x41, u8::from(*value)]);
             Ok(TYPE_ID_BOOL)
         }
-        SimpleExpr::StringLiteral(value) => {
-            if expected.is_some_and(|type_id| {
-                context.types.type_info(type_id).is_some_and(|info| {
-                    matches!(
-                        info.category,
-                        TypeCategory::AsciiFixed | TypeCategory::AsciiView
-                    )
-                })
-            }) && !value.is_ascii()
-            {
-                return Err(
-                    "non-ASCII string literal cannot initialize an ASCII buffer".to_string()
-                );
-            }
-            out.push(0x41);
-            sleb(hash_string_literal(value), out);
-            Ok(expected.unwrap_or(TYPE_ID_I32))
-        }
+        SimpleExpr::StringLiteral(_) => Err(text_as_value_error()),
         SimpleExpr::ResolvedConstant {
             id,
             type_id,
@@ -7263,37 +7061,9 @@ fn encode_expr_as(
             ..
         } => Err("AssetPaths has no runtime value; use count() or path(index)".to_string()),
         SimpleExpr::ResolvedConstant {
-            type_id,
-            value: ResolvedConstantValue::String(value),
+            value: ResolvedConstantValue::String(_),
             ..
-        } => {
-            let info = context
-                .types
-                .type_info(*type_id)
-                .ok_or_else(|| format!("resolved string constant has unknown type id {type_id}"))?;
-            if !matches!(
-                info.category,
-                TypeCategory::AsciiFixed
-                    | TypeCategory::AsciiView
-                    | TypeCategory::Utf8Fixed
-                    | TypeCategory::Utf8View
-            ) {
-                return Err(format!(
-                    "resolved string constant has unsupported type '{}'",
-                    info.name
-                ));
-            }
-            if matches!(
-                info.category,
-                TypeCategory::AsciiFixed | TypeCategory::AsciiView
-            ) && !value.is_ascii()
-            {
-                return Err("non-ASCII string constant cannot initialize an ASCII buffer".into());
-            }
-            out.push(0x41);
-            sleb(hash_string_literal(value), out);
-            Ok(*type_id)
-        }
+        } => Err(text_as_value_error()),
         SimpleExpr::Identifier(name) => {
             if let Some((binding, suffix)) = foreach_path(context, name) {
                 encode_foreach_load(binding, suffix, context, out)
@@ -7362,16 +7132,16 @@ fn encode_expr_as(
                     encode_scalar_memory_load(binding, out)?;
                     Ok(binding.type_id)
                 } else {
-                    out.push(0x41);
-                    sleb(binding.handle, out);
-                    Ok(expected.unwrap_or(TYPE_ID_I32))
+                    Err(format!(
+                        "web array '{name}' cannot be used as a single value"
+                    ))
                 }
             } else if let Some(index) = context.globals.get(name) {
                 out.push(0x23);
                 uleb(*index, out);
                 global_type(context, name)
             } else if let Some(value) = context.constants.get(name) {
-                encode_constant(value, expected, out)
+                encode_constant(value, out)
             } else {
                 Err(format!("unknown web value '{name}'"))
             }
@@ -7386,8 +7156,8 @@ fn encode_expr_as(
                 return encode_byte_op_call(op, args, context, out);
             }
             if resolved_target.is_none() {
-                if let Some((paths, index)) = asset_path_call(target, args) {
-                    return encode_asset_path_select(paths, index, context, out);
+                if asset_path_call(target, args).is_some() {
+                    return Err(text_as_value_error());
                 }
                 if is_inline_intrinsic(target) {
                     return encode_inline_intrinsic(target, args, context, out);
@@ -7828,29 +7598,6 @@ fn encode_byte_op_call(
     })
 }
 
-/// `PATHS.path(index)`: a `br_table` evaluates the index once and yields the
-/// indexed literal handle. Every other index, including negative ones, takes
-/// the default label and traps like an array access.
-fn encode_asset_path_select(
-    paths: &[String],
-    index: &SimpleExpr,
-    context: &EncodeContext<'_>,
-    out: &mut Vec<u8>,
-) -> Result<TypeId, String> {
-    let mut index_code = Vec::new();
-    encode_expr_as(index, Some(TYPE_ID_I32), context, &mut index_code)?;
-    emit_path_select(
-        paths,
-        &index_code,
-        |path| Ok(hash_string_literal(path)),
-        out,
-    )?;
-    context
-        .types
-        .string_literal_type_id()
-        .ok_or_else(|| "web string type is unavailable".to_string())
-}
-
 /// `br_table` over `paths` on the index `index_code` pushes, yielding
 /// `value(path)`. Any other index, including a negative one, traps.
 fn emit_path_select(
@@ -8145,11 +7892,7 @@ fn encode_exact_i32_arg(
     Ok(())
 }
 
-fn encode_constant(
-    value: &ConstantValue,
-    expected: Option<TypeId>,
-    out: &mut Vec<u8>,
-) -> Result<TypeId, String> {
+fn encode_constant(value: &ConstantValue, out: &mut Vec<u8>) -> Result<TypeId, String> {
     match value {
         ConstantValue::I32 { value, type_id } => {
             out.push(0x41);
@@ -8170,11 +7913,7 @@ fn encode_constant(
             out.extend(value.to_le_bytes());
             Ok(TYPE_ID_F64)
         }
-        ConstantValue::String { value, type_id } => {
-            out.push(0x41);
-            sleb(hash_string_literal(value), out);
-            Ok(expected.unwrap_or(*type_id))
-        }
+        ConstantValue::String { .. } => Err(text_as_value_error()),
         ConstantValue::AssetPaths { .. } => {
             Err("AssetPaths has no runtime value; use count() or path(index)".to_string())
         }
@@ -8192,11 +7931,12 @@ fn encode_condition(
             if operand_types
                 .iter()
                 .flatten()
-                .any(|type_id| is_text_collection_type(*type_id, context.types))
+                .any(|type_id| context.types.is_array_or_text(*type_id))
             {
                 let [lhs_type, rhs_type] =
                     operand_types.map(|type_id| type_id.unwrap_or(TYPE_ID_VOID));
-                if let Some(error) = text_comparison_error(*op, lhs_type, rhs_type, context.types) {
+                if let Some(error) = array_comparison_error(*op, lhs_type, rhs_type, context.types)
+                {
                     return Err(error);
                 }
                 return encode_text_comparison(
@@ -9564,7 +9304,7 @@ function render(): i32 { return consume(""); }
     }
 
     #[test]
-    fn publishes_opaque_collection_handles_for_array_view_host_imports() {
+    fn passes_arrays_to_host_imports() {
         let mut process = WasmProcess::new();
         process.set_required_emit_roots(&["main".into(), "tick".into(), "render".into()]);
         process.upsert_file(
@@ -9573,10 +9313,6 @@ function render(): i32 { return consume(""); }
         );
         process.compile().expect("compile web audio view module");
         assert_eq!(process.memory_layout()["samples"].offset, 8);
-        assert_ne!(
-            process.memory_layout()["samples"].handle,
-            process.memory_layout()["samples"].offset as i32
-        );
         assert!(process
             .module_bytes()
             .windows("audio_push_f32_interleaved".len())
@@ -9588,7 +9324,7 @@ function render(): i32 { return consume(""); }
     }
 
     #[test]
-    fn zero_extent_collections_share_no_identity_or_storage_bytes() {
+    fn zero_extent_collections_use_no_storage_bytes() {
         let mut process = WasmProcess::new();
         process.set_required_emit_roots(&["main".into()]);
         process.upsert_file(
@@ -9602,16 +9338,10 @@ function render(): i32 { return consume(""); }
         let values = &process.memory_layout()["values"];
         assert_eq!((first.offset, second.offset, values.offset), (8, 8, 8));
         assert_eq!((first.length, second.length, values.length), (0, 0, 2));
-        assert_ne!(first.handle, 0);
-        assert_ne!(second.handle, 0);
-        assert_ne!(values.handle, 0);
-        assert_ne!(first.handle, second.handle);
-        assert_ne!(first.handle, values.handle);
-        assert_ne!(second.handle, values.handle);
     }
 
     #[test]
-    fn zero_extent_only_module_keeps_handles_and_snapshot_memory() {
+    fn zero_extent_only_module_keeps_snapshot_memory() {
         let mut process = WasmProcess::new();
         process.set_required_emit_roots(&["main".into()]);
         process.upsert_file(
@@ -9626,10 +9356,6 @@ function render(): i32 { return consume(""); }
             section_entry_count(process.module_bytes(), 5),
             1,
             "snapshot output requires an exported memory even when collection lanes are zero-sized"
-        );
-        assert_ne!(
-            process.memory_layout()["first"].handle,
-            process.memory_layout()["second"].handle
         );
     }
 

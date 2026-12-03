@@ -7,11 +7,10 @@ use stasis_compiler::backend::aot::AotProcess;
 use stasis_compiler::backend::jit::JitProcess;
 use stasis_compiler::backend::state_layout::{aot_storage_symbol, AotStorageSymbolKind};
 use stasis_dynload::{
-    global_path_hash, register_global_f32_array, register_global_i32_array,
-    register_global_u8_array, AotProbeSession, AotProbeStorageDescriptor, AotProbeStorageKind,
+    register_global_f32_array, register_global_i32_array, register_global_u8_array, Library,
+    StateName, STASIS_RENDER_F32_COUNT, STASIS_RENDER_I32_COUNT, STASIS_RENDER_U8_COUNT,
 };
 use stasis_jit::{link_objects_to_dynamic_library, AotLinkConfig, AotTarget};
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -158,110 +157,27 @@ fn required_roots() -> Vec<String> {
     .collect()
 }
 
-fn aot_storage_kind(storage_type: &str) -> AotProbeStorageKind {
-    match storage_type {
-        "i32" | "bool" | "u32" => AotProbeStorageKind::I32,
-        "f32" => AotProbeStorageKind::F32,
-        "f64" => AotProbeStorageKind::F64,
-        "u8" => AotProbeStorageKind::U8,
-        "u16" => AotProbeStorageKind::U16,
-        other => panic!("unknown AOT storage lane '{other}'"),
-    }
+/// The probe's entry points and the command buffers the test reads.
+fn aot_probe_exports(process: &AotProcess) -> Vec<String> {
+    required_roots()
+        .iter()
+        .map(|root| aot_symbol(process, root))
+        .chain(["gfx_cmd_i32", "gfx_cmd_f32", "gfx_cmd_u8"].map(aot_array_symbol))
+        .collect()
 }
 
-/// Struct fields live in one state block per instance: (path, field) -> place.
-fn state_block_places(process: &AotProcess) -> BTreeMap<(String, String), (String, usize)> {
-    let mut places = BTreeMap::new();
-    for block in process
-        .program_snapshot()
-        .expect("program snapshot")
-        .state_blocks()
-        .expect("state blocks")
-    {
-        for field in block.fields {
-            places.insert(
-                (field.path, field.field.unwrap_or_default()),
-                (block.symbol.clone(), field.offset),
-            );
-        }
-    }
-    places
-}
-
-fn aot_storage_descriptors(process: &AotProcess) -> Vec<AotProbeStorageDescriptor> {
-    let layout = process.state_layout();
-    let places = state_block_places(process);
-    let placed = |descriptor: AotProbeStorageDescriptor, path: &str, field: &str| match places
-        .get(&(path.to_string(), field.to_string()))
-    {
-        Some((block, offset)) => descriptor.in_block(block, *offset),
-        None => descriptor,
+fn invoke_aot_frame(guest: &Library, reset: &str, root: &str, finish: &str, name: &str) {
+    let address = |symbol: &str| {
+        guest
+            .symbol_address(symbol)
+            .unwrap_or_else(|error| panic!("resolve linked AOT probe {name}: {error}"))
     };
-    let mut descriptors = Vec::new();
-    for scalar in &layout.scalars {
-        descriptors.push(placed(
-            AotProbeStorageDescriptor::scalar(
-                aot_storage_symbol(AotStorageSymbolKind::Scalar, &scalar.path, ""),
-                global_path_hash(&scalar.path),
-                aot_storage_kind(scalar.storage_type_name()),
-            ),
-            &scalar.path,
-            "",
-        ));
-    }
-    for collection in &layout.collections {
-        let len = usize::try_from(collection.capacity).unwrap_or_else(|_| {
-            panic!("negative AOT collection capacity at '{}'", collection.path)
-        });
-        let collection_hash = global_path_hash(&collection.path);
-        for field in &collection.fields {
-            let field_hash = if field.field.is_empty() {
-                0
-            } else {
-                global_path_hash(&field.field)
-            };
-            descriptors.push(placed(
-                AotProbeStorageDescriptor::array(
-                    aot_storage_symbol(AotStorageSymbolKind::Array, &collection.path, &field.field),
-                    collection_hash,
-                    field_hash,
-                    aot_storage_kind(field.storage_type_name()),
-                    len,
-                ),
-                &collection.path,
-                &field.field,
-            ));
-        }
-    }
-    descriptors
-}
-
-fn aot_storage_exports(process: &AotProcess) -> Vec<String> {
-    let mut exports = BTreeSet::new();
-    for root in required_roots() {
-        exports.insert(aot_symbol(process, &root));
-    }
-    for descriptor in aot_storage_descriptors(process) {
-        match descriptor {
-            AotProbeStorageDescriptor::Scalar { symbol, place, .. }
-            | AotProbeStorageDescriptor::Array { symbol, place, .. } => {
-                exports.insert(place.map_or(symbol, |(block, _)| block));
-            }
-        }
-    }
-    exports.into_iter().collect()
-}
-
-fn invoke_aot_frame(
-    session: &mut AotProbeSession,
-    reset: &str,
-    root: &str,
-    finish: &str,
-    name: &str,
-) {
-    session
-        .invoke_frame(reset, root, finish)
-        .unwrap_or_else(|error| panic!("run linked AOT probe {name}: {error}"));
+    let check = |result: Result<i32, String>| {
+        assert_eq!(result, Ok(0), "run linked AOT probe {name}");
+    };
+    stasis_dynload::invoke_noarg_void(address(reset)).expect("reset linked AOT frame");
+    check(stasis_dynload::invoke_noarg_i32(address(root)));
+    check(stasis_dynload::invoke_i32_to_i32(address(finish), 0));
 }
 
 fn configured_jit(root: &Path) -> JitProcess {
@@ -466,7 +382,7 @@ fn link_aot_probe_library(
         object_paths.push(storage_path);
     }
 
-    let exports = aot_storage_exports(process);
+    let exports = aot_probe_exports(process);
     let library_path = output_dir.join("sprite_run_writer_public_probe.dll");
     link_objects_to_dynamic_library(&object_paths, &library_path, &exports, config)
         .expect("link AOT probe dynamic library");
@@ -480,20 +396,20 @@ fn public_sprite_run_writer_matches_jit_and_linked_aot() {
     let mut f32s = vec![0.0; GFX_F32_COUNT];
     let mut u8s = vec![0; GFX_U8_COUNT];
     register_global_i32_array(
-        global_path_hash("gfx_cmd_i32"),
-        0,
+        StateName::of("gfx_cmd_i32"),
+        stasis_dynload::StateName::NONE,
         i32s.as_mut_ptr(),
         i32s.len(),
     );
     register_global_f32_array(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        stasis_dynload::StateName::NONE,
         f32s.as_mut_ptr(),
         f32s.len(),
     );
     register_global_u8_array(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        stasis_dynload::StateName::NONE,
         u8s.as_mut_ptr(),
         u8s.len(),
     );
@@ -540,55 +456,34 @@ fn public_sprite_run_writer_matches_jit_and_linked_aot() {
     };
     let library_path = link_aot_probe_library(&mut aot, &output_dir.0, &config);
     sign_aot_library(&root, &library_path);
-    // The session owns the exact runtime DLL and probe DLL while their typed
-    // compiler-owned storage descriptors are registered and copied.
-    let mut session = AotProbeSession::load(&runtime, &library_path)
-        .expect("open exclusive linked-AOT probe session");
-    let invalid = [AotProbeStorageDescriptor::array(
-        "invalid_storage_extent",
-        0,
-        0,
-        AotProbeStorageKind::I32,
-        i32::MAX as usize + 1,
-    )];
-    assert!(
-        session.bootstrap(&invalid).is_err(),
-        "reject a malformed descriptor before registry mutation"
-    );
-    let descriptors = aot_storage_descriptors(&aot);
-    session
-        .bootstrap(&descriptors)
-        .expect("bootstrap linked AOT storage");
+    // The probe uses the runtime DLL that is already loaded, and unloads first.
+    let _runtime = Library::load(&runtime).expect("load the runtime DLL");
+    let guest = Library::load(&library_path).expect("load the linked AOT probe");
+    let read_i32s = || {
+        guest
+            .read_exported::<i32>(&aot_array_symbol("gfx_cmd_i32"), STASIS_RENDER_I32_COUNT)
+            .expect("snapshot AOT i32 storage")
+    };
+    let read_f32s = || {
+        guest
+            .read_exported::<f32>(&aot_array_symbol("gfx_cmd_f32"), STASIS_RENDER_F32_COUNT)
+            .expect("snapshot AOT f32 storage")
+    };
     let reset = aot_symbol(&aot, RESET_ROOT);
     let finish = aot_symbol(&aot, FINISH_ROOT);
     let line = aot_symbol(&aot, LINE_ROOT);
     let geometry = aot_symbol(&aot, GEOMETRY_ROOT);
     let writer = aot_symbol(&aot, WRITER_ROOT);
     let final_probe = aot_symbol(&aot, ROOT);
-    let i32_symbol = aot_array_symbol("gfx_cmd_i32");
-    let f32_symbol = aot_array_symbol("gfx_cmd_f32");
-    let u8_symbol = aot_array_symbol("gfx_cmd_u8");
-    assert!(
-        session.read_f32(&i32_symbol).is_err(),
-        "reject a typed snapshot requested with the wrong lane"
-    );
-    invoke_aot_frame(&mut session, &reset, &line, &finish, LINE_ROOT);
-    let aot_i32s = session
-        .read_i32(&i32_symbol)
-        .expect("snapshot AOT i32 storage");
-    let aot_f32s = session
-        .read_f32(&f32_symbol)
-        .expect("snapshot AOT f32 storage");
+    invoke_aot_frame(&guest, &reset, &line, &finish, LINE_ROOT);
+    let aot_i32s = read_i32s();
+    let aot_f32s = read_f32s();
     assert_line_capacity(&aot_i32s, &aot_f32s);
-    invoke_aot_frame(&mut session, &reset, &geometry, &finish, GEOMETRY_ROOT);
-    let aot_i32s = session
-        .read_i32(&i32_symbol)
-        .expect("snapshot AOT i32 storage");
+    invoke_aot_frame(&guest, &reset, &geometry, &finish, GEOMETRY_ROOT);
+    let aot_i32s = read_i32s();
     assert_geometry_order(&aot_i32s);
-    invoke_aot_frame(&mut session, &reset, &writer, &finish, WRITER_ROOT);
-    let aot_i32s = session
-        .read_i32(&i32_symbol)
-        .expect("snapshot AOT i32 storage");
+    invoke_aot_frame(&guest, &reset, &writer, &finish, WRITER_ROOT);
+    let aot_i32s = read_i32s();
     assert_eq!(
         aot_i32s[GFX_I_FLAGS], 2,
         "AOT writer lifecycle frame is published"
@@ -601,32 +496,13 @@ fn public_sprite_run_writer_matches_jit_and_linked_aot() {
         aot_i32s[GFX_I_ORDER_COUNT], 0,
         "AOT cancelled writer publishes no order"
     );
-    invoke_aot_frame(&mut session, &reset, &final_probe, &finish, ROOT);
-    let aot_i32s = session
-        .read_i32(&i32_symbol)
-        .expect("snapshot AOT i32 storage");
-    let aot_f32s = session
-        .read_f32(&f32_symbol)
-        .expect("snapshot AOT f32 storage");
-    let aot_u8s = session
-        .read_u8(&u8_symbol)
+    invoke_aot_frame(&guest, &reset, &final_probe, &finish, ROOT);
+    let aot_i32s = read_i32s();
+    let aot_f32s = read_f32s();
+    let aot_u8s = guest
+        .read_exported::<u8>(&aot_array_symbol("gfx_cmd_u8"), STASIS_RENDER_U8_COUNT)
         .expect("snapshot AOT u8 storage");
     assert_final_packet(&aot_i32s, &aot_f32s, &aot_u8s);
-}
-
-#[test]
-fn aot_probe_session_rejects_an_occupied_registry_and_releases_it() {
-    let (_, runtime) = dynload_artifacts();
-    let session = AotProbeSession::load(&runtime, &runtime)
-        .expect("claim empty runtime registry for test session");
-    let occupied = AotProbeSession::load(&runtime, &runtime)
-        .err()
-        .expect("reject a second session while storage is owned");
-    assert!(occupied.contains("occupied"));
-    drop(session);
-    let reopened =
-        AotProbeSession::load(&runtime, &runtime).expect("allow a session after registry teardown");
-    drop(reopened);
 }
 
 #[test]

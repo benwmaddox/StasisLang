@@ -35,7 +35,7 @@ pub(crate) enum MemberKind {
         len: u64,
     },
     /// `ascii[len]` / `utf8[len]` text bytes. Its length cells live outside the
-    /// block, so only Wasm places blocks that hold text (see `plan_instance_blocks`).
+    /// block, so a struct view reaches only its bytes.
     Text {
         element: TypeId,
         len: u64,
@@ -111,7 +111,7 @@ pub(crate) fn leaf_place(
                     array_len: None,
                 })
             }
-            (MemberKind::Array { element, len }, true) => {
+            (MemberKind::Array { element, len } | MemberKind::Text { element, len }, true) => {
                 return Ok(LeafPlace {
                     scale,
                     row: member.row,
@@ -130,6 +130,158 @@ pub(crate) fn leaf_place(
         }
     }
     Err(format!("empty field path '{path}'"))
+}
+
+/// Where a struct instance sits: in which root block, at what offset, and with
+/// how many elements.
+#[derive(Debug, Clone)]
+pub(crate) struct InstancePlace<'a, Root> {
+    pub(crate) root: &'a Root,
+    pub(crate) offset: u64,
+    pub(crate) count: u64,
+}
+
+/// Finds `path` in the blocks of `roots`. A member `k` of a block of `N`
+/// elements starts at `N * start_k`; an array of `m` structs inside a single
+/// struct is a sub-block of `m` elements.
+pub(crate) fn instance_place<'a, Root>(
+    path: &str,
+    roots: &'a BTreeMap<String, Root>,
+    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
+) -> Option<InstancePlace<'a, Root>> {
+    // Roots do not nest, so at most one prefix of the path is a root.
+    let (end, root) = path
+        .match_indices('.')
+        .map(|(end, _)| end)
+        .chain([path.len()])
+        .find_map(|end| roots.get(&path[..end]).map(|root| (end, root)))?;
+    let root_type = *analysis.global_path_types.get(&path[..end])?;
+    let (mut count, mut element) = match analysis.collection_infos.get(&path[..end]) {
+        Some(info) => (
+            u64::try_from(info.len).ok()?,
+            types.indexed_element_type_id(root_type)?,
+        ),
+        None => (1, root_type),
+    };
+    let mut offset = 0u64;
+    for segment in path[end..].split('.').filter(|segment| !segment.is_empty()) {
+        let layout = analysis.struct_block_layouts.get(&element)?.as_ref().ok()?;
+        let member = layout.member(segment)?;
+        offset += count * member.start;
+        match member.kind {
+            MemberKind::Struct(inner) => element = inner,
+            MemberKind::StructArray {
+                element: inner,
+                len,
+            } if count == 1 => {
+                element = inner;
+                count = len;
+            }
+            _ => return None,
+        }
+    }
+    Some(InstancePlace {
+        root,
+        offset,
+        count,
+    })
+}
+
+/// Struct block layouts, for addressing struct views by offset.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StructBlocks {
+    layouts: StructBlockLayouts,
+    /// Each struct type with an instance outside any block, and why it cannot be viewed.
+    unplaced: BTreeMap<TypeId, String>,
+}
+
+impl StructBlocks {
+    pub(crate) fn new<Root>(
+        analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+        types: &TypeTable,
+        roots: &BTreeMap<String, Root>,
+    ) -> Self {
+        let mut unplaced = BTreeMap::new();
+        for (path, type_id) in &analysis.global_path_types {
+            let struct_type = if analysis.named_struct_field_types.contains_key(type_id) {
+                *type_id
+            } else if let Some(element) = types
+                .indexed_element_type_id(*type_id)
+                .filter(|element| analysis.named_struct_field_types.contains_key(element))
+            {
+                element
+            } else {
+                continue;
+            };
+            if instance_place(path, roots, analysis, types).is_none() {
+                unplaced.entry(struct_type).or_insert_with(|| {
+                    let name = types
+                        .type_info(struct_type)
+                        .map_or("?", |info| info.name.as_str());
+                    let reason = match analysis.struct_block_layouts.get(&struct_type) {
+                        Some(Err(reason)) => reason.clone(),
+                        _ => format!("'{path}' is not in a state block"),
+                    };
+                    format!("fields of struct '{name}' cannot be reached through a parameter or local: {reason}")
+                });
+            }
+        }
+        Self {
+            layouts: analysis.struct_block_layouts.clone(),
+            unplaced,
+        }
+    }
+
+    fn require_placed(&self, struct_type: TypeId) -> Result<(), String> {
+        match self.unplaced.get(&struct_type) {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Where `suffix` (a field path) sits in a view of `struct_type`.
+    pub(crate) fn place(&self, struct_type: TypeId, suffix: &str) -> Result<LeafPlace, String> {
+        self.require_placed(struct_type)?;
+        leaf_place(&self.layouts, struct_type, suffix)
+    }
+
+    /// An array of `len` structs that is member `field` of `struct_type`:
+    /// the member's start, `len`, the element type and its size.
+    pub(crate) fn struct_array_member(
+        &self,
+        struct_type: TypeId,
+        field: &str,
+    ) -> Result<Option<(u64, u64, TypeId, u64)>, String> {
+        let Some(Ok(mut layout)) = self.layouts.get(&struct_type).map(|layout| layout.as_ref())
+        else {
+            return Ok(None);
+        };
+        let mut start = 0u64;
+        let mut segments = field.split('.').peekable();
+        while let Some(segment) = segments.next() {
+            let Some(member) = layout.member(segment) else {
+                return Ok(None);
+            };
+            start += member.start;
+            match (&member.kind, segments.peek().is_none()) {
+                (MemberKind::StructArray { element, len }, true) => {
+                    self.require_placed(struct_type)?;
+                    let size = match self.layouts.get(element) {
+                        Some(Ok(inner)) => inner.size,
+                        _ => return Ok(None),
+                    };
+                    return Ok(Some((start, *len, *element, size)));
+                }
+                (MemberKind::Struct(inner), false) => match self.layouts.get(inner) {
+                    Some(Ok(inner)) => layout = inner,
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// A primitive scalar or enum type named `type_name`: a block stores either as one value.
@@ -337,8 +489,6 @@ pub(crate) struct PlannedLeaf {
     pub(crate) count: u64,
     /// An array or collection lane rather than one scalar.
     pub(crate) is_lane: bool,
-    /// Text bytes, whose length cells are outside the block.
-    pub(crate) is_text: bool,
 }
 
 /// One root instance's block: a global struct (N = 1) or global array of structs.
@@ -379,7 +529,6 @@ pub(crate) fn plan_block_places(
         }
         true
     };
-    let host_owned = |path: &str| path.contains("gfx_cmd") || path.starts_with("host_");
 
     fn walk_whole(
         layouts: &StructBlockLayouts,
@@ -399,7 +548,6 @@ pub(crate) fn plan_block_places(
                     element: *element,
                     count: 1,
                     is_lane: false,
-                    is_text: false,
                 }),
                 MemberKind::Array { element, len } => leaves.push(PlannedLeaf {
                     default: LeafDefault::Lane {
@@ -410,7 +558,6 @@ pub(crate) fn plan_block_places(
                     element: *element,
                     count: *len,
                     is_lane: true,
-                    is_text: false,
                 }),
                 MemberKind::Text { element, len } => leaves.push(PlannedLeaf {
                     default: LeafDefault::Lane {
@@ -421,7 +568,6 @@ pub(crate) fn plan_block_places(
                     element: *element,
                     count: *len,
                     is_lane: true,
-                    is_text: true,
                 }),
                 MemberKind::Struct(inner) => {
                     let inner = layouts.get(inner)?.as_ref().ok()?;
@@ -475,7 +621,6 @@ pub(crate) fn plan_block_places(
                 element,
                 count: values,
                 is_lane: true,
-                is_text: false,
             });
         }
         Some(())
@@ -483,7 +628,7 @@ pub(crate) fn plan_block_places(
 
     let mut blocks = Vec::new();
     for (path, type_id) in global_path_types {
-        if !is_root(path) || host_owned(path) {
+        if !is_root(path) {
             continue;
         }
         let mut leaves = Vec::new();
@@ -541,8 +686,9 @@ impl InstanceBlockPlan {
     /// The AOT data symbol holding this block.
     pub(crate) fn symbol(&self) -> String {
         format!(
-            "stasis_state_block_{:08x}_{:016x}",
-            self.key.0 as u32, self.key.1
+            "stasis_state_block_{}_{:016x}",
+            self.path.replace('.', "__"),
+            self.key.1
         )
     }
 
@@ -630,33 +776,30 @@ pub(crate) fn plan_instance_blocks(
 ) -> Vec<InstanceBlockPlan> {
     plan_block_places(global_path_types, collection_infos, layouts, type_table)
         .into_iter()
-        // Native text keeps its registered storage until its length cells move
-        // into blocks too.
-        .filter(|block| block.leaves.iter().all(|leaf| !leaf.is_text))
         .map(|block| {
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            fnv(&mut digest, block.path.as_bytes());
+            fnv(&mut digest, &block.count.to_le_bytes());
             let leaves = block
                 .leaves
                 .into_iter()
                 .map(|leaf| {
                     let (kind, width) = storage_kind(leaf.element);
-                    let (collection_hash, field_hash) = match &leaf.default {
-                        LeafDefault::Scalar(path) => {
-                            (crate::backend::emit::hash_global_path(path), 0)
+                    let (collection, field) = match &leaf.default {
+                        LeafDefault::Scalar(path) => (path.as_str(), ""),
+                        LeafDefault::Lane { collection, field } => {
+                            (collection.as_str(), field.as_str())
                         }
-                        LeafDefault::Lane { collection, field } => (
-                            crate::backend::emit::hash_global_path(collection),
-                            if field.is_empty() {
-                                0
-                            } else {
-                                crate::backend::emit::hash_foreach_field_suffix(field)
-                            },
-                        ),
                     };
+                    for name in [collection, field] {
+                        fnv(&mut digest, name.as_bytes());
+                        fnv(&mut digest, &[0]);
+                    }
                     BlockLeaf {
                         field: stasis_dynload::StateBlockField {
                             kind,
-                            collection_hash,
-                            field_hash,
+                            collection: stasis_dynload::StateName::of(collection),
+                            field: stasis_dynload::StateName::of(field),
                             offset: leaf.offset as usize,
                             len: leaf.is_lane.then_some(leaf.count as usize),
                         },
@@ -666,19 +809,14 @@ pub(crate) fn plan_instance_blocks(
                     }
                 })
                 .collect::<Vec<_>>();
-            let mut digest = 0xcbf2_9ce4_8422_2325u64;
-            fnv(&mut digest, block.path.as_bytes());
-            fnv(&mut digest, &block.count.to_le_bytes());
             for leaf in &leaves {
                 let field = &leaf.field;
                 fnv(&mut digest, &[field.kind as u8]);
-                fnv(&mut digest, &field.collection_hash.to_le_bytes());
-                fnv(&mut digest, &field.field_hash.to_le_bytes());
                 fnv(&mut digest, &field.offset.to_le_bytes());
                 fnv(&mut digest, &field.len.unwrap_or(0).to_le_bytes());
             }
             InstanceBlockPlan {
-                key: (crate::backend::emit::hash_global_path(&block.path), digest),
+                key: (stasis_dynload::StateName::of(&block.path), digest),
                 path: block.path,
                 bytes: block.bytes as usize,
                 leaves,
@@ -791,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn text_fields_are_wasm_block_lanes_but_native_keeps_them_out_of_blocks() {
+    fn text_fields_are_block_lanes() {
         let (layouts, mut types) = plan(&[(
             "Label",
             vec![field("width", "i32"), field("text", "ascii[16]")],
@@ -809,8 +947,6 @@ mod tests {
         assert!(places[0]
             .leaves
             .iter()
-            .any(|leaf| leaf.is_text && leaf.count == 16));
-        // Native text length cells are not in blocks yet, so native places none.
-        assert!(plan_instance_blocks(&globals, &collections, &layouts, &types).is_empty());
+            .any(|leaf| leaf.element == TYPE_ID_U8 && leaf.count == 16));
     }
 }

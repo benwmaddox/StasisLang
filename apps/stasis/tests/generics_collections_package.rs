@@ -66,7 +66,7 @@ fn write_zero_view_fixture(project: &Path) {
     fs::create_dir_all(project.join("src")).expect("create zero-view package source directory");
     fs::write(
         project.join("stasis.json"),
-        r#"{"manifest_version":1,"name":"generic_zero_view_handles","entry":"src/main.stasis","tests":"tests","output":"build","web":{"entry":"src/main.stasis"}}"#,
+        r#"{"manifest_version":1,"name":"generic_zero_views","entry":"src/main.stasis","tests":"tests","output":"build","web":{"entry":"src/main.stasis"}}"#,
     )
     .expect("write zero-view package manifest");
     fs::write(
@@ -121,7 +121,7 @@ function render(): void {
     .expect("write zero-view package source");
 }
 
-fn execute_zero_view_handle_fixture(package: &Path) -> std::process::Output {
+fn execute_zero_view_fixture(package: &Path) -> std::process::Output {
     Command::new("node")
         .arg("-e")
         .arg(
@@ -133,30 +133,15 @@ const start = marker.length;
 const end = source.indexOf(';\n', start);
 const game = JSON.parse(source.slice(start, end));
 if (game.collectionViewAbiVersion !== 3) throw new Error('expected collectionViewAbiVersion 3');
-const byHandle = new Map(Object.values(game.memory || {})
-  .filter(layout => Number.isSafeInteger(layout?.handle))
-  .map(layout => [layout.handle | 0, layout]));
 let instance;
-const resolve = reference => {
-  const layout = byHandle.get(reference | 0);
-  if (!layout) throw new Error(`unknown collection handle ${reference}`);
-  return layout;
-};
-function memcpy_i32(destinationHandle, destinationIndex, sourceHandle, sourceIndex, count) {
-  if (!Number.isInteger(count) || count <= 0) return;
-  const destination = resolve(destinationHandle);
-  const sourceLayout = resolve(sourceHandle);
-  if (destination.length < destinationIndex + count || sourceLayout.length < sourceIndex + count) {
-    throw new Error('collection handle bounds check failed');
+// An array argument is its data address, element count, and the addresses of
+// its `.length` and `.char_length`.
+function memcpy_i32(to, toCount, _toLength, _toChars, toIndex, from, fromCount, _fromLength, _fromChars, fromIndex, count) {
+  if (toCount < toIndex + count || fromCount < fromIndex + count) {
+    throw new Error('array bounds check failed');
   }
-  const view = new DataView(instance.exports.memory.buffer);
-  const values = [];
-  for (let index = 0; index < count; index += 1) {
-    values.push(view.getInt32(sourceLayout.offset + (sourceIndex + index) * sourceLayout.stride, true));
-  }
-  values.forEach((value, index) => {
-    view.setInt32(destination.offset + (destinationIndex + index) * destination.stride, value, true);
-  });
+  const words = new Int32Array(instance.exports.memory.buffer);
+  words.copyWithin(to / 4 + toIndex, from / 4 + fromIndex, from / 4 + fromIndex + count);
 }
 WebAssembly.instantiate(fs.readFileSync(`${root}/game.wasm`), { env: { sys_memcpy_i32: memcpy_i32 } })
   .then(({ instance: value }) => { instance = value; process.stdout.write(String(instance.exports.main())); })
@@ -343,7 +328,7 @@ WebAssembly.instantiate(module, {}).then(instance => {
 }
 
 #[test]
-fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
+fn generic_collections_web_package_addresses_zero_capacity_views() {
     let project = temp_dir();
     write_zero_view_fixture(&project);
 
@@ -380,25 +365,15 @@ fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
         "source.values",
         "destination.values",
     ];
-    let mut handles = std::collections::BTreeSet::new();
     for path in paths {
         let layout = memory
             .get(path)
             .unwrap_or_else(|| panic!("missing retained memory layout {path}"));
         assert!(
-            layout["handle"].as_i64().is_some(),
-            "layout {path} omitted its opaque collection handle"
-        );
-        assert!(
             layout["offset"].as_u64().is_some(),
             "layout {path} omitted its physical memory offset"
         );
-        assert!(
-            handles.insert(layout["handle"].as_i64().expect("collection handle")),
-            "duplicate collection handle in layout {path}"
-        );
     }
-    assert_eq!(handles.len(), paths.len());
 
     let empty_a = &memory["empty_a.values"];
     let empty_b = &memory["empty_b.values"];
@@ -413,14 +388,11 @@ fn generic_collections_web_package_emits_versioned_handles_for_zero_views() {
         empty_a["offset"], source["offset"],
         "zero-capacity collection storage must not reserve physical bytes"
     );
-    assert_ne!(empty_a["handle"], empty_b["handle"]);
-    assert_ne!(empty_a["handle"], source["handle"]);
-    assert_ne!(empty_b["handle"], source["handle"]);
 
-    let execution = execute_zero_view_handle_fixture(&package);
+    let execution = execute_zero_view_fixture(&package);
     assert!(
         execution.status.success(),
-        "handle-based Wasm execution failed: stdout={} stderr={}",
+        "zero-view Wasm execution failed: stdout={} stderr={}",
         String::from_utf8_lossy(&execution.stdout),
         String::from_utf8_lossy(&execution.stderr)
     );
