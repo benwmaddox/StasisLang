@@ -1043,16 +1043,19 @@ impl JitProcess {
             false,
         )
         .map_err(crate::compiler::CompileError::Backend)?;
-        crate::backend::emit::attach_view_descriptor_plans(
-            &mut direct_storage,
-            &analysis.global_path_types,
-            &analysis.collection_infos,
-            &analysis.named_struct_field_types,
+        let block_addresses = state_blocks
+            .iter()
+            .map(|(plan, base)| {
+                let address = crate::backend::emit::BlockAddress::Fixed(*base);
+                (plan.path.clone(), address)
+            })
+            .collect();
+        direct_storage.struct_views = Arc::new(crate::backend::emit::StructViewStorage::new(
+            &analysis,
             self.compiler.types(),
-        );
+            &block_addresses,
+        ));
         bake_state_block_addresses(&mut direct_storage, &state_blocks)
-            .map_err(crate::compiler::CompileError::Backend)?;
-        crate::backend::emit::materialize_jit_view_descriptors(&mut direct_storage)
             .map_err(crate::compiler::CompileError::Backend)?;
         let plan_started = Instant::now();
         let patch_plan = plan_patch(
@@ -10359,7 +10362,7 @@ function main(): i32 { return read(0); }
                 "unexpected {function} provenance; summaries={summaries:#?}"
             );
         }
-        // Whole structs and elements share one descriptor addressing path, so mixed
+        // Whole structs and elements share one address rule, so mixed
         // callers need neither a runtime branch nor a runtime lookup.
         let leaf_clif = process.clif_for_function_name("leaf").expect("leaf CLIF");
         assert!(

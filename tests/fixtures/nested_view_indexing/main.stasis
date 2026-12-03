@@ -9,7 +9,27 @@ struct App {
     a: Row[ROW_COUNT];
 }
 
+// Text shares the block with the fields a view reaches.
+struct Title {
+    marks: i32[2];
+    text: ascii[6];
+    width: i32;
+}
+
 global app: App;
+global title: Title;
+
+function fill_title(target: Title, width: i32): void {
+    target.width = width;
+    target.marks[1] = target.width + 1;
+}
+
+function title_is_intact(): bool {
+    title.text[0] = 72;
+    title.text[5] = 33;
+    fill_title(title, 7);
+    return title.width == 7 && title.marks[0] == 0 && title.marks[1] == 8 && title.text[0] == 72 && title.text[5] == 33;
+}
 
 function selected_column(): i32 {
     return VALUE_COUNT - 1;
@@ -28,6 +48,9 @@ function main(): i32 {
         return -1;
     }
     if (app.a[1].b[app.a[0].b[1]] != 41) {
+        return -1;
+    }
+    if (!title_is_intact()) {
         return -1;
     }
     return app.a[row].b[selected_column()];

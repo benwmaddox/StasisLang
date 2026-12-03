@@ -88,7 +88,7 @@ fn pointer_loads(clif: &str) -> usize {
 fn a_struct_global_field_is_reached_without_loading_its_address() {
     let _lock = jit_test_lock();
     let process = compile(4);
-    for function in ["player_x", "set_player_x", "enemy_hp"] {
+    for function in ["player_x", "set_player_x", "enemy_hp", "hp_of"] {
         let clif = process
             .clif_for_function_name(function)
             .unwrap_or_else(|| panic!("{function} CLIF"));
@@ -98,13 +98,6 @@ fn a_struct_global_field_is_reached_without_loading_its_address() {
             "{function} loads a storage address before the value:\n{clif}"
         );
     }
-    // A struct passed as a view reaches its field through the descriptor entry alone.
-    let view = process.clif_for_function_name("hp_of").expect("hp_of CLIF");
-    assert_eq!(
-        pointer_loads(view),
-        1,
-        "a view field should load only its descriptor entry:\n{view}"
-    );
     // A global outside any struct keeps its slot.
     let loose = process
         .clif_for_function_name("bump_loose")
