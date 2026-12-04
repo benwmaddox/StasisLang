@@ -199,6 +199,15 @@ fn nested_struct_views_match_jit_linked_aot_and_executable_wasm() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "42,true,true,true");
 }
 
+struct RecorderReset(std::path::PathBuf);
+
+impl Drop for RecorderReset {
+    fn drop(&mut self) {
+        std::env::remove_var(stasis_dynload::ASSET_EXTERN_SEAM_EVIDENCE_ENV);
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[test]
 fn stdlib_sprites_load_through_nested_struct_fields() {
     let recording = std::env::temp_dir().join(format!(
@@ -208,6 +217,7 @@ fn stdlib_sprites_load_through_nested_struct_fields() {
     let _ = fs::remove_file(&recording);
     // Records sprite loads instead of opening a window.
     std::env::set_var(stasis_dynload::ASSET_EXTERN_SEAM_EVIDENCE_ENV, &recording);
+    let _reset = RecorderReset(recording.clone());
 
     let mut jit = JitProcess::new();
     jit.set_project_root(
