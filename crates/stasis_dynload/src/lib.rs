@@ -23,7 +23,9 @@ pub use dynamic_library::{atomic_rename_no_replace, Library};
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod jit_unwind;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use jit_unwind::register_jit_unwind_table;
+pub use jit_unwind::{
+    has_jit_unwind_data_for_test, register_jit_unwind_table, unwind_jit_trap_for_test,
+};
 
 #[cfg(feature = "cross-atlas-research")]
 mod cross_atlas_research;
