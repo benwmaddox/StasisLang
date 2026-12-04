@@ -12534,6 +12534,81 @@ function main(): i32 { return read(0); }
     }
 
     #[test]
+    fn instrumented_jit_reports_scalars_and_omits_bindings_held_by_address() {
+        let source = r#"enum Mood { Waiting, Happy, }
+struct Rig { tag: i32; }
+struct Camp { spare: Rig[2]; }
+global a: Camp;
+global numbers: i32[3];
+function f(self: Camp, rigs: Rig[], values: i32[], label: ascii[], mood: Mood): i32 {
+    let rig: Rig = self.spare[1];
+    let alias: i32[] = values;
+    let owned: i32[2];
+    owned[0] = rig.tag + rigs[1].tag;
+    let score: i32 = owned[0] + alias[0] + label.length;
+    return score;
+}
+function main(): i32 {
+    a.spare[1].tag = 4;
+    numbers[0] = 3;
+    return f(a, a.spare, numbers, "hi", Mood.Happy);
+}
+"#;
+        let mut process = JitProcess::new();
+        process
+            .set_debug_instrumentation(true)
+            .expect("enable instrumentation");
+        process.upsert_file("src/main.stasis", source);
+        process.compile().expect("instrumented compile");
+        let f = process
+            .debug_metadata()
+            .values()
+            .find(|metadata| metadata.name == "f")
+            .cloned()
+            .expect("f debug metadata");
+        let return_offset = u32::try_from(source.find("return score").expect("return statement"))
+            .expect("source offset fits u32");
+        let return_site = f
+            .sites
+            .iter()
+            .find(|site| site.source_offset == return_offset)
+            .expect("return debug site")
+            .site_id;
+        stasis_dynload::enable_jit_debugger([(f.function_id, return_site)]);
+
+        let controller = std::thread::spawn(move || {
+            let stop =
+                stasis_dynload::wait_for_jit_debug_stop(0, std::time::Duration::from_secs(2))
+                    .expect("stop before return");
+            let frame = stop.frames.last().expect("f frame");
+            let values = frame
+                .values
+                .iter()
+                .map(|(slot, value)| match value {
+                    stasis_dynload::JitDebugValue::I64 { value, .. } => {
+                        (f.variables[slot].clone(), *value)
+                    }
+                    other => panic!("unexpected debug value {other:?}"),
+                })
+                .collect::<BTreeMap<_, _>>();
+            stasis_dynload::resume_jit_debugger(stasis_dynload::JitDebugResume::Continue)
+                .expect("continue JIT");
+            values
+        });
+
+        let result = process
+            .execute_i32_noarg_by_name("main")
+            .expect("execute instrumented main");
+        let values = controller.join().expect("debug controller");
+        stasis_dynload::disable_jit_debugger();
+        assert_eq!(result, 13);
+        assert_eq!(
+            values,
+            BTreeMap::from([("mood".to_string(), 1), ("score".to_string(), 13)])
+        );
+    }
+
+    #[test]
     fn jit_process_supports_i32_let_and_if_shape() {
         let mut process = JitProcess::new();
         process.upsert_file(
