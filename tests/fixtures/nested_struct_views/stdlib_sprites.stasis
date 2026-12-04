@@ -1,0 +1,59 @@
+// Stdlib sprite structs held inside a game struct, used through a struct
+// parameter and through a struct array element. main returns 42, or the number
+// of the failed check.
+import "../../../src/stdlib/graphics.stasis";
+
+struct ArtMeadow {
+    sky: Sprite;
+    front: Sprite;
+    gerbil: SpriteSheet;
+    front_at: f32;
+}
+
+global art_meadows: ArtMeadow[2];
+
+function load(self: ArtMeadow): bool {
+    return self.sky.load_from("assets/sky.png", 2000, 575) && self.front.load_from("assets/front.png", 2000, 120) && self.gerbil.load_from(
+        "assets/gerbil.png",
+        3,
+        4,
+        320,
+        256
+    );
+}
+
+function draw_front(self: ArtMeadow): void {
+    self.front.draw(self.front_at, 0.0, 255, 0);
+}
+
+function load_gerbil(style: i32): bool {
+    return art_meadows[style].gerbil.load_from("assets/gerbil.png", 3, 4, 320, 256);
+}
+
+function main(): i32 {
+    if (!load_gerbil(1)) {
+        return 1;
+    }
+    if (art_meadows[1].gerbil.columns != 3 || art_meadows[1].gerbil.rows != 4) {
+        return 2;
+    }
+    if (art_meadows[1].gerbil.width != 960 || art_meadows[1].gerbil.cell_height != 256) {
+        return 3;
+    }
+    if (art_meadows[0].gerbil.columns != 0 || art_meadows[1].sky.width != 0) {
+        return 4;
+    }
+    if (!art_meadows[0].load()) {
+        return 5;
+    }
+    if (art_meadows[0].sky.width != 2000 || art_meadows[0].front.height != 120) {
+        return 6;
+    }
+    if (art_meadows[0].gerbil.rows != 4 || art_meadows[1].front.width != 0) {
+        return 7;
+    }
+    art_meadows[0].draw_front();
+    let style: i32 = 0;
+    art_meadows[style].front.draw(1.0, 2.0, 255, 0);
+    return 42;
+}
