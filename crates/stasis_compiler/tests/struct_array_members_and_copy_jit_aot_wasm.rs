@@ -87,11 +87,7 @@ fn run_wasm(wasm: &WasmProcess, runs: &[(&str, bool)]) {
     let path = std::env::temp_dir().join(format!("{}.wasm", unique("struct_copy")));
     fs::write(&path, wasm.module_bytes()).expect("write Wasm module");
     for (function, traps) in runs {
-        let export = if *traps {
-            format!("stasis_host_v1_{function}")
-        } else {
-            (*function).to_string()
-        };
+        let export = format!("stasis_host_v1_{function}");
         let output = Command::new("node")
             .args([
                 "-e",
@@ -217,4 +213,52 @@ fn foreach_walks_array_of_structs_fields_across_backends() {
 #[test]
 fn whole_struct_copies_between_views_match_across_backends() {
     check_backends("copy_struct", &["trap_copy_source", "trap_copy_target"]);
+}
+
+#[test]
+fn unsupported_struct_copies_are_diagnosed_by_every_backend() {
+    const DECLARATIONS: &str = "struct Pic { image: i32; }
+struct Tile { image: i32; }
+struct Bag { items: i32[2]; }
+struct Holder { a: Pic; b: Pic; tile: Tile; x: Bag; y: Bag; }
+global holder: Holder;
+";
+    for (statement, expected) in [
+        (
+            "self.a += self.b;",
+            "struct copy assignment only supports '=' for 'self.a'",
+        ),
+        (
+            "self.a = self.tile;",
+            "struct copy assignment to 'self.a' requires a 'Pic' value",
+        ),
+        (
+            "self.a = 3;",
+            "struct copy assignment to 'self.a' requires a 'Pic' value",
+        ),
+        ("self.x = self.y;", "field 'items' is an array"),
+    ] {
+        let source = format!(
+            "{DECLARATIONS}function change(self: Holder): void {{ {statement} }}
+function main(): i32 {{ holder.change(); return 0; }}
+"
+        );
+        let mut jit = JitProcess::new();
+        jit.upsert_file("diagnostic.stasis", &source);
+        let mut aot = AotProcess::new();
+        aot.upsert_file("diagnostic.stasis", &source);
+        let mut wasm = WasmProcess::new();
+        wasm.upsert_file("diagnostic.stasis", &source);
+        for (backend, result) in [
+            ("JIT", format!("{:?}", jit.compile().map(|_| ()))),
+            ("AOT", format!("{:?}", aot.compile().map(|_| ()))),
+            ("Wasm", format!("{:?}", wasm.compile().map(|_| ()))),
+        ] {
+            let unescaped = result.replace("\'", "'");
+            assert!(
+                unescaped.starts_with("Err") && unescaped.contains(expected),
+                "{backend} `{statement}`: {result}"
+            );
+        }
+    }
 }

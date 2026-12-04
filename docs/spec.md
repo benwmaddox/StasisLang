@@ -1067,6 +1067,17 @@ a struct parameter (`self.sky.draw(...)`), an array element, a local view, or a
 (`docs/state_blocks.md`) and keeps the owner's element index, so the owner's
 bounds check applies.
 
+An array-of-structs field of a struct view (`self.spare`, `self.rig.spare`, a
+`foreach` item's field) can be passed to a `T[]` parameter or iterated with
+`foreach`. Both reach the member's own storage inside the owner.
+
+`target = source` between two struct values of one type (`self.a = self.b`,
+`self.a = source`, `all[i].a = single.b`) copies every scalar field, nested
+structs included. Both element indices are checked before the first store. Only
+`=` applies. A copy into a struct view of a type that holds a fixed array is a
+compile error. Assigning to a view local or parameter binding itself is still
+not a copy (section 6.3).
+
 Receiver-owned fixed arrays of named structs support scalar field reads and
 writes, such as `self.bones[index].parent` and `self.bones[index].local_x`.
 The receiver retains its owner's storage identity through nested calls. Indexed

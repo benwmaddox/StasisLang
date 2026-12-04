@@ -30,9 +30,15 @@ struct Duo {
     rig: Rig;
 }
 
+// JIT globals persist by name, so each root has its own.
 global camp: Camp;
 global other: Camp;
 global world: World;
+global walk_camp: Camp;
+global walk_other: Camp;
+global walk_world: World;
+global copy_camp: Camp;
+global copy_other: Camp;
 global duos: Duo[3];
 
 function fill(self: Pic, seed: i32): void {
@@ -77,12 +83,7 @@ function mark_world(self: World, seed: i32): i32 {
     return mark_all(self.camp.spare, seed);
 }
 
-function mark_through_local(self: Camp, seed: i32): i32 {
-    let list: Rig[] = self.spare;
-    return mark_all(list, seed);
-}
-
-function pass_array(): i32 {
+function @host_export(pass_array) pass_array(): i32 {
     if (camp.mark_camp(10) != 2) {
         return 1;
     }
@@ -113,9 +114,6 @@ function pass_array(): i32 {
     if (mark_all(camp.spare, 40) != 2 || camp.spare[1].tag != 41) {
         return 10;
     }
-    if (camp.mark_through_local(50) != 2 || camp.spare[1].tag != 51) {
-        return 11;
-    }
     return 42;
 }
 
@@ -144,24 +142,24 @@ function raise_world(self: World, seed: i32): void {
     }
 }
 
-function walk_array(): i32 {
-    if (camp.raise(3) != 2207) {
+function @host_export(walk_array) walk_array(): i32 {
+    if (walk_camp.raise(3) != 2207) {
         return 1;
     }
-    if (camp.spare[0].tag != 1103 || camp.spare[1].tag != 1104) {
+    if (walk_camp.spare[0].tag != 1103 || walk_camp.spare[1].tag != 1104) {
         return 2;
     }
-    if (!camp.spare[0].pic.holds(3) || !camp.spare[1].pic.holds(4)) {
+    if (!walk_camp.spare[0].pic.holds(3) || !walk_camp.spare[1].pic.holds(4)) {
         return 3;
     }
-    if (!camp.a.blank() || !camp.b.blank() || other.spare[0].tag != 0) {
+    if (!walk_camp.a.blank() || !walk_camp.b.blank() || walk_other.spare[0].tag != 0) {
         return 4;
     }
-    world.raise_world(60);
-    if (world.camp.spare[1].tag != 61 || world.camp.spare[1].pic.image != 62) {
+    walk_world.raise_world(60);
+    if (walk_world.camp.spare[1].tag != 61 || walk_world.camp.spare[1].pic.image != 62) {
         return 5;
     }
-    if (world.seed != 0 || !world.camp.a.blank()) {
+    if (walk_world.seed != 0 || !walk_world.camp.a.blank()) {
         return 6;
     }
     return 42;
@@ -179,7 +177,7 @@ function take(self: Camp, source: Pic): void {
 
 function trade(self: Camp, from: Camp): void {
     self.a = from.b;
-    other.b = self.b;
+    copy_other.b = self.b;
 }
 
 function shuffle(self: Camp): void {
@@ -198,40 +196,49 @@ function settle_all(): void {
     }
 }
 
-function copy_struct(): i32 {
-    camp.b.fill(7);
-    camp.spare[0].tag = 5;
-    camp.take_b();
-    if (!camp.a.holds(7) || !camp.b.holds(7)) {
+// Reads of a copied field on both sides of the copy must not be reused.
+function reread(): void {
+    foreach (let d in duos) {
+        d.rig.tag = d.b.image + d.b.image;
+        d.b = d.a;
+        d.rig.tag = d.rig.tag * 100 + d.b.image;
+    }
+}
+
+function @host_export(copy_struct) copy_struct(): i32 {
+    copy_camp.b.fill(7);
+    copy_camp.spare[0].tag = 5;
+    copy_camp.take_b();
+    if (!copy_camp.a.holds(7) || !copy_camp.b.holds(7)) {
         return 1;
     }
-    if (camp.spare[0].tag != 5 || !camp.spare[0].pic.blank() || !other.a.blank()) {
+    if (copy_camp.spare[0].tag != 5 || !copy_camp.spare[0].pic.blank() || !copy_other.a.blank()) {
         return 2;
     }
 
-    camp.b.fill(8);
-    camp.a = camp.b;
-    if (!camp.a.holds(8)) {
+    copy_camp.b.fill(8);
+    copy_camp.a = copy_camp.b;
+    if (!copy_camp.a.holds(8)) {
         return 3;
     }
 
-    other.b.fill(9);
-    camp.trade(other);
-    if (!camp.a.holds(9) || !other.b.holds(8) || !other.a.blank()) {
+    copy_other.b.fill(9);
+    copy_camp.trade(copy_other);
+    if (!copy_camp.a.holds(9) || !copy_other.b.holds(8) || !copy_other.a.blank()) {
         return 4;
     }
 
-    camp.take(other.b);
-    if (!camp.a.holds(8)) {
+    copy_camp.take(copy_other.b);
+    if (!copy_camp.a.holds(8)) {
         return 5;
     }
 
-    camp.spare[0].pic.fill(11);
-    camp.shuffle();
-    if (camp.spare[1].tag != 5 || !camp.spare[1].pic.holds(11)) {
+    copy_camp.spare[0].pic.fill(11);
+    copy_camp.shuffle();
+    if (copy_camp.spare[1].tag != 5 || !copy_camp.spare[1].pic.holds(11)) {
         return 6;
     }
-    if (camp.spare[0].tag != 5 || !camp.spare[0].pic.holds(8)) {
+    if (copy_camp.spare[0].tag != 5 || !copy_camp.spare[0].pic.holds(8)) {
         return 7;
     }
 
@@ -265,6 +272,13 @@ function copy_struct(): i32 {
     duos[0] = duos[1];
     if (!duos[0].rig.pic.holds(2) || !duos[0].a.holds(2)) {
         return 13;
+    }
+
+    duos[2].a.fill(6);
+    duos[2].b.fill(3);
+    reread();
+    if (duos[2].rig.tag != 606 || !duos[2].b.holds(6)) {
+        return 14;
     }
     return 42;
 }

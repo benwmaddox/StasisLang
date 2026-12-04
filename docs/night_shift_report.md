@@ -2577,3 +2577,21 @@ it and compares the caller's registers. It fails with the old encoder.
 
 Verification: `nested_struct_views_jit_aot_wasm` runs the fixture in the JIT,
 linked Windows AOT and Wasm, and runs the stdlib sprite shape in the JIT.
+
+## 2026-12-04: Struct-array fields of views, and whole-struct copies
+
+- `self.spare` can now be passed as a `T[]` argument and iterated with
+  `foreach` in the JIT and AOT. The member's address is the owner's block plus
+  a compile-time offset, computed once at the call or before the loop.
+- `self.a = self.b`, and other copies between struct views of one type, now
+  work in JIT, AOT and Wasm: one load and store per scalar field, both element
+  checks before the first store. Copies of types that hold arrays are compile
+  errors.
+- A global path copy whose path starts at a parameter or local with a global's
+  name now copies through that binding, not the global.
+- Still unsupported: arrays of structs inside array elements, and (JIT only) a
+  local alias of an array of structs (`let list: Rig[] = self.spare;`).
+
+Verification: `struct_array_members_and_copy_jit_aot_wasm` runs each gap in the
+JIT, linked Windows AOT and Wasm, including the copy bounds traps, and checks
+the rejected copy forms in all three compilers.
