@@ -58,6 +58,16 @@ function render(): i32 {
 - Check `font_status` before publishing text layout. Web font loading and
   metric calibration can be asynchronous.
 
+## Image formats
+
+Sprites load from SVG, PNG, JPEG, and WebP (still images, including transparency).
+PNG and SVG are built in. JPEG and WebP decoders are optional additions to a final
+build: packaging links one into a Windows executable or Android app, or copies its
+library beside a shared desktop runtime, only when the packaged assets contain that
+format. Formats are recognized by content. A game without those files carries no
+decoder code. The `stasis play` and `record` runtime loads the decoder libraries
+that ship beside it. iOS packages do not add these decoders.
+
 ## Sprite flip and tint
 
 `draw_sprite_styled(sprite_ref, x, y, w, h, rotation, flip_x, flip_y, tint)`,
