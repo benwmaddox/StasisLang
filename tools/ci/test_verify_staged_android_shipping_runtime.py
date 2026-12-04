@@ -25,6 +25,7 @@ SOURCE_HASHES = {
     "stasis_runtime": "1" * 64,
     "sdl3": "2" * 64,
     "sdl3_image": "3" * 64,
+    "libwebp": "5" * 64,
 }
 COMPILE_CONTRACT = {
     "build_type": "Release",
@@ -94,7 +95,7 @@ class StagedAndroidShippingRuntimeTests(unittest.TestCase):
             "cxx_runtime": "c++_static",
             "runtime_abi_version": 2,
             "graphics_abi_version": 4,
-            "dependencies": {"sdl3": "3.4.10", "sdl3_image": "3.4.4"},
+            "dependencies": {"sdl3": "3.4.10", "sdl3_image": "3.4.4", "libwebp": "1.6.0"},
             "source_hashes": dict(SOURCE_HASHES),
             "compile_contract": dict(COMPILE_CONTRACT),
             "libraries": {

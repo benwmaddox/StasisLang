@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(stasis_graphics C CXX)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/stasis_desktop_adapter_links.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/stasis_image_decoders.cmake")
 
 # Prefer static CRT when possible (for single-exe bundling).
 if(MSVC)
@@ -68,6 +69,11 @@ option(
     OFF
 )
 option(STASIS_MOBILE_RUNTIME_BUILD_TESTS "Build mobile runtime lifecycle tests" OFF)
+option(
+    STASIS_BUILD_IMAGE_DECODER_KIT
+    "Build every optional raster decoder as a static library for release kits"
+    OFF
+)
 option(STASIS_SVG_BUILD_TESTS "Build the ThorVG SVG bridge smoke and evaluation tests" OFF)
 option(STASIS_GRAPHICS_BUILD_TESTS "Build native renderer contract tests" OFF)
 option(
@@ -308,9 +314,26 @@ function(configure_stasis_target target is_static)
     endif()
 endfunction()
 
+if(STASIS_BUILD_IMAGE_DECODER_KIT)
+    stasis_add_static_image_decoder(jpg)
+    stasis_add_static_image_decoder(webp)
+endif()
+if(NOT _stasis_monolith_use_prebuilt_dependencies)
+    foreach(_stasis_format IN LISTS STASIS_IMAGE_DECODERS)
+        stasis_add_static_image_decoder(${_stasis_format})
+    endforeach()
+endif()
+
 if(STASIS_GRAPHICS_BUILD_SHARED)
     add_library(stasis_graphics SHARED)
     configure_stasis_target(stasis_graphics OFF)
+    target_compile_definitions(stasis_graphics PRIVATE STASIS_IMAGE_PLUGINS=1)
+    if(NOT WIN32)
+        target_compile_definitions(stasis_graphics PRIVATE _GNU_SOURCE)
+        target_link_libraries(stasis_graphics PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    stasis_add_image_decoder_plugin(jpg stasis_graphics)
+    stasis_add_image_decoder_plugin(webp stasis_graphics)
 
     # On Windows, use .def file for explicit exports
     if(WIN32)
@@ -448,6 +471,32 @@ if(STASIS_GRAPHICS_BUILD_TESTS AND (TARGET stasis_graphics_static OR TARGET stas
     add_test(NAME stasis_sprite_atlas_reservation_test COMMAND stasis_sprite_atlas_reservation_test)
     set_tests_properties(stasis_sprite_atlas_reservation_test PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy")
+
+    # Shared runtime: decoders load from the libraries beside it. Static
+    # runtime: they are linked and registered the way a final build does it.
+    add_executable(stasis_image_formats_test tests/stasis_image_formats_test.c)
+    if(TARGET stasis_graphics)
+        target_link_libraries(stasis_image_formats_test PRIVATE stasis_graphics)
+        set_target_properties(stasis_image_formats_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    else()
+        stasis_add_static_image_decoder(jpg)
+        stasis_add_static_image_decoder(webp)
+        target_link_libraries(stasis_image_formats_test PRIVATE
+            stasis_graphics_static stasis_image_jpg stasis_image_webp)
+        target_compile_definitions(stasis_image_formats_test PRIVATE
+            STASIS_LINK_IMAGE_JPG=1 STASIS_LINK_IMAGE_WEBP=1)
+    endif()
+    target_link_libraries(stasis_image_formats_test PRIVATE
+        $<IF:$<TARGET_EXISTS:SDL3::SDL3>,SDL3::SDL3,SDL3::SDL3-static>)
+    target_include_directories(stasis_image_formats_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(stasis_image_formats_test PRIVATE
+        STASIS_TEST_IMAGE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/image-formats"
+        STASIS_TEST_IMAGE_OUTPUT="${CMAKE_CURRENT_BINARY_DIR}/image-formats-frame.bmp")
+    add_test(NAME stasis_image_formats_contract COMMAND stasis_image_formats_test)
+    set_tests_properties(stasis_image_formats_contract PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
+        TIMEOUT 60)
 
     if(NOT STASIS_MOBILE_PLATFORM)
         get_filename_component(_stasis_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -591,6 +640,19 @@ if(STASIS_BUILD_MONOLITH)
         stasis_monolith
         PRIVATE "${STASIS_MONOLITH_AOT_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(stasis_monolith PRIVATE stasis_mobile_runtime)
+    if(_stasis_monolith_use_prebuilt_dependencies)
+        foreach(_stasis_format IN LISTS STASIS_IMAGE_DECODERS)
+            set(_stasis_decoder "${_stasis_monolith_prebuilt_lib_dir}/stasis_image_${_stasis_format}.lib")
+            if(NOT EXISTS "${_stasis_decoder}")
+                message(FATAL_ERROR
+                    "This game ships ${_stasis_format} images, but the prebuilt Windows runtime is missing ${_stasis_decoder}")
+            endif()
+            add_library(stasis_image_${_stasis_format} STATIC IMPORTED)
+            set_target_properties(stasis_image_${_stasis_format} PROPERTIES
+                IMPORTED_LOCATION "${_stasis_decoder}")
+        endforeach()
+    endif()
+    stasis_link_image_decoders(stasis_monolith)
     if(STASIS_MONOLITH_ADAPTER_SYSTEM_LINKS)
         stasis_resolve_desktop_adapter_system_links(
             _stasis_monolith_adapter_system_links

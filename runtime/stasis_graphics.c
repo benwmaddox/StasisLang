@@ -5,6 +5,10 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3_image/SDL_image.h>
+#include "stasis_image_formats.h"
+#if defined(STASIS_IMAGE_PLUGINS) && !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 /* SDL3's public platform contract covers both device and simulator builds.
  * Keep the legacy compiler spelling as a fallback for older Apple toolchains. */
@@ -3043,6 +3047,122 @@ STASIS_EXPORT int stasis_test_svg_bake_alpha_contract(const char* path, int* par
 }
 #endif
 
+/* ---- Optional raster decoders ------------------------------------------- */
+
+static StasisImageDecodeFn g_image_decoders[STASIS_IMAGE_FORMAT_COUNT];
+static const char* const g_image_format_names[STASIS_IMAGE_FORMAT_COUNT] = { "jpg", "webp" };
+
+void stasis_image_register_decoder(int format, StasisImageDecodeFn decode) {
+    if (format >= 0 && format < STASIS_IMAGE_FORMAT_COUNT) g_image_decoders[format] = decode;
+}
+
+#if defined(STASIS_IMAGE_PLUGINS)
+/* Loads stasis_image_<format> from the directory holding this runtime only. */
+static StasisImageDecodeFn load_image_decoder_plugin(int format) {
+    char module_path[1024];
+#if defined(_WIN32)
+    HMODULE module = NULL;
+    wchar_t wide[1024];
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)(const void*)&g_image_decoders, &module)) return NULL;
+    DWORD length = GetModuleFileNameW(module, wide, 1024);
+    if (length == 0 || length >= 1024 ||
+        !WideCharToMultiByte(CP_UTF8, 0, wide, -1, module_path, (int)sizeof(module_path), NULL, NULL)) {
+        return NULL;
+    }
+    const char* prefix = "";
+    const char* extension = ".dll";
+#else
+    Dl_info info;
+    if (!dladdr((const void*)&g_image_decoders, &info) || !info.dli_fname) return NULL;
+    if (SDL_strlcpy(module_path, info.dli_fname, sizeof(module_path)) >= sizeof(module_path)) return NULL;
+    const char* prefix = "lib";
+#if defined(__APPLE__)
+    const char* extension = ".dylib";
+#else
+    const char* extension = ".so";
+#endif
+#endif
+    char* slash = strrchr(module_path, '/');
+    char* backslash = strrchr(module_path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+    char directory[1024] = "./";
+    if (slash) {
+        slash[1] = '\0';
+        SDL_strlcpy(directory, module_path, sizeof(directory));
+    }
+    char plugin_path[1200];
+    char symbol[64];
+    SDL_snprintf(plugin_path, sizeof(plugin_path), "%s%sstasis_image_%s%s",
+                 directory, prefix, g_image_format_names[format], extension);
+    SDL_snprintf(symbol, sizeof(symbol), "stasis_image_decode_%s", g_image_format_names[format]);
+    SDL_SharedObject* library = SDL_LoadObject(plugin_path);
+    if (!library) return NULL;
+    StasisImageDecodeFn decode = (StasisImageDecodeFn)SDL_LoadFunction(library, symbol);
+    if (!decode) SDL_UnloadObject(library);
+    return decode;
+}
+#endif
+
+static int sniff_image_format(const unsigned char* data, size_t size) {
+    if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+        return STASIS_IMAGE_FORMAT_JPG;
+    }
+    if (size >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0) {
+        return STASIS_IMAGE_FORMAT_WEBP;
+    }
+    return -1;
+}
+
+/*
+ * IMG_Load for PNG; JPEG and WebP (recognized by content) go to their optional
+ * decoder when this build carries it. image_path is opened through SDL IO, so
+ * Android package assets work.
+ */
+static SDL_Surface* load_raster_surface(const char* image_path) {
+    unsigned char header[12];
+    size_t header_size = 0;
+    SDL_IOStream* io = SDL_IOFromFile(image_path, "rb");
+    if (io) {
+        header_size = SDL_ReadIO(io, header, sizeof(header));
+        SDL_CloseIO(io);
+    }
+    const int format = sniff_image_format(header, header_size);
+    if (format < 0) return IMG_Load(image_path);
+
+#if defined(STASIS_IMAGE_PLUGINS)
+    if (!g_image_decoders[format]) g_image_decoders[format] = load_image_decoder_plugin(format);
+#endif
+    StasisImageDecodeFn decode = g_image_decoders[format];
+    if (!decode) {
+        /* A platform SDL_image may still handle it (the iOS framework). */
+        SDL_Surface* platform = IMG_Load(image_path);
+        if (!platform) {
+            SDL_SetError("this build has no %s decoder", g_image_format_names[format]);
+        }
+        return platform;
+    }
+
+    size_t size = 0;
+    unsigned char* data = (unsigned char*)SDL_LoadFile(image_path, &size);
+    if (!data) return NULL;
+    SDL_Surface* surface = NULL;
+    int width = 0, height = 0;
+    if (decode(data, size, NULL, 0, &width, &height) &&
+        width > 0 && height > 0 && width <= 16384 && height <= 16384) {
+        surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_RGBA32);
+        if (surface && (surface->pitch != width * 4 || !decode(data, size, (unsigned char*)surface->pixels,
+                               (size_t)surface->pitch * (size_t)height, &width, &height))) {
+            SDL_DestroySurface(surface);
+            surface = NULL;
+        }
+    }
+    SDL_free(data);
+    if (!surface) SDL_SetError("could not decode %s image", g_image_format_names[format]);
+    return surface;
+}
+
 static int bake_raster_to_rgba_sized(const char* resolved_path, int max_w, int max_h,
                                      unsigned char** out_pixels, int* out_w, int* out_h,
                                      StasisSpriteSourceInfo* source_info) {
@@ -3063,7 +3183,7 @@ static int bake_raster_to_rgba_sized(const char* resolved_path, int max_w, int m
         if (!stasis_asset_package_name(resolved_path, package_name, sizeof(package_name))) return 0;
         image_path = package_name;
     }
-    SDL_Surface* loaded = IMG_Load(image_path);
+    SDL_Surface* loaded = load_raster_surface(image_path);
     if (!loaded) {
         fprintf(stderr, "bake_raster_to_rgba_sized: IMG_Load failed for %s: %s\n", resolved_path, SDL_GetError());
         return 0;

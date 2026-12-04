@@ -6,6 +6,8 @@ set(STASIS_NETWORK_ENABLED @STASIS_NETWORK_ENABLED@)
 set(STASIS_NETWORK_CLIENT_ENABLED @STASIS_NETWORK_CLIENT_ENABLED@)
 set(STASIS_ANDROID_RUNTIME_MODE "@STASIS_ANDROID_RUNTIME_MODE@")
 set(STASIS_ANDROID_RUNTIME_VARIANT "@STASIS_ANDROID_RUNTIME_VARIANT@")
+# Optional raster decoders this game's assets need ("jpg;webp"); empty adds none.
+set(STASIS_IMAGE_DECODERS "@STASIS_IMAGE_DECODERS@" CACHE STRING "" FORCE)
 if(NOT STASIS_ANDROID_RUNTIME_MODE STREQUAL "source" AND
    NOT STASIS_ANDROID_RUNTIME_MODE STREQUAL "prebuilt")
     message(FATAL_ERROR "Android runtime mode must be source or prebuilt")
@@ -146,6 +148,11 @@ else()
     stasis_import_prebuilt(stasis_sdl3_prebuilt libraries sdl3)
     stasis_import_prebuilt(stasis_sdl3_image_prebuilt libraries sdl3_image)
     stasis_import_prebuilt(stasis_thorvg_prebuilt libraries thorvg)
+    foreach(format IN LISTS STASIS_IMAGE_DECODERS)
+        stasis_import_prebuilt(stasis_image_${format} libraries image_${format})
+        set_target_properties(stasis_image_${format} PROPERTIES
+            INTERFACE_LINK_LIBRARIES m)
+    endforeach()
     set_target_properties(stasis_mobile_runtime_prebuilt PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES "${STASIS_PREBUILT_RUNTIME}/include/stasis")
     set_target_properties(stasis_sdl3_prebuilt stasis_sdl3_image_prebuilt PROPERTIES
@@ -185,6 +192,11 @@ target_link_libraries(main PRIVATE
     ${STASIS_THORVG_TARGET}
     log
     android)
+foreach(format IN LISTS STASIS_IMAGE_DECODERS)
+    string(TOUPPER ${format} format_upper)
+    target_compile_definitions(main PRIVATE STASIS_LINK_IMAGE_${format_upper}=1)
+    target_link_libraries(main PRIVATE stasis_image_${format})
+endforeach()
 target_compile_options(main PRIVATE -Oz -ffunction-sections -fdata-sections -flto)
 target_link_options(main PRIVATE
     -flto

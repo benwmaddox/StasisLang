@@ -1176,6 +1176,36 @@ pub(crate) fn retain_snapshot_assets(
     Ok(resolved.retain_paths(&validation.resolved_paths))
 }
 
+/// Optional raster decoders needed by the files at `paths` (directories are
+/// walked). Formats are recognized by content, as the runtime does. PNG is
+/// always built in, so a PNG-only game needs none.
+pub(crate) fn required_image_decoders(paths: &[PathBuf]) -> Result<Vec<&'static str>, String> {
+    let mut needed = BTreeSet::new();
+    let mut pending = paths.to_vec();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            let entries = std::fs::read_dir(&path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            for entry in entries {
+                let entry = entry
+                    .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+                pending.push(entry.path());
+            }
+        } else if path.is_file() {
+            let mut header = Vec::with_capacity(12);
+            std::fs::File::open(&path)
+                .and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 12), &mut header))
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                needed.insert("jpg");
+            } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP".as_slice()) {
+                needed.insert("webp");
+            }
+        }
+    }
+    Ok(needed.into_iter().collect())
+}
+
 pub(crate) fn resolve_snapshot_assets(
     project_dir: &Path,
     snapshot: &ProgramSnapshot,
@@ -1804,5 +1834,37 @@ mod tests {
         assert_eq!(retained.assets.len(), 1);
         assert_eq!(retained.assets[0].entry.id, "used");
         std::fs::remove_dir_all(root).ok();
+    }
+}
+
+#[cfg(test)]
+mod image_decoder_tests {
+    use super::*;
+
+    #[test]
+    fn image_decoders_follow_packaged_file_content() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "stasis_image_decoders_{}_{stamp}",
+            std::process::id()
+        ));
+        let nested = root.join("assets/art");
+        std::fs::create_dir_all(&nested).expect("create asset fixture");
+        std::fs::write(nested.join("hero.png"), [0x89, b'P', b'N', b'G']).expect("png");
+        std::fs::write(nested.join("note.txt"), b"hi").expect("short file");
+        let needed = || required_image_decoders(std::slice::from_ref(&root)).expect("scan");
+        assert!(needed().is_empty(), "a PNG-only game links no decoder");
+        std::fs::write(nested.join("sky.jpg"), [0xFF, 0xD8, 0xFF, 0xE0]).expect("jpg");
+        assert_eq!(needed(), ["jpg"]);
+        // Recognized by content, as the runtime does, not by file name.
+        std::fs::write(nested.join("art.png"), b"RIFF1234WEBPVP8 ").expect("webp");
+        assert_eq!(needed(), ["jpg", "webp"]);
+        assert!(required_image_decoders(&[root.join("missing")])
+            .expect("missing paths ship nothing")
+            .is_empty());
+        std::fs::remove_dir_all(&root).expect("remove fixture");
     }
 }

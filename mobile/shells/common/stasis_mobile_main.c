@@ -38,6 +38,15 @@ int stasis_audio_voice_is_playing(int voice_handle);
 #endif
 #include "stasis_mobile_runtime.h"
 #include "stasis_network_join_card.h"
+#if defined(STASIS_LINK_IMAGE_JPG) || defined(STASIS_LINK_IMAGE_WEBP)
+#include "stasis_image_formats.h"
+#endif
+#if defined(STASIS_LINK_IMAGE_JPG)
+int stasis_image_decode_jpg(const unsigned char *, size_t, unsigned char *, size_t, int *, int *);
+#endif
+#if defined(STASIS_LINK_IMAGE_WEBP)
+int stasis_image_decode_webp(const unsigned char *, size_t, unsigned char *, size_t, int *, int *);
+#endif
 #if defined(STASIS_DESKTOP_NATIVE_ADAPTER)
 #include "stasis_desktop_adapter.h"
 #endif
@@ -864,6 +873,13 @@ static int stasis_desktop_adapter_failed(const char *hook, int32_t result) {
 #endif
 
 int SDL_main(int argc, char **argv) {
+    /* Only the decoders this game's assets need are linked into the build. */
+#if defined(STASIS_LINK_IMAGE_JPG)
+    stasis_image_register_decoder(STASIS_IMAGE_FORMAT_JPG, stasis_image_decode_jpg);
+#endif
+#if defined(STASIS_LINK_IMAGE_WEBP)
+    stasis_image_register_decoder(STASIS_IMAGE_FORMAT_WEBP, stasis_image_decode_webp);
+#endif
     stasis_mobile_set_external_url_opener(stasis_open_external_url);
     uint8_t *replay_bytes = NULL;
     size_t replay_byte_count = 0U;
