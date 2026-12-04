@@ -90,6 +90,15 @@ the block. A struct view reaches the bytes (`self.hud[i]`), not the length.
 A struct that contains one of these is rejected as a view parameter with a clear diagnostic. There
 is no hashed fallback.
 
+An array of structs inside each element of a struct array (`rows: Row[8]` where `Row` holds
+`cells: Cell[4]`) also keeps the whole outer array, and any struct holding it, out of blocks. The
+layout rule above can address it, but a field of `cells` is then split into one run per row, while
+the per-field entries (host seeding, inspection, replay, migration, hot swap) describe one unbroken
+lane. Supporting it means giving those entries and every consumer a stride. Until then, using such
+a struct as a view is a compile error in JIT, AOT and Wasm that names the field and suggests a
+separate global array. Wasm rejects the declaration itself. JIT and AOT still allow direct and
+`foreach` access to the other fields; `cells` itself is not reachable on any target.
+
 ## Status
 
 1. Done: JIT state blocks. The runtime reserves one block per root instance when compiling and

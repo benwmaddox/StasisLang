@@ -238,15 +238,15 @@ fn dynamic_receiver_struct_array_bounds_trap_in_native_jit() {
 
 #[test]
 fn receiver_struct_array_whole_element_and_type_mismatch_are_stable_errors() {
-    let whole_element = FIXTURE.replace(
+    let scalar_source = FIXTURE.replace(
         "self.bones[index].parent = parent;",
-        "self.bones[index] = receiver_right.bones[0];",
+        "self.bones[index] = parent;",
     );
-    assert_ne!(whole_element, FIXTURE, "whole-element mutation must apply");
-    let whole_error = configured_compile_error(&whole_element);
+    assert_ne!(scalar_source, FIXTURE, "whole-element mutation must apply");
+    let whole_error = configured_compile_error(&scalar_source);
     assert_eq!(
         whole_error,
-        "Backend(\"local indexed collection access requires field path for struct elements\")",
+        "Backend(\"struct copy assignment to 'self.bones[...]' requires a 'ReceiverBone' value\")",
         "whole-element diagnostic contract"
     );
 
@@ -268,6 +268,34 @@ fn receiver_struct_array_whole_element_and_type_mismatch_are_stable_errors() {
         layout_error,
         "Backend(\"struct indexed copy assignment requires matching field layout for 'left[...]' and 'right[...]'\")",
         "mismatched struct layout diagnostic contract"
+    );
+}
+
+#[test]
+fn receiver_struct_array_whole_element_copies_every_field() {
+    let source = format!(
+        "{FIXTURE}
+function receiver_take(self: ReceiverRig, index: i32): void {{
+    self.bones[index] = receiver_right.bones[0];
+}}
+
+function receiver_copy_probe(): i32 {{
+    receiver_right.receiver_configure(0, 7, 91.5, 271.25);
+    receiver_left.receiver_take(5);
+    if (!receiver_left.receiver_check(5, 7, 91.5, 271.25)) {{
+        return 1;
+    }}
+    if (receiver_left.bones[4].precise != 0.0 || receiver_left.bones[6].precise != 0.0) {{
+        return 2;
+    }}
+    return 0;
+}}
+"
+    );
+    let process = configured_jit(&["receiver_copy_probe"], &source);
+    assert_eq!(
+        process.execute_i32_noarg_by_name("receiver_copy_probe"),
+        Ok(0)
     );
 }
 
