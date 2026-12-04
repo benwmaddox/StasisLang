@@ -261,14 +261,6 @@ fn receiver_struct_array_whole_element_and_type_mismatch_are_stable_errors() {
         "mismatched scalar diagnostic contract"
     );
 
-    let nested_value_error = configured_compile_error(
-        "struct Transform { x: f32; }\nstruct Bone { transform: Transform; }\nstruct Rig { bones: Bone[2]; }\nglobal rig: Rig;\nfunction consume(value: Transform): i32 { return 0; }\nfunction read_nested(self: Rig, index: i32): i32 { return consume(self.bones[index].transform); }\nfunction receiver_struct_array_probe(): i32 { return rig.read_nested(0); }\n",
-    );
-    assert_eq!(
-        nested_value_error, "Backend(\"unknown local indexed collection field path 'transform'\")",
-        "nested struct-valued field diagnostic contract"
-    );
-
     let layout_error = configured_compile_error(
         "struct A { value: i32; }\nstruct B { value: i32; extra: f32; }\nglobal left: A[1];\nglobal right: B[1];\nfunction receiver_struct_array_probe(): i32 { left[0] = right[0]; return 0; }\n",
     );

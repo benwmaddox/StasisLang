@@ -1,0 +1,251 @@
+// Nested struct fields used as struct values through a struct parameter and a
+// struct array element. main returns 42, or the number of the failed check.
+enum ImageRef {
+    Invalid = 0,
+    Valid = 1,
+}
+
+struct Picture {
+    image_ref: ImageRef;
+    width: i32;
+    height: i32;
+}
+
+struct Sheet {
+    image_ref: ImageRef;
+    columns: i32;
+    scale: f32;
+    frames: i32[3];
+}
+
+struct Rig {
+    tag: i32;
+    sheet: Sheet;
+}
+
+struct Meadow {
+    sky: Picture;
+    front: Picture;
+    gerbil: Sheet;
+    rig: Rig;
+    front_at: f32;
+}
+
+// An array of structs is only storable inside a struct that is not itself an
+// array element.
+struct Camp {
+    spare: Rig[2];
+    meadow: Meadow;
+}
+
+global meadows: Meadow[3];
+global single: Meadow;
+global camp: Camp;
+
+function load(self: Picture, width: i32, height: i32): bool {
+    self.image_ref = ImageRef.Valid;
+    self.width = width;
+    self.height = height;
+    return true;
+}
+
+function load(self: Sheet, columns: i32): bool {
+    self.image_ref = ImageRef.Valid;
+    self.columns = columns;
+    self.scale = 1.5;
+    self.frames[2] = columns + 1;
+    return true;
+}
+
+function area(self: Picture): i32 {
+    return self.width * self.height;
+}
+
+function total(self: Sheet): i32 {
+    return self.columns + self.frames[2];
+}
+
+function load_all(self: Meadow, seed: i32): bool {
+    return self.sky.load(seed, 2) && self.front.load(seed + 1, 3) && self.gerbil.load(seed + 2) && self.rig.sheet.load(seed + 3);
+}
+
+function sum(self: Meadow): i32 {
+    return self.sky.area() + self.front.area() + self.gerbil.total() + self.rig.sheet.total();
+}
+
+// 2s + 3(s + 1) + (2(s + 2) + 1) + (2(s + 3) + 1) = 9s + 15
+function expected(seed: i32): i32 {
+    return 9 * seed + 15;
+}
+
+function load_element(style: i32, columns: i32): bool {
+    return meadows[style].gerbil.load(columns);
+}
+
+function bump(self: Meadow): void {
+    self.gerbil.columns += 10;
+    self.front_at += 0.5;
+}
+
+function load_through_local(style: i32): i32 {
+    let gerbil: Sheet = meadows[style].gerbil;
+    gerbil.columns = 70;
+    let front: Picture = single.front;
+    front.width = 8;
+    return gerbil.total() + front.width;
+}
+
+function load_through_local_parent(style: i32): i32 {
+    let meadow: Meadow = meadows[style];
+    meadow.rig.sheet.load(30);
+    return meadow.rig.sheet.total();
+}
+
+function load_through_foreach(): void {
+    foreach (let meadow, i in meadows) {
+        meadow.sky.load(i + 1, 10);
+    }
+}
+
+function load_list(all: Meadow[], at: i32): bool {
+    return all[at].rig.sheet.load(50);
+}
+
+function load_camp(self: Camp): i32 {
+    self.spare[1].sheet.load(60);
+    self.meadow.rig.sheet.load(61);
+    return self.spare[1].sheet.total() + self.meadow.rig.sheet.total() + self.spare[0].sheet.total();
+}
+
+function mark(self: Rig, tag: i32): void {
+    self.tag = tag;
+}
+
+function mark_spare(self: Camp, at: i32): void {
+    self.spare[at].mark(at + 5);
+    self.spare[at].sheet.load(at + 70);
+}
+
+function main(): i32 {
+    if (!single.load_all(100)) {
+        return 1;
+    }
+    if (single.sum() != expected(100)) {
+        return 2;
+    }
+    if (!meadows[1].load_all(200)) {
+        return 3;
+    }
+    if (meadows[1].sum() != expected(200)) {
+        return 4;
+    }
+    let style: i32 = 2;
+    if (!meadows[style].load_all(300)) {
+        return 5;
+    }
+    if (meadows[style].sum() != expected(300)) {
+        return 6;
+    }
+    // Neighbouring elements and neighbouring fields are untouched.
+    if (meadows[0].sum() != 0) {
+        return 7;
+    }
+    if (meadows[1].sum() != expected(200)) {
+        return 8;
+    }
+    if (camp.load_camp() != 121 + 123) {
+        return 9;
+    }
+    if (camp.spare[1].sheet.columns != 60 || camp.meadow.rig.sheet.columns != 61) {
+        return 28;
+    }
+
+    camp.mark_spare(0);
+    if (camp.spare[0].tag != 5 || camp.spare[0].sheet.columns != 70) {
+        return 29;
+    }
+    if (camp.spare[1].tag != 0 || camp.spare[1].sheet.columns != 60) {
+        return 30;
+    }
+
+    if (!load_element(0, 40)) {
+        return 10;
+    }
+    if (meadows[0].gerbil.columns != 40) {
+        return 11;
+    }
+    if (meadows[0].gerbil.total() != 81) {
+        return 12;
+    }
+    if (meadows[0].front.width != 0 || meadows[0].rig.sheet.columns != 0) {
+        return 13;
+    }
+    if (meadows[1].gerbil.columns != 202) {
+        return 14;
+    }
+
+    meadows[style].bump();
+    single.bump();
+    if (meadows[style].gerbil.columns != 312) {
+        return 15;
+    }
+    if (single.gerbil.columns != 112) {
+        return 16;
+    }
+    if (meadows[style].front_at != 0.5) {
+        return 17;
+    }
+
+    // gerbil.frames[2] is still 41 from load_element.
+    if (load_through_local(0) != 70 + 41 + 8) {
+        return 18;
+    }
+    if (meadows[0].gerbil.columns != 70 || single.front.width != 8) {
+        return 19;
+    }
+    if (load_through_local_parent(0) != 61) {
+        return 20;
+    }
+    if (meadows[0].rig.sheet.frames[2] != 31) {
+        return 21;
+    }
+
+    load_through_foreach();
+    if (meadows[0].sky.width != 1 || meadows[2].sky.width != 3) {
+        return 22;
+    }
+    if (meadows[2].sky.height != 10) {
+        return 23;
+    }
+
+    if (!load_list(meadows, 1)) {
+        return 24;
+    }
+    if (meadows[1].rig.sheet.total() != 101) {
+        return 25;
+    }
+    if (meadows[1].rig.sheet.scale != 1.5) {
+        return 26;
+    }
+    if (meadows[1].rig.tag != 0) {
+        return 27;
+    }
+    return 42;
+}
+
+function @host_export(trap_negative) trap_negative(): i32 {
+    let style: i32 = 0 - 1;
+    meadows[style].gerbil.load(1);
+    return 0;
+}
+
+function @host_export(trap_upper) trap_upper(): i32 {
+    let style: i32 = 3;
+    meadows[style].gerbil.load(1);
+    return 0;
+}
+
+function @host_export(trap_member) trap_member(): i32 {
+    camp.mark_spare(2);
+    return 0;
+}

@@ -7,7 +7,7 @@
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, array_comparison_error, build_compile_analysis_cache,
     compute_files_fingerprint, enum_member_ranges, fixed_array_lane_type_and_len, is_enum_type,
-    is_i32_numeric_type, is_nested_fixed_array_collection_path,
+    is_i32_numeric_type, is_nested_fixed_array_collection_path, is_nested_struct_path,
     resolve_extern_call_signatures_with, ConstantValue,
 };
 use crate::backend::hash::hash_string_literal;
@@ -4803,11 +4803,69 @@ fn struct_view_source_index_is_prevalidated(
     Ok(context.struct_collections.contains_key(collection_path))
 }
 
+/// `value` split into the struct view that holds a nested struct and the member
+/// path to it: `self.sheet` or `meadows[i].sheet`. `None` for anything else.
+fn nested_struct_source<'a>(
+    value: &'a SimpleExpr,
+    context: &EncodeContext<'_>,
+) -> Option<(SimpleExpr, &'a str)> {
+    let (parent, path) = match value {
+        SimpleExpr::Identifier(name) => {
+            if context.locals.contains_key(name) || context.foreach.contains_key(name) {
+                return None;
+            }
+            let (head, path) = name.split_once('.')?;
+            if !context.locals.contains_key(head) && !context.foreach.contains_key(head) {
+                return None;
+            }
+            (SimpleExpr::Identifier(head.to_string()), path)
+        }
+        SimpleExpr::IndexedPath {
+            collection_path,
+            index,
+            suffix,
+            nested_index: None,
+        } if !suffix.is_empty() => (
+            SimpleExpr::IndexedPath {
+                collection_path: collection_path.clone(),
+                index: index.clone(),
+                suffix: String::new(),
+                nested_index: None,
+            },
+            suffix.as_str(),
+        ),
+        _ => return None,
+    };
+    let parent_type = infer_struct_view_type(&parent, context)?;
+    is_nested_struct_path(parent_type, path, context.named_structs).then_some((parent, path))
+}
+
 fn encode_struct_view_expr(
     value: &SimpleExpr,
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<TypeId, String> {
+    if let Some((parent, path)) = nested_struct_source(value, context) {
+        let parent_type = encode_struct_view_expr(&parent, context, out)?;
+        let (start, type_id) = context.struct_blocks.nested_struct(parent_type, path)?;
+        // The nested block starts `len * start` bytes into the parent's and
+        // has the same element and count: only the base word changes.
+        let (index, len) = (context.scratch_i32_b, context.scratch_i32_c);
+        for local in [len, index] {
+            out.push(0x21);
+            uleb(local, out);
+        }
+        out.push(0x20);
+        uleb(len, out);
+        out.push(0x41);
+        sleb(start as i32, out);
+        out.extend([0x6c, 0x6a]);
+        for local in [index, len] {
+            out.push(0x20);
+            uleb(local, out);
+        }
+        return Ok(type_id);
+    }
     match value {
         SimpleExpr::Identifier(name) => {
             if let Some(binding) = context.locals.get(name) {
@@ -6430,9 +6488,11 @@ fn infer_web_call_argument_type(value: &SimpleExpr, context: &EncodeContext<'_>)
             collection_path,
             suffix,
             ..
-        } => memory_binding(context, collection_path, suffix)
-            .ok()
-            .map(|binding| binding.type_id),
+        } => infer_struct_view_type(value, context).or_else(|| {
+            memory_binding(context, collection_path, suffix)
+                .ok()
+                .map(|binding| binding.type_id)
+        }),
         SimpleExpr::Unary { operand, .. } => infer_web_call_argument_type(operand, context),
         SimpleExpr::Call { .. } | SimpleExpr::Binary { .. } => None,
     }
@@ -6632,6 +6692,14 @@ fn resolve_call(
 }
 
 fn infer_struct_view_type(value: &SimpleExpr, context: &EncodeContext<'_>) -> Option<TypeId> {
+    if let Some((parent, path)) = nested_struct_source(value, context) {
+        let parent_type = infer_struct_view_type(&parent, context)?;
+        return context
+            .struct_blocks
+            .nested_struct(parent_type, path)
+            .ok()
+            .map(|(_, type_id)| type_id);
+    }
     match value {
         SimpleExpr::Identifier(name) => context
             .locals
