@@ -490,12 +490,15 @@ pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool) -> Vec<u8> {
 }
 
 /// The standard `target_features` custom section. Tools such as `wasm-opt`
-/// reject SIMD and bulk memory instructions unless the module declares them.
-/// Once the section exists, `wasm-opt` turns off every feature it does not
-/// list, so it also declares multivalue, which text and struct returns use.
-/// A module without byte operations gets no section and keeps the defaults.
+/// reject SIMD, bulk memory and multivalue unless the module declares them.
+/// `multivalue` is set when any function type has more than one result, as
+/// functions returning text or an array do. A module with byte operations
+/// always lists it. A module that needs none of these gets no section. A
+/// section also lists mutable globals, which every module may export, so it
+/// does not depend on the tool enabling that by default.
 pub(super) fn append_target_features_section(
     ops: impl IntoIterator<Item = ByteOp>,
+    multivalue: bool,
     module: &mut Vec<u8>,
 ) {
     let ops = ops.into_iter().collect::<Vec<_>>();
@@ -506,10 +509,13 @@ pub(super) fn append_target_features_section(
     if ops.iter().any(|op| op.uses_simd()) {
         features.push("simd128");
     }
+    if multivalue || !features.is_empty() {
+        features.push("multivalue");
+    }
     if features.is_empty() {
         return;
     }
-    features.push("multivalue");
+    features.push("mutable-globals");
     let mut payload = Vec::new();
     string("target_features", &mut payload);
     uleb(features.len() as u32, &mut payload);

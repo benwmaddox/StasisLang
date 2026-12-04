@@ -2655,3 +2655,19 @@ Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1260 passed);
 
 Verification: `cargo test -p stasis_compiler -- --test-threads=1`;
 `cargo test -p stasis --bin stasis dap -- --test-threads=1`; `cargo fmt --all`.
+
+## 2026-12-04: web packages with text or array returns failed in wasm-opt
+
+- `stasis package --target web` failed with "Tuples are not allowed unless
+  multivalue is enabled". Since #989 a function returning text or an array has
+  four Wasm results, but the module declared `multivalue` only when the program
+  also called a bulk byte operation.
+- The module now declares it whenever any function type has more than one
+  result. A features section also lists `mutable-globals`, which the games
+  need. A module that needs no section is unchanged.
+- Gap: `configured_wasm_opt_produces_a_valid_release_module` feeds wasm-opt an
+  empty module and runs only when `STASIS_WASM_OPT` is set.
+
+Verification: `cargo test -p stasis_compiler -p stasis_browser_compiler
+--no-fail-fast -- --test-threads=1` (1284 passed); four games packaged for web with `wasm-opt -Oz` and loaded in
+headless Chrome with no console errors.
