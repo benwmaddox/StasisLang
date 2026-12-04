@@ -3157,15 +3157,15 @@ fn emit_debug_value(
                 .call(debug.value_f64, &[slot_value, type_value, value]);
         }
         _ => {
-            if builder.func.dfg.value_type(value) != types::I32 {
-                return Err(format!(
-                    "unsupported debug value type id {type_id} for '{name}'"
-                ));
-            }
-            let value = if type_id == TYPE_ID_I32 {
-                builder.ins().sextend(types::I64, value)
-            } else {
-                builder.ins().uextend(types::I64, value)
+            let value = match builder.func.dfg.value_type(value) {
+                types::I64 => value,
+                types::I32 if type_id == TYPE_ID_I32 => builder.ins().sextend(types::I64, value),
+                types::I32 => builder.ins().uextend(types::I64, value),
+                _ => {
+                    return Err(format!(
+                        "unsupported debug value type id {type_id} for '{name}'"
+                    ))
+                }
             };
             builder
                 .ins()

@@ -12609,6 +12609,76 @@ function main(): i32 {
     }
 
     #[test]
+    fn instrumented_jit_reports_i64_values_without_extension() {
+        use crate::frontend::types::TYPE_ID_I64;
+
+        let source = r#"function f(seed: i64): i32 {
+    let wide: i64 = seed * 100000;
+    let negative: i64 = seed - seed - seed;
+    return 7;
+}
+function main(): i32 {
+    let seed: i64 = 50000;
+    return f(seed);
+}
+"#;
+        let mut process = JitProcess::new();
+        process
+            .set_debug_instrumentation(true)
+            .expect("enable instrumentation");
+        process.upsert_file("src/main.stasis", source);
+        process.compile().expect("instrumented compile");
+        let f = process
+            .debug_metadata()
+            .values()
+            .find(|metadata| metadata.name == "f")
+            .cloned()
+            .expect("f debug metadata");
+        let return_offset = u32::try_from(source.find("return 7").expect("return statement"))
+            .expect("source offset fits u32");
+        let return_site = f
+            .sites
+            .iter()
+            .find(|site| site.source_offset == return_offset)
+            .expect("return debug site")
+            .site_id;
+        stasis_dynload::enable_jit_debugger([(f.function_id, return_site)]);
+
+        let controller = std::thread::spawn(move || {
+            let stop =
+                stasis_dynload::wait_for_jit_debug_stop(0, std::time::Duration::from_secs(2))
+                    .expect("stop before return");
+            let frame = stop.frames.last().expect("f frame");
+            let values = ["seed", "wide", "negative"]
+                .map(|name| frame.values.get(&debug_variable_slot(name)).copied());
+            stasis_dynload::resume_jit_debugger(stasis_dynload::JitDebugResume::Continue)
+                .expect("continue JIT");
+            values
+        });
+
+        let result = process
+            .execute_i32_noarg_by_name("main")
+            .expect("execute instrumented main");
+        let values = controller.join().expect("debug controller");
+        stasis_dynload::disable_jit_debugger();
+        assert_eq!(result, 7);
+        let expected = [50_000, 5_000_000_000, -50_000].map(|value| {
+            Some(stasis_dynload::JitDebugValue::I64 {
+                type_tag: i32::from(TYPE_ID_I64),
+                value,
+            })
+        });
+        assert_eq!(values, expected);
+        assert_eq!(
+            process
+                .program_snapshot()
+                .and_then(|snapshot| snapshot.type_info(TYPE_ID_I64))
+                .map(|info| info.name.as_str()),
+            Some("i64")
+        );
+    }
+
+    #[test]
     fn jit_process_supports_i32_let_and_if_shape() {
         let mut process = JitProcess::new();
         process.upsert_file(
