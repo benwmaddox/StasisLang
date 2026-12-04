@@ -2566,6 +2566,18 @@ results on 17 games and 500 generated programs.
 Verification: `jit_windows_unwind` traps inside JIT code, lets Windows unwind
 it and compares the caller's registers. It fails with the old encoder.
 
+## 2026-12-04: Nested struct fields through parameters and elements
+
+- `self.sheet`, `rows[i].sheet`, foreach items, view locals and
+  `self.items[i]` can now be passed as struct views. The nested view is the
+  owner's view with its base moved `len * start` bytes, with the same index and
+  bounds check.
+- Still unsupported: arrays of structs inside array elements, whole-struct copy
+  through a parameter, and (JIT only) passing or iterating `self.items`.
+
+Verification: `nested_struct_views_jit_aot_wasm` runs the fixture in the JIT,
+linked Windows AOT and Wasm, and runs the stdlib sprite shape in the JIT.
+
 ## 2026-12-04: Wasm array fields of viewed array elements
 
 - The web build rejected an array field reached through a struct parameter

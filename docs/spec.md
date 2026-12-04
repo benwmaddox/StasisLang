@@ -1058,7 +1058,14 @@ indexed elements:
 ```stasis
 state.ui.aura.draw(24.0, 36.0, 255, 0);
 state.enemies[i].damage(5);
+meadows[style].gerbil.load_from("assets/gerbil.png", 3, 4, 320, 256);
 ```
+
+A nested struct field is a struct view wherever its owner is one: a global,
+a struct parameter (`self.sky.draw(...)`), an array element, a local view, or a
+`foreach` item. Its block is a fixed offset into the owner's block
+(`docs/state_blocks.md`) and keeps the owner's element index, so the owner's
+bounds check applies.
 
 Receiver-owned fixed arrays of named structs support scalar field reads and
 writes, such as `self.bones[index].parent` and `self.bones[index].local_x`.

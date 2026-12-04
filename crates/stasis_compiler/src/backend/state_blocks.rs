@@ -246,6 +246,35 @@ impl StructBlocks {
         leaf_place(&self.layouts, struct_type, suffix)
     }
 
+    /// The struct nested at the dotted member path `path` of `struct_type`: the
+    /// bytes per element before its sub-block, and its type.
+    pub(crate) fn nested_struct(
+        &self,
+        struct_type: TypeId,
+        path: &str,
+    ) -> Result<(u64, TypeId), String> {
+        self.require_placed(struct_type)?;
+        let mut current = struct_type;
+        let mut start = 0u64;
+        for segment in path.split('.') {
+            let layout = self
+                .layouts
+                .get(&current)
+                .ok_or_else(|| format!("type {current} has no block layout"))?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let member = layout
+                .member(segment)
+                .ok_or_else(|| format!("struct has no member '{segment}' (in '{path}')"))?;
+            let MemberKind::Struct(inner) = member.kind else {
+                return Err(format!("'{path}' does not name a nested struct"));
+            };
+            start += member.start;
+            current = inner;
+        }
+        Ok((start, current))
+    }
+
     /// An array of `len` structs that is member `field` of `struct_type`:
     /// the member's start, `len`, the element type and its size.
     pub(crate) fn struct_array_member(

@@ -3387,6 +3387,20 @@ pub(crate) fn resolve_fixed_array_extent(
         _ => None,
     }
 }
+/// Whether `path` names a struct nested in `struct_type`. The leaf map holds
+/// only the fields below it (`sheet.columns`), never `sheet` itself.
+pub(crate) fn is_nested_struct_path(
+    struct_type: TypeId,
+    path: &str,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> bool {
+    let prefix = format!("{path}.");
+    named_struct_field_types
+        .get(&struct_type)
+        .and_then(|fields| fields.range(prefix.clone()..).next())
+        .is_some_and(|(field, _)| field.starts_with(&prefix))
+}
+
 pub(crate) fn is_struct_view_type(
     type_id: TypeId,
     named_struct_field_types: &NamedStructFieldTypeMap,
