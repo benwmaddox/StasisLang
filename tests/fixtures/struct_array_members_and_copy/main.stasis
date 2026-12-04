@@ -196,6 +196,11 @@ function settle_all(): void {
     }
 }
 
+// The parameter, not the global of the same name, is copied.
+function take_shadowed(camp: Camp): void {
+    camp.a = camp.b;
+}
+
 // Reads of a copied field on both sides of the copy must not be reused.
 function reread(): void {
     foreach (let d in duos) {
@@ -279,6 +284,12 @@ function @host_export(copy_struct) copy_struct(): i32 {
     reread();
     if (duos[2].rig.tag != 606 || !duos[2].b.holds(6)) {
         return 14;
+    }
+
+    copy_other.b.fill(12);
+    take_shadowed(copy_other);
+    if (!copy_other.a.holds(12) || !camp.a.blank()) {
+        return 15;
     }
     return 42;
 }

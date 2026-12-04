@@ -1233,7 +1233,7 @@ fn negative_generic_collection_fixtures_keep_expected_diagnostics() {
     assert!(
         format!("{error:?}")
             .to_lowercase()
-            .contains("requires field path"),
+            .contains("field 'values' is an array"),
         "unsupported composite element copy diagnostic was not specific: {error:?}"
     );
 }
