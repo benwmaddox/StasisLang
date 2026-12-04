@@ -4919,11 +4919,70 @@ fn freeze_desktop_native_adapter_source(
     Ok(resolved)
 }
 
+/// Optional decoders for the images a desktop package ships.
+fn packaged_image_decoders(
+    backend: &IncrementalCompilerBackend,
+    project_dir: &Path,
+    entry_file: Option<&Path>,
+) -> Result<Vec<&'static str>, String> {
+    let snapshot = backend
+        .last_program_snapshot
+        .as_ref()
+        .ok_or_else(|| "AOT program snapshot missing during packaging".to_string())?;
+    let mut shipped: Vec<PathBuf> =
+        crate::release_assets::resolve_snapshot_assets(project_dir, snapshot)?
+            .assets
+            .into_iter()
+            .map(|asset| asset.absolute_path)
+            .collect();
+    shipped.push(project_dir.join("data"));
+    if let Some(entry_file) = entry_file {
+        // The entry's sibling bundle directory is copied into the package whole.
+        shipped.push(entry_file.with_extension(""));
+    }
+    crate::release_assets::required_image_decoders(&shipped)
+}
+
+fn image_decoder_plugin_file_name(format: &str) -> String {
+    if cfg!(windows) {
+        format!("stasis_image_{format}.dll")
+    } else if cfg!(target_os = "macos") {
+        format!("libstasis_image_{format}.dylib")
+    } else {
+        format!("libstasis_image_{format}.so")
+    }
+}
+
+/// Copies only the decoder libraries this package needs beside its runtime.
+fn stage_image_decoder_plugins(
+    graphics_src: &Path,
+    output_root: &Path,
+    image_decoders: &[&str],
+) -> Result<Vec<PathBuf>, String> {
+    let source_root = graphics_src.parent().unwrap_or_else(|| Path::new("."));
+    let mut staged = Vec::new();
+    for format in image_decoders {
+        let name = image_decoder_plugin_file_name(format);
+        let source = source_root.join(&name);
+        if !source.is_file() {
+            return Err(format!(
+                "this game ships {format} images, but the runtime decoder {} is missing",
+                source.display()
+            ));
+        }
+        let destination = output_root.join(&name);
+        copy_file_creating_parent(&source, &destination)?;
+        staged.push(destination);
+    }
+    Ok(staged)
+}
+
 fn package_engine_bundle_monolithic_desktop(
     backend: &IncrementalCompilerBackend,
     bundle: &AotEngineBundle,
     output_exe: &Path,
     project_dir: &Path,
+    image_decoders: &[&str],
     desktop_network: Option<&DesktopNetworkLink>,
     desktop_native_adapter: Option<&DesktopNativeAdapterConfig>,
     apply_release_asset_transforms: bool,
@@ -5115,7 +5174,7 @@ fn package_engine_bundle_monolithic_desktop(
         .ok_or_else(|| format!("invalid monolith output name {}", output_exe.display()))?;
     let cmake = MonolithCmakeRunner::discover()?;
     let build_dir = create_monolith_cmake_build_dir(&aot_root, output_exe)?;
-    let configure_arguments = cmake.configure_arguments(monolith_configure_arguments(
+    let mut configure_arguments = cmake.configure_arguments(monolith_configure_arguments(
         &repo_root.join("runtime"),
         &build_dir.path,
         &aot_root,
@@ -5125,6 +5184,16 @@ fn package_engine_bundle_monolithic_desktop(
         desktop_network,
         resolved_adapter.as_ref(),
     ));
+    if !image_decoders.is_empty() {
+        eprintln!(
+            "Stasis desktop package: linking optional image decoders: {}",
+            image_decoders.join(", ")
+        );
+        configure_arguments.push(format!(
+            "-DSTASIS_IMAGE_DECODERS={}",
+            image_decoders.join(";")
+        ));
+    }
     let configure = cmake.run(&configure_arguments)?;
     if !configure.status.success() {
         return Err(monolith_cmake_failure(
@@ -5407,12 +5476,14 @@ fn package_engine_bundle_release(
         .map(ProgramSnapshot::replay_compatibility)
         .map(|compatibility| replay_snapshot_bridge_can_emit(&compatibility.state_snapshot))
         .unwrap_or(false);
+    let image_decoders = packaged_image_decoders(backend, project_dir, entry_file.as_deref())?;
     if monolithic_desktop {
         return package_engine_bundle_monolithic_desktop(
             backend,
             bundle,
             packaged_output_exe,
             project_dir,
+            &image_decoders,
             desktop_network,
             desktop_native_adapter,
             apply_release_asset_transforms,
@@ -5567,6 +5638,9 @@ fn package_engine_bundle_release(
             .ok_or_else(|| format!("invalid graphics runtime path {}", graphics_src.display()))?,
     );
     copy_file_creating_parent(&graphics_src, &graphics_dst)?;
+    for plugin in stage_image_decoder_plugins(&graphics_src, output_root, &image_decoders)? {
+        sign_output_artifact_if_configured(&plugin)?;
+    }
 
     let launch_path = packaged_launch_sidecar_path(packaged_output_exe)?;
     let linked_library_name = linked_library_path

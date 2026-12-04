@@ -159,6 +159,12 @@ const MOBILE_RUNTIME_FILES: &[&str] = &[
     "stasis_platform_services.c",
     "stasis_platform_services.h",
     "stb_truetype.h",
+    "stb_image.h",
+    "stasis_image_formats.h",
+    "stasis_image_jpg.c",
+    "stasis_image_webp.c",
+    "stasis_image_decoders.cmake",
+    "LIBWEBP-LICENSE.txt",
 ];
 const MOBILE_RUNTIME_DIRS: &[&str] = &["third_party/thorvg"];
 const PROJECT_AGENT_GUIDE: &str = include_str!("../../../docs/agent_workflow.md");
@@ -10211,7 +10217,12 @@ fn assemble_mobile_shell(
     } else {
         String::new()
     };
+    // A decoder is linked only when the packaged assets include its format.
+    let image_decoders =
+        crate::release_assets::required_image_decoders(std::slice::from_ref(&asset_source))?
+            .join(";");
     let replacements = [
+        ("@STASIS_IMAGE_DECODERS@", image_decoders.as_str()),
         ("@STASIS_APP_NAME@", app_name),
         (
             "@STASIS_SPRITE_ATLAS_PAGE_SIZE@",

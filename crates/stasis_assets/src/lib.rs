@@ -617,9 +617,23 @@ fn infer_asset_format(path: &str, absolute_path: &Path) -> Result<AssetFormat, A
                     ),
                 ));
             }
-            let (width, height) = reader
-                .into_dimensions()
-                .map_err(|error| inference_error(path, error))?;
+            // The image crate here is built for PNG only; the others need
+            // nothing but their size, read from the header.
+            let (width, height) = if expected_image_format == image::ImageFormat::Png {
+                reader
+                    .into_dimensions()
+                    .map_err(|error| inference_error(path, error))?
+            } else {
+                let bytes =
+                    fs::read(absolute_path).map_err(|error| inference_error(path, error))?;
+                let size = if expected_image_format == image::ImageFormat::Jpeg {
+                    jpeg_dimensions(&bytes)
+                } else {
+                    webp_dimensions(&bytes)
+                };
+                size.filter(|(width, height)| *width > 0 && *height > 0)
+                    .ok_or_else(|| inference_error(path, "image header has no readable size"))?
+            };
             let encoding = match extension.as_str() {
                 "png" => SpriteEncoding::Png,
                 "jpg" | "jpeg" => SpriteEncoding::Jpeg,
@@ -671,6 +685,64 @@ fn infer_asset_format(path: &str, absolute_path: &Path) -> Result<AssetFormat, A
             Some(Path::new(path)),
             format!("cannot infer asset metadata from .{extension}"),
         )),
+    }
+}
+
+/// Size from the first start-of-frame segment of a JPEG.
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut at = 2;
+    loop {
+        if *bytes.get(at)? != 0xFF {
+            return None;
+        }
+        let marker = *bytes.get(at + 1)?;
+        match marker {
+            // Fill byte before a marker.
+            0xFF => at += 1,
+            // Markers without a payload.
+            0x01 | 0xD0..=0xD8 => at += 2,
+            0xD9 | 0xDA => return None,
+            _ => {
+                let length = usize::from(u16::from_be_bytes(
+                    bytes.get(at + 2..at + 4)?.try_into().ok()?,
+                ));
+                if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                    let size = bytes.get(at + 5..at + 9)?;
+                    return Some((
+                        u32::from(u16::from_be_bytes([size[2], size[3]])),
+                        u32::from(u16::from_be_bytes([size[0], size[1]])),
+                    ));
+                }
+                at += 2 + length.max(2);
+            }
+        }
+    }
+}
+
+/// Canvas size from the first chunk of a WebP (lossy, lossless, or extended).
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let le = |range: std::ops::Range<usize>| -> Option<u32> {
+        Some(
+            bytes
+                .get(range)?
+                .iter()
+                .rev()
+                .fold(0, |value, byte| (value << 8) | u32::from(*byte)),
+        )
+    };
+    if bytes.get(0..4)? != b"RIFF" || bytes.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    match bytes.get(12..16)? {
+        b"VP8X" => Some((le(24..27)? + 1, le(27..30)? + 1)),
+        b"VP8 " if bytes.get(23..26)? == [0x9D, 0x01, 0x2A] => {
+            Some((le(26..28)? & 0x3FFF, le(28..30)? & 0x3FFF))
+        }
+        b"VP8L" if *bytes.get(20)? == 0x2F => {
+            let bits = le(21..25)?;
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        _ => None,
     }
 }
 
@@ -2620,5 +2692,42 @@ mod tests {
             (120..=135).contains(&pixel[3]),
             "alpha should average: {pixel:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod header_size_tests {
+    use super::{jpeg_dimensions, webp_dimensions};
+
+    const JPG: &[u8] = include_bytes!("../../../runtime/tests/fixtures/image-formats/solid.jpg");
+    const WEBP_ALPHA: &[u8] =
+        include_bytes!("../../../runtime/tests/fixtures/image-formats/alpha.webp");
+
+    #[test]
+    fn jpeg_and_webp_sizes_come_from_their_headers() {
+        assert_eq!(jpeg_dimensions(JPG), Some((32, 32)));
+        assert_eq!(webp_dimensions(WEBP_ALPHA), Some((32, 32)));
+        // Lossy and lossless streams without the extended header.
+        let stream = |chunk: &[u8; 4], payload: &[u8]| {
+            let mut bytes = b"RIFF".to_vec();
+            bytes.extend([0; 4]);
+            bytes.extend(b"WEBP");
+            bytes.extend(chunk);
+            bytes.extend([0; 4]);
+            bytes.extend(payload);
+            bytes
+        };
+        // Frame tag, start code, then 320 and 200 as 14-bit little endian.
+        let lossy = stream(
+            b"VP8 ",
+            &[0, 0, 0, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xC8, 0x00],
+        );
+        assert_eq!(webp_dimensions(&lossy), Some((320, 200)));
+        // Signature, then width - 1 and height - 1 packed as 14 bits each.
+        let packed = (319_u32 | (199 << 14)).to_le_bytes();
+        let lossless = stream(b"VP8L", &[0x2F, packed[0], packed[1], packed[2], packed[3]]);
+        assert_eq!(webp_dimensions(&lossless), Some((320, 200)));
+        assert_eq!(jpeg_dimensions(&JPG[..8]), None);
+        assert_eq!(webp_dimensions(&WEBP_ALPHA[..20]), None);
     }
 }
