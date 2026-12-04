@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stasis_assets::{prepare_asset_bundle, sha256_bytes, DEFAULT_ASSET_MANIFEST_PATH};
+use stasis_assets::{sha256_bytes, DEFAULT_ASSET_MANIFEST_PATH};
 use stasis_compiler::backend::aot::{AotEngineBundle, AotProcess};
 use stasis_compiler::backend::jit::{JitEnginePackage, JitProcess};
 use stasis_compiler::backend::program_snapshot::{
@@ -4940,7 +4940,15 @@ fn packaged_image_decoders(
         // The entry's sibling bundle directory is copied into the package whole.
         shipped.push(entry_file.with_extension(""));
     }
-    crate::release_assets::required_image_decoders(&shipped)
+    // Transcoded output is not on disk yet, so add the formats its settings produce.
+    let mut decoders = crate::release_assets::required_image_decoders(&shipped)?;
+    for format in crate::release_assets::transcode_output_decoders(project_dir, "desktop")? {
+        if !decoders.contains(&format) {
+            decoders.push(format);
+        }
+    }
+    decoders.sort_unstable();
+    Ok(decoders)
 }
 
 fn image_decoder_plugin_file_name(format: &str) -> String {
@@ -4973,6 +4981,17 @@ fn stage_image_decoder_plugins(
         let destination = output_root.join(&name);
         copy_file_creating_parent(&source, &destination)?;
         staged.push(destination);
+    }
+    if image_decoders.contains(&"webp") {
+        // The WebP decoder is libwebp, whose license must ship with the package.
+        let license = source_root.join("LIBWEBP-LICENSE.txt");
+        if !license.is_file() {
+            return Err(format!(
+                "this game ships WebP images, but the libwebp license {} is missing",
+                license.display()
+            ));
+        }
+        copy_file_creating_parent(&license, &output_root.join("LIBWEBP-LICENSE.txt"))?;
     }
     Ok(staged)
 }
@@ -5025,10 +5044,12 @@ fn package_engine_bundle_monolithic_desktop(
             if resolved.assets.is_empty() && resolved.dynamic_assets.is_empty() {
                 return Ok(None);
             }
-            prepare_asset_bundle(
+            crate::release_assets::prepare_target_assets(
+                project_dir,
+                "desktop",
                 &resolved,
                 &replay_asset_manifest_root,
-                project_dir.join(".stasis_cache/assets"),
+                &project_dir.join(".stasis_cache/assets"),
             )
             .map_err(|error| format!("failed to prepare desktop replay asset manifest: {error}"))?;
             if apply_release_asset_transforms {

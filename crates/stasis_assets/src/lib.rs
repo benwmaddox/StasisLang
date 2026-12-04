@@ -6,6 +6,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+pub mod transcode;
+pub use transcode::{
+    parse_transcode_targets, TranscodeChoice, TranscodeFormat, TranscodeRecord, TranscodeTarget,
+    WebpEncoder, TRANSCODE_TARGET_KEYS,
+};
+
 pub const ASSET_MANIFEST_SCHEMA: &str = "stasis-assets";
 pub const ASSET_MANIFEST_VERSION: u32 = 2;
 pub const DEFAULT_ASSET_MANIFEST_PATH: &str = "assets/manifest.json";
@@ -1146,6 +1152,24 @@ pub fn prepare_asset_bundle(
     destination_root: impl AsRef<Path>,
     cache_root: impl AsRef<Path>,
 ) -> Result<PreparedAssetSummary, String> {
+    prepare_asset_bundle_with_transcode(resolved, destination_root, cache_root, None)
+}
+
+/// A build target's image transcoding: the settings for each path and the
+/// encoder that WebP output needs (required when `target.uses_webp()`).
+pub struct AssetTranscode<'a> {
+    pub target: &'a TranscodeTarget,
+    pub webp: Option<&'a dyn WebpEncoder>,
+}
+
+/// `prepare_asset_bundle` plus per-file transcoding. With `None` the output is
+/// byte-for-byte what `prepare_asset_bundle` produces.
+pub fn prepare_asset_bundle_with_transcode(
+    resolved: &ResolvedAssetManifest,
+    destination_root: impl AsRef<Path>,
+    cache_root: impl AsRef<Path>,
+    transcode: Option<&AssetTranscode<'_>>,
+) -> Result<PreparedAssetSummary, String> {
     let mut manifest = if resolved.manifest_path.is_file() {
         let manifest_bytes = fs::read(&resolved.manifest_path)
             .map_err(|error| format!("failed to read source asset manifest: {error}"))?;
@@ -1199,6 +1223,7 @@ pub fn prepare_asset_bundle(
         copied_assets: 0,
         resized_assets: 0,
         cache_hits: 0,
+        transcoded: Vec::new(),
     };
 
     for entry in &mut manifest.assets {
@@ -1208,6 +1233,35 @@ pub fn prepare_asset_bundle(
         let destination = destination_root.join(&entry.path);
         fs::create_dir_all(destination.parent().expect("asset destination parent"))
             .map_err(|error| format!("failed to create asset directory: {error}"))?;
+        if let Some(transcode) = transcode {
+            if let Some(choice) = transcode_choice(transcode.target, entry)? {
+                if choice.format != TranscodeFormat::Png {
+                    let declared = declared_sprite_size(entry)?;
+                    let output = match (&entry.prepare, display_scale) {
+                        (Some(prepare), Some(scale)) => png_output_size(entry, prepare, scale),
+                        (None, _) => declared,
+                        (Some(_), None) => {
+                            return Err(format!(
+                                "asset {} has prepare metadata without display metadata",
+                                entry.id
+                            ))
+                        }
+                    };
+                    let record = transcode_png_entry(
+                        entry,
+                        source,
+                        &destination,
+                        choice,
+                        declared,
+                        output,
+                        cache_root,
+                        transcode.webp,
+                    )?;
+                    summary.transcoded.push(record);
+                    continue;
+                }
+            }
+        }
         let Some(prepare) = &entry.prepare else {
             fs::copy(&source.absolute_path, &destination)
                 .map_err(|error| format!("failed to copy asset {}: {error}", entry.id))?;
@@ -1233,38 +1287,8 @@ pub fn prepare_asset_bundle(
             continue;
         }
 
-        let target_width =
-            prepared_axis(prepare.max_logical_width, scale, prepare.max_render_scale);
-        let target_height =
-            prepared_axis(prepare.max_logical_height, scale, prepare.max_render_scale);
-        let (declared_width, declared_height) = match entry.format {
-            AssetFormat::Sprite { width, height, .. } => (width, height),
-            _ => unreachable!("PNG preparation requires a sprite entry"),
-        };
-        let ratio = f64::min(
-            target_width as f64 / declared_width as f64,
-            target_height as f64 / declared_height as f64,
-        )
-        .min(1.0);
-        let (output_width, output_height) = match entry.format {
-            AssetFormat::Sprite {
-                layout: Some(layout),
-                ..
-            } => {
-                // Resize whole cells so the prepared atlas cannot split a
-                // frame at a fractional boundary. The manifest validator has
-                // already established divisibility and bounded axes.
-                let source_cell_width = declared_width / layout.columns;
-                let source_cell_height = declared_height / layout.rows;
-                let cell_width = ((source_cell_width as f64 * ratio).round() as u32).max(1);
-                let cell_height = ((source_cell_height as f64 * ratio).round() as u32).max(1);
-                (cell_width * layout.columns, cell_height * layout.rows)
-            }
-            _ => (
-                ((declared_width as f64 * ratio).round() as u32).max(1),
-                ((declared_height as f64 * ratio).round() as u32).max(1),
-            ),
-        };
+        let (declared_width, declared_height) = declared_sprite_size(entry)?;
+        let (output_width, output_height) = png_output_size(entry, prepare, scale);
         if output_width == declared_width && output_height == declared_height {
             validate_png_dimensions(source, declared_width, declared_height)?;
             fs::copy(&source.absolute_path, &destination)
@@ -1345,6 +1369,214 @@ pub fn prepare_asset_bundle(
     .map_err(|error| format!("failed to write prepared asset manifest: {error}"))?;
     write_asset_package_identity(destination_root)?;
     Ok(summary)
+}
+
+fn declared_sprite_size(entry: &AssetEntry) -> Result<(u32, u32), String> {
+    match entry.format {
+        AssetFormat::Sprite { width, height, .. } => Ok((width, height)),
+        _ => Err(format!("asset {} is not a sprite", entry.id)),
+    }
+}
+
+/// Output size of a sprite PNG under `prepare` at the display scale. Layout
+/// sheets resize whole cells so frame boundaries stay exact.
+fn png_output_size(entry: &AssetEntry, prepare: &SpritePreparation, scale: f64) -> (u32, u32) {
+    let target_width = prepared_axis(prepare.max_logical_width, scale, prepare.max_render_scale);
+    let target_height = prepared_axis(prepare.max_logical_height, scale, prepare.max_render_scale);
+    let (declared_width, declared_height) = match entry.format {
+        AssetFormat::Sprite { width, height, .. } => (width, height),
+        _ => unreachable!("PNG preparation requires a sprite entry"),
+    };
+    let ratio = f64::min(
+        target_width as f64 / declared_width as f64,
+        target_height as f64 / declared_height as f64,
+    )
+    .min(1.0);
+    match entry.format {
+        AssetFormat::Sprite {
+            layout: Some(layout),
+            ..
+        } => {
+            // Resize whole cells so the prepared atlas cannot split a
+            // frame at a fractional boundary. The manifest validator has
+            // already established divisibility and bounded axes.
+            let source_cell_width = declared_width / layout.columns;
+            let source_cell_height = declared_height / layout.rows;
+            let cell_width = ((source_cell_width as f64 * ratio).round() as u32).max(1);
+            let cell_height = ((source_cell_height as f64 * ratio).round() as u32).max(1);
+            (cell_width * layout.columns, cell_height * layout.rows)
+        }
+        _ => (
+            ((declared_width as f64 * ratio).round() as u32).max(1),
+            ((declared_height as f64 * ratio).round() as u32).max(1),
+        ),
+    }
+}
+
+/// The configured choice for a source, or None for vector SVG, which is not
+/// transcoded. Lossy masters are refused: they cannot be re-encoded without loss.
+fn transcode_choice(
+    target: &TranscodeTarget,
+    entry: &AssetEntry,
+) -> Result<Option<TranscodeChoice>, String> {
+    let AssetFormat::Sprite { encoding, .. } = &entry.format else {
+        return Ok(None);
+    };
+    match encoding {
+        SpriteEncoding::Svg => Ok(None),
+        SpriteEncoding::Png => target.choice_for(&entry.path).map(Some),
+        SpriteEncoding::Jpeg => Err(format!(
+            "{} is a JPEG master; JPEG is lossy, so an asset target cannot re-encode it. Use a PNG master for this file.",
+            entry.path
+        )),
+        SpriteEncoding::Webp => Err(format!(
+            "{} is a WebP master; an asset target currently needs PNG masters.",
+            entry.path
+        )),
+    }
+}
+
+const TRANSCODE_ALGORITHM: &str = "stasis-transcode-v1";
+const JPEG_ENCODER_IDENTITY: &str = "image-0.25-jpeg-v1";
+
+/// Writes one sprite as WebP or JPEG through the cache and rewrites the entry
+/// to describe the bytes it now ships. The path keeps the master's name.
+#[allow(clippy::too_many_arguments)]
+fn transcode_png_entry(
+    entry: &mut AssetEntry,
+    source: &ResolvedAsset,
+    destination: &Path,
+    choice: TranscodeChoice,
+    declared: (u32, u32),
+    output: (u32, u32),
+    cache_root: &Path,
+    webp: Option<&dyn WebpEncoder>,
+) -> Result<TranscodeRecord, String> {
+    let decoded = decode_png(source)?;
+    if (decoded.width(), decoded.height()) != declared {
+        return Err(format!(
+            "PNG asset {} dimensions are {}x{}, manifest declares {}x{}",
+            entry.id,
+            decoded.width(),
+            decoded.height(),
+            declared.0,
+            declared.1
+        ));
+    }
+    let (width, height) = output;
+    let pixels = if output == declared {
+        decoded.to_rgba8()
+    } else {
+        resize_png_high_quality(&decoded, width, height).to_rgba8()
+    };
+    let (extension, encoder) = match choice.format {
+        TranscodeFormat::Webp => {
+            let encoder = webp.ok_or_else(|| {
+                format!("{} needs a WebP encoder, and none was supplied", entry.path)
+            })?;
+            ("webp", encoder.identity())
+        }
+        TranscodeFormat::Jpg => ("jpg", JPEG_ENCODER_IDENTITY.to_string()),
+        TranscodeFormat::Png => {
+            return Err(format!("{}: PNG output is not transcoded", entry.path))
+        }
+    };
+    let master = entry.content_sha256.clone();
+    let quality = choice
+        .quality
+        .map_or_else(|| "lossless".to_string(), |quality| quality.to_string());
+    let cache_key = sha256_bytes(
+        format!(
+            "{TRANSCODE_ALGORITHM}:{master}:{width}:{height}:{}:{quality}:{encoder}",
+            choice.format.name()
+        )
+        .as_bytes(),
+    );
+    let cached = cache_root.join(format!("{cache_key}.{extension}"));
+    let cache_hit = cached.is_file();
+    if !cache_hit {
+        let bytes = match choice.format {
+            TranscodeFormat::Webp => webp
+                .ok_or_else(|| format!("{} needs a WebP encoder", entry.path))?
+                .encode_rgba(width, height, pixels.as_raw(), choice.quality)?,
+            TranscodeFormat::Jpg => encode_jpeg(
+                &entry.path,
+                &pixels,
+                choice
+                    .quality
+                    .ok_or_else(|| format!("{} needs a JPEG quality", entry.path))?,
+            )?,
+            TranscodeFormat::Png => unreachable!("PNG output is not transcoded"),
+        };
+        let temporary = cache_root.join(format!("{cache_key}.{}.tmp", std::process::id()));
+        fs::write(&temporary, &bytes)
+            .map_err(|error| format!("failed to stage transcoded asset {}: {error}", entry.id))?;
+        if let Err(error) = fs::rename(&temporary, &cached) {
+            if !cached.is_file() {
+                return Err(format!(
+                    "failed to publish transcoded asset {}: {error}",
+                    entry.id
+                ));
+            }
+            let _ = fs::remove_file(&temporary);
+        }
+    }
+    fs::copy(&cached, destination)
+        .map_err(|error| format!("failed to copy transcoded asset {}: {error}", entry.id))?;
+    let output_bytes = fs::metadata(destination)
+        .map_err(|error| format!("failed to measure transcoded asset {}: {error}", entry.id))?
+        .len();
+    let (output_hash, _) = sha256_file(destination, u64::MAX, false).map_err(|error| {
+        format!("failed to hash transcoded asset {}: {}", entry.id, error.1)
+    })?;
+    let source_bytes = fs::metadata(&source.absolute_path)
+        .map_err(|error| format!("failed to measure asset {}: {error}", entry.id))?
+        .len();
+    entry.prepared_from_sha256 = Some(master);
+    entry.content_sha256 = output_hash;
+    if let AssetFormat::Sprite {
+        encoding,
+        width: entry_width,
+        height: entry_height,
+        ..
+    } = &mut entry.format
+    {
+        *encoding = match choice.format {
+            TranscodeFormat::Webp => SpriteEncoding::Webp,
+            _ => SpriteEncoding::Jpeg,
+        };
+        *entry_width = width;
+        *entry_height = height;
+    }
+    Ok(TranscodeRecord {
+        path: entry.path.clone(),
+        format: choice.format.name().to_string(),
+        quality: choice.quality,
+        source_bytes,
+        output_bytes,
+        cache_hit,
+        encoder,
+    })
+}
+
+fn encode_jpeg(path: &str, pixels: &image::RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    if pixels.pixels().any(|pixel| pixel[3] != 255) {
+        return Err(format!(
+            "{path} has transparent pixels, which JPEG cannot store; use a webp target for it"
+        ));
+    }
+    let rgb = image::DynamicImage::ImageRgba8(pixels.clone()).to_rgb8();
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|error| format!("failed to encode JPEG for {path}: {error}"))?;
+    Ok(bytes)
 }
 
 fn decode_png(source: &ResolvedAsset) -> Result<image::DynamicImage, String> {
@@ -1484,11 +1716,13 @@ fn validate_manifest_header(manifest: &AssetManifest) -> Result<(), AssetManifes
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedAssetSummary {
     pub copied_assets: usize,
     pub resized_assets: usize,
     pub cache_hits: usize,
+    /// One line per file written in a target's format (the size report).
+    pub transcoded: Vec<TranscodeRecord>,
 }
 
 fn validate_display(manifest: &AssetManifest) -> Result<(), AssetManifestError> {
@@ -1616,7 +1850,11 @@ fn validate_entry(entry: &AssetEntry) -> Result<(), AssetManifestError> {
                     ));
                 }
             }
-            validate_extension(entry, sprite_extension(encoding))?;
+            // A transcoded master keeps its source-path name, so its extension
+            // no longer names the bytes; `encoding` records them instead.
+            if entry.prepared_from_sha256.is_none() {
+                validate_extension(entry, sprite_extension(encoding))?;
+            }
         }
         AssetFormat::Audio {
             encoding,
@@ -2729,5 +2967,175 @@ mod header_size_tests {
         assert_eq!(webp_dimensions(&lossless), Some((320, 200)));
         assert_eq!(jpeg_dimensions(&JPG[..8]), None);
         assert_eq!(webp_dimensions(&WEBP_ALPHA[..20]), None);
+    }
+}
+
+#[cfg(test)]
+mod transcode_prepare_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Stands in for libwebp: a RIFF/WEBP header plus the settings it received.
+    struct FakeWebp;
+
+    impl WebpEncoder for FakeWebp {
+        fn identity(&self) -> String {
+            "fake-webp-1".to_string()
+        }
+
+        fn encode_rgba(
+            &self,
+            width: u32,
+            height: u32,
+            rgba: &[u8],
+            quality: Option<u8>,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(rgba.len(), (width * height * 4) as usize);
+            let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+            out.extend_from_slice(format!("q={quality:?};{width}x{height}").as_bytes());
+            Ok(out)
+        }
+    }
+
+    fn project(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("stasis_transcode_{name}_{stamp}"));
+        fs::create_dir_all(root.join("assets")).unwrap();
+        root
+    }
+
+    fn write_png(path: &Path, width: u32, height: u32, alpha: u8) {
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([(x * 3) as u8, (y * 5) as u8, 90, alpha])
+        })
+        .save_with_format(path, image::ImageFormat::Png)
+        .unwrap();
+    }
+
+    fn resolve(root: &Path, path: &str) -> ResolvedAssetManifest {
+        let paths = BTreeSet::from([path.to_string()]);
+        resolve_project_asset_paths(root, &paths, AssetLimits::default()).unwrap()
+    }
+
+    fn target(value: serde_json::Value) -> TranscodeTarget {
+        parse_transcode_targets(Some(&serde_json::json!({"web": value}))).unwrap()["web"].clone()
+    }
+
+    fn prepare(
+        resolved: &ResolvedAssetManifest,
+        destination: &Path,
+        cache: &Path,
+        target: &TranscodeTarget,
+        webp: Option<&dyn WebpEncoder>,
+    ) -> Result<PreparedAssetSummary, String> {
+        let transcode = AssetTranscode { target, webp };
+        prepare_asset_bundle_with_transcode(resolved, destination, cache, Some(&transcode))
+    }
+
+    #[test]
+    fn webp_output_is_resized_cached_and_described_by_its_manifest_entry() {
+        let root = project("webp");
+        write_png(&root.join("assets/hero.png"), 64, 64, 255);
+        let mut resolved = resolve(&root, "assets/hero.png");
+        let display = AssetDisplay {
+            logical_width: 100,
+            logical_height: 100,
+            max_physical_width: 50,
+            max_physical_height: 50,
+            scale_mode: AssetScaleMode::Fit,
+        };
+        let loads = BTreeMap::from([("assets/hero.png".to_string(), (40, 40))]);
+        assert!(prepare_inferred_sprites(&mut resolved, display, &loads).is_empty());
+        let web = target(serde_json::json!({"format": "webp", "quality": 80}));
+        let cache = root.join("cache");
+        let dest = root.join("out");
+
+        let summary = prepare(&resolved, &dest, &cache, &web, Some(&FakeWebp)).unwrap();
+
+        let bytes = fs::read(dest.join("assets/hero.png")).unwrap();
+        assert!(bytes.starts_with(b"RIFF"));
+        assert!(String::from_utf8_lossy(&bytes).ends_with("q=Some(80);20x20"));
+        assert_eq!(summary.transcoded.len(), 1);
+        let record = &summary.transcoded[0];
+        assert_eq!(record.format, "webp");
+        assert_eq!(record.quality, Some(80));
+        assert!(!record.cache_hit);
+        assert_eq!(record.encoder, "fake-webp-1");
+        let master = sha256_bytes(&fs::read(root.join("assets/hero.png")).unwrap());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join(DEFAULT_ASSET_MANIFEST_PATH)).unwrap())
+                .unwrap();
+        let entry = &manifest["assets"][0];
+        assert_eq!(entry["path"], "assets/hero.png");
+        assert_eq!(entry["format"]["encoding"], "webp");
+        assert_eq!(entry["format"]["width"], 20);
+        assert_eq!(entry["prepared_from_sha256"], master.as_str());
+
+        let again = prepare(&resolved, &root.join("out2"), &cache, &web, Some(&FakeWebp)).unwrap();
+        assert!(again.transcoded[0].cache_hit);
+    }
+
+    #[test]
+    fn lossless_webp_and_per_file_overrides_pick_their_settings() {
+        let root = project("override");
+        write_png(&root.join("assets/hero.png"), 16, 16, 255);
+        let resolved = resolve(&root, "assets/hero.png");
+        let web = target(serde_json::json!({
+            "format": "webp",
+            "quality": 80,
+            "overrides": {"assets/hero.png": {"format": "webp"}}
+        }));
+        let summary =
+            prepare(&resolved, &root.join("out"), &root.join("cache"), &web, Some(&FakeWebp))
+                .unwrap();
+        assert_eq!(summary.transcoded[0].quality, None);
+        let bytes = fs::read(root.join("out/assets/hero.png")).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).ends_with("q=None;16x16"));
+    }
+
+    #[test]
+    fn jpg_output_is_written_for_opaque_masters_and_refused_with_transparency() {
+        let root = project("jpg");
+        write_png(&root.join("assets/opaque.png"), 32, 32, 255);
+        write_png(&root.join("assets/clear.png"), 32, 32, 128);
+        let jpg = target(serde_json::json!({"format": "jpg", "quality": 85}));
+
+        let opaque = resolve(&root, "assets/opaque.png");
+        let summary =
+            prepare(&opaque, &root.join("out"), &root.join("cache"), &jpg, None).unwrap();
+        assert_eq!(summary.transcoded[0].format, "jpg");
+        let bytes = fs::read(root.join("out/assets/opaque.png")).unwrap();
+        assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+
+        let clear = resolve(&root, "assets/clear.png");
+        let error = prepare(&clear, &root.join("out2"), &root.join("cache"), &jpg, None)
+            .err()
+            .expect("transparent JPEG must fail");
+        assert!(error.contains("transparent pixels"), "{error}");
+    }
+
+    #[test]
+    fn webp_without_an_encoder_and_lossy_masters_fail_clearly() {
+        let root = project("refuse");
+        write_png(&root.join("assets/hero.png"), 8, 8, 255);
+        let resolved = resolve(&root, "assets/hero.png");
+        let web = target(serde_json::json!({"format": "webp"}));
+        let error = prepare(&resolved, &root.join("out"), &root.join("cache"), &web, None)
+            .err()
+            .expect("webp needs an encoder");
+        assert!(error.contains("needs a WebP encoder"), "{error}");
+
+        image::RgbImage::from_pixel(8, 8, image::Rgb([9, 9, 9]))
+            .save_with_format(root.join("assets/photo.jpg"), image::ImageFormat::Jpeg)
+            .unwrap();
+        let photo = resolve(&root, "assets/photo.jpg");
+        let error = prepare(&photo, &root.join("out2"), &root.join("cache"), &web, Some(&FakeWebp))
+            .err()
+            .expect("JPEG masters are lossy");
+        assert!(error.contains("is a JPEG master"), "{error}");
     }
 }

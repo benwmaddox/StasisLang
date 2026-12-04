@@ -9,8 +9,11 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stasis_assets::{
-    load_project_asset_manifest, resolve_project_asset_paths, AssetLimits, AssetPackageIdentity,
-    ResolvedAssetManifest, ASSET_PACKAGE_IDENTITY_PATH, DEFAULT_ASSET_MANIFEST_PATH,
+    load_project_asset_manifest, parse_transcode_targets, prepare_asset_bundle,
+    prepare_asset_bundle_with_transcode, resolve_project_asset_paths, AssetLimits,
+    AssetPackageIdentity, AssetTranscode, PreparedAssetSummary, ResolvedAssetManifest,
+    TranscodeFormat, TranscodeTarget, WebpEncoder, ASSET_PACKAGE_IDENTITY_PATH,
+    DEFAULT_ASSET_MANIFEST_PATH,
 };
 use stasis_compiler::backend::assets::{
     validate_asset_references, AssetDiagnostic, AssetValidationResult,
@@ -18,7 +21,10 @@ use stasis_compiler::backend::assets::{
 use stasis_compiler::backend::program_snapshot::ProgramSnapshot;
 use stasis_compiler::backend::text_coverage::TextCoverageProof;
 
+use crate::webp_encoder::ensure_webp_encoder;
+
 pub(crate) const ASSET_DIAGNOSTIC_PREFIX: &str = "stasis_asset_diagnostics:";
+const TRANSCODE_REPORT_PATH: &str = "stasis_asset_transcode.json";
 
 const FONT_SUBSET_REPORT_PATH: &str = "stasis_font_subsets.json";
 const FONT_SUBSET_REPORT_SCHEMA: &str = "stasis.font_subsets";
@@ -1282,6 +1288,117 @@ pub(crate) fn project_asset_display(
     Ok(Some(display))
 }
 
+/// The per-file transcode settings `stasis.json` `assets.targets` gives one
+/// package target (`desktop`, `web`, `android` or `ios`), if it has any.
+pub(crate) fn asset_transcode_target(
+    project_dir: &Path,
+    target: &str,
+) -> Result<Option<TranscodeTarget>, String> {
+    let path = project_dir.join("stasis.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(None);
+    };
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
+    let targets = parse_transcode_targets(manifest.get("assets").and_then(|a| a.get("targets")))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(targets.get(target).cloned())
+}
+
+/// Decoders a target's transcoded output needs. The decoder list is fixed
+/// before preparation, so this names the formats the settings can produce.
+#[allow(dead_code)]
+pub(crate) fn transcode_output_decoders(
+    project_dir: &Path,
+    target: &str,
+) -> Result<Vec<&'static str>, String> {
+    let Some(plan) = asset_transcode_target(project_dir, target)? else {
+        return Ok(Vec::new());
+    };
+    let mut decoders = Vec::new();
+    if plan.uses_webp() {
+        decoders.push("webp");
+    }
+    if plan.uses_format(TranscodeFormat::Jpg) {
+        decoders.push("jpg");
+    }
+    Ok(decoders)
+}
+
+/// Prepares assets for one package target. Without `assets.targets` for the
+/// target this is exactly `prepare_asset_bundle`; with it, masters are resized
+/// and transcoded, and a size report is written beside the package identity.
+pub(crate) fn prepare_target_assets(
+    project_dir: &Path,
+    target: &str,
+    resolved: &ResolvedAssetManifest,
+    destination_root: &Path,
+    cache_root: &Path,
+) -> Result<PreparedAssetSummary, String> {
+    let Some(plan) = asset_transcode_target(project_dir, target)? else {
+        return prepare_asset_bundle(resolved, destination_root, cache_root);
+    };
+    let encoder = if plan.uses_webp() {
+        Some(ensure_webp_encoder(cache_root)?)
+    } else {
+        None
+    };
+    let webp = encoder.as_ref().map(|encoder| encoder as &dyn WebpEncoder);
+    let transcode = AssetTranscode {
+        target: &plan,
+        webp,
+    };
+    let summary = prepare_asset_bundle_with_transcode(
+        resolved,
+        destination_root,
+        cache_root,
+        Some(&transcode),
+    )?;
+    write_transcode_report(target, &plan, &summary, destination_root)?;
+    Ok(summary)
+}
+
+fn write_transcode_report(
+    target: &str,
+    plan: &TranscodeTarget,
+    summary: &PreparedAssetSummary,
+    destination_root: &Path,
+) -> Result<(), String> {
+    let report = serde_json::json!({
+        "schema": "stasis.asset_transcode",
+        "version": 1,
+        "target": target,
+        "settings": plan,
+        "files": summary.transcoded,
+    });
+    let mut bytes = serde_json::to_vec_pretty(&report)
+        .map_err(|error| format!("failed to encode {TRANSCODE_REPORT_PATH}: {error}"))?;
+    bytes.push(b'\n');
+    let path = destination_root.join(TRANSCODE_REPORT_PATH);
+    std::fs::write(&path, bytes)
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    let source: u64 = summary.transcoded.iter().map(|r| r.source_bytes).sum();
+    let output: u64 = summary.transcoded.iter().map(|r| r.output_bytes).sum();
+    eprintln!(
+        "asset transcode ({target}): {} file(s), {source} -> {output} bytes",
+        summary.transcoded.len()
+    );
+    for record in &summary.transcoded {
+        let quality = record
+            .quality
+            .map_or_else(|| "lossless".to_string(), |quality| format!("q{quality}"));
+        eprintln!(
+            "  {}: {} -> {} bytes, {} {quality}{}",
+            record.path,
+            record.source_bytes,
+            record.output_bytes,
+            record.format,
+            if record.cache_hit { " (cached)" } else { "" }
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn format_asset_diagnostics(diagnostics: &[AssetDiagnostic]) -> String {
     let json = serde_json::to_string(diagnostics)
         .unwrap_or_else(|_| "[{\"code\":\"asset_diagnostic_serialization_failed\"}]".to_string());
@@ -1868,5 +1985,65 @@ mod image_decoder_tests {
             .expect("missing paths ship nothing")
             .is_empty());
         std::fs::remove_dir_all(&root).expect("remove fixture");
+    }
+}
+
+
+#[cfg(test)]
+mod transcode_target_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn project(name: &str, stasis_json: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("stasis_release_transcode_{name}_{stamp}"));
+        std::fs::create_dir_all(root.join("assets")).expect("assets dir");
+        std::fs::write(root.join("stasis.json"), stasis_json).expect("stasis.json");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([40, 90, 200, 255]))
+            .save_with_format(root.join("assets/hero.png"), image::ImageFormat::Png)
+            .expect("png master");
+        root
+    }
+
+    #[test]
+    fn a_target_without_settings_has_no_transcode_plan_or_decoders() {
+        let root = project("none", r#"{"assets": {"display": {"logical_width": 100, "logical_height": 100, "max_physical_width": 50, "max_physical_height": 50}}}"#);
+        assert_eq!(asset_transcode_target(&root, "desktop").unwrap(), None);
+        assert!(transcode_output_decoders(&root, "desktop").unwrap().is_empty());
+    }
+
+    #[test]
+    fn webp_settings_name_the_webp_decoder_and_jpg_settings_name_jpg() {
+        let root = project("decoders", r#"{"assets": {"targets": {"desktop": {"format": "webp"}, "web": {"format": "jpg", "quality": 85}}}}"#);
+        assert_eq!(transcode_output_decoders(&root, "desktop").unwrap(), vec!["webp"]);
+        assert_eq!(transcode_output_decoders(&root, "web").unwrap(), vec!["jpg"]);
+        assert!(transcode_output_decoders(&root, "android").unwrap().is_empty());
+    }
+
+    #[test]
+    fn jpg_target_writes_the_size_report_and_the_output() {
+        let root = project("report", r#"{"assets": {"targets": {"web": {"format": "jpg", "quality": 85}}}}"#);
+        let resolved = resolve_project_asset_paths(
+            &root,
+            &BTreeSet::from(["assets/hero.png".to_string()]),
+            AssetLimits::default(),
+        )
+        .expect("resolve");
+        let destination = root.join("out");
+        let summary = prepare_target_assets(&root, "web", &resolved, &destination, &root.join(".stasis_cache/assets"))
+            .expect("prepare web target");
+        assert_eq!(summary.transcoded.len(), 1);
+        let bytes = std::fs::read(destination.join("assets/hero.png")).expect("output");
+        assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(destination.join(TRANSCODE_REPORT_PATH)).expect("report"),
+        )
+        .expect("report json");
+        assert_eq!(report["target"], "web");
+        assert_eq!(report["files"][0]["format"], "jpg");
+        assert_eq!(report["files"][0]["quality"], 85);
     }
 }

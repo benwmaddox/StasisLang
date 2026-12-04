@@ -4,6 +4,7 @@
 mod jit_test_support;
 mod release_assets;
 mod toolchain_cli;
+mod webp_encoder;
 
 use std::env;
 use std::fs::{self, File};
@@ -28,7 +29,7 @@ use stasis::{
     write_mobile_aot_replay_identity, PlayProfileConfig, PlayReplayConfig, RunnerConfig,
     StasisTestRunSession,
 };
-use stasis_assets::{prepare_asset_bundle, DEFAULT_ASSET_MANIFEST_PATH};
+use stasis_assets::DEFAULT_ASSET_MANIFEST_PATH;
 use stasis_compiler::backend::aot::AotProcess;
 use stasis_compiler::backend::{AotOptimizationProfile, EngineEntrypoints, ReachabilityPolicy};
 use stasis_compiler::compiler::{source_function_items, source_struct_items};
@@ -107,6 +108,14 @@ impl MobileAotTarget {
         match self {
             Self::AndroidArm64 | Self::AndroidX86_64 => "apk_assets",
             Self::IosArm64 | Self::IosSimulatorArm64 => "ios_assets",
+        }
+    }
+
+    /// The `assets.targets` key whose settings apply to this package family.
+    fn transcode_target_key(self) -> &'static str {
+        match self {
+            Self::AndroidArm64 | Self::AndroidX86_64 => "android",
+            Self::IosArm64 | Self::IosSimulatorArm64 => "ios",
         }
     }
 }
@@ -2133,10 +2142,12 @@ fn write_mobile_asset_bundle(
         })?;
     }
     let game_root = asset_root.join("stasis_game");
-    prepare_asset_bundle(
+    release_assets::prepare_target_assets(
+        project_dir,
+        target.transcode_target_key(),
         resolved,
         &game_root,
-        output_dir.join("asset-preparation-cache"),
+        &output_dir.join("asset-preparation-cache"),
     )
     .map_err(|error| format!("failed to prepare mobile AOT assets: {error}"))?;
     if let Some(font_subsetting) = font_subsetting {

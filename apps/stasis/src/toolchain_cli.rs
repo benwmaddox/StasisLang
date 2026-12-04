@@ -22,7 +22,7 @@ use stasis::{
     StasisTestRunSession, StasisTestRunSummary,
 };
 use stasis_assets::{
-    load_project_asset_manifest, prepare_asset_bundle, resolve_project_asset_paths,
+    load_project_asset_manifest, resolve_project_asset_paths,
     write_asset_package_identity, AssetFormat, AssetLimits, AudioEncoding, FontEncoding,
     SpriteEncoding, ASSET_PACKAGE_IDENTITY_PATH, DEFAULT_ASSET_MANIFEST_PATH,
 };
@@ -1111,6 +1111,9 @@ struct ProjectAssetsManifest {
     /// Screen envelope used to shrink PNG masters to their load size at build time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display: Option<stasis_assets::AssetDisplay>,
+    /// Per-target image transcoding; validated by `stasis_assets::parse_transcode_targets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    targets: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -6144,6 +6147,7 @@ fn build_workspace_with_desktop_network(
                     )
                 })?,
                 manifest.as_ref(),
+                "desktop",
             )?;
             fs::write(&receipt, contents)
                 .map_err(|error| format!("failed to write {}: {error}", receipt.display()))?;
@@ -6217,7 +6221,7 @@ fn build_workspace_with_desktop_network(
                 &summary.linked_image_path,
                 desktop_network.is_some(),
             )?;
-            stage_workspace_assets(workspace, asset_output, retained.as_ref())?;
+            stage_workspace_assets(workspace, asset_output, retained.as_ref(), "desktop")?;
             if apply_release_asset_transforms {
                 apply_workspace_release_font_subsetting(
                     workspace,
@@ -6287,10 +6291,12 @@ fn preflight_release_asset_preparation(
         .root
         .join(".stasis_cache")
         .join(format!("asset-preflight-{}-{stamp}", std::process::id()));
-    let prepared = prepare_asset_bundle(
+    let prepared = crate::release_assets::prepare_target_assets(
+        &workspace.root,
+        "desktop",
         &retained,
         &destination,
-        workspace.root.join(".stasis_cache/assets"),
+        &workspace.root.join(".stasis_cache/assets"),
     )
     .map_err(|error| format!("release asset preparation failed: {error}"));
     let cleanup = if destination.exists() {
@@ -7672,7 +7678,7 @@ fn package_web_workspace_with_portal(
                 retain_opted_in_web_loading_font(workspace, manifest, loading_font)?;
             }
         }
-        stage_workspace_assets(workspace, &staging_root, retained.as_ref())?;
+        stage_workspace_assets(workspace, &staging_root, retained.as_ref(), "web")?;
         stage_web_loading_font(workspace, &staging_root)?;
         if !development_build {
             apply_workspace_release_font_subsetting(
@@ -8367,10 +8373,13 @@ fn nest_windows_desktop_payload(staging_root: &Path, executable: &Path) -> Resul
     Ok(())
 }
 
+/// Stages the assets for one package target (`desktop` or `web`). The target's
+/// `assets.targets` settings decide any per-file transcoding.
 fn stage_workspace_assets(
     workspace: &Workspace,
     destination_root: &Path,
     resolved: Option<&stasis_assets::ResolvedAssetManifest>,
+    target: &str,
 ) -> Result<(), String> {
     let assets = workspace.root.join("assets");
     validate_workspace_destination(workspace, "assets directory", &assets)?;
@@ -8382,12 +8391,14 @@ fn stage_workspace_assets(
         {
             return Ok(());
         }
-        prepare_asset_bundle(
+        crate::release_assets::prepare_target_assets(
+            &workspace.root,
+            target,
             resolved,
             destination_root,
-            workspace.root.join(".stasis_cache/assets"),
+            &workspace.root.join(".stasis_cache/assets"),
         )
-        .map_err(|error| format!("failed to prepare desktop build assets: {error}"))?;
+        .map_err(|error| format!("failed to prepare {target} build assets: {error}"))?;
     } else {
         copy_dir_if_exists(&assets, &destination_root.join("assets"))?;
     }
@@ -10218,9 +10229,9 @@ fn assemble_mobile_shell(
         String::new()
     };
     // A decoder is linked only when the packaged assets include its format.
-    let image_decoders =
-        crate::release_assets::required_image_decoders(std::slice::from_ref(&asset_source))?
-            .join(";");
+    let image_decoder_list =
+        crate::release_assets::required_image_decoders(std::slice::from_ref(&asset_source))?;
+    let image_decoders = image_decoder_list.join(";");
     let replacements = [
         ("@STASIS_IMAGE_DECODERS@", image_decoders.as_str()),
         ("@STASIS_APP_NAME@", app_name),
@@ -10274,6 +10285,13 @@ fn assemble_mobile_shell(
     replace_shell_tokens(&common_destination, &replacements)?;
     replace_shell_tokens(&platform_destination, &replacements)?;
     copy_required_dir(&asset_source, &asset_destination)?;
+    if image_decoder_list.contains(&"webp") {
+        // libwebp is linked into the native library, so its license ships in the app assets.
+        copy_file(
+            &bundled_mobile_runtime_dir()?.join("LIBWEBP-LICENSE.txt"),
+            &asset_destination.join("LIBWEBP-LICENSE.txt"),
+        )?;
+    }
     if let Some(bundle) = web_guest_bundle {
         copy_file(bundle, &asset_destination.join("network_guest.bundle"))?;
         let metadata = bundle.with_extension("bundle.json");
@@ -14310,7 +14328,7 @@ mod tests {
         assert_eq!(retained.assets.len(), 1);
         assert_eq!(retained.assets[0].entry.path, "assets/fonts/ui.ttf");
         let staging = root.join("stage");
-        prepare_asset_bundle(&retained, &staging, root.join("cache"))
+        stasis_assets::prepare_asset_bundle(&retained, &staging, root.join("cache"))
             .expect("prepare inferred font bundle");
         let prepared: serde_json::Value = serde_json::from_slice(
             &fs::read(staging.join(DEFAULT_ASSET_MANIFEST_PATH)).expect("prepared manifest"),
@@ -14388,7 +14406,7 @@ mod tests {
             .iter()
             .any(|asset| asset.entry.path == "assets/fonts/ui.ttf"));
         let staging = root.join("stage");
-        prepare_asset_bundle(&retained, &staging, root.join("cache"))
+        stasis_assets::prepare_asset_bundle(&retained, &staging, root.join("cache"))
             .expect("prepare combined bundle");
         let prepared: serde_json::Value = serde_json::from_slice(
             &fs::read(staging.join(DEFAULT_ASSET_MANIFEST_PATH)).expect("prepared manifest"),
