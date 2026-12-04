@@ -3268,6 +3268,9 @@ fn encode_statements(
                         }
                     }
                 }
+                if encode_struct_view_copy(target, *op, expression, context, out)? {
+                    continue;
+                }
                 if *op != AssignOp::Set
                     && encode_owned_fixed_array_compound_assignment(
                         target, *op, expression, context, out,
@@ -5007,6 +5010,105 @@ fn encode_struct_view_expr(
         }
         _ => Err("web struct value must be a collection element or existing view".to_string()),
     }
+}
+
+/// `target = source` for two struct views of one type: a load and a store per
+/// scalar field, each at a compile-time offset. Whole-element assignments into
+/// a collection are handled before this.
+fn encode_struct_view_copy(
+    target: &AssignTarget,
+    op: AssignOp,
+    expression: &SimpleExpr,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<bool, String> {
+    let (destination, described) = match target {
+        AssignTarget::Local(path) | AssignTarget::GlobalPath(path) => {
+            // A view binding itself is not a copy destination.
+            if context.locals.contains_key(path) || context.foreach.contains_key(path) {
+                return Ok(false);
+            }
+            (SimpleExpr::Identifier(path.clone()), path.clone())
+        }
+        AssignTarget::IndexedPath {
+            collection_path,
+            index,
+            suffix,
+            nested_index,
+        } => {
+            let described = if suffix.is_empty() {
+                format!("{collection_path}[...]")
+            } else {
+                format!("{collection_path}[...].{suffix}")
+            };
+            (
+                SimpleExpr::IndexedPath {
+                    collection_path: collection_path.clone(),
+                    index: Box::new(index.clone()),
+                    suffix: suffix.clone(),
+                    nested_index: nested_index.clone().map(Box::new),
+                },
+                described,
+            )
+        }
+    };
+    let Some(target_type) = infer_struct_view_type(&destination, context)
+        .filter(|type_id| is_struct_view_type(*type_id, context.named_structs))
+    else {
+        return Ok(false);
+    };
+    if op != AssignOp::Set {
+        return Err(format!(
+            "struct copy assignment only supports '=' for '{described}'"
+        ));
+    }
+    if infer_struct_view_type(expression, context) != Some(target_type) {
+        return Err(format!(
+            "struct copy assignment to '{described}' requires a '{}' value",
+            web_type_name(context.types, target_type)
+        ));
+    }
+    let leaves = context.struct_blocks.scalar_leaves(target_type)?;
+
+    encode_struct_view_expr(expression, context, out)?;
+    let source = LocalBinding {
+        index: context.saved_view_owner,
+        type_id: target_type,
+        struct_view: Some(StructViewBinding {
+            index: context.saved_view_start,
+            len: context.saved_view_len,
+        }),
+        owned_fixed: None,
+    };
+    set_struct_view_locals(
+        source.index,
+        StructViewBinding {
+            index: context.saved_view_start,
+            len: context.saved_view_len,
+        },
+        out,
+    );
+    encode_struct_view_expr(&destination, context, out)?;
+    let target_view = StructViewBinding {
+        index: context.scratch_i32_b,
+        len: context.scratch_i32_c,
+    };
+    set_struct_view_locals(context.scratch_index, target_view, out);
+    let target = LocalBinding {
+        index: context.scratch_index,
+        type_id: target_type,
+        struct_view: Some(target_view),
+        owned_fixed: None,
+    };
+    // Each address checks its view's index, so both are checked before the
+    // first store.
+    for (suffix, _) in &leaves {
+        let to = encode_struct_field_address(&target, suffix, context, false, out)?;
+        let from = encode_struct_field_address(&source, suffix, context, false, out)?;
+        encode_memory_load(from.type_id, out)?;
+        encode_memory_store(to.type_id, out)?;
+    }
+    Ok(true)
 }
 
 fn encode_struct_collection_copy(
