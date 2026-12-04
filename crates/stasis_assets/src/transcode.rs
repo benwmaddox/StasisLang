@@ -78,6 +78,11 @@ pub struct TranscodeRecord {
     pub quality: Option<u8>,
     pub source_bytes: u64,
     pub output_bytes: u64,
+    /// Size of the configured encoding when it was not smaller than PNG, so
+    /// a PNG shipped instead.
+    pub rejected_bytes: Option<u64>,
+    /// The PNG that shipped is the untouched master, at its own dimensions.
+    pub original: bool,
     pub cache_hit: bool,
     pub encoder: String,
 }

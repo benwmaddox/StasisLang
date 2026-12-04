@@ -1297,58 +1297,18 @@ pub fn prepare_asset_bundle_with_transcode(
             continue;
         }
 
-        let cache_key = sha256_bytes(
-            format!(
-                "stasis-png-v2-linear-premultiplied-lanczos3:{}:{output_width}:{output_height}",
-                source.entry.content_sha256
-            )
-            .as_bytes(),
-        );
-        let cached = cache_root.join(format!("{cache_key}.png"));
-        if cached.is_file() {
-            fs::copy(&cached, &destination)
-                .map_err(|error| format!("failed to copy cached asset {}: {error}", entry.id))?;
+        let (cached, cache_hit) = cached_resized_png(
+            entry,
+            source,
+            (declared_width, declared_height),
+            (output_width, output_height),
+            cache_root,
+        )?;
+        if cache_hit {
             summary.cache_hits += 1;
-        } else {
-            let image = decode_png(source)?;
-            if image.width() != declared_width || image.height() != declared_height {
-                return Err(format!(
-                    "PNG asset {} dimensions are {}x{}, manifest declares {declared_width}x{declared_height}",
-                    entry.id,
-                    image.width(),
-                    image.height()
-                ));
-            }
-            let resized = resize_png_high_quality(&image, output_width, output_height);
-            let temporary = cache_root.join(format!("{cache_key}.{}.tmp", std::process::id()));
-            strip_opaque_alpha(resized)
-                .save_with_format(&temporary, image::ImageFormat::Png)
-                .map_err(|error| format!("failed to encode PNG asset {}: {error}", entry.id))?;
-            if cached.is_file() {
-                fs::remove_file(&temporary).map_err(|error| {
-                    format!(
-                        "failed to remove duplicate cache file for {}: {error}",
-                        entry.id
-                    )
-                })?;
-            } else if let Err(error) = fs::rename(&temporary, &cached) {
-                if cached.is_file() {
-                    fs::remove_file(&temporary).map_err(|remove_error| {
-                        format!(
-                            "failed to resolve cache race for {} after {error}: {remove_error}",
-                            entry.id
-                        )
-                    })?;
-                } else {
-                    return Err(format!(
-                        "failed to publish cached asset {}: {error}",
-                        entry.id
-                    ));
-                }
-            }
-            fs::copy(&cached, &destination)
-                .map_err(|error| format!("failed to stage asset {}: {error}", entry.id))?;
         }
+        fs::copy(&cached, &destination)
+            .map_err(|error| format!("failed to stage asset {}: {error}", entry.id))?;
         let (output_hash, _) = sha256_file(&destination, u64::MAX, false)
             .map_err(|error| format!("failed to hash prepared asset {}: {}", entry.id, error.1))?;
         entry.prepared_from_sha256 = Some(entry.content_sha256.clone());
@@ -1369,6 +1329,68 @@ pub fn prepare_asset_bundle_with_transcode(
     .map_err(|error| format!("failed to write prepared asset manifest: {error}"))?;
     write_asset_package_identity(destination_root)?;
     Ok(summary)
+}
+
+/// The cached PNG of `source` resized to `output`, building it on a miss.
+/// Returns its path and whether it was already cached.
+fn cached_resized_png(
+    entry: &AssetEntry,
+    source: &ResolvedAsset,
+    declared: (u32, u32),
+    output: (u32, u32),
+    cache_root: &Path,
+) -> Result<(PathBuf, bool), String> {
+    let (width, height) = output;
+    let cache_key = sha256_bytes(
+        format!(
+            "stasis-png-v2-linear-premultiplied-lanczos3:{}:{width}:{height}",
+            source.entry.content_sha256
+        )
+        .as_bytes(),
+    );
+    let cached = cache_root.join(format!("{cache_key}.png"));
+    if cached.is_file() {
+        return Ok((cached, true));
+    }
+    let image = decode_png(source)?;
+    if (image.width(), image.height()) != declared {
+        return Err(format!(
+            "PNG asset {} dimensions are {}x{}, manifest declares {}x{}",
+            entry.id,
+            image.width(),
+            image.height(),
+            declared.0,
+            declared.1
+        ));
+    }
+    let resized = resize_png_high_quality(&image, width, height);
+    let temporary = cache_root.join(format!("{cache_key}.{}.tmp", std::process::id()));
+    strip_opaque_alpha(resized)
+        .save_with_format(&temporary, image::ImageFormat::Png)
+        .map_err(|error| format!("failed to encode PNG asset {}: {error}", entry.id))?;
+    if cached.is_file() {
+        fs::remove_file(&temporary).map_err(|error| {
+            format!(
+                "failed to remove duplicate cache file for {}: {error}",
+                entry.id
+            )
+        })?;
+    } else if let Err(error) = fs::rename(&temporary, &cached) {
+        if cached.is_file() {
+            fs::remove_file(&temporary).map_err(|remove_error| {
+                format!(
+                    "failed to resolve cache race for {} after {error}: {remove_error}",
+                    entry.id
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "failed to publish cached asset {}: {error}",
+                entry.id
+            ));
+        }
+    }
+    Ok((cached, false))
 }
 
 fn declared_sprite_size(entry: &AssetEntry) -> Result<(u32, u32), String> {
@@ -1439,8 +1461,9 @@ fn transcode_choice(
 const TRANSCODE_ALGORITHM: &str = "stasis-transcode-v1";
 const JPEG_ENCODER_IDENTITY: &str = "image-0.25-jpeg-v1";
 
-/// Writes one sprite as WebP or JPEG through the cache and rewrites the entry
-/// to describe the bytes it now ships. The path keeps the master's name.
+/// Writes one sprite as WebP or JPEG through the cache, unless the original or
+/// the resized PNG is no larger, and rewrites the entry to describe the bytes it
+/// now ships. The path keeps the master's name.
 #[allow(clippy::too_many_arguments)]
 fn transcode_png_entry(
     entry: &mut AssetEntry,
@@ -1521,18 +1544,45 @@ fn transcode_png_entry(
             let _ = fs::remove_file(&temporary);
         }
     }
-    fs::copy(&cached, destination)
+    let source_bytes = fs::metadata(&source.absolute_path)
+        .map_err(|error| format!("failed to measure asset {}: {error}", entry.id))?
+        .len();
+    // What would ship without transcoding: the master, or its resized PNG.
+    let png = if output == declared {
+        source.absolute_path.clone()
+    } else {
+        cached_resized_png(entry, source, declared, output, cache_root)?.0
+    };
+    let png_bytes = fs::metadata(&png)
+        .map_err(|error| format!("failed to measure asset {}: {error}", entry.id))?
+        .len();
+    let candidate_bytes = fs::metadata(&cached)
+        .map_err(|error| format!("failed to measure transcoded asset {}: {error}", entry.id))?
+        .len();
+    // Prefer the better quality whenever it costs no more bytes: first the
+    // original, then the lossless PNG at the output size, then the conversion.
+    let original = source_bytes <= candidate_bytes.min(png_bytes);
+    let keep_png = original || png_bytes <= candidate_bytes;
+    let shipped = if original {
+        &source.absolute_path
+    } else if keep_png {
+        &png
+    } else {
+        &cached
+    };
+    let (width, height) = if original { declared } else { (width, height) };
+    fs::copy(shipped, destination)
         .map_err(|error| format!("failed to copy transcoded asset {}: {error}", entry.id))?;
     let output_bytes = fs::metadata(destination)
         .map_err(|error| format!("failed to measure transcoded asset {}: {error}", entry.id))?
         .len();
     let (output_hash, _) = sha256_file(destination, u64::MAX, false)
         .map_err(|error| format!("failed to hash transcoded asset {}: {}", entry.id, error.1))?;
-    let source_bytes = fs::metadata(&source.absolute_path)
-        .map_err(|error| format!("failed to measure asset {}: {error}", entry.id))?
-        .len();
-    entry.prepared_from_sha256 = Some(master);
-    entry.content_sha256 = output_hash;
+    // A shipped original keeps the entry it came with.
+    if !original {
+        entry.prepared_from_sha256 = Some(master);
+        entry.content_sha256 = output_hash;
+    }
     if let AssetFormat::Sprite {
         encoding,
         width: entry_width,
@@ -1541,6 +1591,7 @@ fn transcode_png_entry(
     } = &mut entry.format
     {
         *encoding = match choice.format {
+            _ if keep_png => SpriteEncoding::Png,
             TranscodeFormat::Webp => SpriteEncoding::Webp,
             _ => SpriteEncoding::Jpeg,
         };
@@ -1549,8 +1600,14 @@ fn transcode_png_entry(
     }
     Ok(TranscodeRecord {
         path: entry.path.clone(),
-        format: choice.format.name().to_string(),
-        quality: choice.quality,
+        format: if keep_png {
+            TranscodeFormat::Png.name().to_string()
+        } else {
+            choice.format.name().to_string()
+        },
+        quality: choice.quality.filter(|_| !keep_png),
+        rejected_bytes: keep_png.then_some(candidate_bytes),
+        original,
         source_bytes,
         output_bytes,
         cache_hit,
@@ -3015,6 +3072,16 @@ mod transcode_prepare_tests {
         .unwrap();
     }
 
+    /// Compresses badly as PNG, so a lossy encoding is the smaller file.
+    fn write_noise_png(path: &Path, side: u32) {
+        image::RgbaImage::from_fn(side, side, |x, y| {
+            let n = (x * 7919 + y * 104_729 + x * y * 31).wrapping_mul(2_654_435_761);
+            image::Rgba([(n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8, 255])
+        })
+        .save_with_format(path, image::ImageFormat::Png)
+        .unwrap();
+    }
+
     fn resolve(root: &Path, path: &str) -> ResolvedAssetManifest {
         let paths = BTreeSet::from([path.to_string()]);
         resolve_project_asset_paths(root, &paths, AssetLimits::default()).unwrap()
@@ -3079,6 +3146,86 @@ mod transcode_prepare_tests {
     }
 
     #[test]
+    fn a_conversion_that_is_not_smaller_ships_the_png() {
+        struct Bloated;
+        impl WebpEncoder for Bloated {
+            fn identity(&self) -> String {
+                "bloated-1".to_string()
+            }
+            fn encode_rgba(
+                &self,
+                _: u32,
+                _: u32,
+                _: &[u8],
+                _: Option<u8>,
+            ) -> Result<Vec<u8>, String> {
+                Ok(vec![0; 1 << 20])
+            }
+        }
+        let web = target(serde_json::json!({"format": "webp", "quality": 80}));
+        let display = || AssetDisplay {
+            logical_width: 100,
+            logical_height: 100,
+            max_physical_width: 50,
+            max_physical_height: 50,
+            scale_mode: AssetScaleMode::Fit,
+        };
+        let loads = BTreeMap::from([("assets/hero.png".to_string(), (200, 200))]);
+
+        // A one-pixel checkerboard is tiny as a master and large once resized,
+        // so the original ships at its own size.
+        let root = project("original");
+        let checker = image::RgbaImage::from_fn(128, 128, |x, y| {
+            let v = ((x + y) % 2) as u8 * 255;
+            image::Rgba([v, v, v, 255])
+        });
+        let file = fs::File::create(root.join("assets/hero.png")).unwrap();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new_with_quality(
+                file,
+                image::codecs::png::CompressionType::Best,
+                image::codecs::png::FilterType::Adaptive,
+            ),
+            checker.as_raw(),
+            128,
+            128,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        let master = fs::read(root.join("assets/hero.png")).unwrap();
+        let mut resolved = resolve(&root, "assets/hero.png");
+        assert!(prepare_inferred_sprites(&mut resolved, display(), &loads).is_empty());
+        let dest = root.join("out");
+        let summary = prepare(&resolved, &dest, &root.join("cache"), &web, Some(&Bloated)).unwrap();
+        assert_eq!(fs::read(dest.join("assets/hero.png")).unwrap(), master);
+        assert!(summary.transcoded[0].original);
+        assert_eq!(summary.transcoded[0].format, "png");
+        assert_eq!(summary.transcoded[0].rejected_bytes, Some(1 << 20));
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join(DEFAULT_ASSET_MANIFEST_PATH)).unwrap())
+                .unwrap();
+        assert_eq!(manifest["assets"][0]["format"]["width"], 128);
+        assert!(manifest["assets"][0]["prepared_from_sha256"].is_null());
+
+        // Noise shrinks with its dimensions, so the resized PNG ships.
+        let root = project("resized");
+        write_noise_png(&root.join("assets/hero.png"), 128);
+        let mut resolved = resolve(&root, "assets/hero.png");
+        assert!(prepare_inferred_sprites(&mut resolved, display(), &loads).is_empty());
+        let dest = root.join("out");
+        let summary = prepare(&resolved, &dest, &root.join("cache"), &web, Some(&Bloated)).unwrap();
+        assert!(!summary.transcoded[0].original);
+        assert_eq!(summary.transcoded[0].format, "png");
+        let shipped = image::open(dest.join("assets/hero.png")).unwrap();
+        assert_eq!((shipped.width(), shipped.height()), (100, 100));
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join(DEFAULT_ASSET_MANIFEST_PATH)).unwrap())
+                .unwrap();
+        assert_eq!(manifest["assets"][0]["format"]["encoding"], "png");
+        assert_eq!(manifest["assets"][0]["format"]["width"], 100);
+    }
+
+    #[test]
     fn lossless_webp_and_per_file_overrides_pick_their_settings() {
         let root = project("override");
         write_png(&root.join("assets/hero.png"), 16, 16, 255);
@@ -3104,7 +3251,7 @@ mod transcode_prepare_tests {
     #[test]
     fn jpg_output_is_written_for_opaque_masters_and_refused_with_transparency() {
         let root = project("jpg");
-        write_png(&root.join("assets/opaque.png"), 32, 32, 255);
+        write_noise_png(&root.join("assets/opaque.png"), 32);
         write_png(&root.join("assets/clear.png"), 32, 32, 128);
         let jpg = target(serde_json::json!({"format": "jpg", "quality": 85}));
 

@@ -1384,15 +1384,23 @@ fn write_transcode_report(
         summary.transcoded.len()
     );
     for record in &summary.transcoded {
-        let quality = record
-            .quality
-            .map_or_else(|| "lossless".to_string(), |quality| format!("q{quality}"));
+        let setting = match (record.rejected_bytes, record.quality) {
+            (Some(rejected), _) => format!(
+                "{} kept (converted was {rejected} bytes)",
+                if record.original {
+                    "original"
+                } else {
+                    "resized png"
+                }
+            ),
+            (None, Some(quality)) => format!("{} q{quality}", record.format),
+            (None, None) => format!("{} lossless", record.format),
+        };
         eprintln!(
-            "  {}: {} -> {} bytes, {} {quality}{}",
+            "  {}: {} -> {} bytes, {setting}{}",
             record.path,
             record.source_bytes,
             record.output_bytes,
-            record.format,
             if record.cache_hit { " (cached)" } else { "" }
         );
     }
@@ -2001,9 +2009,13 @@ mod transcode_target_tests {
         let root = std::env::temp_dir().join(format!("stasis_release_transcode_{name}_{stamp}"));
         std::fs::create_dir_all(root.join("assets")).expect("assets dir");
         std::fs::write(root.join("stasis.json"), stasis_json).expect("stasis.json");
-        image::RgbaImage::from_pixel(32, 32, image::Rgba([40, 90, 200, 255]))
-            .save_with_format(root.join("assets/hero.png"), image::ImageFormat::Png)
-            .expect("png master");
+        // Noise, so a lossy encoding is smaller than the PNG master.
+        image::RgbaImage::from_fn(32, 32, |x, y| {
+            let n = (x * 7919 + y * 104_729 + x * y * 31).wrapping_mul(2_654_435_761);
+            image::Rgba([(n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8, 255])
+        })
+        .save_with_format(root.join("assets/hero.png"), image::ImageFormat::Png)
+        .expect("png master");
         root
     }
 
