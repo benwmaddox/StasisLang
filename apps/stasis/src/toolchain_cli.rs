@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use stasis::{
-    load_and_apply_play_data_bindings_for_test, packaged_replay_compatibility,
-    provision_local_certificate, resolve_play_data_binding_paths,
+    load_and_apply_play_data_bindings_for_test, load_packaged_state_data,
+    packaged_replay_compatibility, provision_local_certificate, resolve_play_data_binding_paths,
     run_live_in_process_with_data_and_project_configuration,
     run_play_in_process_with_replay_and_project_configuration,
     run_play_in_process_with_window_title_and_project_configuration,
@@ -7594,6 +7594,10 @@ fn package_web_workspace_with_portal(
             .transpose()?;
         let mut process = WasmProcess::new();
         configure_wasm_project(workspace, &mut process)?;
+        process.set_state_data(load_packaged_state_data(
+            &workspace.root,
+            Some(Path::new(web_entry)),
+        )?);
         process.set_reachability_policy(if development_build {
             ReachabilityPolicy::Development
         } else {

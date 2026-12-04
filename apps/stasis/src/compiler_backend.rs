@@ -6,6 +6,7 @@ use stasis_compiler::backend::jit::{JitEnginePackage, JitProcess};
 use stasis_compiler::backend::program_snapshot::{
     ProgramReplayStateEntry, ProgramReplayStateSnapshot, ProgramSnapshot, ProjectConfiguration,
 };
+use stasis_compiler::backend::state_data::StateDataBinding;
 use stasis_compiler::backend::state_layout::{
     aot_storage_symbol, AotStorageSymbolKind, StateLayout,
 };
@@ -48,6 +49,8 @@ pub struct IncrementalCompilerBackend {
     last_jit_source_diagnostic: Option<stasis_compiler::SourceDiagnostic>,
     last_aot_source_diagnostic: Option<stasis_compiler::SourceDiagnostic>,
     project_configuration: Option<ProjectConfiguration>,
+    /// Data-file values packaged programs start with.
+    state_data: Vec<StateDataBinding>,
 }
 
 fn stable_absolute_path(path: &Path) -> PathBuf {
@@ -455,35 +458,10 @@ pub(crate) fn load_manifest_hot_render_policy(
     read_engine_bundle_manifest(path).map(|manifest| manifest_hot_render_policy(&manifest))
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct StructMetaFieldExportRow {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default, rename = "jsonPath")]
-    json_path: String,
-    #[serde(default, rename = "csvColumn")]
-    csv_column: Option<String>,
-    size: usize,
-    #[serde(rename = "type")]
-    field_type: String,
-    #[serde(rename = "arrayCount")]
-    array_count: usize,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct StructMetaExportFile {
-    #[serde(default, rename = "globalName")]
-    global_name: String,
-    #[serde(default, rename = "csvTable")]
-    csv_table: Option<crate::CsvTableMetadata>,
-    fields: Vec<StructMetaFieldExportRow>,
-}
-
 #[derive(Debug, Clone, Default)]
 struct PackagedAotSupportFiles {
     data_bind_json_rel: Option<String>,
     data_bind_meta_rel: Option<String>,
-    runtime_fields: Vec<PackagedRuntimeField>,
 }
 
 #[derive(Debug, Clone)]
@@ -794,6 +772,7 @@ impl IncrementalCompilerBackend {
             last_jit_source_diagnostic: None,
             last_aot_source_diagnostic: None,
             project_configuration: None,
+            state_data: Vec::new(),
         }
     }
 
@@ -849,6 +828,7 @@ impl IncrementalCompilerBackend {
             last_jit_source_diagnostic: None,
             last_aot_source_diagnostic: None,
             project_configuration: None,
+            state_data: Vec::new(),
         }
     }
 
@@ -876,6 +856,7 @@ impl IncrementalCompilerBackend {
             last_jit_source_diagnostic: None,
             last_aot_source_diagnostic: None,
             project_configuration: None,
+            state_data: Vec::new(),
         }
     }
 
@@ -1693,6 +1674,7 @@ impl IncrementalCompilerBackend {
         if let Some(configuration) = self.project_configuration.as_ref() {
             process.set_project_configuration(configuration.clone());
         }
+        process.set_state_data(self.state_data.clone());
         for (path, source) in &self.source_by_path {
             process.upsert_file(path.clone(), source.clone());
         }
@@ -2406,298 +2388,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_struct_meta_fields(root: &Path) -> Result<Vec<PackagedRuntimeField>, String> {
-    fn json_value_by_path<'a>(
-        root: &'a serde_json::Value,
-        path: &str,
-    ) -> Option<&'a serde_json::Value> {
-        if path.is_empty() {
-            return Some(root);
-        }
-        let mut value = root;
-        for segment in path.split('.') {
-            value = value.get(segment)?;
-        }
-        Some(value)
-    }
-
-    fn walk(dir: &Path, out: &mut BTreeMap<String, PackagedRuntimeField>) -> Result<(), String> {
-        let entries = std::fs::read_dir(dir)
-            .map_err(|error| format!("failed to read directory {}: {error}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                format!(
-                    "failed to read directory entry in {}: {error}",
-                    dir.display()
-                )
-            })?;
-            let path = entry.path();
-            let file_type = entry.file_type().map_err(|error| {
-                format!("failed to read file type for {}: {error}", path.display())
-            })?;
-            if file_type.is_dir() {
-                walk(&path, out)?;
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".struct-meta.json") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path)
-                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-            let meta: StructMetaExportFile = serde_json::from_str(&text)
-                .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
-            if let Some(table) = &meta.csv_table {
-                if table.rows_path.is_empty()
-                    || table.row_count_path.is_empty()
-                    || table.rows_path.contains('.')
-                    || table.row_count_path.contains('.')
-                    || table.capacity == 0
-                    || table.key_columns.is_empty()
-                {
-                    return Err(format!("invalid csvTable schema in {}", path.display()));
-                }
-                let prefix = format!("{}.", table.rows_path);
-                let mut columns = BTreeSet::new();
-                for field in &meta.fields {
-                    let suffix = field.json_path.strip_prefix(&prefix).ok_or_else(|| {
-                        format!(
-                            "CSV table target {} in {} must be below rowsPath {}",
-                            field.json_path,
-                            path.display(),
-                            table.rows_path
-                        )
-                    })?;
-                    if suffix.is_empty()
-                        || suffix.contains('.')
-                        || field.array_count != table.capacity
-                    {
-                        return Err(format!(
-                            "invalid CSV table target {} in {}",
-                            field.json_path,
-                            path.display()
-                        ));
-                    }
-                    let column = field.csv_column.as_deref().unwrap_or(&field.json_path);
-                    if column.is_empty() || column.contains('.') || !columns.insert(column) {
-                        return Err(format!(
-                            "invalid or duplicate CSV table column {column} in {}",
-                            path.display()
-                        ));
-                    }
-                }
-                let mut keys = BTreeSet::new();
-                for key in &table.key_columns {
-                    if !keys.insert(key) {
-                        return Err(format!(
-                            "duplicate CSV table key column {key} in {}",
-                            path.display()
-                        ));
-                    }
-                    if !columns.contains(key.as_str()) {
-                        return Err(format!(
-                            "CSV table key column {key} in {} has no target field",
-                            path.display()
-                        ));
-                    }
-                }
-            }
-            let data_name = name
-                .strip_suffix(".struct-meta.json")
-                .expect("metadata suffix checked");
-            let json_path = path.with_file_name(format!("{data_name}.json"));
-            let csv_path = path.with_file_name(format!("{data_name}.csv"));
-            if json_path.is_file() && csv_path.is_file() {
-                return Err(format!(
-                    "data files {} and {} cannot share metadata {}",
-                    json_path.display(),
-                    csv_path.display(),
-                    path.display()
-                ));
-            }
-            let data_path = if json_path.is_file() {
-                Some(json_path)
-            } else if csv_path.is_file() {
-                Some(csv_path)
-            } else {
-                None
-            };
-            let data_root = if let Some(data_path) = data_path.as_ref() {
-                let data_text = std::fs::read_to_string(&data_path)
-                    .map_err(|error| format!("failed to read {}: {error}", data_path.display()))?;
-                if data_path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"))
-                {
-                    let fields: Vec<crate::CsvBindingField> = meta
-                        .fields
-                        .iter()
-                        .map(|field| crate::CsvBindingField {
-                            path: field.json_path.clone(),
-                            csv_column: field.csv_column.clone(),
-                            type_name: field.field_type.clone(),
-                            array_count: field.array_count,
-                        })
-                        .collect();
-                    Some(
-                        if let Some(table) = &meta.csv_table {
-                            crate::parse_csv_table_binding(&data_text, &fields, table)
-                        } else {
-                            crate::parse_flat_csv_binding(&data_text, &fields)
-                        }
-                        .map_err(|error| {
-                            format!("failed to parse {}: {error}", data_path.display())
-                        })?,
-                    )
-                } else {
-                    if meta.csv_table.is_some() {
-                        return Err(format!(
-                            "csvTable metadata requires a CSV data file: {}",
-                            data_path.display()
-                        ));
-                    }
-                    Some(
-                        serde_json::from_str::<serde_json::Value>(&data_text).map_err(|error| {
-                            format!("failed to parse {}: {error}", data_path.display())
-                        })?,
-                    )
-                }
-            } else {
-                None
-            };
-            if let Some(root) = data_root.as_ref() {
-                let mut paths: Vec<String> = meta
-                    .fields
-                    .iter()
-                    .map(|field| field.json_path.clone())
-                    .collect();
-                if let Some(table) = &meta.csv_table {
-                    paths.push(table.row_count_path.clone());
-                }
-                crate::validate_binding_source_paths(root, &paths).map_err(|error| {
-                    format!(
-                        "data file {} does not match target metadata: {error}",
-                        data_path
-                            .as_ref()
-                            .expect("data root requires data path")
-                            .display()
-                    )
-                })?;
-            }
-            let csv_table = meta.csv_table.clone();
-            for field in meta.fields {
-                let field_name = match field.name {
-                    Some(name) if !name.is_empty() => name,
-                    _ if !meta.global_name.is_empty() => {
-                        let path_suffix = field.json_path.replace('.', "__");
-                        if path_suffix.is_empty() {
-                            meta.global_name.clone()
-                        } else {
-                            format!("{}__{path_suffix}", meta.global_name)
-                        }
-                    }
-                    _ => {
-                        return Err(format!(
-                            "metadata field in {} requires name or globalName",
-                            path.display()
-                        ));
-                    }
-                };
-                let initial_value = data_root
-                    .as_ref()
-                    .and_then(|root| json_value_by_path(root, &field.json_path))
-                    .cloned();
-                if data_root.is_some() && initial_value.is_none() {
-                    return Err(format!(
-                        "data file {} is missing metadata path {}",
-                        data_path
-                            .as_ref()
-                            .expect("data root requires data path")
-                            .display(),
-                        field.json_path
-                    ));
-                }
-                let collection_field = if let Some(table) = &csv_table {
-                    Some(
-                        field
-                            .json_path
-                            .strip_prefix(&format!("{}.", table.rows_path))
-                            .ok_or_else(|| {
-                                format!(
-                                    "CSV table target {} in {} must be below rowsPath {}",
-                                    field.json_path,
-                                    path.display(),
-                                    table.rows_path
-                                )
-                            })?
-                            .to_string(),
-                    )
-                } else {
-                    None
-                };
-                let next = PackagedRuntimeField {
-                    name: field_name.clone(),
-                    size: field.size,
-                    field_type: field.field_type,
-                    array_count: field.array_count,
-                    initial_value,
-                    collection_path: csv_table
-                        .as_ref()
-                        .map(|table| format!("{}.{}", meta.global_name, table.rows_path)),
-                    collection_field,
-                    runtime_path: None,
-                };
-                if let Some(existing) = out.get(&field_name) {
-                    if existing != &next {
-                        return Err(format!(
-                            "conflicting packaged data values for runtime field {field_name}"
-                        ));
-                    }
-                } else {
-                    out.insert(field_name, next);
-                }
-            }
-            if let Some(table) = csv_table {
-                let path_suffix = table.row_count_path.replace('.', "__");
-                let field_name = format!("{}__{path_suffix}", meta.global_name);
-                let initial_value = data_root
-                    .as_ref()
-                    .and_then(|root| json_value_by_path(root, &table.row_count_path))
-                    .cloned();
-                let next = PackagedRuntimeField {
-                    name: field_name.clone(),
-                    size: 4,
-                    field_type: "i32".to_string(),
-                    array_count: 1,
-                    initial_value,
-                    collection_path: None,
-                    collection_field: None,
-                    runtime_path: None,
-                };
-                if let Some(existing) = out.get(&field_name) {
-                    if existing != &next {
-                        return Err(format!(
-                            "conflicting packaged data values for runtime field {field_name}"
-                        ));
-                    }
-                } else {
-                    out.insert(field_name, next);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let mut fields = BTreeMap::new();
-    if root.exists() {
-        walk(root, &mut fields)?;
-    }
-    Ok(fields.into_values().collect())
-}
-
-fn is_bundleable_asset_extension(path: &Path) -> bool {
+pub(crate) fn is_bundleable_asset_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
         return false;
     };
@@ -2879,7 +2570,6 @@ fn stage_entry_support_files(
         .to_string();
     let source_bundle_dir = entry_root.join(&package_dir_name);
     let staged_bundle_dir = output_root.join(&package_dir_name);
-    let mut staged_roots = Vec::new();
     if source_bundle_dir.exists() {
         if staged_bundle_dir.exists() {
             std::fs::remove_dir_all(&staged_bundle_dir).map_err(|error| {
@@ -2891,7 +2581,6 @@ fn stage_entry_support_files(
         }
         copy_dir_recursive(&source_bundle_dir, &staged_bundle_dir)?;
         rewrite_packaged_json_asset_paths(&staged_bundle_dir, &package_dir_name)?;
-        staged_roots.push(staged_bundle_dir.clone());
     }
 
     let project_data_dir = project_dir.join("data");
@@ -2903,9 +2592,7 @@ fn stage_entry_support_files(
         let staged_data_abs = staged_data_dir
             .canonicalize()
             .unwrap_or_else(|_| staged_data_dir.clone());
-        if source_data_abs == staged_data_abs {
-            staged_roots.push(project_data_dir);
-        } else {
+        if source_data_abs != staged_data_abs {
             if staged_data_dir.exists() {
                 std::fs::remove_dir_all(&staged_data_dir).map_err(|error| {
                     format!(
@@ -2916,31 +2603,10 @@ fn stage_entry_support_files(
             }
             copy_dir_recursive(&project_data_dir, &staged_data_dir)?;
             rewrite_packaged_json_asset_paths(&staged_data_dir, "data")?;
-            staged_roots.push(staged_data_dir);
         }
     }
 
-    let mut fields_by_name: BTreeMap<String, PackagedRuntimeField> = BTreeMap::new();
-    for root in staged_roots {
-        for field in collect_struct_meta_fields(&root)? {
-            if let Some(existing) = fields_by_name.get(&field.name) {
-                if existing != &field {
-                    return Err(format!(
-                        "conflicting packaged data values for runtime field {}",
-                        field.name
-                    ));
-                }
-            } else {
-                fields_by_name.insert(field.name.clone(), field);
-            }
-        }
-    }
-    let runtime_fields: Vec<_> = fields_by_name.into_values().collect();
-    let mut support = PackagedAotSupportFiles {
-        runtime_fields,
-        ..PackagedAotSupportFiles::default()
-    };
-
+    let mut support = PackagedAotSupportFiles::default();
     let data_json = staged_bundle_dir.join("data").join("config.json");
     let data_meta = staged_bundle_dir
         .join("data")
@@ -3047,19 +2713,34 @@ fn state_layout_runtime_fields(
             let name =
                 aot_storage_symbol(AotStorageSymbolKind::Array, &collection.path, &field.field);
             // A lane default fills every element, matching JIT and standalone AOT.
-            let initial_value = defaults
+            // Values from data files then replace single elements.
+            let default = defaults
                 .and_then(|snapshot| {
                     snapshot.state_default_bits(&collection.path, Some(&field.field))
                 })
-                .and_then(|bits| packaged_default_value(storage_type_name, bits))
-                .filter(|_| array_count > 0)
-                .map(|value| {
-                    if array_count > 1 {
-                        serde_json::Value::Array(vec![value; array_count])
-                    } else {
-                        value
-                    }
-                });
+                .and_then(|bits| packaged_default_value(storage_type_name, bits));
+            let data = defaults
+                .map(|snapshot| snapshot.state_lane_value_bits(&collection.path, &field.field))
+                .unwrap_or_default();
+            let mut initial_value = None;
+            if array_count > 0 && (default.is_some() || !data.is_empty()) {
+                let zero = packaged_default_value(storage_type_name, 0)
+                    .ok_or_else(|| format!("unsupported AOT state type '{storage_type_name}'"))?;
+                let mut values = vec![default.unwrap_or(zero); array_count];
+                for (index, bits) in data {
+                    *values
+                        .get_mut(index)
+                        .ok_or_else(|| format!("'{}' has no element {index}", collection.path))? =
+                        packaged_default_value(storage_type_name, bits).ok_or_else(|| {
+                            format!("unsupported AOT state type '{storage_type_name}'")
+                        })?;
+                }
+                initial_value = if array_count > 1 {
+                    Some(serde_json::Value::Array(values))
+                } else {
+                    values.pop()
+                };
+            }
             fields.push(PackagedRuntimeField {
                 name,
                 size: width.checked_mul(array_count).ok_or_else(|| {
@@ -3077,18 +2758,14 @@ fn state_layout_runtime_fields(
     Ok(fields)
 }
 
-fn merge_runtime_fields(
+fn packaged_runtime_fields(
     layout: &StateLayout,
-    support_fields: &[PackagedRuntimeField],
     defaults: Option<&ProgramSnapshot>,
 ) -> Result<Vec<PackagedRuntimeField>, String> {
-    let mut fields = state_layout_runtime_fields(layout, false, defaults)?
+    let fields = state_layout_runtime_fields(layout, false, defaults)?
         .into_iter()
         .map(|field| (field.name.clone(), field))
         .collect::<BTreeMap<_, _>>();
-    for field in support_fields {
-        fields.insert(field.name.clone(), field.clone());
-    }
     Ok(fields.into_values().collect())
 }
 
@@ -5722,11 +5399,8 @@ fn package_engine_bundle_release(
         .as_ref()
         .map(ProgramSnapshot::state_layout)
         .ok_or_else(|| "AOT program snapshot missing during packaging".to_string())?;
-    let runtime_fields = merge_runtime_fields(
-        state_layout,
-        &support.runtime_fields,
-        backend.last_program_snapshot.as_ref(),
-    )?;
+    let runtime_fields =
+        packaged_runtime_fields(state_layout, backend.last_program_snapshot.as_ref())?;
     let replay_state_snapshot_supported = backend
         .last_program_snapshot
         .as_ref()
@@ -8370,95 +8044,151 @@ mod tests {
     }
 
     #[test]
-    fn project_data_is_staged_and_embedded_in_aot_runtime_fields() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let temp_root = std::env::temp_dir().join(format!("stasis_aot_project_data_{stamp}"));
-        let project_dir = temp_root.join("project");
-        let output_dir = temp_root.join("output");
-        let entry_file = project_dir.join("src").join("main.stasis");
-        let data_dir = project_dir.join("data");
-        fs::create_dir_all(entry_file.parent().expect("entry parent")).expect("create src");
-        fs::create_dir_all(&data_dir).expect("create data");
-        fs::create_dir_all(&output_dir).expect("create output");
-        fs::write(&entry_file, "function main(): i32 { return 0; }\n").expect("write entry");
-        fs::write(
-            data_dir.join("balance.json"),
-            r#"{"hp":[70,110,85],"enabled":true}"#,
-        )
-        .expect("write data");
-        fs::write(
-            data_dir.join("balance.struct-meta.json"),
-            r#"{
-                "globalName":"balance",
-                "fields":[
-                    {"jsonPath":"hp","size":12,"type":"i32","arrayCount":3},
-                    {"jsonPath":"enabled","size":1,"type":"bool","arrayCount":1}
-                ]
-            }"#,
-        )
-        .expect("write metadata");
-        fs::write(
-            data_dir.join("enemy.csv"),
-            "cadence,damage\n90,9\n60,6\n120,18\n",
-        )
-        .expect("write CSV data");
-        fs::write(
-            data_dir.join("enemy.struct-meta.json"),
-            r#"{
-                "globalName":"enemy",
-                "fields":[
-                    {"jsonPath":"cadence","size":12,"type":"i32","arrayCount":3},
-                    {"jsonPath":"damage","size":12,"type":"i32","arrayCount":3}
-                ]
-            }"#,
-        )
-        .expect("write CSV metadata");
-        fs::write(data_dir.join("waves.csv"), "id,hp\n10,70\n20,110\n")
-            .expect("write table CSV data");
-        fs::write(
-            data_dir.join("waves.struct-meta.json"),
-            r#"{
-                "globalName":"level",
-                "csvTable":{
-                    "rowsPath":"rows",
-                    "rowCountPath":"row_count",
-                    "capacity":4,
-                    "keyColumns":["id"]
-                },
-                "fields":[
-                    {"jsonPath":"rows.id","csvColumn":"id","size":16,"type":"i32","arrayCount":4},
-                    {"jsonPath":"rows.hp","csvColumn":"hp","size":16,"type":"i32","arrayCount":4}
-                ]
-            }"#,
-        )
-        .expect("write table CSV metadata");
+    fn packaged_programs_start_with_their_data_values() {
+        const SOURCE: &str = r#"
+struct Row { id: i32; speed: f32; }
+struct Config { hp: i32; ready: bool; levels: i32[4]; weight: f64; title: ascii[8]; }
+struct Level { rows: Row[4]; row_count: i32; }
+global balance: Config;
+global level: Level;
+global scores: Scores;
+struct Scores { small: u8[3]; }
+function main(): i32 {
+  if (balance.hp != 33) { return 1; }
+  if (!balance.ready) { return 2; }
+  if (balance.levels[0] != 7 || balance.levels[1] != 8 || balance.levels[2] != 9) { return 3; }
+  if (balance.levels[3] != 0) { return 4; }
+  if (balance.weight != 2.5) { return 5; }
+  if (balance.title[0] != 72 || balance.title[1] != 105 || balance.title[2] != 0) { return 6; }
+  if (balance.title.length != 2) { return 7; }
+  if (level.row_count != 2) { return 8; }
+  if (level.rows[0].id != 10 || level.rows[1].id != 20) { return 9; }
+  if (level.rows[1].speed != 1.5 || level.rows[2].speed != 0.0) { return 10; }
+  if (scores.small[2] != 250) { return 11; }
+  return 100;
+}
+function tick(): i32 { return 0; }
+function render(): i32 { return 0; }
+"#;
+        let _global_guard = crate::jit_test_support::lock();
+        let root = std::env::temp_dir().join(format!(
+            "stasis_packaged_data_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let data = root.join("data");
+        fs::create_dir_all(&data).expect("create data folder");
+        for (name, text) in [
+            (
+                "balance.json",
+                r#"{"hp":33,"ready":true,"levels":[7,8,9,0],"weight":2.5,"title":"Hi"}"#,
+            ),
+            (
+                "balance.struct-meta.json",
+                r#"{"version":1,"globalName":"balance","fields":[
+                    {"jsonPath":"hp","type":"i32","arrayCount":1},
+                    {"jsonPath":"ready","type":"bool","arrayCount":1},
+                    {"jsonPath":"levels","type":"i32","arrayCount":4},
+                    {"jsonPath":"weight","type":"f64","arrayCount":1},
+                    {"jsonPath":"title","type":"string","arrayCount":8}]}"#,
+            ),
+            ("scores.json", r#"{"small":[1,2,250]}"#),
+            (
+                "scores.struct-meta.json",
+                r#"{"version":1,"globalName":"scores","fields":[{"jsonPath":"small","type":"u8","arrayCount":3}]}"#,
+            ),
+            ("waves.csv", "id,speed\n10,0.5\n20,1.5\n"),
+            (
+                "waves.struct-meta.json",
+                r#"{"version":1,"globalName":"level",
+                    "csvTable":{"rowsPath":"rows","rowCountPath":"row_count","capacity":4,"keyColumns":["id"]},
+                    "fields":[
+                    {"jsonPath":"rows.id","csvColumn":"id","type":"i32","arrayCount":4},
+                    {"jsonPath":"rows.speed","csvColumn":"speed","type":"f32","arrayCount":4}]}"#,
+            ),
+        ] {
+            fs::write(data.join(name), text).expect("write data file");
+        }
 
-        let support = stage_entry_support_files(&project_dir, Some(&entry_file), &output_dir)
-            .expect("stage project data");
-        assert!(output_dir.join("data").join("balance.json").is_file());
-        assert!(output_dir.join("data").join("enemy.csv").is_file());
-        assert_eq!(support.runtime_fields.len(), 7);
+        // A development run loads the files into the running program.
+        let mut jit = JitProcess::new();
+        jit.upsert_file("main.stasis", SOURCE);
+        jit.compile().expect("compile development program");
+        let paths =
+            crate::resolve_play_data_binding_paths(Path::new("main.stasis"), &root, None, None)
+                .expect("find data files");
+        crate::load_and_apply_play_data_bindings(&paths, Some(&jit)).expect("load data files");
+        assert_eq!(
+            jit.execute_i32_noarg_by_name("main").expect("run main"),
+            100
+        );
 
-        let source = build_engine_bundle_runtime_bridge_source(
-            &stasis_jit::AotTarget::Native,
-            &support.runtime_fields,
-            &[],
-            &[],
-            None,
-        )
-        .expect("build embedded data bridge");
-        assert!(source.contains("int32_t balance__hp[3] = {70, 110, 85};"));
-        assert!(source.contains("int32_t balance__enabled = 1;"));
-        assert!(source.contains("int32_t enemy__cadence[3] = {90, 60, 120};"));
-        assert!(source.contains("int32_t enemy__damage[3] = {9, 6, 18};"));
-        assert!(source.contains("int32_t level__rows__id[4] = {10, 20, 0, 0};"));
-        assert!(source.contains("int32_t level__rows__hp[4] = {70, 110, 0, 0};"));
-        assert!(source.contains("int32_t level__row_count = 2;"));
+        // Packaged programs start with the same values.
+        let state_data = crate::load_packaged_state_data(&root, None).expect("packaged data");
+        let mut wasm = stasis_compiler::backend::wasm::WasmProcess::new();
+        wasm.set_state_data(state_data.clone());
+        wasm.set_required_emit_roots(&["main".to_string()]);
+        wasm.upsert_file("main.stasis", SOURCE);
+        wasm.compile().expect("compile web program");
+        let module = root.join("main.wasm");
+        fs::write(&module, wasm.module_bytes()).expect("write web program");
+        let output = std::process::Command::new("node")
+            .args([
+                "-e",
+                "WebAssembly.instantiate(require('fs').readFileSync(process.argv[1]), {}).then(({instance}) => console.log(instance.exports.main()))",
+            ])
+            .arg(&module)
+            .output()
+            .expect("run web program");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "100");
 
-        let _ = fs::remove_dir_all(&temp_root);
+        let mut aot = AotProcess::new();
+        aot.set_state_data(state_data.clone());
+        aot.upsert_file("main.stasis", SOURCE);
+        aot.compile().expect("compile native program");
+        let snapshot = aot.program_snapshot().expect("snapshot");
+        let blocks = snapshot.state_blocks().expect("state blocks");
+        let field = |path: &str, lane: Option<&str>, size: usize| {
+            blocks
+                .iter()
+                .find_map(|block| {
+                    let field = block
+                        .fields
+                        .iter()
+                        .find(|field| field.path == path && field.field.as_deref() == lane)?;
+                    Some(block.bytes[field.offset..field.offset + size].to_vec())
+                })
+                .unwrap_or_else(|| panic!("{path} is not in a state block"))
+        };
+        assert_eq!(field("balance.hp", None, 4), 33i32.to_le_bytes());
+        assert_eq!(
+            field("balance.levels", Some(""), 12),
+            [7i32, 8, 9].map(i32::to_le_bytes).concat()
+        );
+        assert_eq!(field("balance.title", Some(""), 3), b"Hi\0");
+        assert_eq!(
+            field("level.rows", Some("speed"), 8),
+            [0.5f32, 1.5].map(f32::to_le_bytes).concat()
+        );
+        // Windows, phone, Linux and macOS packages define storage from this source.
+        let source = build_aot_direct_storage_source(snapshot.state_layout(), Some(snapshot))
+            .expect("storage source");
+        assert!(source.contains("stasis_state_scalar__balance__title__length = 2;"));
+
+        // Data that does not fit the program is an error, as in development.
+        let mut wrong = state_data;
+        wrong[0].type_name = "f32".to_string();
+        aot.set_state_data(wrong);
+        let error = format!("{:?}", aot.compile().expect_err("wrong data type"));
+        assert!(
+            error.contains("balance.hp has type i32; metadata requires f32"),
+            "{error}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8891,7 +8621,7 @@ mod tests {
             .map(ProgramSnapshot::state_layout)
             .expect("Brickout AOT snapshot");
         let runtime_fields =
-            merge_runtime_fields(state_layout, &[], None).expect("Brickout runtime fields");
+            packaged_runtime_fields(state_layout, None).expect("Brickout runtime fields");
         let function_symbols = manifest
             .functions
             .iter()
@@ -9476,7 +9206,7 @@ function render(): i32 {
             .last_program_snapshot
             .as_ref()
             .expect("AOT lifecycle program snapshot");
-        let runtime_fields = merge_runtime_fields(snapshot.state_layout(), &[], None)
+        let runtime_fields = packaged_runtime_fields(snapshot.state_layout(), None)
             .expect("derive AOT lifecycle runtime fields");
         assert!(runtime_fields.iter().any(|field| {
             field.name
@@ -9954,13 +9684,12 @@ function render(): i32 {
         let manifest = backend
             .read_engine_bundle_manifest(&bundle.manifest_path)
             .expect("read manifest");
-        let runtime_fields = merge_runtime_fields(
+        let runtime_fields = packaged_runtime_fields(
             backend
                 .last_program_snapshot
                 .as_ref()
                 .expect("program snapshot")
                 .state_layout(),
-            &[],
             backend.last_program_snapshot.as_ref(),
         )
         .expect("derive AOT storage fields");
@@ -10061,13 +9790,12 @@ function render(): i32 {
         let manifest = backend
             .read_engine_bundle_manifest(&bundle.manifest_path)
             .expect("read manifest");
-        let runtime_fields = merge_runtime_fields(
+        let runtime_fields = packaged_runtime_fields(
             backend
                 .last_program_snapshot
                 .as_ref()
                 .expect("program snapshot")
                 .state_layout(),
-            &[],
             backend.last_program_snapshot.as_ref(),
         )
         .expect("derive AOT storage fields");
@@ -10720,6 +10448,8 @@ fn run_self_host_aot_cli_with_backend_and_options(
             configuration.generated_source.clone(),
         );
     }
+    backend.state_data =
+        crate::load_packaged_state_data(project_dir, options.entry_file.as_deref())?;
     let changed_files = collect_stasis_files_for_self_host_project_with_entry(
         project_dir,
         options.entry_file.as_deref(),

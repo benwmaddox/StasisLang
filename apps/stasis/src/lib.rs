@@ -85,6 +85,7 @@ use stasis_compiler::backend::development_swap::{
     commit_development_swap, DevelopmentSwapDescriptor, DevelopmentSwapHost, DevelopmentSwapReceipt,
 };
 use stasis_compiler::backend::jit::{JitEnginePackage, JitExternProfile, JitProcess};
+use stasis_compiler::backend::state_data::StateDataBinding;
 use stasis_compiler::backend::state_migration::{
     activate_candidate_transactionally, finalize_runtime_preview, plan_state_migration,
     MAX_STATE_SNAPSHOT_BYTES,
@@ -2431,114 +2432,27 @@ fn play_integer_bits(value: &Value, type_name: &str) -> Option<i32> {
     }
 }
 
-/// A collection's `.length`, `.max_length` or `.char_length`.
-fn collection_cell(path: &str, cell: &str) -> stasis_dynload::StateName {
-    stasis_dynload::StateName::of(&format!("{path}.{cell}"))
-}
-
-fn load_collection_cell(path: &str, cell: &str) -> i32 {
-    stasis_dynload::stasis_jit_global_i32_load(collection_cell(path, cell))
-}
-
-fn store_collection_cell(path: &str, cell: &str, value: i32) {
-    stasis_dynload::stasis_jit_global_i32_store(collection_cell(path, cell), value);
-}
-
-fn apply_play_bound_table_array(
-    field: &PlayStructFieldMetadata,
-    collection: stasis_dynload::StateName,
-    field_name: stasis_dynload::StateName,
-    value: &Value,
-) {
-    let Some(items) = value.as_array() else {
-        return;
-    };
-    match field.type_name.as_str() {
-        "bool" | "u8" | "u16" | "u32" | "i32" => {
-            for (index, item) in items.iter().enumerate() {
-                let value = if field.type_name == "bool" {
-                    item.as_bool().map(|flag| i32::from(flag))
-                } else {
-                    play_integer_bits(item, &field.type_name)
-                };
-                if let Some(value) = value {
-                    stasis_dynload::stasis_jit_global_i32_array_store(
-                        collection,
-                        field_name,
-                        index as i32,
-                        value,
-                    );
-                }
-            }
-        }
-        "f32" => {
-            for (index, item) in items.iter().enumerate() {
-                if let Some(value) = item.as_f64() {
-                    stasis_dynload::stasis_jit_global_f32_array_store(
-                        collection,
-                        field_name,
-                        index as i32,
-                        value as f32,
-                    );
-                }
-            }
-        }
-        "f64" => {
-            for (index, item) in items.iter().enumerate() {
-                if let Some(value) = item.as_f64() {
-                    stasis_dynload::stasis_jit_global_f64_array_store(
-                        collection,
-                        field_name,
-                        index as i32,
-                        value,
-                    );
-                }
-            }
-        }
-        _ => {}
+/// A data value's bits, or `None` when it does not fit the declared type.
+fn play_value_bits(value: &Value, type_name: &str) -> Option<u64> {
+    match type_name {
+        "bool" => value.as_bool().map(u64::from),
+        "f32" => value
+            .as_f64()
+            .map(|number| u64::from((number as f32).to_bits())),
+        "f64" => value.as_f64().map(f64::to_bits),
+        _ => play_integer_bits(value, type_name).map(|number| u64::from(number as u32)),
     }
 }
 
-fn apply_play_csv_table_value(
-    root: &Value,
-    metadata: &PlayStructMetadata,
-    table: &CsvTableMetadata,
-) -> Result<(), String> {
-    let collection_path = format!("{}.{}", metadata.global_name, table.rows_path);
-    let collection = stasis_dynload::StateName::of(&collection_path);
-    let prefix = format!("{}.", table.rows_path);
-    for field in &metadata.fields {
-        let suffix = field.json_path.strip_prefix(&prefix).ok_or_else(|| {
-            format!(
-                "CSV table target {} must be below rowsPath {}",
-                field.json_path, table.rows_path
-            )
-        })?;
-        let value = json_value_by_path(root, &field.json_path)
-            .ok_or_else(|| format!("CSV table is missing target {}", field.json_path))?;
-        apply_play_bound_table_array(
-            field,
-            collection,
-            stasis_dynload::StateName::of(suffix),
-            value,
-        );
-    }
-    let row_count = json_value_by_path(root, &table.row_count_path)
-        .and_then(Value::as_u64)
-        .and_then(|value| i32::try_from(value).ok())
-        .ok_or_else(|| "CSV table row_count is invalid".to_string())?;
-    store_collection_cell(&collection_path, "length", row_count);
-    store_collection_cell(
-        &collection_path,
-        "max_length",
-        i32::try_from(table.capacity).map_err(|_| "CSV table capacity exceeds i32".to_string())?,
-    );
-    let row_count_path = format!("{}.{}", metadata.global_name, table.row_count_path);
-    stasis_dynload::stasis_jit_global_i32_store(
-        stasis_dynload::StateName::of(&row_count_path),
-        row_count,
-    );
-    Ok(())
+fn play_array_bits(value: &Value, type_name: &str, capacity: usize) -> Vec<(usize, u64)> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(capacity)
+        .enumerate()
+        .filter_map(|(index, item)| Some((index, play_value_bits(item, type_name)?)))
+        .collect()
 }
 
 fn truncate_utf8_to_capacity(value: &str, max_bytes: usize) -> (Vec<u8>, i32) {
@@ -2556,177 +2470,197 @@ fn truncate_utf8_to_capacity(value: &str, max_bytes: usize) -> (Vec<u8>, i32) {
     (out, chars)
 }
 
-fn apply_play_bound_string(path: &str, fallback_capacity: i32, value: &str) {
-    let collection = stasis_dynload::StateName::of(path);
-    let seeded_capacity = load_collection_cell(path, "max_length");
-    let capacity = if seeded_capacity > 0 {
-        seeded_capacity as usize
-    } else if fallback_capacity > 0 {
-        fallback_capacity as usize
-    } else {
-        0
-    };
-    if capacity == 0 {
-        return;
-    }
-
-    let max_copy = capacity.saturating_sub(1);
-    let (bytes, char_count) = truncate_utf8_to_capacity(value, max_copy);
-    for index in 0..capacity {
-        stasis_dynload::stasis_jit_global_i32_array_store(
-            collection,
-            stasis_dynload::StateName::NONE,
-            index as i32,
-            0,
-        );
-    }
-    for (index, byte) in bytes.iter().enumerate() {
-        stasis_dynload::stasis_jit_global_i32_array_store(
-            collection,
-            stasis_dynload::StateName::NONE,
-            index as i32,
-            i32::from(*byte),
-        );
-    }
-    store_collection_cell(path, "length", bytes.len() as i32);
-    if seeded_capacity <= 0 {
-        store_collection_cell(path, "max_length", capacity as i32);
-    }
-    store_collection_cell(path, "char_length", char_count);
-}
-
-fn apply_play_bound_array(field: &PlayStructFieldMetadata, path: &str, value: &Value) {
-    let Some(items) = value.as_array() else {
-        return;
-    };
-    let collection = stasis_dynload::StateName::of(path);
-    let capacity = usize::try_from(field.array_count.max(0)).unwrap_or(0);
-    let count = capacity.min(items.len());
-    if capacity == 0 {
-        return;
-    }
-
-    match field.type_name.as_str() {
-        "bool" | "u8" | "u16" | "u32" | "i32" => {
-            for (index, item) in items.iter().take(count).enumerate() {
-                let value = match field.type_name.as_str() {
-                    "bool" => item.as_bool().map(|flag| if flag { 1 } else { 0 }),
-                    _ => play_integer_bits(item, &field.type_name),
-                };
-                let Some(value) = value else {
-                    continue;
-                };
-                stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection,
-                    stasis_dynload::StateName::NONE,
-                    index as i32,
-                    value,
-                );
-            }
-        }
-        "f32" => {
-            for (index, item) in items.iter().take(count).enumerate() {
-                let Some(value) = item.as_f64() else {
-                    continue;
-                };
-                stasis_dynload::stasis_jit_global_f32_array_store(
-                    collection,
-                    stasis_dynload::StateName::NONE,
-                    index as i32,
-                    value as f32,
-                );
-            }
-        }
-        "f64" => {
-            for (index, item) in items.iter().take(count).enumerate() {
-                let Some(value) = item.as_f64() else {
-                    continue;
-                };
-                stasis_dynload::stasis_jit_global_f64_array_store(
-                    collection,
-                    stasis_dynload::StateName::NONE,
-                    index as i32,
-                    value,
-                );
-            }
-        }
-        _ => {}
-    }
-
-    store_collection_cell(path, "length", count as i32);
-    store_collection_cell(path, "max_length", capacity as i32);
-}
-
-fn apply_play_bound_value(field: &PlayStructFieldMetadata, value: &Value, full_path: &str) {
-    if field.type_name == "string" {
-        if let Some(text) = value.as_str() {
-            apply_play_bound_string(full_path, field.array_count, text);
-        }
-        return;
-    }
-    if field.array_count > 1 {
-        apply_play_bound_array(field, full_path, value);
-        return;
-    }
-
-    let name = stasis_dynload::StateName::of(full_path);
-    match field.type_name.as_str() {
-        "bool" => {
-            let Some(flag) = value.as_bool() else {
-                return;
-            };
-            stasis_dynload::stasis_jit_global_i32_store(name, if flag { 1 } else { 0 });
-        }
-        "u8" | "u16" | "u32" | "i32" => {
-            let Some(number) = play_integer_bits(value, &field.type_name) else {
-                return;
-            };
-            stasis_dynload::stasis_jit_global_i32_store(name, number);
-        }
-        "f32" => {
-            let Some(number) = value.as_f64() else {
-                return;
-            };
-            stasis_dynload::stasis_jit_global_f32_store(name, number as f32);
-        }
-        "f64" => {
-            let Some(number) = value.as_f64() else {
-                return;
-            };
-            stasis_dynload::stasis_jit_global_f64_store(name, number);
-        }
-        _ => {}
-    }
-}
-
-fn apply_play_data_binding_value(
+/// The values one data file gives to declared globals. Development runs store
+/// them; packaged builds start with them.
+fn play_state_data(
+    data_path: &Path,
     root: &Value,
     metadata: &PlayStructMetadata,
-) -> Result<(), String> {
-    if metadata.version != 1 {
-        return Err(format!(
-            "unsupported struct-meta version {} (expected 1)",
-            metadata.version
-        ));
-    }
+) -> Result<Vec<StateDataBinding>, String> {
+    let source = data_path.display().to_string();
+    let scalar = |path: String, type_name: &str, bits: u64| StateDataBinding {
+        source: source.clone(),
+        path,
+        lane: None,
+        type_name: type_name.to_string(),
+        capacity: 0,
+        values: vec![(0, bits)],
+        length: None,
+        char_length: None,
+    };
+    let mut bindings = Vec::new();
 
     if let Some(table) = &metadata.csv_table {
-        return apply_play_csv_table_value(root, metadata, table);
+        let collection_path = format!("{}.{}", metadata.global_name, table.rows_path);
+        let prefix = format!("{}.", table.rows_path);
+        let capacity = i32::try_from(table.capacity)
+            .map_err(|_| "CSV table capacity exceeds i32".to_string())?;
+        let row_count = json_value_by_path(root, &table.row_count_path)
+            .and_then(Value::as_u64)
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| "CSV table row_count is invalid".to_string())?;
+        for field in &metadata.fields {
+            let lane = field.json_path.strip_prefix(&prefix).ok_or_else(|| {
+                format!(
+                    "CSV table target {} must be below rowsPath {}",
+                    field.json_path, table.rows_path
+                )
+            })?;
+            let value = json_value_by_path(root, &field.json_path)
+                .ok_or_else(|| format!("CSV table is missing target {}", field.json_path))?;
+            bindings.push(StateDataBinding {
+                source: source.clone(),
+                path: collection_path.clone(),
+                lane: Some(lane.to_string()),
+                type_name: field.type_name.clone(),
+                capacity,
+                values: play_array_bits(value, &field.type_name, table.capacity),
+                length: Some(row_count),
+                char_length: None,
+            });
+        }
+        bindings.push(scalar(
+            format!("{}.{}", metadata.global_name, table.row_count_path),
+            "i32",
+            row_count as u64,
+        ));
+        return Ok(bindings);
     }
 
     for field in &metadata.fields {
         let Some(value) = json_value_by_path(root, &field.json_path) else {
             continue;
         };
-        let full_path = if field.json_path.is_empty() {
-            metadata.global_name.clone()
-        } else {
-            format!("{}.{}", metadata.global_name, field.json_path)
-        };
-        apply_play_bound_value(field, value, &full_path);
+        let path = format!("{}.{}", metadata.global_name, field.json_path);
+        let capacity = usize::try_from(field.array_count).unwrap_or(0);
+        if field.type_name == "string" {
+            let Some(text) = value.as_str().filter(|_| capacity > 0) else {
+                continue;
+            };
+            let (mut bytes, char_count) = truncate_utf8_to_capacity(text, capacity - 1);
+            let length = bytes.len() as i32;
+            // The rest of the buffer is cleared.
+            bytes.resize(capacity, 0);
+            bindings.push(StateDataBinding {
+                source: source.clone(),
+                path,
+                lane: Some(String::new()),
+                type_name: field.type_name.clone(),
+                capacity: field.array_count,
+                values: bytes.into_iter().map(u64::from).enumerate().collect(),
+                length: Some(length),
+                char_length: Some(char_count),
+            });
+        } else if capacity > 1 {
+            let Some(items) = value.as_array() else {
+                continue;
+            };
+            bindings.push(StateDataBinding {
+                source: source.clone(),
+                path,
+                lane: Some(String::new()),
+                type_name: field.type_name.clone(),
+                capacity: field.array_count,
+                values: play_array_bits(value, &field.type_name, capacity),
+                length: Some(capacity.min(items.len()) as i32),
+                char_length: None,
+            });
+        } else if let Some(bits) = play_value_bits(value, &field.type_name) {
+            bindings.push(scalar(path, &field.type_name, bits));
+        }
     }
+    Ok(bindings)
+}
 
-    Ok(())
+/// Stores data values into the running program.
+fn store_play_state_data(binding: &StateDataBinding) {
+    let path = stasis_dynload::StateName::of(&binding.path);
+    let Some(lane) = binding.lane.as_deref() else {
+        for (_, bits) in &binding.values {
+            match binding.type_name.as_str() {
+                "f32" => {
+                    stasis_dynload::stasis_jit_global_f32_store(path, f32::from_bits(*bits as u32))
+                }
+                "f64" => stasis_dynload::stasis_jit_global_f64_store(path, f64::from_bits(*bits)),
+                _ => stasis_dynload::stasis_jit_global_i32_store(path, *bits as i32),
+            }
+        }
+        return;
+    };
+    let lane = if lane.is_empty() {
+        stasis_dynload::StateName::NONE
+    } else {
+        stasis_dynload::StateName::of(lane)
+    };
+    for (index, bits) in &binding.values {
+        let index = *index as i32;
+        match binding.type_name.as_str() {
+            "f32" => stasis_dynload::stasis_jit_global_f32_array_store(
+                path,
+                lane,
+                index,
+                f32::from_bits(*bits as u32),
+            ),
+            "f64" => stasis_dynload::stasis_jit_global_f64_array_store(
+                path,
+                lane,
+                index,
+                f64::from_bits(*bits),
+            ),
+            _ => stasis_dynload::stasis_jit_global_i32_array_store(path, lane, index, *bits as i32),
+        }
+    }
+    let cells = [
+        ("length", binding.length),
+        ("max_length", Some(binding.capacity)),
+        ("char_length", binding.char_length),
+    ];
+    for (cell, value) in cells {
+        if let Some(value) = value {
+            stasis_dynload::stasis_jit_global_i32_store(
+                stasis_dynload::StateName::of(&format!("{}.{cell}", binding.path)),
+                value,
+            );
+        }
+    }
+}
+
+/// Rejects text naming an image or data file by its place on this computer.
+fn validate_packaged_text(data_path: &Path, value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(items) => items
+            .values()
+            .try_for_each(|item| validate_packaged_text(data_path, item)),
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| validate_packaged_text(data_path, item)),
+        Value::String(text)
+            if Path::new(text).is_absolute()
+                && compiler_backend::is_bundleable_asset_extension(Path::new(text)) =>
+        {
+            Err(format!(
+                "{}: '{text}' is a file path on this computer, which a packaged game cannot use; name the file relative to the project",
+                data_path.display()
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The values a packaged game starts with, from the same data files a
+/// development run loads.
+pub fn load_packaged_state_data(
+    project_dir: &Path,
+    entry_file: Option<&Path>,
+) -> Result<Vec<StateDataBinding>, String> {
+    let entry_file = entry_file.unwrap_or_else(|| Path::new("main.stasis"));
+    let paths = resolve_play_data_binding_paths(entry_file, project_dir, None, None)?;
+    let mut bindings = Vec::new();
+    for (data_path, root, metadata) in load_play_data(&paths)? {
+        validate_packaged_text(&data_path, &root)?;
+        bindings.extend(play_state_data(&data_path, &root, &metadata)?);
+    }
+    Ok(bindings)
 }
 
 pub fn load_and_apply_play_data_bindings(
@@ -2743,11 +2677,10 @@ pub fn load_and_apply_play_data_bindings_for_test(
     load_and_apply_play_data_bindings_with_scope(paths, Some(jit), true)
 }
 
-fn load_and_apply_play_data_bindings_with_scope(
+/// Reads and checks a set of data files.
+fn load_play_data(
     paths: &[(PathBuf, PathBuf)],
-    jit: Option<&JitProcess>,
-    skip_missing_global_roots: bool,
-) -> Result<(), String> {
+) -> Result<Vec<(PathBuf, Value, PlayStructMetadata)>, String> {
     let mut loaded = Vec::new();
     for (data_path, meta_path) in paths {
         let meta_source = fs::read_to_string(meta_path).map_err(|error| {
@@ -2811,6 +2744,17 @@ fn load_and_apply_play_data_bindings_with_scope(
     validate_unique_play_binding_targets(&loaded)?;
     for (_, data_root, metadata) in &loaded {
         validate_play_binding_source(data_root, metadata)?;
+    }
+    Ok(loaded)
+}
+
+fn load_and_apply_play_data_bindings_with_scope(
+    paths: &[(PathBuf, PathBuf)],
+    jit: Option<&JitProcess>,
+    skip_missing_global_roots: bool,
+) -> Result<(), String> {
+    let loaded = load_play_data(paths)?;
+    for (_, _, metadata) in &loaded {
         if let Some(jit) = jit {
             if skip_missing_global_roots && !jit.has_global_path(&metadata.global_name) {
                 continue;
@@ -2818,14 +2762,16 @@ fn load_and_apply_play_data_bindings_with_scope(
             validate_play_binding_targets(metadata, jit)?;
         }
     }
-    for (_, json_root, metadata) in loaded {
+    let mut bindings = Vec::new();
+    for (data_path, json_root, metadata) in loaded {
         if skip_missing_global_roots
             && jit.is_some_and(|jit| !jit.has_global_path(&metadata.global_name))
         {
             continue;
         }
-        apply_play_data_binding_value(&json_root, &metadata)?;
+        bindings.extend(play_state_data(&data_path, &json_root, &metadata)?);
     }
+    bindings.iter().for_each(store_play_state_data);
     Ok(())
 }
 
@@ -8587,7 +8533,10 @@ function render(): void {{ {draws} return; }}
             }
         });
 
-        apply_play_data_binding_value(&root, &metadata).expect("binding should succeed");
+        play_state_data(Path::new("config.json"), &root, &metadata)
+            .expect("binding should succeed")
+            .iter()
+            .for_each(store_play_state_data);
 
         assert_eq!(json_loaded, 1);
         assert_eq!(screen_width, 800);
@@ -8598,11 +8547,15 @@ function render(): void {{ {draws} return; }}
             "C:/Windows/Fonts/consola.ttf"
         );
         assert_eq!(
-            load_collection_cell("state.config.font_path", "length"),
+            stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::StateName::of(
+                "state.config.font_path.length"
+            )),
             "C:/Windows/Fonts/consola.ttf".len() as i32
         );
         assert_eq!(
-            load_collection_cell("state.config.font_path", "char_length"),
+            stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::StateName::of(
+                "state.config.font_path.char_length"
+            )),
             "C:/Windows/Fonts/consola.ttf".chars().count() as i32
         );
 
@@ -8613,18 +8566,20 @@ function render(): void {{ {draws} return; }}
     }
 
     #[test]
-    fn apply_play_data_binding_value_rejects_unknown_metadata_version() {
-        let metadata = PlayStructMetadata {
-            version: 2,
-            global_name: "state".to_string(),
-            csv_table: None,
-            fields: Vec::new(),
-        };
-        let root = serde_json::json!({});
-
-        let error =
-            apply_play_data_binding_value(&root, &metadata).expect_err("binding should fail");
+    fn load_play_data_rejects_unknown_metadata_version() {
+        let root = std::env::temp_dir().join(format!("stasis_bind_version_{}", std::process::id()));
+        fs::create_dir_all(&root).expect("create temp root");
+        let data_path = root.join("balance.json");
+        let meta_path = root.join("balance.struct-meta.json");
+        fs::write(&data_path, "{}").expect("write data");
+        fs::write(
+            &meta_path,
+            r#"{"version":2,"globalName":"state","fields":[]}"#,
+        )
+        .expect("write metadata");
+        let error = load_play_data(&[(data_path, meta_path)]).expect_err("binding should fail");
         assert!(error.contains("unsupported struct-meta version"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

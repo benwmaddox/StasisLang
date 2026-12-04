@@ -15,6 +15,7 @@ use crate::backend::program_snapshot::{
     ProjectConfiguration,
 };
 use crate::backend::reachability::matches_root;
+use crate::backend::state_data::{apply_state_data, StateDataBinding};
 use crate::backend::state_initialization::{ScalarStorageKind, TypedScalarDefault};
 use crate::backend::state_layout::{
     aot_storage_symbol, collection_field_element_count, is_named_scalar_state_path,
@@ -70,6 +71,7 @@ pub struct AotProcess {
     collection_max_lengths: BTreeMap<String, i32>,
     program_snapshot: Option<ProgramSnapshot>,
     project_configuration: Option<ProjectConfiguration>,
+    state_data: Vec<StateDataBinding>,
     last_failed_source_diagnostic: Option<crate::SourceDiagnostic>,
     required_emit_roots: Vec<String>,
     profile_function_names: BTreeSet<String>,
@@ -118,6 +120,7 @@ impl AotProcess {
             collection_max_lengths: BTreeMap::new(),
             program_snapshot: None,
             project_configuration: None,
+            state_data: Vec::new(),
             last_failed_source_diagnostic: None,
             required_emit_roots: Vec::new(),
             profile_function_names: BTreeSet::new(),
@@ -132,6 +135,12 @@ impl AotProcess {
         self.compiler
             .set_project_settings_api_enabled(configuration.generated_api_enabled);
         self.project_configuration = Some(configuration);
+        self.program_snapshot = None;
+    }
+
+    /// Values from the project's data files, which the program starts with.
+    pub fn set_state_data(&mut self, state_data: Vec<StateDataBinding>) {
+        self.state_data = state_data;
         self.program_snapshot = None;
     }
 
@@ -240,7 +249,7 @@ impl AotProcess {
             let source_function_hirs = self
                 .compiler
                 .source_hirs_with_policy(&self.required_emit_roots, self.reachability_policy)?;
-            let next_cache = build_compile_analysis_cache(
+            let mut next_cache = build_compile_analysis_cache(
                 self.compiler.files(),
                 self.compiler.module_graph(),
                 self.compiler.functions(),
@@ -249,6 +258,8 @@ impl AotProcess {
                 resolve_preferred_extern_call_signatures,
             )
             .map_err(crate::compiler::CompileError::Backend)?;
+            apply_state_data(&mut next_cache, &analysis_type_table, &self.state_data)
+                .map_err(crate::compiler::CompileError::Backend)?;
             if let Some(previous_snapshot) = self.program_snapshot.as_ref() {
                 force_reemit_reachable =
                     compile_analysis_requires_reemit(&previous_snapshot.analysis, &next_cache);
@@ -826,20 +837,20 @@ impl AotProcess {
                 })?;
                 let symbol =
                     aot_storage_symbol(AotStorageSymbolKind::Array, &collection.path, &field.field);
-                let mut initial_bytes = vec![0; size];
-                if let Some(default) = initialization_plan
-                    .and_then(|plan| plan.collection_lane_default(&collection.path, &field.field))
-                {
-                    let value = aot_typed_default_bytes(
-                        default,
-                        storage_type_name,
-                        width,
-                        &format!("{}.{}", collection.path, field.field),
-                    )?;
-                    for element in initial_bytes.chunks_exact_mut(width) {
-                        element.copy_from_slice(&value);
-                    }
-                }
+                let initial_bytes = initialization_plan
+                    .map(|plan| {
+                        plan.lane_bytes(&collection.path, &field.field, len, width, |value| {
+                            aot_typed_default_bytes(
+                                value,
+                                storage_type_name,
+                                width,
+                                &format!("{}.{}", collection.path, field.field),
+                            )
+                        })
+                    })
+                    .transpose()?
+                    .flatten()
+                    .unwrap_or_else(|| vec![0; size]);
                 define_standalone_storage_data(&mut module, &symbol, initial_bytes, width as u64)?;
             }
         }
