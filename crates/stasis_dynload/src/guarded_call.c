@@ -36,8 +36,7 @@ static LONG CALLBACK on_trap(EXCEPTION_POINTERS *info) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-// Resumes from a captured context instead of unwinding with __try: cranelift's unwind data gives
-// wrong offsets for saved integer registers, so unwinding a JIT frame corrupts the caller.
+// Resumes from a captured context, so recovery does not depend on the guest's unwind data.
 __declspec(noinline) int stasis_guarded_call(uint64_t (*function)(void *), void *argument,
                                              uint64_t *result) {
     Guard guard;
@@ -91,6 +90,28 @@ int stasis_guarded_call(uint64_t (*function)(void *), void *argument, uint64_t *
     case 0: return TRAP_NONE;
     case SIGFPE: return TRAP_DIVIDE;
     default: return TRAP_ILLEGAL_INSTRUCTION;
+    }
+}
+#endif
+
+#if defined(_WIN32) && defined(_M_X64)
+static int save_registers(const CONTEXT *context, uint64_t registers[8]) {
+    registers[0] = context->Rsi;
+    registers[1] = context->Rdi;
+    registers[2] = context->R12;
+    registers[3] = context->R13;
+    registers[4] = context->R14;
+    registers[5] = context->R15;
+    registers[6] = context->Xmm6.Low;
+    registers[7] = context->Xmm7.Low;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// Lets Windows unwind a trapping JIT function. `at_trap` receives its registers.
+void stasis_catch_jit_trap_for_test(void (*function)(void), uint64_t at_trap[8]) {
+    __try {
+        function();
+    } __except (save_registers(GetExceptionInformation()->ContextRecord, at_trap)) {
     }
 }
 #endif
