@@ -2630,3 +2630,16 @@ passed) before a final wording edit; the 7 new tests passed after it.
 Verification: `stasis_image_formats_contract` on Windows (shared and static)
 and the shared runtime on Linux; a packaged Windows executable and an x86_64
 Android APK on an emulator drew PNG, JPEG and WebP with transparency.
+
+## 2026-12-04: JIT debug instrumentation with struct, array and text bindings
+
+- Instrumented JIT compilation failed the Cranelift verifier for any function
+  with a struct, array-of-structs, numeric array or text binding: each holds an
+  address, and the debug value report treated it as an i32.
+- The debug frame now carries scalar values only. Those bindings are omitted, as
+  struct `foreach` items already were. A local fixed array, which used to report
+  a stand-in 0, is omitted too. Debug metadata still lists every name.
+- Pre-existing, not addressed: an `i64` local fails instrumented compilation
+  with "unsupported debug value type id".
+
+Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1260 passed); `cargo test -p stasis --bin stasis dap` (6 passed, debuginfo off).

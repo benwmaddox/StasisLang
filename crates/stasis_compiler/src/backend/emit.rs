@@ -863,6 +863,17 @@ pub(crate) struct LocalBinding {
     pub(crate) proven_index_upper: Option<usize>,
 }
 
+impl LocalBinding {
+    /// Whether `var` holds this binding's value, rather than the address of a
+    /// struct or array (or the stand-in for a local array's stack slot).
+    fn holds_scalar_value(&self) -> bool {
+        self.struct_view.is_none()
+            && self.struct_array_len.is_none()
+            && self.array_view.is_none()
+            && self.owned_fixed.is_none()
+    }
+}
+
 /// The address and element count of an array held in a local, and the
 /// addresses of its `.length` and `.char_length` cells.
 #[derive(Clone, Copy)]
@@ -3089,7 +3100,12 @@ fn emit_debug_statement(
 ) -> Result<(), String> {
     builder.ins().call(debug.values_begin, &[]);
     let mut slots = HashMap::<u32, &str>::new();
-    for (name, binding) in values_by_name {
+    // Structs, arrays and text are omitted from the frame, as struct `foreach`
+    // items are: the debugger only displays scalars.
+    for (name, binding) in values_by_name
+        .iter()
+        .filter(|(_, binding)| binding.holds_scalar_value())
+    {
         let slot = debug_variable_slot(name);
         if let Some(existing) = slots.insert(slot, name) {
             return Err(format!(
@@ -3097,15 +3113,7 @@ fn emit_debug_statement(
             ));
         }
         let value = builder.use_var(binding.var);
-        emit_debug_value(
-            builder,
-            debug,
-            name,
-            slot,
-            binding.type_id,
-            value,
-            type_table,
-        )?;
+        emit_debug_value(builder, debug, name, slot, binding.type_id, value)?;
     }
     for (name, binding) in foreach_bindings {
         if binding.element_type.is_none() {
@@ -3118,15 +3126,7 @@ fn emit_debug_statement(
             ));
         }
         let value = emit_foreach_binding_load(builder, type_table, binding, "")?;
-        emit_debug_value(
-            builder,
-            debug,
-            name,
-            slot,
-            value.type_id,
-            value.value,
-            type_table,
-        )?;
+        emit_debug_value(builder, debug, name, slot, value.type_id, value.value)?;
     }
     let function_id = builder.ins().iconst(types::I32, i64::from(function_id));
     let site_id = builder.ins().iconst(types::I32, i64::from(site_id as i32));
@@ -3141,7 +3141,6 @@ fn emit_debug_value(
     slot: u32,
     type_id: TypeId,
     value: Value,
-    type_table: &TypeTable,
 ) -> Result<(), String> {
     let slot_value = builder.ins().iconst(types::I32, i64::from(slot as i32));
     let type_value = builder.ins().iconst(types::I32, i64::from(type_id));
@@ -3158,8 +3157,7 @@ fn emit_debug_value(
                 .call(debug.value_f64, &[slot_value, type_value, value]);
         }
         _ => {
-            let clif_type = clif_type_for_type_id(type_id, type_table)?;
-            if clif_type != types::I32 {
+            if builder.func.dfg.value_type(value) != types::I32 {
                 return Err(format!(
                     "unsupported debug value type id {type_id} for '{name}'"
                 ));
