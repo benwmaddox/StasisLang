@@ -17248,7 +17248,8 @@ mod tests {
         )
         .expect("read Android activity");
         let packaged_assets = fs::read_to_string(
-            android.join("android/app/src/main/java/com/stasislang/shell/StasisPackagedAssets.java"),
+            android
+                .join("android/app/src/main/java/com/stasislang/shell/StasisPackagedAssets.java"),
         )
         .unwrap();
         assert!(packaged_assets.contains("MARKER_SCHEMA = \"stasis.android.packaged-assets\""));
