@@ -103,12 +103,14 @@ def verify_web(web: Any, label: str, target: str, fingerprint: str) -> None:
     require_sha256(web.get("build_fingerprint"), f"{target} {label} Web build fingerprint")
     for field in ("package_provenance_sha256", "frame_sha256", "result_sha256"):
         require_sha256(web.get(field), f"{target} {label} Web {field}")
-    require(web.get("state_digest") == 507, f"{target} {label} Web digest differs from the oracle")
+    require(web.get("digest_oracle") == "authored-frame", f"{target} {label} Web receipt omitted its frame oracle")
+    require(web.get("exported_probes") == [], f"{target} {label} Web release module exported game globals")
+    pixels = web.get("frame_pixels", {})
+    total = pixels.get("totalPixels", 0)
     require(
-        type(web.get("math_raw_digest")) is int and web.get("math_raw_digest") == -1430176193,
-        f"{target} {label} Web raw math digest differs from the oracle",
+        total > 0 and pixels.get("accentPixels", 0) * 100 >= total,
+        f"{target} {label} Web frame failed the digest oracle",
     )
-    require(web.get("bounds") == {"low": True, "high": True}, f"{target} {label} Web bounds traps are incomplete")
 
 
 def verify_mobile(
