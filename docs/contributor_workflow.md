@@ -25,7 +25,7 @@ Make the next useful change, verify it, and leave the repository in a reviewable
 ## CI boundaries
 
 - Pull requests run three checks: preflight policy/runtime checks, the consolidated Linux Cargo core, and the `test` summary that fails if either required lane does not succeed.
-- The reusable `nightly-validation.yml` workflow keeps the full Rust shard set, browser compiler, cross-platform generics, Windows/VS Code/Android seams, and complete validation summary. Nightly release calls it before publication; contributors can also run it manually.
+- The reusable `nightly-validation.yml` workflow keeps the full Rust shard set, browser compiler, cross-platform generics, Windows/VS Code/Android seams, native runtime C tests, and complete validation summary. Nightly release calls it before publication; contributors can also run it manually.
 - Performance benchmarks and full network/browser acceptance are manual or nightly-only workflows. Their results gate nightly publication. The package-time contract tests remain in PR preflight, so the benchmark workflow does not repeat them.
 
 ## Choose work

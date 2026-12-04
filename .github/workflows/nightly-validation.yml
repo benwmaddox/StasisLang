@@ -32,6 +32,7 @@ jobs:
       - bootstrap-smoke-windows
       - vscode-extension-e2e
       - android-package-link
+      - native-runtime-tests
     runs-on: ubuntu-latest
     steps:
       - name: Verify required nightly validation lanes
@@ -48,6 +49,7 @@ jobs:
           BOOTSTRAP_SMOKE_RESULT: ${{ needs.bootstrap-smoke-windows.result }}
           VSCODE_EXTENSION_RESULT: ${{ needs.vscode-extension-e2e.result }}
           ANDROID_PACKAGE_LINK_RESULT: ${{ needs.android-package-link.result }}
+          NATIVE_RUNTIME_TESTS_RESULT: ${{ needs.native-runtime-tests.result }}
         shell: bash
         run: |
           required_lanes=(
@@ -63,6 +65,7 @@ jobs:
             "Windows bootstrap smoke=$BOOTSTRAP_SMOKE_RESULT"
             "VS Code extension E2E=$VSCODE_EXTENSION_RESULT"
             "Android package link=$ANDROID_PACKAGE_LINK_RESULT"
+            "Native runtime tests=$NATIVE_RUNTIME_TESTS_RESULT"
           )
           for lane in "${required_lanes[@]}"; do
             result="${lane#*=}"
@@ -644,6 +647,9 @@ jobs:
             target/generics-desktop-${{ matrix.evidence }}/**
             target/generics-collections-browser/**
             samples/generics_collections/build/web/stasis_provenance.json
+
+  native-runtime-tests:
+    uses: ./.github/workflows/native-runtime-tests.yml
 
   bootstrap-smoke-windows:
     runs-on: windows-latest
