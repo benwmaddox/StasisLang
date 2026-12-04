@@ -7,7 +7,7 @@
 use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, array_comparison_error, build_compile_analysis_cache,
     compute_files_fingerprint, enum_member_ranges, fixed_array_lane_type_and_len, is_enum_type,
-    is_i32_numeric_type, is_nested_fixed_array_collection_path,
+    is_i32_numeric_type, is_nested_fixed_array_collection_path, is_nested_struct_path,
     resolve_extern_call_signatures_with, ConstantValue,
 };
 use crate::backend::hash::hash_string_literal;
@@ -3272,6 +3272,9 @@ fn encode_statements(
                         }
                     }
                 }
+                if encode_struct_view_copy(target, *op, expression, context, out)? {
+                    continue;
+                }
                 if *op != AssignOp::Set
                     && encode_owned_fixed_array_compound_assignment(
                         target, *op, expression, context, out,
@@ -4261,7 +4264,8 @@ struct ReceiverArrayBinding<'a> {
     field_name: String,
     /// For an array of structs, the element field accessed.
     suffix: String,
-    candidates: Vec<&'a MemoryBinding>,
+    /// The member's declared element count.
+    len: i32,
 }
 
 fn receiver_array_binding<'a>(
@@ -4279,39 +4283,28 @@ fn receiver_array_binding<'a>(
     else {
         return Ok(None);
     };
+    let struct_name = web_type_name(context.types, receiver.type_id);
     let field_type = context
         .named_structs
         .get(&receiver.type_id)
         .and_then(|fields| fields.get(field_name))
         .copied()
         .ok_or_else(|| {
-            format!(
-                "web receiver array field '{}.{field_name}' has no supported layout",
-                receiver.type_id
-            )
+            format!("web receiver array field '{struct_name}.{field_name}' has no supported layout")
         })?;
     let collection_element_type = context
         .types
         .indexed_element_type_id(field_type)
-        .ok_or_else(|| {
-            format!(
-                "web struct field '{}.{field_name}' is not indexable",
-                receiver.type_id
-            )
-        })?;
+        .ok_or_else(|| format!("web struct field '{struct_name}.{field_name}' is not indexable"))?;
     let declared_len = context
         .types
         .fixed_collection_len(field_type)
         .ok_or_else(|| {
-            format!(
-                "web receiver array field '{}.{field_name}' requires a fixed layout",
-                receiver.type_id
-            )
+            format!("web receiver array field '{struct_name}.{field_name}' requires a fixed layout")
         })?;
     if suffix.is_empty() && context.named_structs.contains_key(&collection_element_type) {
         return Err(format!(
-            "web receiver struct array '{}.{field_name}' does not support whole-element access; access a named scalar field",
-            receiver.type_id
+            "web receiver struct array '{struct_name}.{field_name}' does not support whole-element access; access a named scalar field"
         ));
     }
     let element_type = if suffix.is_empty() {
@@ -4324,49 +4317,18 @@ fn receiver_array_binding<'a>(
             .copied()
             .ok_or_else(|| {
                 format!(
-                    "unknown web receiver array element field '{collection_element_type}.{suffix}'"
+                    "unknown web receiver array element field '{}.{suffix}'",
+                    web_type_name(context.types, collection_element_type)
                 )
             })?
     };
 
-    let mut candidates = Vec::new();
-    for (instance_path, instance_type) in context.global_types {
-        if *instance_type != receiver.type_id {
-            continue;
-        }
-        let memory_path = if suffix.is_empty() {
-            format!("{instance_path}.{field_name}")
-        } else {
-            format!("{instance_path}.{field_name}.{suffix}")
-        };
-        let memory = context.memory.get(&memory_path).ok_or_else(|| {
-            format!(
-                "web receiver array storage '{memory_path}' is missing for owner '{instance_path}'"
-            )
-        })?;
-        if memory.scalar
-            || memory.type_id != element_type
-            || memory.len != declared_len
-            || memory.width != memory.stride
-        {
-            return Err(format!(
-                "web receiver array storage '{memory_path}' has incompatible layout for element type {element_type} and length {declared_len}"
-            ));
-        }
-        candidates.push(memory);
-    }
-    if candidates.is_empty() {
-        return Err(format!(
-            "web struct array field '{}.{field_name}' has no caller-owned storage",
-            receiver.type_id
-        ));
-    }
     Ok(Some(ReceiverArrayBinding {
         receiver,
         element_type,
         field_name: field_name.to_string(),
         suffix: suffix.to_string(),
-        candidates,
+        len: declared_len,
     }))
 }
 
@@ -4490,7 +4452,7 @@ fn collection_len(context: &EncodeContext<'_>, collection_path: &str) -> Result<
         return Ok(len);
     }
     if let Some(binding) = receiver_array_binding(context, collection_path, "")? {
-        return Ok(binding.candidates[0].len);
+        return Ok(binding.len);
     }
     context
         .memory
@@ -4623,8 +4585,7 @@ fn receiver_array_meta_len(
     let Some(collection_path) = value.strip_suffix(".max_length") else {
         return Ok(None);
     };
-    Ok(receiver_array_binding(context, collection_path, "")?
-        .map(|binding| binding.candidates[0].len))
+    Ok(receiver_array_binding(context, collection_path, "")?.map(|binding| binding.len))
 }
 
 fn receiver_struct_array_field_type(
@@ -4807,11 +4768,69 @@ fn struct_view_source_index_is_prevalidated(
     Ok(context.struct_collections.contains_key(collection_path))
 }
 
+/// `value` split into the struct view that holds a nested struct and the member
+/// path to it: `self.sheet` or `meadows[i].sheet`. `None` for anything else.
+fn nested_struct_source<'a>(
+    value: &'a SimpleExpr,
+    context: &EncodeContext<'_>,
+) -> Option<(SimpleExpr, &'a str)> {
+    let (parent, path) = match value {
+        SimpleExpr::Identifier(name) => {
+            if context.locals.contains_key(name) || context.foreach.contains_key(name) {
+                return None;
+            }
+            let (head, path) = name.split_once('.')?;
+            if !context.locals.contains_key(head) && !context.foreach.contains_key(head) {
+                return None;
+            }
+            (SimpleExpr::Identifier(head.to_string()), path)
+        }
+        SimpleExpr::IndexedPath {
+            collection_path,
+            index,
+            suffix,
+            nested_index: None,
+        } if !suffix.is_empty() => (
+            SimpleExpr::IndexedPath {
+                collection_path: collection_path.clone(),
+                index: index.clone(),
+                suffix: String::new(),
+                nested_index: None,
+            },
+            suffix.as_str(),
+        ),
+        _ => return None,
+    };
+    let parent_type = infer_struct_view_type(&parent, context)?;
+    is_nested_struct_path(parent_type, path, context.named_structs).then_some((parent, path))
+}
+
 fn encode_struct_view_expr(
     value: &SimpleExpr,
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<TypeId, String> {
+    if let Some((parent, path)) = nested_struct_source(value, context) {
+        let parent_type = encode_struct_view_expr(&parent, context, out)?;
+        let (start, type_id) = context.struct_blocks.nested_struct(parent_type, path)?;
+        // The nested block starts `len * start` bytes into the parent's and
+        // has the same element and count: only the base word changes.
+        let (index, len) = (context.scratch_i32_b, context.scratch_i32_c);
+        for local in [len, index] {
+            out.push(0x21);
+            uleb(local, out);
+        }
+        out.push(0x20);
+        uleb(len, out);
+        out.push(0x41);
+        sleb(start as i32, out);
+        out.extend([0x6c, 0x6a]);
+        for local in [index, len] {
+            out.push(0x20);
+            uleb(local, out);
+        }
+        return Ok(type_id);
+    }
     match value {
         SimpleExpr::Identifier(name) => {
             if let Some(binding) = context.locals.get(name) {
@@ -4995,6 +5014,105 @@ fn encode_struct_view_expr(
         }
         _ => Err("web struct value must be a collection element or existing view".to_string()),
     }
+}
+
+/// `target = source` for two struct views of one type: a load and a store per
+/// scalar field, each at a compile-time offset. Whole-element assignments into
+/// a collection are handled before this.
+fn encode_struct_view_copy(
+    target: &AssignTarget,
+    op: AssignOp,
+    expression: &SimpleExpr,
+    context: &EncodeContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<bool, String> {
+    let (destination, described) = match target {
+        AssignTarget::Local(path) | AssignTarget::GlobalPath(path) => {
+            // A view binding itself is not a copy destination.
+            if context.locals.contains_key(path) || context.foreach.contains_key(path) {
+                return Ok(false);
+            }
+            (SimpleExpr::Identifier(path.clone()), path.clone())
+        }
+        AssignTarget::IndexedPath {
+            collection_path,
+            index,
+            suffix,
+            nested_index,
+        } => {
+            let described = if suffix.is_empty() {
+                format!("{collection_path}[...]")
+            } else {
+                format!("{collection_path}[...].{suffix}")
+            };
+            (
+                SimpleExpr::IndexedPath {
+                    collection_path: collection_path.clone(),
+                    index: Box::new(index.clone()),
+                    suffix: suffix.clone(),
+                    nested_index: nested_index.clone().map(Box::new),
+                },
+                described,
+            )
+        }
+    };
+    let Some(target_type) = infer_struct_view_type(&destination, context)
+        .filter(|type_id| is_struct_view_type(*type_id, context.named_structs))
+    else {
+        return Ok(false);
+    };
+    if op != AssignOp::Set {
+        return Err(format!(
+            "struct copy assignment only supports '=' for '{described}'"
+        ));
+    }
+    if infer_struct_view_type(expression, context) != Some(target_type) {
+        return Err(format!(
+            "struct copy assignment to '{described}' requires a '{}' value",
+            web_type_name(context.types, target_type)
+        ));
+    }
+    let leaves = context.struct_blocks.scalar_leaves(target_type)?;
+
+    encode_struct_view_expr(expression, context, out)?;
+    let source = LocalBinding {
+        index: context.saved_view_owner,
+        type_id: target_type,
+        struct_view: Some(StructViewBinding {
+            index: context.saved_view_start,
+            len: context.saved_view_len,
+        }),
+        owned_fixed: None,
+    };
+    set_struct_view_locals(
+        source.index,
+        StructViewBinding {
+            index: context.saved_view_start,
+            len: context.saved_view_len,
+        },
+        out,
+    );
+    encode_struct_view_expr(&destination, context, out)?;
+    let target_view = StructViewBinding {
+        index: context.scratch_i32_b,
+        len: context.scratch_i32_c,
+    };
+    set_struct_view_locals(context.scratch_index, target_view, out);
+    let target = LocalBinding {
+        index: context.scratch_index,
+        type_id: target_type,
+        struct_view: Some(target_view),
+        owned_fixed: None,
+    };
+    // Each address checks its view's index, so both are checked before the
+    // first store.
+    for (suffix, _) in &leaves {
+        let to = encode_struct_field_address(&target, suffix, context, false, out)?;
+        let from = encode_struct_field_address(&source, suffix, context, false, out)?;
+        encode_memory_load(from.type_id, out)?;
+        encode_memory_store(to.type_id, out)?;
+    }
+    Ok(true)
 }
 
 fn encode_struct_collection_copy(
@@ -6434,9 +6552,11 @@ fn infer_web_call_argument_type(value: &SimpleExpr, context: &EncodeContext<'_>)
             collection_path,
             suffix,
             ..
-        } => memory_binding(context, collection_path, suffix)
-            .ok()
-            .map(|binding| binding.type_id),
+        } => infer_struct_view_type(value, context).or_else(|| {
+            memory_binding(context, collection_path, suffix)
+                .ok()
+                .map(|binding| binding.type_id)
+        }),
         SimpleExpr::Unary { operand, .. } => infer_web_call_argument_type(operand, context),
         SimpleExpr::Call { .. } | SimpleExpr::Binary { .. } => None,
     }
@@ -6636,6 +6756,14 @@ fn resolve_call(
 }
 
 fn infer_struct_view_type(value: &SimpleExpr, context: &EncodeContext<'_>) -> Option<TypeId> {
+    if let Some((parent, path)) = nested_struct_source(value, context) {
+        let parent_type = infer_struct_view_type(&parent, context)?;
+        return context
+            .struct_blocks
+            .nested_struct(parent_type, path)
+            .ok()
+            .map(|(_, type_id)| type_id);
+    }
     match value {
         SimpleExpr::Identifier(name) => context
             .locals

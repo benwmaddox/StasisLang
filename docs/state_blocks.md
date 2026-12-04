@@ -80,7 +80,9 @@ migration, inspect, replay and the Android Workshop find a global by its exact n
 The following keep their own storage and are not addressable through a struct view:
 
 - storage the host binds (input tables, graphics command buffers);
-- typed collections (pools, maps, queues).
+- typed collections (pools, maps, queues);
+- an array of structs whose element type itself holds an array of structs or text bytes
+  (`global rows: Row[8]` where `Row` has a `cells: Cell[4]` field).
 
 A struct's text bytes (`hud: ascii[48]`) are a lane of its block, but its `.length` cells are outside
 the block. A struct view reaches the bytes (`self.hud[i]`), not the length.

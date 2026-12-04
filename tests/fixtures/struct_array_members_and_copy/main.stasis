@@ -1,0 +1,307 @@
+// An array-of-structs field used through a struct view, and whole-struct copies
+// between struct views. Each root returns 42, or the number of the failed check.
+struct Pic {
+    image: i32;
+    width: u16;
+    alpha: u8;
+    on: bool;
+    scale: f32;
+}
+
+struct Rig {
+    tag: i32;
+    pic: Pic;
+}
+
+struct Camp {
+    a: Pic;
+    b: Pic;
+    spare: Rig[2];
+}
+
+struct World {
+    seed: i32;
+    camp: Camp;
+}
+
+struct Duo {
+    a: Pic;
+    b: Pic;
+    rig: Rig;
+}
+
+// JIT globals persist by name, so each root has its own.
+global camp: Camp;
+global other: Camp;
+global world: World;
+global walk_camp: Camp;
+global walk_other: Camp;
+global walk_world: World;
+global copy_camp: Camp;
+global copy_other: Camp;
+global duos: Duo[3];
+
+function fill(self: Pic, seed: i32): void {
+    self.image = seed;
+    self.width = 500;
+    self.width += from_pic_seed(seed);
+    self.alpha = 200;
+    self.on = true;
+    self.scale = 1.5;
+}
+
+function from_pic_seed(seed: i32): u16 {
+    let out: u16 = 0;
+    for (let i: i32 = 0; i < seed; i += 1) {
+        out += 1;
+    }
+    return out;
+}
+
+function holds(self: Pic, seed: i32): bool {
+    return self.image == seed && self.width == 500 + from_pic_seed(seed) && self.alpha == 200 && self.on && self.scale == 1.5;
+}
+
+function blank(self: Pic): bool {
+    return self.image == 0 && self.width == 0 && self.alpha == 0 && !self.on && self.scale == 0.0;
+}
+
+// --- Array-of-structs field passed to an array parameter ---
+
+function mark_all(all: Rig[], seed: i32): i32 {
+    all[0].tag = seed;
+    all[1].tag = seed + 1;
+    all[1].pic.fill(seed + 2);
+    return all.max_length;
+}
+
+function mark_camp(self: Camp, seed: i32): i32 {
+    return mark_all(self.spare, seed);
+}
+
+function mark_world(self: World, seed: i32): i32 {
+    return mark_all(self.camp.spare, seed);
+}
+
+function @host_export(pass_array) pass_array(): i32 {
+    if (camp.mark_camp(10) != 2) {
+        return 1;
+    }
+    if (camp.spare[0].tag != 10 || camp.spare[1].tag != 11 || !camp.spare[1].pic.holds(12)) {
+        return 2;
+    }
+    if (!camp.spare[0].pic.blank() || !camp.a.blank() || !camp.b.blank()) {
+        return 3;
+    }
+    if (other.spare[0].tag != 0 || other.spare[1].tag != 0) {
+        return 4;
+    }
+    if (other.mark_camp(20) != 2) {
+        return 5;
+    }
+    if (other.spare[1].tag != 21 || camp.spare[1].tag != 11) {
+        return 6;
+    }
+    if (world.mark_world(30) != 2) {
+        return 7;
+    }
+    if (world.camp.spare[1].tag != 31 || !world.camp.spare[1].pic.holds(32)) {
+        return 8;
+    }
+    if (world.seed != 0 || !world.camp.a.blank() || !world.camp.b.blank()) {
+        return 9;
+    }
+    if (mark_all(camp.spare, 40) != 2 || camp.spare[1].tag != 41) {
+        return 10;
+    }
+    return 42;
+}
+
+// --- foreach over an array-of-structs field ---
+
+function stamp(self: Rig, seed: i32): void {
+    self.tag += seed;
+}
+
+function raise(self: Camp, seed: i32): i32 {
+    let seen: i32 = 0;
+    foreach (let r, i in self.spare) {
+        r.tag = seed + i;
+        r.tag += 100;
+        r.stamp(1000);
+        r.pic.fill(seed + i);
+        seen += r.tag;
+    }
+    return seen;
+}
+
+function raise_world(self: World, seed: i32): void {
+    foreach (let r, i in self.camp.spare) {
+        r.tag = seed + i;
+        r.pic.image = r.tag + 1;
+    }
+}
+
+function @host_export(walk_array) walk_array(): i32 {
+    if (walk_camp.raise(3) != 2207) {
+        return 1;
+    }
+    if (walk_camp.spare[0].tag != 1103 || walk_camp.spare[1].tag != 1104) {
+        return 2;
+    }
+    if (!walk_camp.spare[0].pic.holds(3) || !walk_camp.spare[1].pic.holds(4)) {
+        return 3;
+    }
+    if (!walk_camp.a.blank() || !walk_camp.b.blank() || walk_other.spare[0].tag != 0) {
+        return 4;
+    }
+    walk_world.raise_world(60);
+    if (walk_world.camp.spare[1].tag != 61 || walk_world.camp.spare[1].pic.image != 62) {
+        return 5;
+    }
+    if (walk_world.seed != 0 || !walk_world.camp.a.blank()) {
+        return 6;
+    }
+    return 42;
+}
+
+// --- Whole-struct copies ---
+
+function take_b(self: Camp): void {
+    self.a = self.b;
+}
+
+function take(self: Camp, source: Pic): void {
+    self.a = source;
+}
+
+function trade(self: Camp, from: Camp): void {
+    self.a = from.b;
+    copy_other.b = self.b;
+}
+
+function shuffle(self: Camp): void {
+    self.spare[1] = self.spare[0];
+    self.spare[0].pic = self.a;
+}
+
+function settle(self: Duo): void {
+    self.a = self.b;
+    self.rig.pic = self.a;
+}
+
+function settle_all(): void {
+    foreach (let d in duos) {
+        d.b = d.rig.pic;
+    }
+}
+
+// The parameter, not the global of the same name, is copied.
+function take_shadowed(camp: Camp): void {
+    camp.a = camp.b;
+}
+
+// Reads of a copied field on both sides of the copy must not be reused.
+function reread(): void {
+    foreach (let d in duos) {
+        d.rig.tag = d.b.image + d.b.image;
+        d.b = d.a;
+        d.rig.tag = d.rig.tag * 100 + d.b.image;
+    }
+}
+
+function @host_export(copy_struct) copy_struct(): i32 {
+    copy_camp.b.fill(7);
+    copy_camp.spare[0].tag = 5;
+    copy_camp.take_b();
+    if (!copy_camp.a.holds(7) || !copy_camp.b.holds(7)) {
+        return 1;
+    }
+    if (copy_camp.spare[0].tag != 5 || !copy_camp.spare[0].pic.blank() || !copy_other.a.blank()) {
+        return 2;
+    }
+
+    copy_camp.b.fill(8);
+    copy_camp.a = copy_camp.b;
+    if (!copy_camp.a.holds(8)) {
+        return 3;
+    }
+
+    copy_other.b.fill(9);
+    copy_camp.trade(copy_other);
+    if (!copy_camp.a.holds(9) || !copy_other.b.holds(8) || !copy_other.a.blank()) {
+        return 4;
+    }
+
+    copy_camp.take(copy_other.b);
+    if (!copy_camp.a.holds(8)) {
+        return 5;
+    }
+
+    copy_camp.spare[0].pic.fill(11);
+    copy_camp.shuffle();
+    if (copy_camp.spare[1].tag != 5 || !copy_camp.spare[1].pic.holds(11)) {
+        return 6;
+    }
+    if (copy_camp.spare[0].tag != 5 || !copy_camp.spare[0].pic.holds(8)) {
+        return 7;
+    }
+
+    duos[0].b.fill(1);
+    duos[1].b.fill(2);
+    duos[2].b.fill(3);
+    duos[1].settle();
+    if (!duos[1].a.holds(2) || !duos[1].rig.pic.holds(2) || duos[1].rig.tag != 0) {
+        return 8;
+    }
+    if (!duos[0].a.blank() || !duos[2].a.blank() || !duos[0].rig.pic.blank() || !duos[2].rig.pic.blank()) {
+        return 9;
+    }
+    if (!duos[0].b.holds(1) || !duos[2].b.holds(3)) {
+        return 10;
+    }
+
+    let from: i32 = 1;
+    let to: i32 = 2;
+    duos[to].a = duos[from].rig.pic;
+    if (!duos[2].a.holds(2) || !duos[0].a.blank() || !duos[2].b.holds(3)) {
+        return 11;
+    }
+
+    duos[0].rig.pic.fill(4);
+    settle_all();
+    if (!duos[0].b.holds(4) || !duos[1].b.holds(2) || !duos[2].b.blank()) {
+        return 12;
+    }
+
+    duos[0] = duos[1];
+    if (!duos[0].rig.pic.holds(2) || !duos[0].a.holds(2)) {
+        return 13;
+    }
+
+    duos[2].a.fill(6);
+    duos[2].b.fill(3);
+    reread();
+    if (duos[2].rig.tag != 606 || !duos[2].b.holds(6)) {
+        return 14;
+    }
+
+    copy_other.b.fill(12);
+    take_shadowed(copy_other);
+    if (!copy_other.a.holds(12) || !camp.a.blank()) {
+        return 15;
+    }
+    return 42;
+}
+
+function @host_export(trap_copy_source) trap_copy_source(): i32 {
+    let from: i32 = 3;
+    duos[0].a = duos[from].b;
+    return 0;
+}
+
+function @host_export(trap_copy_target) trap_copy_target(): i32 {
+    let to: i32 = 0 - 1;
+    duos[to].a = duos[0].b;
+    return 0;
+}

@@ -341,6 +341,86 @@ impl StructBlocks {
         leaf_place(&self.layouts, struct_type, suffix)
     }
 
+    /// The struct nested at the dotted member path `path` of `struct_type`: the
+    /// bytes per element before its sub-block, and its type.
+    pub(crate) fn nested_struct(
+        &self,
+        struct_type: TypeId,
+        path: &str,
+    ) -> Result<(u64, TypeId), String> {
+        self.require_placed(struct_type)?;
+        let mut current = struct_type;
+        let mut start = 0u64;
+        for segment in path.split('.') {
+            let layout = self
+                .layouts
+                .get(&current)
+                .ok_or_else(|| format!("type {current} has no block layout"))?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let member = layout
+                .member(segment)
+                .ok_or_else(|| format!("struct has no member '{segment}' (in '{path}')"))?;
+            let MemberKind::Struct(inner) = member.kind else {
+                return Err(format!("'{path}' does not name a nested struct"));
+            };
+            start += member.start;
+            current = inner;
+        }
+        Ok((start, current))
+    }
+
+    /// Every scalar of `struct_type`, nested structs included, by field path:
+    /// what a whole-struct copy between two views moves.
+    pub(crate) fn scalar_leaves(
+        &self,
+        struct_type: TypeId,
+    ) -> Result<Vec<(String, LeafPlace)>, String> {
+        self.require_placed(struct_type)?;
+        let mut leaves = Vec::new();
+        self.collect_scalar_leaves(struct_type, "", 0, &mut leaves)?;
+        Ok(leaves)
+    }
+
+    fn collect_scalar_leaves(
+        &self,
+        struct_type: TypeId,
+        prefix: &str,
+        start: u64,
+        leaves: &mut Vec<(String, LeafPlace)>,
+    ) -> Result<(), String> {
+        let layout = self
+            .layouts
+            .get(&struct_type)
+            .ok_or_else(|| format!("type {struct_type} has no block layout"))?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        for member in &layout.members {
+            let path = format!("{prefix}{}", member.name);
+            let scale = start + member.start;
+            match member.kind {
+                MemberKind::Scalar(kind_element) => leaves.push((
+                    path,
+                    LeafPlace {
+                        scale,
+                        row: member.row,
+                        kind_element,
+                        array_len: None,
+                    },
+                )),
+                MemberKind::Struct(inner) => {
+                    self.collect_scalar_leaves(inner, &format!("{path}."), scale, leaves)?;
+                }
+                _ => {
+                    return Err(format!(
+                        "struct copy assignment supports scalar and nested struct fields only; field '{path}' is an array"
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// An array of `len` structs that is member `field` of `struct_type`:
     /// the member's start, `len`, the element type and its size.
     pub(crate) fn struct_array_member(

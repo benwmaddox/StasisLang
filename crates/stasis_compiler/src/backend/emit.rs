@@ -2,10 +2,10 @@ use crate::backend::compile_analysis::{
     are_call_argument_and_param_compatible, array_comparison_error, enum_member_ranges,
     fixed_array_lane_type_and_len, host_struct_param_fields, is_collection_handle_type,
     is_enum_type, is_i32_abi_compatible_type, is_i32_numeric_type, is_i32_scalar_lane_type,
-    is_struct_view_type, is_text_type, resolve_call_signature, unambiguous_call_params,
-    validate_owned_local_fixed_array_contract, CallSignature, CallSignatureMap, CollectionInfoMap,
-    ConstantValue, ConstantValueMap, ExternImportKey, ForeachCollectionInfo, GlobalPathTypeMap,
-    NamedStructFieldTypeMap,
+    is_nested_struct_path, is_struct_view_type, is_text_type, resolve_call_signature,
+    unambiguous_call_params, validate_owned_local_fixed_array_contract, CallSignature,
+    CallSignatureMap, CollectionInfoMap, ConstantValue, ConstantValueMap, ExternImportKey,
+    ForeachCollectionInfo, GlobalPathTypeMap, NamedStructFieldTypeMap,
 };
 pub(crate) use crate::backend::hash::hash_string_literal;
 use crate::backend::jit_unwind::{define_jit_function, JitUnwindEntry};
@@ -2523,36 +2523,42 @@ pub(crate) fn try_emit_indexed_struct_copy_assignment(
         ));
     }
 
-    let target_index_binding = emit_simple_expression(
-        builder,
-        target_index,
-        None,
-        values_by_name,
-        runtime_call_refs,
-        internal_calls,
-        call_signatures,
-        type_table,
-        global_path_types,
-        constant_values,
-        collection_infos,
-        named_struct_field_types,
-        foreach_bindings,
-    )?;
-    let source_index_binding = emit_simple_expression(
-        builder,
-        source_index,
-        None,
-        values_by_name,
-        runtime_call_refs,
-        internal_calls,
-        call_signatures,
-        type_table,
-        global_path_types,
-        constant_values,
-        collection_infos,
-        named_struct_field_types,
-        foreach_bindings,
-    )?;
+    let emit_indices = |builder: &mut FunctionBuilder<'_>,
+                        internal_calls: &mut InternalCallMode<'_>|
+     -> Result<(ValueBinding, ValueBinding), String> {
+        let target_index_binding = emit_simple_expression(
+            builder,
+            target_index,
+            None,
+            values_by_name,
+            runtime_call_refs,
+            internal_calls,
+            call_signatures,
+            type_table,
+            global_path_types,
+            constant_values,
+            collection_infos,
+            named_struct_field_types,
+            foreach_bindings,
+        )?;
+        let source_index_binding = emit_simple_expression(
+            builder,
+            source_index,
+            None,
+            values_by_name,
+            runtime_call_refs,
+            internal_calls,
+            call_signatures,
+            type_table,
+            global_path_types,
+            constant_values,
+            collection_infos,
+            named_struct_field_types,
+            foreach_bindings,
+        )?;
+
+        Ok((target_index_binding, source_index_binding))
+    };
 
     let local_target = values_by_name.get(target_collection).copied();
     let local_source = values_by_name.get(source_collection).copied();
@@ -2577,6 +2583,7 @@ pub(crate) fn try_emit_indexed_struct_copy_assignment(
                 target_collection, source_collection
             ));
         }
+        let (target_index_binding, source_index_binding) = emit_indices(builder, internal_calls)?;
         for field_name in target_fields.keys() {
             let source_value = emit_local_indexed_collection_load(
                 builder,
@@ -2623,6 +2630,7 @@ pub(crate) fn try_emit_indexed_struct_copy_assignment(
             target_collection, source_collection
         ));
     }
+    let (target_index_binding, source_index_binding) = emit_indices(builder, internal_calls)?;
     let source_bounds_proven = static_index_bounds_proven(
         source_index,
         source_info.len as usize,
@@ -2674,22 +2682,20 @@ pub(crate) fn try_emit_global_struct_copy_assignment(
     global_path_types: &GlobalPathTypeMap,
     foreach_bindings: &ForeachBindingMap,
 ) -> Result<bool, String> {
-    let target_path = match target {
-        AssignTarget::GlobalPath(path) => path.as_str(),
-        AssignTarget::Local(path) => {
-            if values_by_name.contains_key(path) || foreach_bindings.contains_key(path) {
-                return Ok(false);
-            }
-            path.as_str()
-        }
-        AssignTarget::IndexedPath { .. } => return Ok(false),
+    let (AssignTarget::GlobalPath(target_path) | AssignTarget::Local(target_path)) = target else {
+        return Ok(false);
     };
     let SimpleExpr::Identifier(source_path) = expression else {
         return Ok(false);
     };
-    if values_by_name.contains_key(source_path) || foreach_bindings.contains_key(source_path) {
+    let rooted_in_view = |path: &str| {
+        let head = path.split_once('.').map_or(path, |(head, _)| head);
+        values_by_name.contains_key(head) || foreach_bindings.contains_key(head)
+    };
+    if rooted_in_view(target_path) || rooted_in_view(source_path) {
         return Ok(false);
     }
+    let target_path = target_path.as_str();
     if let Some(type_id) = global_path_types.get(target_path).copied() {
         let is_named_struct = type_table
             .type_info(type_id)
@@ -3496,6 +3502,24 @@ pub(crate) fn emit_simple_statements(
                     continue;
                 }
                 if try_emit_struct_copy_from_global_to_indexed(
+                    builder,
+                    runtime_call_refs,
+                    internal_calls,
+                    type_table,
+                    target,
+                    *op,
+                    expression,
+                    values_by_name,
+                    call_signatures,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )? {
+                    continue;
+                }
+                if try_emit_struct_view_copy(
                     builder,
                     runtime_call_refs,
                     internal_calls,
@@ -4530,9 +4554,13 @@ pub(crate) fn emit_simple_statements(
                             values_by_name,
                             runtime_call_refs,
                             internal_calls,
-                            global_path_types,
+                            call_signatures,
                             type_table,
+                            global_path_types,
+                            constant_values,
+                            collection_infos,
                             named_struct_field_types,
+                            foreach_bindings,
                         )? {
                             arg_values.extend(words);
                             arg_types.push(type_id);
@@ -5009,8 +5037,39 @@ pub(crate) fn emit_simple_statements(
                         "foreach index binding",
                     )?;
                 }
+                let view_member = try_emit_view_struct_array(
+                    builder,
+                    collection_path,
+                    values_by_name,
+                    runtime_call_refs,
+                    internal_calls,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?;
                 let (collection_info, collection_handle, collection_struct_type_id, owned_fixed) =
-                    if let Some(local_collection) = values_by_name.get(collection_path).copied() {
+                    if let Some((base, collection_type, _)) = view_member {
+                        // The member's address is computed once, before the loop.
+                        let var = declare_new_pointer_variable(builder, next_variable, base)?;
+                        let info = build_local_foreach_collection_info(
+                            collection_path,
+                            collection_type,
+                            type_table,
+                            named_struct_field_types,
+                        )?;
+                        (
+                            info,
+                            ForeachCollectionHandle::LocalVar(var),
+                            type_table.indexed_element_type_id(collection_type),
+                            None,
+                        )
+                    } else if let Some(local_collection) =
+                        values_by_name.get(collection_path).copied()
+                    {
                         let info = build_local_foreach_collection_info(
                             collection_path,
                             local_collection.type_id,
@@ -5742,6 +5801,259 @@ fn collect_call_targets_with_inlined(
     targets
 }
 
+/// The struct type `expression` names, found without emitting code.
+fn static_struct_type(
+    expression: &SimpleExpr,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    global_path_types: &GlobalPathTypeMap,
+    type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    foreach_bindings: &ForeachBindingMap,
+    blocks: &crate::backend::state_blocks::StructBlocks,
+) -> Option<TypeId> {
+    // A nested struct is not a field of its owner; the block layout types it.
+    let member_type = |owner: TypeId, path: &str| {
+        if is_nested_struct_path(owner, path, named_struct_field_types) {
+            return blocks
+                .nested_struct(owner, path)
+                .ok()
+                .map(|(_, inner)| inner);
+        }
+        named_struct_field_types.get(&owner)?.get(path).copied()
+    };
+    // `path` as a field of a view local or foreach item, else as a global.
+    let path_type = |path: &str| {
+        if let Some((head, field)) = path.split_once('.') {
+            if let Some(head_type) = view_name_type(
+                head,
+                values_by_name,
+                named_struct_field_types,
+                foreach_bindings,
+            ) {
+                return member_type(head_type, field);
+            }
+        }
+        global_path_types.get(path).copied()
+    };
+    let type_id = match expression {
+        SimpleExpr::Identifier(name) => view_name_type(
+            name,
+            values_by_name,
+            named_struct_field_types,
+            foreach_bindings,
+        )
+        .or_else(|| path_type(name))?,
+        SimpleExpr::IndexedPath {
+            collection_path,
+            suffix,
+            nested_index: None,
+            ..
+        } => {
+            let collection_type = match values_by_name.get(collection_path) {
+                Some(local) => local.type_id,
+                None => path_type(collection_path)?,
+            };
+            let element = type_table.indexed_element_type_id(collection_type)?;
+            if suffix.is_empty() {
+                element
+            } else {
+                member_type(element, suffix)?
+            }
+        }
+        _ => return None,
+    };
+    is_struct_view_type(type_id, named_struct_field_types).then_some(type_id)
+}
+
+/// `target = source` for two struct views of one type: a load and a store per
+/// scalar field, each at a compile-time offset. Statically named global forms
+/// are handled before this.
+#[allow(clippy::too_many_arguments)]
+fn try_emit_struct_view_copy(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    internal_calls: &mut InternalCallMode<'_>,
+    type_table: &TypeTable,
+    target: &AssignTarget,
+    op: AssignOp,
+    expression: &SimpleExpr,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    call_signatures: &CallSignatureMap,
+    global_path_types: &GlobalPathTypeMap,
+    constant_values: &ConstantValueMap,
+    collection_infos: &CollectionInfoMap,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    foreach_bindings: &ForeachBindingMap,
+) -> Result<bool, String> {
+    let (target_expression, described) = match target {
+        AssignTarget::Local(path) | AssignTarget::GlobalPath(path) => {
+            // A view binding itself is not a copy destination.
+            if values_by_name.contains_key(path) || foreach_bindings.contains_key(path) {
+                return Ok(false);
+            }
+            (SimpleExpr::Identifier(path.clone()), path.clone())
+        }
+        AssignTarget::IndexedPath {
+            collection_path,
+            index,
+            suffix,
+            nested_index,
+        } => {
+            let described = if suffix.is_empty() {
+                format!("{collection_path}[...]")
+            } else {
+                format!("{collection_path}[...].{suffix}")
+            };
+            (
+                SimpleExpr::IndexedPath {
+                    collection_path: collection_path.clone(),
+                    index: Box::new(index.clone()),
+                    suffix: suffix.clone(),
+                    nested_index: nested_index.clone().map(Box::new),
+                },
+                described,
+            )
+        }
+    };
+    // No block storage means nothing here can be viewed.
+    let Ok(storage) = struct_view_storage(runtime_call_refs) else {
+        return Ok(false);
+    };
+    let static_type = |value: &SimpleExpr| {
+        static_struct_type(
+            value,
+            values_by_name,
+            global_path_types,
+            type_table,
+            named_struct_field_types,
+            foreach_bindings,
+            &storage.blocks,
+        )
+    };
+    let Some(target_type) = static_type(&target_expression) else {
+        return Ok(false);
+    };
+    if op != AssignOp::Set {
+        return Err(format!(
+            "struct copy assignment only supports '=' for '{described}'"
+        ));
+    }
+    if static_type(expression) != Some(target_type) {
+        let name = type_table
+            .type_info(target_type)
+            .map_or("?", |info| info.name.as_str());
+        return Err(format!(
+            "struct copy assignment to '{described}' requires a '{name}' value"
+        ));
+    }
+    let leaves = storage.blocks.scalar_leaves(target_type)?;
+    let mut view = |builder: &mut FunctionBuilder<'_>, value: &SimpleExpr| {
+        try_emit_struct_view_value(
+            builder,
+            value,
+            values_by_name,
+            runtime_call_refs,
+            internal_calls,
+            call_signatures,
+            type_table,
+            global_path_types,
+            constant_values,
+            collection_infos,
+            named_struct_field_types,
+            foreach_bindings,
+        )?
+        .ok_or_else(|| {
+            format!("struct copy assignment to '{described}' has no addressable struct view")
+        })
+    };
+    let source = view(builder, expression)?;
+    let destination = view(builder, &target_expression)?;
+    // Both elements are checked before the first store.
+    let source_element = checked_view_element(builder, source);
+    let destination_element = checked_view_element(builder, destination);
+    for (_, place) in leaves {
+        let from =
+            emit_block_address(builder, source.base, source_element, place.scale, place.row)?;
+        let value = emit_load_at(builder, from, place.kind_element, type_table)?;
+        let to = emit_block_address(
+            builder,
+            destination.base,
+            destination_element,
+            place.scale,
+            place.row,
+        )?;
+        emit_store_at(builder, to, value, place.kind_element, type_table);
+    }
+    Ok(true)
+}
+
+/// `head.field` naming an array of structs inside a view local or foreach item:
+/// its base address and type. The member is a block of its own elements.
+#[allow(clippy::too_many_arguments)]
+fn try_emit_view_struct_array(
+    builder: &mut FunctionBuilder<'_>,
+    path: &str,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    runtime_call_refs: &RuntimeCallRefs,
+    internal_calls: &mut InternalCallMode<'_>,
+    call_signatures: &CallSignatureMap,
+    type_table: &TypeTable,
+    global_path_types: &GlobalPathTypeMap,
+    constant_values: &ConstantValueMap,
+    collection_infos: &CollectionInfoMap,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    foreach_bindings: &ForeachBindingMap,
+) -> Result<Option<(Value, TypeId, u64)>, String> {
+    if values_by_name.contains_key(path) {
+        return Ok(None);
+    }
+    let Some((head, field)) = path.split_once('.') else {
+        return Ok(None);
+    };
+    let Some(head_type) = view_name_type(
+        head,
+        values_by_name,
+        named_struct_field_types,
+        foreach_bindings,
+    ) else {
+        return Ok(None);
+    };
+    let Some(collection_type) = named_struct_field_types
+        .get(&head_type)
+        .and_then(|fields| fields.get(field))
+        .copied()
+    else {
+        return Ok(None);
+    };
+    if struct_collection_element(collection_type, type_table, named_struct_field_types).is_none() {
+        return Ok(None);
+    }
+    let (start, count, _, size) = struct_view_storage(runtime_call_refs)?
+        .blocks
+        .struct_array_member(head_type, field)?
+        .ok_or_else(|| format!("field '{path}' is not an array of structs in a block"))?;
+    let Some(view) = try_emit_struct_view_value(
+        builder,
+        &SimpleExpr::Identifier(head.to_string()),
+        values_by_name,
+        runtime_call_refs,
+        internal_calls,
+        call_signatures,
+        type_table,
+        global_path_types,
+        constant_values,
+        collection_infos,
+        named_struct_field_types,
+        foreach_bindings,
+    )?
+    else {
+        return Ok(None);
+    };
+    let element = checked_view_element(builder, view);
+    let base = emit_block_address(builder, view.base, element, start, count * size)?;
+    Ok(Some((base, collection_type, count)))
+}
+
 /// An array of structs used as a value (a call argument): its base and length.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_emit_struct_collection_value(
@@ -5750,9 +6062,13 @@ pub(crate) fn try_emit_struct_collection_value(
     values_by_name: &BTreeMap<String, LocalBinding>,
     runtime_call_refs: &RuntimeCallRefs,
     internal_calls: &mut InternalCallMode<'_>,
-    global_path_types: &GlobalPathTypeMap,
+    call_signatures: &CallSignatureMap,
     type_table: &TypeTable,
+    global_path_types: &GlobalPathTypeMap,
+    constant_values: &ConstantValueMap,
+    collection_infos: &CollectionInfoMap,
     named_struct_field_types: &NamedStructFieldTypeMap,
+    foreach_bindings: &ForeachBindingMap,
 ) -> Result<Option<([Value; 2], TypeId)>, String> {
     let SimpleExpr::Identifier(name) = expression else {
         return Ok(None);
@@ -5762,6 +6078,23 @@ pub(crate) fn try_emit_struct_collection_value(
             let words = [builder.use_var(local.var), builder.use_var(len)];
             (words, local.type_id)
         }));
+    }
+    if let Some((base, type_id, count)) = try_emit_view_struct_array(
+        builder,
+        name,
+        values_by_name,
+        runtime_call_refs,
+        internal_calls,
+        call_signatures,
+        type_table,
+        global_path_types,
+        constant_values,
+        collection_infos,
+        named_struct_field_types,
+        foreach_bindings,
+    )? {
+        let len = builder.ins().iconst(types::I32, byte_offset(count)?);
+        return Ok(Some(([base, len], type_id)));
     }
     let Some(type_id) = global_path_types.get(name).copied() else {
         return Ok(None);
@@ -5805,6 +6138,66 @@ fn emit_struct_collection_element_address(
     emit_array_bounds_trap(builder, index, len, true);
     let address = emit_block_address(builder, base, Some((index, len)), place.scale, place.row)?;
     Ok((address, field_type))
+}
+
+/// The struct type of `name` when it is a struct view local or a foreach item
+/// over structs.
+fn view_name_type(
+    name: &str,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    foreach_bindings: &ForeachBindingMap,
+) -> Option<TypeId> {
+    match values_by_name.get(name) {
+        Some(local) => {
+            is_struct_view_type(local.type_id, named_struct_field_types).then_some(local.type_id)
+        }
+        None => foreach_bindings.get(name)?.struct_type_id,
+    }
+}
+
+/// The view of the struct nested at `path` inside `parent`. Its block starts
+/// `len * start` bytes into the parent's and has the same element and count
+/// (docs/state_blocks.md).
+fn emit_nested_struct_view(
+    builder: &mut FunctionBuilder<'_>,
+    runtime_call_refs: &RuntimeCallRefs,
+    parent: StructViewValue,
+    path: &str,
+) -> Result<StructViewValue, String> {
+    let (start, type_id) = struct_view_storage(runtime_call_refs)?
+        .blocks
+        .nested_struct(parent.type_id, path)?;
+    let start = byte_offset(start)?;
+    let base = if start == 0 {
+        parent.base
+    } else if parent.storage_kind == StructViewStorageKind::Aos {
+        builder.ins().iadd_imm(parent.base, start)
+    } else {
+        let len = builder.ins().uextend(types::I64, parent.len);
+        let offset = emit_scaled(builder, len, start);
+        builder.ins().iadd(parent.base, offset)
+    };
+    Ok(StructViewValue {
+        type_id,
+        base,
+        ..parent
+    })
+}
+
+/// A view value's `{index, len}`, checked unless it is proven. A whole struct
+/// needs neither.
+fn checked_view_element(
+    builder: &mut FunctionBuilder<'_>,
+    view: StructViewValue,
+) -> Option<(Value, Value)> {
+    if view.storage_kind == StructViewStorageKind::Aos {
+        return None;
+    }
+    if !view.bounds_proven {
+        emit_array_bounds_trap(builder, view.index, view.len, view.len_non_negative);
+    }
+    Some((view.index, view.len))
 }
 
 pub(crate) fn try_emit_struct_view_value(
@@ -5869,6 +6262,37 @@ pub(crate) fn try_emit_struct_view_value(
                     }));
                 }
             }
+            if let Some((head, path)) = name.split_once('.') {
+                if let Some(head_type) = view_name_type(
+                    head,
+                    values_by_name,
+                    named_struct_field_types,
+                    foreach_bindings,
+                ) {
+                    if !is_nested_struct_path(head_type, path, named_struct_field_types) {
+                        return Ok(None);
+                    }
+                    let Some(view) = try_emit_struct_view_value(
+                        builder,
+                        &SimpleExpr::Identifier(head.to_string()),
+                        values_by_name,
+                        runtime_call_refs,
+                        internal_calls,
+                        call_signatures,
+                        type_table,
+                        global_path_types,
+                        constant_values,
+                        collection_infos,
+                        named_struct_field_types,
+                        foreach_bindings,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    return emit_nested_struct_view(builder, runtime_call_refs, view, path)
+                        .map(Some);
+                }
+            }
             if let Some(path_type) = global_path_types.get(name).copied() {
                 if is_struct_view_type(path_type, named_struct_field_types) {
                     // A whole struct is a collection of one element.
@@ -5892,49 +6316,92 @@ pub(crate) fn try_emit_struct_view_value(
             collection_path,
             index,
             suffix,
-            ..
+            nested_index: None,
         } => {
-            if !suffix.is_empty() {
-                return Ok(None);
-            }
-
-            let (collection_handle, collection_type_id, known_len) =
-                if let Some(local_collection) = values_by_name.get(collection_path).copied() {
-                    let len = type_table.fixed_collection_len(local_collection.type_id);
-                    (
-                        local_collection.struct_array_len.map(|len| {
-                            (builder.use_var(local_collection.var), builder.use_var(len))
-                        }),
-                        local_collection.type_id,
-                        len,
-                    )
-                } else {
-                    let Some(collection_type_id) = global_path_types.get(collection_path).copied()
-                    else {
-                        return Ok(None);
-                    };
-                    let len = collection_infos
-                        .get(collection_path)
-                        .map(|info| info.len)
-                        .or_else(|| type_table.fixed_collection_len(collection_type_id));
-                    (None, collection_type_id, len)
+            // The array: a local or global array of structs, or an array of
+            // structs that is a field of a view local or foreach item.
+            let local = values_by_name.get(collection_path).copied();
+            let member = match collection_path.split_once('.') {
+                Some((head, field)) if local.is_none() => view_name_type(
+                    head,
+                    values_by_name,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )
+                .map(|head_type| (head, head_type, field)),
+                _ => None,
+            };
+            let collection_type_id = if let Some(local) = local {
+                local.type_id
+            } else if let Some((_, head_type, field)) = member {
+                let Some(type_id) = named_struct_field_types
+                    .get(&head_type)
+                    .and_then(|fields| fields.get(field))
+                else {
+                    return Ok(None);
                 };
+                *type_id
+            } else if let Some(type_id) = global_path_types.get(collection_path) {
+                *type_id
+            } else {
+                return Ok(None);
+            };
 
             let Some(element_type_id) = type_table.indexed_element_type_id(collection_type_id)
             else {
                 return Ok(None);
             };
-            if !is_struct_view_type(element_type_id, named_struct_field_types) {
+            if !is_struct_view_type(element_type_id, named_struct_field_types)
+                || !(suffix.is_empty()
+                    || is_nested_struct_path(element_type_id, suffix, named_struct_field_types))
+            {
                 return Ok(None);
             }
-            let (base, len) = match collection_handle {
-                Some(words) => words,
-                None => emit_struct_instance(
+
+            let known_len = if local.is_some() || member.is_some() {
+                type_table.fixed_collection_len(collection_type_id)
+            } else {
+                collection_infos
+                    .get(collection_path)
+                    .map(|info| info.len)
+                    .or_else(|| type_table.fixed_collection_len(collection_type_id))
+            };
+            let (base, len) = if let Some(local) = local {
+                let Some(len) = local.struct_array_len else {
+                    return Err(format!(
+                        "array of structs '{collection_path}' has no length"
+                    ));
+                };
+                (builder.use_var(local.var), builder.use_var(len))
+            } else if let Some((head, head_type, field)) = member {
+                let (start, count, _, size) = struct_view_storage(runtime_call_refs)?
+                    .blocks
+                    .struct_array_member(head_type, field)?
+                    .ok_or_else(|| {
+                        format!("field '{collection_path}' is not an array of structs in a block")
+                    })?;
+                let Some(view) = try_emit_struct_view_value(
                     builder,
+                    &SimpleExpr::Identifier(head.to_string()),
+                    values_by_name,
                     runtime_call_refs,
                     internal_calls,
-                    collection_path,
-                )?,
+                    call_signatures,
+                    type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
+                    named_struct_field_types,
+                    foreach_bindings,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let element = checked_view_element(builder, view);
+                let base = emit_block_address(builder, view.base, element, start, count * size)?;
+                (base, builder.ins().iconst(types::I32, byte_offset(count)?))
+            } else {
+                emit_struct_instance(builder, runtime_call_refs, internal_calls, collection_path)?
             };
 
             let index_binding = emit_simple_expression(
@@ -5954,7 +6421,7 @@ pub(crate) fn try_emit_struct_view_value(
             )?;
             let index_binding = normalize_index_binding(index_binding, type_table)?;
 
-            Ok(Some(StructViewValue {
+            let view = StructViewValue {
                 type_id: element_type_id,
                 base,
                 index: index_binding.value,
@@ -5969,7 +6436,12 @@ pub(crate) fn try_emit_struct_view_value(
                         internal_calls.range_facts(),
                     )
                 }),
-            }))
+            };
+            if suffix.is_empty() {
+                Ok(Some(view))
+            } else {
+                emit_nested_struct_view(builder, runtime_call_refs, view, suffix).map(Some)
+            }
         }
         _ => Ok(None),
     }
@@ -12315,9 +12787,13 @@ fn emit_resolved_call(
             values_by_name,
             runtime_call_refs,
             internal_calls,
-            global_path_types,
+            call_signatures,
             type_table,
+            global_path_types,
+            constant_values,
+            collection_infos,
             named_struct_field_types,
+            foreach_bindings,
         )? {
             arg_values.extend(words);
             arg_types.push(type_id);
@@ -13103,9 +13579,13 @@ pub(crate) fn emit_simple_expression(
                     values_by_name,
                     runtime_call_refs,
                     internal_calls,
-                    global_path_types,
+                    call_signatures,
                     type_table,
+                    global_path_types,
+                    constant_values,
+                    collection_infos,
                     named_struct_field_types,
+                    foreach_bindings,
                 )? {
                     arg_values.extend(words);
                     arg_types.push(type_id);
