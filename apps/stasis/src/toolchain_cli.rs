@@ -22,9 +22,9 @@ use stasis::{
     StasisTestRunSession, StasisTestRunSummary,
 };
 use stasis_assets::{
-    load_project_asset_manifest, resolve_project_asset_paths,
-    write_asset_package_identity, AssetFormat, AssetLimits, AudioEncoding, FontEncoding,
-    SpriteEncoding, ASSET_PACKAGE_IDENTITY_PATH, DEFAULT_ASSET_MANIFEST_PATH,
+    load_project_asset_manifest, resolve_project_asset_paths, write_asset_package_identity,
+    AssetFormat, AssetLimits, AudioEncoding, FontEncoding, SpriteEncoding,
+    ASSET_PACKAGE_IDENTITY_PATH, DEFAULT_ASSET_MANIFEST_PATH,
 };
 use stasis_compiler::backend::aot::AotProcess;
 use stasis_compiler::backend::jit::{JitExternProfile, JitProcess};

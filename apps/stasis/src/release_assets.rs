@@ -1988,7 +1988,6 @@ mod image_decoder_tests {
     }
 }
 
-
 #[cfg(test)]
 mod transcode_target_tests {
     use super::*;
@@ -2010,22 +2009,41 @@ mod transcode_target_tests {
 
     #[test]
     fn a_target_without_settings_has_no_transcode_plan_or_decoders() {
-        let root = project("none", r#"{"assets": {"display": {"logical_width": 100, "logical_height": 100, "max_physical_width": 50, "max_physical_height": 50}}}"#);
+        let root = project(
+            "none",
+            r#"{"assets": {"display": {"logical_width": 100, "logical_height": 100, "max_physical_width": 50, "max_physical_height": 50}}}"#,
+        );
         assert_eq!(asset_transcode_target(&root, "desktop").unwrap(), None);
-        assert!(transcode_output_decoders(&root, "desktop").unwrap().is_empty());
+        assert!(transcode_output_decoders(&root, "desktop")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn webp_settings_name_the_webp_decoder_and_jpg_settings_name_jpg() {
-        let root = project("decoders", r#"{"assets": {"targets": {"desktop": {"format": "webp"}, "web": {"format": "jpg", "quality": 85}}}}"#);
-        assert_eq!(transcode_output_decoders(&root, "desktop").unwrap(), vec!["webp"]);
-        assert_eq!(transcode_output_decoders(&root, "web").unwrap(), vec!["jpg"]);
-        assert!(transcode_output_decoders(&root, "android").unwrap().is_empty());
+        let root = project(
+            "decoders",
+            r#"{"assets": {"targets": {"desktop": {"format": "webp"}, "web": {"format": "jpg", "quality": 85}}}}"#,
+        );
+        assert_eq!(
+            transcode_output_decoders(&root, "desktop").unwrap(),
+            vec!["webp"]
+        );
+        assert_eq!(
+            transcode_output_decoders(&root, "web").unwrap(),
+            vec!["jpg"]
+        );
+        assert!(transcode_output_decoders(&root, "android")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn jpg_target_writes_the_size_report_and_the_output() {
-        let root = project("report", r#"{"assets": {"targets": {"web": {"format": "jpg", "quality": 85}}}}"#);
+        let root = project(
+            "report",
+            r#"{"assets": {"targets": {"web": {"format": "jpg", "quality": 85}}}}"#,
+        );
         let resolved = resolve_project_asset_paths(
             &root,
             &BTreeSet::from(["assets/hero.png".to_string()]),
@@ -2033,8 +2051,14 @@ mod transcode_target_tests {
         )
         .expect("resolve");
         let destination = root.join("out");
-        let summary = prepare_target_assets(&root, "web", &resolved, &destination, &root.join(".stasis_cache/assets"))
-            .expect("prepare web target");
+        let summary = prepare_target_assets(
+            &root,
+            "web",
+            &resolved,
+            &destination,
+            &root.join(".stasis_cache/assets"),
+        )
+        .expect("prepare web target");
         assert_eq!(summary.transcoded.len(), 1);
         let bytes = std::fs::read(destination.join("assets/hero.png")).expect("output");
         assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);

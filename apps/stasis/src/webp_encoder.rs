@@ -164,7 +164,12 @@ pub(crate) fn ensure_webp_encoder(cache_root: &Path) -> Result<ProcessWebpEncode
     let built = [build.join(EXE_NAME), build.join("Release").join(EXE_NAME)]
         .into_iter()
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("cmake build produced no {EXE_NAME} under {}", build.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "cmake build produced no {EXE_NAME} under {}",
+                build.display()
+            )
+        })?;
     let temp = dir.join(format!("{EXE_NAME}.tmp{}", std::process::id()));
     fs::copy(&built, &temp).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     fs::rename(&temp, &executable)
@@ -201,13 +206,22 @@ mod tests {
         let mut rgba = Vec::new();
         for y in 0..16u32 {
             for x in 0..16u32 {
-                rgba.extend_from_slice(&[(x * 16) as u8, (y * 16) as u8, 128, (x * 8 + y * 8) as u8]);
+                rgba.extend_from_slice(&[
+                    (x * 16) as u8,
+                    (y * 16) as u8,
+                    128,
+                    (x * 8 + y * 8) as u8,
+                ]);
             }
         }
         let enc = encoder();
         let lossy = enc.encode_rgba(16, 16, &rgba, Some(80)).unwrap();
         let lossless = enc.encode_rgba(16, 16, &rgba, None).unwrap();
-        eprintln!("webp sizes: lossy={} lossless={}", lossy.len(), lossless.len());
+        eprintln!(
+            "webp sizes: lossy={} lossless={}",
+            lossy.len(),
+            lossless.len()
+        );
         assert_eq!(&lossy[12..16], b"VP8X");
     }
 

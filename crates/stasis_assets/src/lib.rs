@@ -1526,9 +1526,8 @@ fn transcode_png_entry(
     let output_bytes = fs::metadata(destination)
         .map_err(|error| format!("failed to measure transcoded asset {}: {error}", entry.id))?
         .len();
-    let (output_hash, _) = sha256_file(destination, u64::MAX, false).map_err(|error| {
-        format!("failed to hash transcoded asset {}: {}", entry.id, error.1)
-    })?;
+    let (output_hash, _) = sha256_file(destination, u64::MAX, false)
+        .map_err(|error| format!("failed to hash transcoded asset {}: {}", entry.id, error.1))?;
     let source_bytes = fs::metadata(&source.absolute_path)
         .map_err(|error| format!("failed to measure asset {}: {error}", entry.id))?
         .len();
@@ -3089,9 +3088,14 @@ mod transcode_prepare_tests {
             "quality": 80,
             "overrides": {"assets/hero.png": {"format": "webp"}}
         }));
-        let summary =
-            prepare(&resolved, &root.join("out"), &root.join("cache"), &web, Some(&FakeWebp))
-                .unwrap();
+        let summary = prepare(
+            &resolved,
+            &root.join("out"),
+            &root.join("cache"),
+            &web,
+            Some(&FakeWebp),
+        )
+        .unwrap();
         assert_eq!(summary.transcoded[0].quality, None);
         let bytes = fs::read(root.join("out/assets/hero.png")).unwrap();
         assert!(String::from_utf8_lossy(&bytes).ends_with("q=None;16x16"));
@@ -3105,8 +3109,7 @@ mod transcode_prepare_tests {
         let jpg = target(serde_json::json!({"format": "jpg", "quality": 85}));
 
         let opaque = resolve(&root, "assets/opaque.png");
-        let summary =
-            prepare(&opaque, &root.join("out"), &root.join("cache"), &jpg, None).unwrap();
+        let summary = prepare(&opaque, &root.join("out"), &root.join("cache"), &jpg, None).unwrap();
         assert_eq!(summary.transcoded[0].format, "jpg");
         let bytes = fs::read(root.join("out/assets/opaque.png")).unwrap();
         assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
@@ -3124,18 +3127,30 @@ mod transcode_prepare_tests {
         write_png(&root.join("assets/hero.png"), 8, 8, 255);
         let resolved = resolve(&root, "assets/hero.png");
         let web = target(serde_json::json!({"format": "webp"}));
-        let error = prepare(&resolved, &root.join("out"), &root.join("cache"), &web, None)
-            .err()
-            .expect("webp needs an encoder");
+        let error = prepare(
+            &resolved,
+            &root.join("out"),
+            &root.join("cache"),
+            &web,
+            None,
+        )
+        .err()
+        .expect("webp needs an encoder");
         assert!(error.contains("needs a WebP encoder"), "{error}");
 
         image::RgbImage::from_pixel(8, 8, image::Rgb([9, 9, 9]))
             .save_with_format(root.join("assets/photo.jpg"), image::ImageFormat::Jpeg)
             .unwrap();
         let photo = resolve(&root, "assets/photo.jpg");
-        let error = prepare(&photo, &root.join("out2"), &root.join("cache"), &web, Some(&FakeWebp))
-            .err()
-            .expect("JPEG masters are lossy");
+        let error = prepare(
+            &photo,
+            &root.join("out2"),
+            &root.join("cache"),
+            &web,
+            Some(&FakeWebp),
+        )
+        .err()
+        .expect("JPEG masters are lossy");
         assert!(error.contains("is a JPEG master"), "{error}");
     }
 }

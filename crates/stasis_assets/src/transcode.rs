@@ -109,7 +109,11 @@ pub fn parse_transcode_targets(
 }
 
 fn validate_target(key: &str, target: &TranscodeTarget) -> Result<(), String> {
-    check_choice(key, &choice_of(target.format, target.quality), "assets.targets")?;
+    check_choice(
+        key,
+        &choice_of(target.format, target.quality),
+        "assets.targets",
+    )?;
     for (pattern, entry) in &target.overrides {
         validate_glob(pattern)?;
         if entry.format.is_none() && entry.quality.is_none() {
@@ -118,7 +122,11 @@ fn validate_target(key: &str, target: &TranscodeTarget) -> Result<(), String> {
             ));
         }
         let effective = effective_choice(target, entry);
-        check_choice(key, &effective, &format!("assets.targets.{key}.overrides[{pattern}]"))?;
+        check_choice(
+            key,
+            &effective,
+            &format!("assets.targets.{key}.overrides[{pattern}]"),
+        )?;
     }
     Ok(())
 }
@@ -136,7 +144,9 @@ fn check_choice(key: &str, choice: &TranscodeChoice, label: &str) -> Result<(), 
     }
     if let Some(quality) = choice.quality {
         if !(1..=100).contains(&quality) {
-            return Err(format!("{label}: quality must be 1 through 100, found {quality}"));
+            return Err(format!(
+                "{label}: quality must be 1 through 100, found {quality}"
+            ));
         }
     }
     match choice.format {
@@ -202,7 +212,9 @@ fn validate_glob(pattern: &str) -> Result<(), String> {
     let valid = pattern.starts_with("assets/")
         && !pattern.contains('\\')
         && !pattern.contains("//")
-        && pattern.split('/').all(|segment| segment != "." && segment != "..");
+        && pattern
+            .split('/')
+            .all(|segment| segment != "." && segment != "..");
     if valid {
         Ok(())
     } else {
@@ -272,9 +284,15 @@ mod tests {
         let desktop = &targets["desktop"];
         assert_eq!(
             desktop.choice_for("assets/a.png").unwrap(),
-            TranscodeChoice { format: TranscodeFormat::Webp, quality: None }
+            TranscodeChoice {
+                format: TranscodeFormat::Webp,
+                quality: None
+            }
         );
-        assert_eq!(targets["web"].choice_for("assets/a.png").unwrap().quality, Some(80));
+        assert_eq!(
+            targets["web"].choice_for("assets/a.png").unwrap().quality,
+            Some(80)
+        );
     }
 
     #[test]
@@ -291,12 +309,21 @@ mod tests {
         }))
         .unwrap();
         let web = &targets["web"];
-        assert_eq!(web.choice_for("assets/lossless/x.png").unwrap().quality, None);
+        assert_eq!(
+            web.choice_for("assets/lossless/x.png").unwrap().quality,
+            None
+        );
         assert_eq!(
             web.choice_for("assets/meadow/x.png").unwrap(),
-            TranscodeChoice { format: TranscodeFormat::Webp, quality: Some(92) }
+            TranscodeChoice {
+                format: TranscodeFormat::Webp,
+                quality: Some(92)
+            }
         );
-        assert_eq!(web.choice_for("assets/other.png").unwrap().quality, Some(80));
+        assert_eq!(
+            web.choice_for("assets/other.png").unwrap().quality,
+            Some(80)
+        );
     }
 
     #[test]
@@ -311,7 +338,9 @@ mod tests {
             }
         }))
         .unwrap();
-        let error = targets["web"].choice_for("assets/meadow/x.png").unwrap_err();
+        let error = targets["web"]
+            .choice_for("assets/meadow/x.png")
+            .unwrap_err();
         assert!(error.contains("different settings"), "{error}");
     }
 
