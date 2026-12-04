@@ -1,4 +1,7 @@
 // Run against a freshly packaged samples/generics_collections Web bundle.
+// Pass --release for a release package. Release modules do not export game
+// globals, so the authored frame color is the digest oracle there; the digest
+// values and bounds traps are read from development packages.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -6,8 +9,16 @@ import { readFile, writeFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 
-const bundle = path.resolve(process.argv[2] || "samples/generics_collections/build/web");
-const evidence = path.resolve(process.argv[3] || "target/generics-collections-browser");
+const args = process.argv.slice(2);
+const releaseBuild = args.includes("--release");
+const [bundleArg, evidenceArg] = args.filter(arg => arg !== "--release");
+const bundle = path.resolve(bundleArg || "samples/generics_collections/build/web");
+const evidence = path.resolve(evidenceArg || "target/generics-collections-browser");
+const probeGlobals = [
+  "generics_collections_digest_value",
+  "math_oracle_raw_digest_value",
+  "web_bounds_probe_index",
+];
 await mkdir(evidence, { recursive: true });
 const profile = await mkdtemp(path.join(evidence, "chrome-"));
 const browserPath = process.env.STASIS_BROWSER_EXECUTABLE
@@ -129,25 +140,34 @@ try {
   assert.deepEqual(await evaluate("genericsProof.imports"), []);
   assert.deepEqual(protocolFailures, []);
   assert.equal(await evaluate("genericsProof.guest.tick()"), 0);
-  const stateDigest = await evaluate(`(() => {
-    return genericsProof.guest.generics_collections_digest_value.value;
-  })()`);
-  assert.equal(stateDigest, 507);
-  const mathRawDigest = await evaluate(`(() => {
-    return genericsProof.guest.math_oracle_raw_digest_value.value;
-  })()`);
-  assert.equal(mathRawDigest, -1430176193);
-  const bounds = await evaluate(`(() => {
-    const e = genericsProof.guest;
-    const trapped = index => {
-      e.web_bounds_probe_index.value = index;
-      try { e.tick(); return false; }
-      catch (error) { return error instanceof WebAssembly.RuntimeError; }
-      finally { e.web_bounds_probe_index.value = 0; }
-    };
-    return { low: trapped(-1), high: trapped(2) };
-  })()`);
-  assert.deepEqual(bounds, { low: true, high: true });
+  const exportNames = await evaluate("genericsProof.exports.map(entry => entry.name)");
+  const exportedProbes = probeGlobals.filter(name => exportNames.includes(name));
+  let developmentOracle;
+  if (releaseBuild) {
+    assert.deepEqual(exportedProbes, [], "release Web module exports game globals");
+  } else {
+    assert.deepEqual(exportedProbes, probeGlobals, "development Web module omits probe globals");
+    const stateDigest = await evaluate(`(() => {
+      return genericsProof.guest.generics_collections_digest_value.value;
+    })()`);
+    assert.equal(stateDigest, 507);
+    const mathRawDigest = await evaluate(`(() => {
+      return genericsProof.guest.math_oracle_raw_digest_value.value;
+    })()`);
+    assert.equal(mathRawDigest, -1430176193);
+    const bounds = await evaluate(`(() => {
+      const e = genericsProof.guest;
+      const trapped = index => {
+        e.web_bounds_probe_index.value = index;
+        try { e.tick(); return false; }
+        catch (error) { return error instanceof WebAssembly.RuntimeError; }
+        finally { e.web_bounds_probe_index.value = 0; }
+      };
+      return { low: trapped(-1), high: trapped(2) };
+    })()`);
+    assert.deepEqual(bounds, { low: true, high: true });
+    developmentOracle = { stateDigest, mathRawDigest, bounds };
+  }
 
   const screenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
   const screenshotBytes = Buffer.from(screenshot.data, "base64");
@@ -201,12 +221,14 @@ try {
   assert.deepEqual(pageFailures, []);
   assert.deepEqual(protocolFailures, []);
   const receipt = {
-    schema: "stasis.generics_collections_browser_acceptance.v2",
+    schema: releaseBuild
+      ? "stasis.generics_collections_browser_release_acceptance.v1"
+      : "stasis.generics_collections_browser_acceptance.v2",
     browser: await call("Browser.getVersion"),
     mainResult: 0,
-    stateDigest,
-    mathRawDigest,
-    bounds,
+    ...(releaseBuild
+      ? { digestOracle: "authored-frame", exportedProbes }
+      : developmentOracle),
     frame: {
       backend: "WebGL2",
       frames: Number(await evaluate("document.body.dataset.frames")),
@@ -217,7 +239,7 @@ try {
       screenshotSha256: createHash("sha256").update(screenshotBytes).digest("hex"),
     },
     imports: await evaluate("genericsProof.imports"),
-    exports: await evaluate("genericsProof.exports.map(entry => entry.name)"),
+    exports: exportNames,
     failures: [...pageFailures, ...protocolFailures],
     hashes,
   };

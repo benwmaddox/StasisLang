@@ -48,9 +48,9 @@ def consumer(label: str, target: str) -> dict:
             "build_fingerprint": "a" * 64,
             "frame_sha256": "7" * 64,
             "result_sha256": "8" * 64,
-            "state_digest": 507,
-            "math_raw_digest": -1430176193,
-            "bounds": {"low": True, "high": True},
+            "digest_oracle": "authored-frame",
+            "exported_probes": [],
+            "frame_pixels": {"totalPixels": 230400, "accentPixels": 15360},
         }
     return item
 
@@ -231,25 +231,25 @@ class VerifyReceiptsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "generated consumer omitted packaged Web"):
                     self.verify()
 
-    def test_rejects_web_receipt_with_missing_math_raw_digest(self) -> None:
+    def test_rejects_web_receipt_without_frame_oracle(self) -> None:
         path, receipt = self.load("windows")
-        del receipt["consumers"]["bundled"]["web"]["math_raw_digest"]
+        del receipt["consumers"]["bundled"]["web"]["digest_oracle"]
         self.save(path, receipt)
-        with self.assertRaisesRegex(ValueError, "Web raw math digest differs"):
+        with self.assertRaisesRegex(ValueError, "omitted its frame oracle"):
             self.verify()
 
-    def test_rejects_web_receipt_with_mismatched_math_raw_digest(self) -> None:
+    def test_rejects_web_receipt_with_exported_game_globals(self) -> None:
         path, receipt = self.load("windows")
-        receipt["consumers"]["bundled"]["web"]["math_raw_digest"] = -1430176192
+        receipt["consumers"]["bundled"]["web"]["exported_probes"] = ["web_bounds_probe_index"]
         self.save(path, receipt)
-        with self.assertRaisesRegex(ValueError, "Web raw math digest differs"):
+        with self.assertRaisesRegex(ValueError, "exported game globals"):
             self.verify()
 
-    def test_rejects_web_receipt_with_floating_point_math_raw_digest(self) -> None:
+    def test_rejects_web_receipt_with_mismatch_colored_frame(self) -> None:
         path, receipt = self.load("windows")
-        receipt["consumers"]["bundled"]["web"]["math_raw_digest"] = -1430176193.0
+        receipt["consumers"]["bundled"]["web"]["frame_pixels"]["accentPixels"] = 0
         self.save(path, receipt)
-        with self.assertRaisesRegex(ValueError, "Web raw math digest differs"):
+        with self.assertRaisesRegex(ValueError, "Web frame failed the digest oracle"):
             self.verify()
 
     def test_rejects_legacy_v1_archive_receipt(self) -> None:
