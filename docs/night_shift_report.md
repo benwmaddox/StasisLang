@@ -2639,7 +2639,19 @@ Android APK on an emulator drew PNG, JPEG and WebP with transparency.
 - The debug frame now carries scalar values only. Those bindings are omitted, as
   struct `foreach` items already were. A local fixed array, which used to report
   a stand-in 0, is omitted too. Debug metadata still lists every name.
-- Pre-existing, not addressed: an `i64` local fails instrumented compilation
-  with "unsupported debug value type id".
+- Pre-existing at that point, fixed in the next entry: an `i64` local failed
+  instrumented compilation with "unsupported debug value type id".
 
 Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1260 passed); `cargo test -p stasis --bin stasis dap` (6 passed, debuginfo off).
+
+## 2026-12-04: JIT debug instrumentation with i64 bindings
+
+- An `i64` local or parameter failed instrumented JIT compilation. The debug
+  value report now passes a 64-bit integer to `value_i64` unchanged; 32-bit
+  values are still sign- or zero-extended.
+- `i64` is the only 64-bit integer type and `f64` already worked. `i64` storage
+  is unsupported, so no global or `foreach` path carries one. The DAP formatter
+  already prints it as a signed `i64`.
+
+Verification: `cargo test -p stasis_compiler -- --test-threads=1`;
+`cargo test -p stasis --bin stasis dap -- --test-threads=1`; `cargo fmt --all`.
