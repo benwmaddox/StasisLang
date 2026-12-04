@@ -15,6 +15,7 @@ const FIXTURE: &str =
 const EXPECTED: i32 = 42;
 const TRAP_CHILD: &str = "STASIS_STRUCT_COPY_TRAP_CHILD";
 const COPY_TEST: &str = "whole_struct_copies_between_views_match_across_backends";
+const ALIAS_TEST: &str = "local_aliases_of_arrays_of_structs_match_across_backends";
 #[cfg(windows)]
 const WINDOWS_ILLEGAL_INSTRUCTION: i32 = 0xC000001D_u32 as i32;
 
@@ -117,13 +118,13 @@ fn run_wasm(wasm: &WasmProcess, runs: &[(&str, bool)]) {
 }
 
 #[cfg(windows)]
-fn assert_jit_traps(function: &str) {
+fn assert_jit_traps(test: &str, function: &str) {
     let executable = std::env::current_exe().expect("test executable");
     let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-Command",
-            &format!("Add-Type 'using System; using System.Runtime.InteropServices; public static class StasisCopyTrapMode {{ [DllImport(\"kernel32.dll\")] public static extern uint SetErrorMode(uint mode); }}'; [StasisCopyTrapMode]::SetErrorMode(3) | Out-Null; & $env:STASIS_STRUCT_COPY_TEST_EXE --exact {COPY_TEST} --nocapture; exit $LASTEXITCODE"),
+            &format!("Add-Type 'using System; using System.Runtime.InteropServices; public static class StasisCopyTrapMode {{ [DllImport(\"kernel32.dll\")] public static extern uint SetErrorMode(uint mode); }}'; [StasisCopyTrapMode]::SetErrorMode(3) | Out-Null; & $env:STASIS_STRUCT_COPY_TEST_EXE --exact {test} --nocapture; exit $LASTEXITCODE"),
         ])
         .env("STASIS_STRUCT_COPY_TEST_EXE", &executable)
         .env(TRAP_CHILD, function)
@@ -139,10 +140,10 @@ fn assert_jit_traps(function: &str) {
 }
 
 #[cfg(unix)]
-fn assert_jit_traps(function: &str) {
+fn assert_jit_traps(test: &str, function: &str) {
     use std::os::unix::process::ExitStatusExt;
     let output = Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", COPY_TEST, "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env(TRAP_CHILD, function)
         .output()
         .expect("run isolated JIT trap child");
@@ -151,7 +152,7 @@ fn assert_jit_traps(function: &str) {
 
 /// Compiles the fixture with `root` and `traps` in all three backends, then
 /// runs each of them.
-fn check_backends(root: &str, traps: &[&str]) {
+fn check_backends(test: &str, root: &str, traps: &[&str]) {
     let roots: Vec<String> = std::iter::once(root)
         .chain(traps.iter().copied())
         .map(str::to_string)
@@ -190,7 +191,7 @@ fn check_backends(root: &str, traps: &[&str]) {
         "JIT {root}"
     );
     for function in traps {
-        assert_jit_traps(function);
+        assert_jit_traps(test, function);
     }
     let runs: Vec<(&str, bool)> = std::iter::once((root, false))
         .chain(traps.iter().map(|function| (*function, true)))
@@ -202,17 +203,82 @@ fn check_backends(root: &str, traps: &[&str]) {
 
 #[test]
 fn array_of_structs_fields_pass_to_array_parameters_across_backends() {
-    check_backends("pass_array", &[]);
+    check_backends("", "pass_array", &[]);
 }
 
 #[test]
 fn foreach_walks_array_of_structs_fields_across_backends() {
-    check_backends("walk_array", &[]);
+    check_backends("", "walk_array", &[]);
 }
 
 #[test]
 fn whole_struct_copies_between_views_match_across_backends() {
-    check_backends("copy_struct", &["trap_copy_source", "trap_copy_target"]);
+    check_backends(
+        COPY_TEST,
+        "copy_struct",
+        &["trap_copy_source", "trap_copy_target"],
+    );
+}
+
+#[test]
+fn local_aliases_of_arrays_of_structs_match_across_backends() {
+    check_backends(
+        ALIAS_TEST,
+        "alias_array",
+        &["trap_alias_index", "trap_alias_walk"],
+    );
+}
+
+#[test]
+fn unsupported_struct_array_alias_forms_are_diagnosed_by_every_backend() {
+    const DECLARATIONS: &str = "struct Rig { tag: i32; }
+struct Yard { spare: Rig[2]; three: Rig[3]; }
+global yard: Yard;
+";
+    // The expected text for the native backends, then for the web.
+    for (body, native, web) in [
+        (
+            "let list: Rig[] = yard.spare; foreach (let r in list) { list = yard.three; r.tag = 1; }",
+            "cannot assign to 'list' inside a foreach over it",
+            "cannot assign to 'list' inside a foreach over it",
+        ),
+        (
+            "let list: Rig[] = yard.spare; list += yard.three;",
+            "array of structs 'list' only supports '=' assignment",
+            "array of structs 'list' only supports '=' assignment",
+        ),
+        (
+            "let list: Rig[]; list[0].tag = 1;",
+            "array of structs 'list' requires an array of structs value",
+            "web named-struct array view must be a collection path or existing view",
+        ),
+        (
+            "let list = yard.spare;",
+            "local 'list' of an array of structs requires an explicit type",
+            "web backend requires an explicit type for local 'list'",
+        ),
+    ] {
+        let source = format!("{DECLARATIONS}function main(): i32 {{ {body} return 0; }}
+");
+        let mut jit = JitProcess::new();
+        jit.upsert_file("diagnostic.stasis", &source);
+        let mut aot = AotProcess::new();
+        aot.upsert_file("diagnostic.stasis", &source);
+        let mut wasm = WasmProcess::new();
+        wasm.upsert_file("diagnostic.stasis", &source);
+        for (backend, expected, result) in [
+            ("JIT", native, format!("{:?}", jit.compile().map(|_| ()))),
+            ("AOT", native, format!("{:?}", aot.compile().map(|_| ()))),
+            ("Wasm", web, format!("{:?}", wasm.compile().map(|_| ()))),
+        ] {
+            assert!(
+                result.starts_with("Err")
+                    && result.contains(expected)
+                    && !result.contains("panicked"),
+                "{backend} `{body}`: {result}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -254,9 +320,8 @@ function main(): i32 {{ holder.change(); return 0; }}
             ("AOT", format!("{:?}", aot.compile().map(|_| ()))),
             ("Wasm", format!("{:?}", wasm.compile().map(|_| ()))),
         ] {
-            let unescaped = result.replace("\'", "'");
             assert!(
-                unescaped.starts_with("Err") && unescaped.contains(expected),
+                result.starts_with("Err") && result.contains(expected),
                 "{backend} `{statement}`: {result}"
             );
         }

@@ -3272,6 +3272,21 @@ fn encode_statements(
                         }
                     }
                 }
+                if let AssignTarget::Local(name) = target {
+                    if *op != AssignOp::Set
+                        && context.locals.get(name).is_some_and(|binding| {
+                            is_named_struct_array_type(
+                                binding.type_id,
+                                context.types,
+                                context.named_structs,
+                            )
+                        })
+                    {
+                        return Err(format!(
+                            "array of structs '{name}' only supports '=' assignment"
+                        ));
+                    }
+                }
                 if encode_struct_view_copy(target, *op, expression, context, out)? {
                     continue;
                 }
@@ -3302,6 +3317,16 @@ fn encode_statements(
                     let view = binding.struct_view.ok_or_else(|| {
                         format!("web struct local '{name}' is missing view storage")
                     })?;
+                    if is_named_struct_array_type(target_type, context.types, context.named_structs)
+                        && context
+                            .foreach
+                            .values()
+                            .any(|walk| walk.collection_path == *name)
+                    {
+                        return Err(format!(
+                            "cannot assign to '{name}' inside a foreach over it"
+                        ));
+                    }
                     let value_type = if is_named_struct_array_type(
                         target_type,
                         context.types,
