@@ -8,6 +8,7 @@ extern int stasis_audio_init(int sample_rate, int channels, int target_latency_f
 extern int stasis_audio_is_available(void);
 extern int stasis_audio_get_sample_rate(void);
 extern int stasis_audio_get_channels(void);
+extern int stasis_audio_get_queued_frames(void);
 extern int stasis_audio_push_f32_interleaved(const float* samples, int frame_count);
 extern int stasis_recording_audio_pull_f32_interleaved(float* output, int frame_count);
 extern int stasis_recording_audio_configure_device_v1(

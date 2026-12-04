@@ -39,6 +39,18 @@ static float stasis_display_clampf(float value, float minimum, float maximum) {
     return value;
 }
 
+/* GCC 15.1-15.3 miscompile the display scale contract at -O2: when
+ * interprocedural constant propagation specializes callers of this helper, a
+ * 360x720 fit into 1080x2400 comes out 1080x1080. GCC 14 and Clang 20 compute
+ * 1080x2160, and ASan, UBSan and valgrind report nothing. -fno-ipa-cp or
+ * -fno-tree-fre also avoid it. Keep this helper out of IPA on GCC 15+. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
+#define STASIS_DISPLAY_GCC15_NOIPA __attribute__((noipa))
+#else
+#define STASIS_DISPLAY_GCC15_NOIPA
+#endif
+
+STASIS_DISPLAY_GCC15_NOIPA
 static StasisDisplayViewport stasis_display_fit_viewport(
     int logical_w,
     int logical_h,

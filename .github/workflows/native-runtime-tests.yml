@@ -1,0 +1,56 @@
+name: Native Runtime Tests
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native-runtime-tests:
+    name: Native runtime tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux graphics and display dependencies
+        if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y xvfb pkg-config libx11-dev
+          libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
+          libxss-dev libxtst-dev libxkbcommon-dev libegl1 libgl1-mesa-dri
+
+      # The ordinary native step in PR CI turns the static graphics runtime off,
+      # so the tests that link it are built only here.
+      - name: Build native runtime tests
+        shell: bash
+        run: |
+          cmake -S runtime -B target/native-runtime-tests \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSTASIS_GRAPHICS_BUILD_SHARED=OFF \
+            -DSTASIS_GRAPHICS_BUILD_STATIC=ON \
+            -DSTASIS_GRAPHICS_BUNDLE_SDL=ON \
+            -DSTASIS_BUILD_RUNNER=OFF \
+            -DSTASIS_BUILD_SYS=OFF \
+            -DSTASIS_GRAPHICS_BUILD_TESTS=ON \
+            -DSTASIS_MOBILE_RUNTIME_BUILD_TESTS=ON \
+            -DSTASIS_SVG_BUILD_TESTS=ON
+          cmake --build target/native-runtime-tests --config Release --parallel
+
+      # Window tests need a display: Xvfb on Linux, the runner desktop on Windows.
+      # The console launch test skips itself when no visible terminal exists.
+      - name: Run native runtime tests
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          display=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then display=(xvfb-run -a); fi
+          "${display[@]}" ctest --test-dir target/native-runtime-tests -C Release \
+            --output-on-failure --no-tests=error --timeout 300
