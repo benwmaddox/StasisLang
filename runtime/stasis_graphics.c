@@ -3049,6 +3049,11 @@ STASIS_EXPORT int stasis_test_svg_bake_alpha_contract(const char* path, int* par
 
 /* ---- Optional raster decoders ------------------------------------------- */
 
+#if defined(STASIS_IMAGE_NO_DECODERS)
+/* A final build whose assets need no optional decoder carries no dispatch. */
+#define load_raster_surface IMG_Load
+#else
+
 static StasisImageDecodeFn g_image_decoders[STASIS_IMAGE_FORMAT_COUNT];
 static const char* const g_image_format_names[STASIS_IMAGE_FORMAT_COUNT] = { "jpg", "webp" };
 
@@ -3162,6 +3167,7 @@ static SDL_Surface* load_raster_surface(const char* image_path) {
     if (!surface) SDL_SetError("could not decode %s image", g_image_format_names[format]);
     return surface;
 }
+#endif
 
 static int bake_raster_to_rgba_sized(const char* resolved_path, int max_w, int max_h,
                                      unsigned char** out_pixels, int* out_w, int* out_h,
