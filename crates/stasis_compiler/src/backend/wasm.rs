@@ -1014,8 +1014,12 @@ fn build_memory_bindings(
             }
             let width = storage_width(type_id, types, &analysis.named_struct_field_types).map_err(
                 |error| {
+                    let reason = crate::backend::state_blocks::nested_struct_array_obstacle(
+                        path, analysis, types,
+                    )
+                    .unwrap_or(error);
                     format!(
-                        "web collection '{path}.{field}' has unsupported field storage: {error}"
+                        "web collection '{path}.{field}' has unsupported field storage: {reason}"
                     )
                 },
             )?;
