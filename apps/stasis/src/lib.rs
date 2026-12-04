@@ -18,6 +18,7 @@ mod release_assets;
 mod runtime_exec;
 mod stasis_test_runner;
 mod watch;
+mod webp_encoder;
 mod window_config;
 pub mod windows_signing;
 
