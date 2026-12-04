@@ -162,22 +162,25 @@ when `main()` loads many assets one after another. The page hides once
 that requests assets from early ticks keeps the page until they succeed, fail,
 or are cancelled. Touches pass through to the game during that time. A runtime
 error hides the page, and seam-test and replay launches do not show it. The
-page appears after asset-cache preparation, which still runs before the first
+page appears after packaged asset verification, which still runs before the first
 view is drawn. Until then the shell theme (`StasisGameTheme`) gives the launch
 window and the Android 12 splash the loading page's background color, so the
 wait reads as one loading screen. `docs/web_packaging.md` describes the matching Web behavior.
 
-The generated Android release shell reads the packaged asset manifest on every
-Activity creation but reuses a matching app-private extraction when its
-versioned package/release marker and file inventory still agree. Cold
-extraction verifies every declared asset and publishes the staged tree with
-rollback protection; reuse relies on the verified inventory's bounded file
-metadata rather than rehashing all asset bytes. Missing, changed, truncated,
-extra, or partial output is rebuilt or rejected safely. The marker seals the
-fully verified tree within the app-private trust boundary; this inventory is
-not a cryptographic defense against a same-privilege attacker who rewrites
-bytes and restores all recorded metadata. The shell logs elapsed time and
-deterministic packaged/cache byte counters for cold and reuse paths.
+The Android release shell does not extract assets. The runtime's asset root is
+`apk:stasis_game`, and sprites, SVGs, fonts, audio, provenance, and the network
+guest bundle are read from inside the installed package through SDL. Assets stay
+compressed in the APK, and app data holds only saves and a verification marker
+of a few hundred bytes. Packaged files are read-only: a relative
+`gfx_dump_png`/`gfx_dump_bmp` path fails there.
+
+Before SDL starts, the shell hashes every asset declared by
+`assets/manifest.json` once per install, rejecting a bad package, and records
+package name, release identity, and manifest SHA-256 in the marker. Later
+launches read only the manifest. SDL looks in the app's files directory before
+the package, so the shell first deletes the `files/stasis_game` copy (and its
+staging and backup folders) that earlier releases extracted, and stops with a
+diagnostic if the copy cannot be removed.
 
 ## iOS arm64
 
@@ -223,9 +226,8 @@ signed app. Simulator signing is ad hoc and uses no persistent signing identity.
 A signed device install still requires a developer `DEVELOPMENT_TEAM` and
 provisioning profile.
 
-iOS uses the immutable app-bundle asset tree directly and has no Android-style
-extraction cache. The Android cache is therefore not part of the shared iOS
-runtime contract.
+iOS opens the immutable app-bundle asset tree as ordinary files. The Android
+package verification is not part of the shared iOS runtime contract.
 
 When the project declares the optional `network` capability, packaging also
 requires a macOS host with Xcode and the `aarch64-apple-ios` Rust target. The

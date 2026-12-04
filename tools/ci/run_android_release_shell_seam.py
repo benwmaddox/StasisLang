@@ -1124,15 +1124,15 @@ def validate_no_android_fatal_evidence(log: str) -> None:
         raise SeamError(f"IT-024 fatal/crash evidence observed: {fatal.group(0)}")
 
 
-def validate_rejection_storage_state(staging_probe: str, root_probe: str) -> dict[str, bool]:
-    """Require a fresh rejected install to publish neither staging nor root."""
-    staging = staging_probe.strip().lower()
+def validate_rejection_storage_state(marker_probe: str, root_probe: str) -> dict[str, bool]:
+    """Require a rejected install to be neither marked verified nor extracted."""
+    marker = marker_probe.strip().lower()
     root = root_probe.strip().lower()
-    if staging != "absent" or root != "absent":
+    if marker != "absent" or root != "absent":
         raise SeamError(
-            f"IT-022 rejected package published extraction state: staging={staging!r} root={root!r}"
+            f"IT-022 rejected package left asset state: marker={marker!r} root={root!r}"
         )
-    return {"staging_absent": True, "root_unpublished": True}
+    return {"marker_absent": True, "root_unpublished": True}
 
 
 def validate_rejection_process_identity(
@@ -1237,15 +1237,12 @@ def validate_asset_audio_markers(
             f"IT-021 field asset_manifest_sha256 expected {manifest_hash} actual {actual_hash}; "
             f"evidence path {manifest_path}"
         )
-    package_id = package["package_id"]
-    expected_roots = (
-        f"/data/user/0/{package_id}/files/stasis_game",
-        f"/data/data/{package_id}/files/stasis_game",
-    )
+    # The runtime reads assets inside the installed package; nothing is extracted.
+    expected_root = "apk:stasis_game"
     actual_root = stable.get("asset_root")
-    if actual_root not in expected_roots:
+    if actual_root != expected_root:
         raise SeamError(
-            f"IT-021 field asset_root expected one of {expected_roots} actual {actual_root}; "
+            f"IT-021 field asset_root expected {expected_root} actual {actual_root}; "
             f"evidence path {package_manifest}"
         )
     handles = assets.get("handles", {})
@@ -2814,11 +2811,11 @@ def main() -> int:
             ).strip()
             if not first_pid:
                 raise SeamError("IT-022 rejected package process exited unexpectedly")
-            staging_probe = probe_rejection_storage_path(
+            marker_probe = probe_rejection_storage_path(
                 args.adb,
                 args.serial,
                 package_id,
-                "files/.stasis_game.staging",
+                "files/.stasis_packaged_assets.v1",
             )
             root_probe = probe_rejection_storage_path(
                 args.adb,
@@ -2826,7 +2823,7 @@ def main() -> int:
                 package_id,
                 "files/stasis_game",
             )
-            storage = validate_rejection_storage_state(staging_probe, root_probe)
+            storage = validate_rejection_storage_state(marker_probe, root_probe)
             foreground_restored = ensure_test_activity_foreground(
                 args.adb,
                 args.serial,

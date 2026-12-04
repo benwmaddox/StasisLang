@@ -1,4 +1,6 @@
 #include "stasis_audio_assets.h"
+#define STASIS_ASSET_PATH_READERS
+#include "stasis_asset_path.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -98,7 +100,7 @@ void stasis_audio_assets_reset(StasisAudioAssetStore* store) {
 }
 
 int stasis_audio_assets_load_wav(StasisAudioAssetStore* store, const char* path) {
-    FILE* file = NULL;
+    size_t read_size = 0;
     uint8_t* bytes = NULL;
     int16_t* samples = NULL;
     long file_size = 0;
@@ -110,16 +112,10 @@ int stasis_audio_assets_load_wav(StasisAudioAssetStore* store, const char* path)
     uint32_t data_size = 0;
 
     if (!store || !path || !*path) return 0;
-    file = fopen(path, "rb");
-    if (!file) return 0;
-    if (fseek(file, 0, SEEK_END) != 0) goto fail;
-    file_size = ftell(file);
-    if (file_size < 44 || file_size > STASIS_AUDIO_MAX_FILE_BYTES) goto fail;
-    if (fseek(file, 0, SEEK_SET) != 0) goto fail;
-    bytes = (uint8_t*)malloc((size_t)file_size);
-    if (!bytes || fread(bytes, 1, (size_t)file_size, file) != (size_t)file_size) goto fail;
-    fclose(file);
-    file = NULL;
+    bytes = stasis_asset_read_all(path, STASIS_AUDIO_MAX_FILE_BYTES, &read_size);
+    if (!bytes) return 0;
+    file_size = (long)read_size;
+    if (file_size < 44) goto fail;
 
     if (memcmp(bytes, "RIFF", 4) != 0 || memcmp(bytes + 8, "WAVE", 4) != 0) goto fail;
     size_t offset = 12;
@@ -159,14 +155,13 @@ int stasis_audio_assets_load_wav(StasisAudioAssetStore* store, const char* path)
     return handle;
 
 fail:
-    if (file) fclose(file);
     free(bytes);
     free(samples);
     return 0;
 }
 
 int stasis_audio_assets_load_mp3(StasisAudioAssetStore* store, const char* path) {
-    FILE* file = NULL;
+    size_t read_size = 0;
     uint8_t* bytes = NULL;
     int16_t* samples = NULL;
     long file_size = 0;
@@ -175,16 +170,10 @@ int stasis_audio_assets_load_mp3(StasisAudioAssetStore* store, const char* path)
     int result = 0;
 
     if (!store || !path || !*path) return 0;
-    file = fopen(path, "rb");
-    if (!file) return 0;
-    if (fseek(file, 0, SEEK_END) != 0) goto done;
-    file_size = ftell(file);
-    if (file_size <= 0 || file_size > STASIS_AUDIO_MAX_FILE_BYTES) goto done;
-    if (fseek(file, 0, SEEK_SET) != 0) goto done;
-    bytes = (uint8_t*)malloc((size_t)file_size);
-    if (!bytes || fread(bytes, 1, (size_t)file_size, file) != (size_t)file_size) goto done;
-    fclose(file);
-    file = NULL;
+    bytes = stasis_asset_read_all(path, STASIS_AUDIO_MAX_FILE_BYTES, &read_size);
+    if (!bytes) return 0;
+    file_size = (long)read_size;
+    if (file_size <= 0) goto done;
     if (mp3dec_detect_buf(bytes, (size_t)file_size) != 0) goto done;
     memset(&decoder, 0, sizeof(decoder));
     if (mp3dec_ex_open_buf(&decoder, bytes, (size_t)file_size, MP3D_SEEK_TO_SAMPLE) != 0) goto done;
@@ -207,7 +196,6 @@ int stasis_audio_assets_load_mp3(StasisAudioAssetStore* store, const char* path)
     if (result > 0) samples = NULL;
 
 done:
-    if (file) fclose(file);
     if (decoder_open) mp3dec_ex_close(&decoder);
     free(bytes);
     free(samples);
@@ -215,17 +203,16 @@ done:
 }
 
 int stasis_audio_decode(const char* path, StasisDecodedAudio* decoded) {
-    FILE* file = NULL;
+    StasisAssetFile file;
     uint8_t signature[12];
     size_t read = 0;
     if (!decoded) return 0;
     memset(decoded, 0, sizeof(*decoded));
     if (!path || !*path) return 0;
 
-    file = fopen(path, "rb");
-    if (!file) return 0;
-    read = fread(signature, 1, sizeof(signature), file);
-    fclose(file);
+    if (!stasis_asset_open(path, &file)) return 0;
+    read = stasis_asset_read(&file, signature, sizeof(signature));
+    stasis_asset_close(&file);
 
     StasisAudioAssetStore temporary;
     memset(&temporary, 0, sizeof(temporary));
@@ -256,14 +243,13 @@ int stasis_audio_decode(const char* path, StasisDecodedAudio* decoded) {
 }
 
 int stasis_audio_assets_load(StasisAudioAssetStore* store, const char* path) {
-    FILE* file = NULL;
+    StasisAssetFile file;
     uint8_t signature[12];
     size_t read = 0;
     if (!store || !path || !*path) return 0;
-    file = fopen(path, "rb");
-    if (!file) return 0;
-    read = fread(signature, 1, sizeof(signature), file);
-    fclose(file);
+    if (!stasis_asset_open(path, &file)) return 0;
+    read = stasis_asset_read(&file, signature, sizeof(signature));
+    stasis_asset_close(&file);
     if (read >= sizeof(signature) && memcmp(signature, "RIFF", 4) == 0 &&
         memcmp(signature + 8, "WAVE", 4) == 0) {
         return stasis_audio_assets_load_wav(store, path);

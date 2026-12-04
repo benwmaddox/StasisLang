@@ -17247,23 +17247,18 @@ mod tests {
             android.join("android/app/src/main/java/com/stasislang/game/MainActivity.java"),
         )
         .expect("read Android activity");
-        let asset_cache = fs::read_to_string(
-            android.join("android/app/src/main/java/com/stasislang/shell/StasisAssetCache.java"),
+        let packaged_assets = fs::read_to_string(
+            android.join("android/app/src/main/java/com/stasislang/shell/StasisPackagedAssets.java"),
         )
-        .expect("read Android asset cache");
-        assert!(asset_cache.contains("CACHE_SCHEMA = \"stasis.android.asset-cache\""));
-        assert!(asset_cache.contains("MAX_MARKER_BYTES"));
-        assert!(asset_cache.contains("publicationInterceptor.beforeInstall"));
-        assert!(asset_cache.contains("inventoryMatches"));
-        assert!(asset_cache.contains("rename(backup, root)"));
-        assert!(asset_cache.contains("BACKUP_ALT_NAME"));
-        assert!(asset_cache.contains("MAX_COPIED_TREE_BYTES"));
-        assert!(asset_cache.contains("child.equals(\".\")"));
-        assert!(java.contains("StasisAssetCache.Result"));
+        .unwrap();
+        assert!(packaged_assets.contains("MARKER_SCHEMA = \"stasis.android.packaged-assets\""));
+        assert!(packaged_assets.contains("verifyAssets(manifest)"));
+        assert!(packaged_assets.contains("removeExtractedAssets"));
+        assert!(!packaged_assets.contains("copyAssetTree"));
+        assert!(java.contains("StasisPackagedAssets.Result"));
         assert!(java.contains("packageInfo.lastUpdateTime"));
         assert!(java.contains("INVALID_ASSET_ROOT"));
-        assert!(java.contains("Asset cache mode="));
-        assert!(java.contains("packaged_read_bytes="));
+        assert!(java.contains("Packaged assets mode="));
         assert!(java.contains("event.getPointerCount() >= 3"));
         assert!(java.contains("nativeReadPerformanceMetrics"));
         assert!(java.contains("nativeSetPerformanceMetricsEnabled(show)"));
@@ -17275,7 +17270,7 @@ mod tests {
         assert!(!java.contains("percentile("));
         assert!(java.contains("performanceHud.setSingleLine(false)"));
         assert!(java.contains("new AndroidAssetSource(getAssets())"));
-        assert!(java.contains("Asset cache preparation failed before runtime startup"));
+        assert!(java.contains("Packaged asset verification failed before runtime startup"));
         assert!(java.contains("Intent.ACTION_VIEW"));
         assert!(java.contains("externalUrlHostActive"));
         assert!(java.contains("setOnApplyWindowInsetsListener"));

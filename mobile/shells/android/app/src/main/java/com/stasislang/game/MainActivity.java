@@ -25,7 +25,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
-import com.stasislang.shell.StasisAssetCache;
+import com.stasislang.shell.StasisPackagedAssets;
 import com.stasislang.shell.StasisLoadingGate;
 import com.stasislang.shell.NetworkJoinPolicy;
 import com.stasislang.shell.StasisReplaySaf;
@@ -156,37 +156,30 @@ public final class MainActivity extends SDLActivity {
             String releaseIdentity = versionCode + ":" + packageInfo.versionName + ":"
                     + packageInfo.lastUpdateTime;
             long startedNanos = System.nanoTime();
-            StasisAssetCache.Result result = new StasisAssetCache(
+            StasisPackagedAssets.Result result = new StasisPackagedAssets(
                     new AndroidAssetSource(getAssets()), getFilesDir(), getPackageName(),
                     releaseIdentity,
                     BuildConfig.STASIS_SEAM_TESTS && "IT-022".equals(seamTestId)
                             && "oversized".equals(assetVariant)
-                            ? 1L : StasisAssetCache.MAX_ASSET_BYTES).prepare();
-            StasisAssetCache.Metrics metrics = result.getMetrics();
+                            ? 1L : StasisPackagedAssets.MAX_ASSET_BYTES).prepare();
             long elapsedMillis = (System.nanoTime() - startedNanos) / 1_000_000L;
-            Log.i("Stasis", "Asset cache mode=" + (result.isReused() ? "reuse" : "cold")
+            Log.i("Stasis", "Packaged assets mode=" + (result.isReused() ? "trusted" : "verified")
                     + " elapsed_ms=" + elapsedMillis
-                    + " packaged_read_bytes=" + metrics.getPackagedReadBytes()
-                    + " cache_read_bytes=" + metrics.getCacheReadBytes()
-                    + " cache_write_bytes=" + metrics.getCacheWriteBytes());
-            File root = result.getRoot();
-            File assetBase = new File(root, "@STASIS_ASSET_BASE@");
-            if (!assetBase.isDirectory()) throw new IOException("validated asset base is unavailable");
-            if (BuildConfig.STASIS_SEAM_TESTS && "IT-021".equals(seamTestId)) {
-                assetBase = assetBase.getCanonicalFile();
-            }
-            nativeSetAssetRoot(assetBase.getPath());
-            loadingGate = new StasisLoadingGate(StasisLoadingGate.countLoadableAssets(assetBase));
+                    + " files=" + result.getAssetPaths().size()
+                    + " read_bytes=" + result.getReadBytes());
+            nativeSetAssetRoot(result.getAssetRoot("@STASIS_ASSET_BASE@"));
+            loadingGate = new StasisLoadingGate(
+                    StasisLoadingGate.countLoadableAssets(result.getAssetPaths()));
             if (BuildConfig.STASIS_SEAM_TESTS && "IT-021".equals(seamTestId)) {
                 nativeSetAssetManifestSha256(result.getManifestSha256());
             }
         } catch (Exception error) {
-            Log.e("Stasis", "Asset cache preparation failed before runtime startup", error);
+            Log.e("Stasis", "Packaged asset verification failed before runtime startup", error);
             String diagnostic;
-            if (error instanceof StasisAssetCache.VerificationException) {
+            if (error instanceof StasisPackagedAssets.VerificationException) {
                 diagnostic = error.getMessage();
             } else {
-                diagnostic = StasisAssetCache.boundDiagnostic(
+                diagnostic = StasisPackagedAssets.boundDiagnostic(
                         "code=asset_cache_failure path=assets/manifest.json detail="
                                 + error.getMessage());
             }
@@ -854,17 +847,11 @@ public final class MainActivity extends SDLActivity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private static final class AndroidAssetSource implements StasisAssetCache.AssetSource {
+    private static final class AndroidAssetSource implements StasisPackagedAssets.AssetSource {
         private final AssetManager assets;
 
         AndroidAssetSource(AssetManager assets) {
             this.assets = assets;
-        }
-
-        @Override
-        public String[] list(String path) throws IOException {
-            String[] children = assets.list(path);
-            return children == null ? new String[0] : children;
         }
 
         @Override

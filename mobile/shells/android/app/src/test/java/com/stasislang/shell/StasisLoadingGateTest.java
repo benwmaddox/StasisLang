@@ -4,26 +4,18 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import java.io.File;
 
-import org.junit.Rule;
 import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
 
 public final class StasisLoadingGateTest {
     private static final float EPSILON = 0.001f;
-    @Rule public final TemporaryFolder temporaryFolder = new TemporaryFolder();
-
     @Test
     public void packagedAssetCountSpreadsSequentialLoadsEvenly() throws Exception {
-        File root = temporaryFolder.newFolder("assets");
-        File art = new File(root, "art");
-        assertTrue(art.mkdir());
-        for (String name : new String[] {"a.png", "b.SVG", "c.ttf", "d.wav", "manifest.json"}) {
-            assertTrue(new File(art, name).createNewFile());
-        }
-        assertEquals(4, StasisLoadingGate.countLoadableAssets(root));
-        assertEquals(0, StasisLoadingGate.countLoadableAssets(new File(root, "missing")));
+        assertEquals(4, StasisLoadingGate.countLoadableAssets(java.util.Arrays.asList(
+                "assets/art/a.png", "assets/art/b.SVG", "assets/c.ttf", "assets/d.wav",
+                "assets/manifest.json")));
+        assertEquals(0, StasisLoadingGate.countLoadableAssets(
+                java.util.Collections.<String>emptyList()));
 
         StasisLoadingGate gate = new StasisLoadingGate(4);
         assertFalse(gate.update(1, 1, false, 0L));

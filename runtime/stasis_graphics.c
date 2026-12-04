@@ -14,7 +14,11 @@
 
 #include <stdbool.h>
 #include <string.h>
+#define STASIS_ASSET_PATH_READERS
 #include "stasis_asset_path.h"
+#if defined(__ANDROID__) && !defined(STASIS_ASSET_PACKAGE_READS)
+#error "the Android graphics runtime needs SDL to read packaged assets"
+#endif
 #include "stasis_desktop_adapter.h"
 #include "stasis_audio_assets.h"
 #include "stasis_recording_audio.h"
@@ -104,18 +108,29 @@ static void log_package_provenance(void) {
     int written = snprintf(
         path, sizeof(path), "%s%sstasis_provenance.json", asset_root, separator);
     if (written < 0 || (size_t)written >= sizeof(path)) return;
-    FILE* file = fopen(path, "rb");
-    if (!file) return;
+    StasisAssetFile asset;
+    if (!stasis_asset_open(path, &asset)) return;
     char* manifest = (char*)malloc(STASIS_PACKAGE_PROVENANCE_MAX_BYTES);
     if (!manifest) {
-        fclose(file);
+        stasis_asset_close(&asset);
         SDL_Log("Stasis package provenance is invalid: allocation failed path=%s", path);
         return;
     }
     size_t count = 0;
-    StasisPackageProvenanceReadResult result = stasis_read_package_provenance(
-        file, manifest, STASIS_PACKAGE_PROVENANCE_MAX_BYTES, &count);
-    fclose(file);
+    StasisPackageProvenanceReadResult result = STASIS_PACKAGE_PROVENANCE_READ_OK;
+    if (asset.file != NULL) {
+        result = stasis_read_package_provenance(
+            asset.file, manifest, STASIS_PACKAGE_PROVENANCE_MAX_BYTES, &count);
+    } else if (asset.size > STASIS_PACKAGE_PROVENANCE_MAX_BYTES) {
+        result = STASIS_PACKAGE_PROVENANCE_READ_TOO_LARGE;
+    } else if (stasis_asset_read(&asset, manifest, (size_t)asset.size) != (size_t)asset.size) {
+        result = STASIS_PACKAGE_PROVENANCE_READ_ERROR;
+    } else if (memchr(manifest, '\0', (size_t)asset.size) != NULL) {
+        result = STASIS_PACKAGE_PROVENANCE_READ_EMBEDDED_NUL;
+    } else {
+        count = (size_t)asset.size;
+    }
+    stasis_asset_close(&asset);
     if (result != STASIS_PACKAGE_PROVENANCE_READ_OK) {
         const char* reason = result == STASIS_PACKAGE_PROVENANCE_READ_TOO_LARGE ?
             "manifest exceeds 1048576 bytes" :
@@ -2442,6 +2457,7 @@ static void gfx_asset_watch_shutdown(void);
 
 static int is_absolute_path(const char* path) {
     if (!path || !*path) return 0;
+    if (stasis_asset_path_is_packaged(path)) return 1;
 #if defined(_WIN32)
     if (path[0] == '\\' || path[0] == '/') return 1;
     if (isalpha((unsigned char)path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) return 1;
@@ -2685,6 +2701,8 @@ static uint64_t get_file_mtime(const char* path) {
         }
         probe = resolved;
     }
+    /* Files inside an installed package cannot change while it runs. */
+    if (stasis_asset_path_is_packaged(probe)) return 1;
 #if defined(_WIN32)
     struct _stat st;
     if (_stat(probe, &st) != 0) return 0;
@@ -2772,19 +2790,14 @@ static int sprite_source_within_limits(const char* resolved_path, int max_w, int
         return 0;
     }
 
-#if defined(_WIN32)
-    struct _stat st;
-    if (_stat(resolved_path, &st) != 0 || st.st_size < 0) {
-#else
-    struct stat st;
-    if (stat(resolved_path, &st) != 0 || st.st_size < 0) {
-#endif
+    uint64_t file_bytes = 0;
+    if (!stasis_asset_size(resolved_path, &file_bytes)) {
         SDL_Log("gfx_load_sprite: sprite_file_unreadable path=%s", resolved_path);
         return 0;
     }
-    if ((uint64_t)st.st_size > (uint64_t)(unsigned int)g_sprite_max_file_bytes) {
+    if (file_bytes > (uint64_t)(unsigned int)g_sprite_max_file_bytes) {
         SDL_Log("gfx_load_sprite: sprite_file_too_large bytes=%llu limit=%d",
-                (unsigned long long)st.st_size, g_sprite_max_file_bytes);
+                (unsigned long long)file_bytes, g_sprite_max_file_bytes);
         return 0;
     }
     return 1;
@@ -2896,6 +2909,24 @@ STASIS_EXPORT int stasis_gfx_debug_get_frame_hash(void) {
     return (int)g_debug_frame_hash;
 }
 
+/* ThorVG opens plain files itself; a packaged SVG is handed to it as bytes. */
+static int rasterize_svg_asset(const char* resolved_path, int max_w, int max_h,
+                               unsigned char** out_pixels, int* out_w, int* out_h) {
+    if (!stasis_asset_path_is_packaged(resolved_path)) {
+        return stasis_svg_rasterize_file(
+            resolved_path, max_w, max_h, out_pixels, out_w, out_h);
+    }
+    stasis_sprite_limits_init();
+    size_t size = 0;
+    unsigned char* bytes = stasis_asset_read_all(
+        resolved_path, (size_t)g_sprite_max_file_bytes, &size);
+    if (!bytes) return 0;
+    int ok = stasis_svg_rasterize_memory(
+        bytes, size, max_w, max_h, out_pixels, out_w, out_h);
+    free(bytes);
+    return ok;
+}
+
 /* SVG rasterization (paths, gradients, transforms) via ThorVG. */
 static int bake_svg_to_rgba(const char* path, unsigned char** out_pixels, int* out_w, int* out_h) {
     *out_pixels = NULL;
@@ -2908,7 +2939,7 @@ static int bake_svg_to_rgba(const char* path, unsigned char** out_pixels, int* o
         return 0;
     }
 
-    if (!stasis_svg_rasterize_file(resolved, 0, 0, out_pixels, out_w, out_h)) {
+    if (!rasterize_svg_asset(resolved, 0, 0, out_pixels, out_w, out_h)) {
         fprintf(stderr, "bake_svg_to_rgba: failed to parse %s\n", resolved);
         return 0;
     }
@@ -2936,7 +2967,7 @@ static int bake_svg_to_rgba_sized(const char* resolved_path, int max_w, int max_
         return 0;
     }
 
-    if (!stasis_svg_rasterize_file(
+    if (!rasterize_svg_asset(
             resolved_path, max_w, max_h, out_pixels, out_w, out_h)) {
         fprintf(stderr, "bake_svg_to_rgba_sized: failed to parse %s\n", resolved_path);
         return 0;
@@ -3025,7 +3056,14 @@ static int bake_raster_to_rgba_sized(const char* resolved_path, int max_w, int m
         return 0;
     }
 
-    SDL_Surface* loaded = IMG_Load(resolved_path);
+    /* SDL opens a package name from inside the Android package. */
+    char package_name[1024];
+    const char* image_path = resolved_path;
+    if (stasis_asset_path_is_packaged(resolved_path)) {
+        if (!stasis_asset_package_name(resolved_path, package_name, sizeof(package_name))) return 0;
+        image_path = package_name;
+    }
+    SDL_Surface* loaded = IMG_Load(image_path);
     if (!loaded) {
         fprintf(stderr, "bake_raster_to_rgba_sized: IMG_Load failed for %s: %s\n", resolved_path, SDL_GetError());
         return 0;
@@ -3354,6 +3392,10 @@ static int stasis_gfx_dump_image(const char* path, int png, int render_queued_li
             return 0;
         }
         out_path = resolved;
+    }
+    if (stasis_asset_path_is_packaged(out_path)) {
+        SDL_Log("gfx_dump_image: packaged assets are read-only, use an absolute path: %s", path);
+        return 0;
     }
 
     int ok = 0;
@@ -6389,16 +6431,8 @@ static int gfx_should_log_sprite_loads(void) {
 }
 
 static uint64_t stasis_resource_source_bytes(const char* path) {
-    if (!path || !*path) return 0;
-    FILE* file = fopen(path, "rb");
-    if (!file) return 0;
-    if (fseek(file, 0, SEEK_END) != 0) {
-        fclose(file);
-        return 0;
-    }
-    const long size = ftell(file);
-    fclose(file);
-    return size > 0 ? (uint64_t)size : 0;
+    uint64_t size = 0;
+    return stasis_asset_size(path, &size) ? size : 0;
 }
 
 static void stasis_log_sprite_preparation(
@@ -10408,37 +10442,33 @@ static int stasis_load_font_blocking(const char* path, int font_size) {
 
     /* Read first so reuse is based on the bytes that build the retained atlas,
        not filesystem timestamp granularity. */
-    FILE* f = fopen(resolved, "rb");
-    if (!f) {
+    StasisAssetFile font_file;
+    if (!stasis_asset_open(resolved, &font_file)) {
         stasis_report_runtime_errorf("Font failed to open: %s", path);
         SDL_Log("stasis_load_font: failed to open %s", resolved);
         return 0;
     }
-
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (file_size <= 0) {
-        fclose(f);
+    if (font_file.size == 0 || font_file.size > INT_MAX) {
+        stasis_asset_close(&font_file);
         stasis_report_runtime_errorf("Font data is empty: %s", path);
         SDL_Log("stasis_load_font: empty font %s", resolved);
         return 0;
     }
-    size_t size = (size_t)file_size;
+    size_t size = (size_t)font_file.size;
     unsigned char* ttf_buffer = (unsigned char*)malloc(size);
     if (!ttf_buffer) {
-        fclose(f);
+        stasis_asset_close(&font_file);
         SDL_Log("stasis_load_font: malloc failed");
         return 0;
     }
-    if (fread(ttf_buffer, 1, size, f) != size) {
-        fclose(f);
+    if (stasis_asset_read(&font_file, ttf_buffer, size) != size) {
+        stasis_asset_close(&font_file);
         free(ttf_buffer);
         stasis_report_runtime_errorf("Font data could not be read: %s", path);
         SDL_Log("stasis_load_font: short read for %s", resolved);
         return 0;
     }
-    fclose(f);
+    stasis_asset_close(&font_file);
 
     /* Reuse an identical load. If the file changed in place, retain the stable
        handle while replacing its backing resources. */

@@ -29,34 +29,24 @@ five-second rolling tick/render timing overlay with average, p50, p95, and
 60-fps frame-budget usage. It is hidden when the game starts. The same
 safe-inset-aware overlay layer presents startup/runtime resource failures.
 
-Packaged assets are copied into the app-private directory only on a cold cache
-path. The cache reads the small packaged `assets/manifest.json` on every
-activity creation, then reuses a matching extracted tree when its versioned
-marker agrees on the package name, release identity, manifest SHA-256, and
-verified file inventory (size and modification time). A cold path copies the
-tree, SHA-256 verifies every declared asset, writes the marker last, and
-publishes by rename with rollback protection. This metadata inventory avoids
-rehashing all asset bytes on ordinary recreation while remaining inside the
-app-private trust boundary: missing, truncated, mutated, extra, partial, stale,
-or corrupt state is rejected and rebuilt. The marker seals a fully verified
-tree inside the app-private trust boundary; the inventory rejects observable
-metadata/tree changes without claiming cryptographic detection of a same-
-privilege rewrite that restores every recorded metadata value. Startup logs
-cold/reuse elapsed time and packaged/cache read-write byte counters.
+Packaged assets are never extracted. The runtime reads them from inside the
+installed APK. On the first launch of an install the shell SHA-256 verifies
+every asset declared by `assets/manifest.json` where it ships and writes a small
+marker; later launches read only the manifest. It also deletes the copy that
+earlier releases extracted into app-private storage. Startup logs the mode
+(`verified` or `trusted`), elapsed time, file count, and bytes read.
 
-When preparation rejects a package, the cache returns a stable
+When verification rejects a package, the shell returns a stable
 `code=<cause> path=<asset> detail=<reason>` diagnostic. The Java overlay and
 native SDL gate preserve that same diagnostic, and `SDL_main` returns before
 AOT binding, game initialization, or frame submission. The IT-022 emulator
 seam builds missing, tampered, traversal, duplicate, oversized, and malformed-
-manifest variants, checks that staging is never published, then launches the
-pristine package as a recovery proof. The oversized case uses a seam-only
-one-byte bound override while retaining the production 128 MiB default, so CI
-does not need to carry or package a 128 MiB fixture.
+manifest variants, checks that a rejected install is neither marked verified nor
+extracted, then launches the pristine package as a recovery proof. The oversized
+case uses a seam-only one-byte bound override while retaining the production
+128 MiB default, so CI does not need to carry or package a 128 MiB fixture.
 
-iOS does not use this extraction cache. Its immutable app-bundle assets are
-opened directly by the iOS shell; the Android cache is not forced onto that
-platform.
+iOS opens its immutable app-bundle assets as ordinary files.
 
 Future candidates are recorded in `docs/android_release_shell_backlog.md`.
 

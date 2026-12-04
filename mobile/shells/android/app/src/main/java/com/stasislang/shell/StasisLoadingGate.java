@@ -1,6 +1,5 @@
 package com.stasislang.shell;
 
-import java.io.File;
 import java.util.Locale;
 
 /**
@@ -31,17 +30,11 @@ public final class StasisLoadingGate {
         this.expected = Math.max(0, expected);
     }
 
-    /** Counts packaged sprite, font, and audio files below root. */
-    public static int countLoadableAssets(File root) {
-        File[] children = root == null ? null : root.listFiles();
-        if (children == null) return 0;
+    /** The packaged files the runtime loads one by one, judged by extension. */
+    public static int countLoadableAssets(Iterable<String> paths) {
         int count = 0;
-        for (File child : children) {
-            if (child.isDirectory()) {
-                count += countLoadableAssets(child);
-                continue;
-            }
-            String name = child.getName().toLowerCase(Locale.ROOT);
+        for (String path : paths) {
+            String name = path.toLowerCase(Locale.ROOT);
             int dot = name.lastIndexOf('.');
             String extension = dot < 0 ? "" : name.substring(dot + 1);
             switch (extension) {
