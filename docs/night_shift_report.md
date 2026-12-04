@@ -2565,3 +2565,14 @@ results on 17 games and 500 generated programs.
 
 Verification: `jit_windows_unwind` traps inside JIT code, lets Windows unwind
 it and compares the caller's registers. It fails with the old encoder.
+
+## 2026-12-04: diagnostic for struct arrays inside array elements
+
+- `rows: Row[8]` where `Row` holds `cells: Cell[4]` still cannot be used as a
+  struct view. The block layout could address it, but the per-field storage
+  entries describe one unbroken lane, and here a field is split per row.
+- JIT, AOT and Wasm now name the struct, field and array, and suggest a
+  separate global array. The same programs compile as before.
+
+Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1249
+passed) before a final wording edit; the 7 new tests passed after it.
