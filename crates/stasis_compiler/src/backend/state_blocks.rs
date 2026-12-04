@@ -256,7 +256,7 @@ fn find_nested_struct_array(
                         (&member.name, name(struct_type), name(element));
                     let total = count.saturating_mul(len);
                     Some(format!(
-                        "struct '{owner}' field '{field}' is an array of '{element}' inside each element of global array '{array}', which state blocks cannot store; move '{field}' out of '{owner}' into its own global array '{element}[{total}]' and index it with row * {len} + cell, where row is the index into '{array}'"
+                        "struct '{owner}' field '{field}' is an array of '{element}' inside each element of global array '{array}', which state blocks cannot store; move '{field}' out of '{owner}' into its own global array '{element}[{total}]' and index it with i * {len} + j, where i indexes '{array}' and j indexes '{field}'"
                     ))
                 }
             },

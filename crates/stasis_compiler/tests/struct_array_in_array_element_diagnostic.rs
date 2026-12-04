@@ -42,7 +42,7 @@ fn assert_explained(source: &str, owner: &str, array: &str, workaround: &str) {
 }
 
 const WORKAROUND: &str =
-    "move 'cells' out of 'Row' into its own global array 'Cell[32]' and index it with row * 4 + cell";
+    "move 'cells' out of 'Row' into its own global array 'Cell[32]' and index it with i * 4 + j";
 
 #[test]
 fn an_element_passed_to_a_function_is_explained() {
