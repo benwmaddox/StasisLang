@@ -697,7 +697,7 @@ impl InstanceBlockPlan {
     pub(crate) fn initial_bytes(
         &self,
         plan: &crate::backend::state_initialization::StateInitializationPlan,
-        mut value_bytes: impl FnMut(
+        value_bytes: impl Fn(
             &BlockLeaf,
             &crate::backend::state_initialization::TypedScalarDefault,
             &str,
@@ -705,27 +705,33 @@ impl InstanceBlockPlan {
     ) -> Result<Vec<u8>, String> {
         let mut bytes = vec![0u8; self.bytes];
         for leaf in &self.leaves {
-            let (default, described) = match &leaf.default {
-                LeafDefault::Scalar(path) => (plan.scalar_default(path), path.clone()),
-                LeafDefault::Lane { collection, field } => (
-                    plan.collection_lane_default(collection, field),
-                    format!("{collection}.{field}"),
+            let (values, described) = match &leaf.default {
+                LeafDefault::Scalar(path) => (
+                    plan.scalar_default(path)
+                        .map(|default| value_bytes(leaf, default, path))
+                        .transpose()?,
+                    path.clone(),
                 ),
+                LeafDefault::Lane { collection, field } => {
+                    let described = format!("{collection}.{field}");
+                    let values =
+                        plan.lane_bytes(collection, field, leaf.count, leaf.width, |value| {
+                            value_bytes(leaf, value, &described)
+                        })?;
+                    (values, described)
+                }
             };
-            let Some(default) = default else {
+            let Some(values) = values else {
                 continue;
             };
-            let value = value_bytes(leaf, default, &described)?;
-            if value.len() != leaf.width {
+            if values.len() != leaf.count * leaf.width {
                 return Err(format!("default for '{described}' has the wrong width"));
             }
-            for index in 0..leaf.count {
-                let start = leaf.field.offset + index * leaf.width;
-                bytes
-                    .get_mut(start..start + leaf.width)
-                    .ok_or_else(|| format!("'{described}' lies outside its state block"))?
-                    .copy_from_slice(&value);
-            }
+            let start = leaf.field.offset;
+            bytes
+                .get_mut(start..start + values.len())
+                .ok_or_else(|| format!("'{described}' lies outside its state block"))?
+                .copy_from_slice(&values);
         }
         Ok(bytes)
     }

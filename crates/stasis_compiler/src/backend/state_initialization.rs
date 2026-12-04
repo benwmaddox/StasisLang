@@ -82,6 +82,11 @@ impl TypedScalarDefault {
 pub(crate) struct StateInitializationPlan {
     pub(crate) scalar_defaults: BTreeMap<String, TypedScalarDefault>,
     pub(crate) collection_lane_defaults: BTreeMap<(String, String), TypedScalarDefault>,
+    /// Data values for single elements of a lane (`""` for an array's own
+    /// elements). They win over the lane's default.
+    pub(crate) lane_values: BTreeMap<(String, String), Vec<(usize, TypedScalarDefault)>>,
+    /// `.length` of each collection that data fills.
+    pub(crate) collection_lengths: BTreeMap<String, i32>,
 }
 
 impl StateInitializationPlan {
@@ -96,6 +101,57 @@ impl StateInitializationPlan {
     ) -> Option<&TypedScalarDefault> {
         self.collection_lane_defaults
             .get(&(collection_path.to_string(), lane_path.to_string()))
+    }
+
+    pub(crate) fn lane_values(
+        &self,
+        collection_path: &str,
+        lane_path: &str,
+    ) -> &[(usize, TypedScalarDefault)] {
+        self.lane_values
+            .get(&(collection_path.to_string(), lane_path.to_string()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// A lane's starting bytes: `count` copies of its default, then its data
+    /// values. `None` when the lane starts as zeros.
+    pub(crate) fn lane_bytes(
+        &self,
+        collection_path: &str,
+        lane_path: &str,
+        count: usize,
+        width: usize,
+        value_bytes: impl Fn(&TypedScalarDefault) -> Result<Vec<u8>, String>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let default = self.collection_lane_default(collection_path, lane_path);
+        let values = self.lane_values(collection_path, lane_path);
+        if default.is_none() && values.is_empty() {
+            return Ok(None);
+        }
+        let encode = |value: &TypedScalarDefault| {
+            let bytes = value_bytes(value)?;
+            if bytes.len() != width {
+                return Err(format!(
+                    "default for '{collection_path}.{lane_path}' has the wrong width"
+                ));
+            }
+            Ok(bytes)
+        };
+        let size = count
+            .checked_mul(width)
+            .ok_or_else(|| format!("'{collection_path}.{lane_path}' storage size overflow"))?;
+        let mut bytes = match default {
+            Some(default) => encode(default)?.repeat(count),
+            None => vec![0; size],
+        };
+        for (index, value) in values {
+            let start = index * width;
+            bytes
+                .get_mut(start..start + width)
+                .ok_or_else(|| format!("'{collection_path}.{lane_path}' has no element {index}"))?
+                .copy_from_slice(&encode(value)?);
+        }
+        Ok(Some(bytes))
     }
 }
 
@@ -148,6 +204,7 @@ mod tests {
                 ("actors".to_string(), "stats.hp".to_string()),
                 default.clone(),
             )]),
+            ..StateInitializationPlan::default()
         };
         assert_eq!(plan.scalar_default("State.score"), Some(&default));
         assert_eq!(

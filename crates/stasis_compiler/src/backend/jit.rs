@@ -20,6 +20,7 @@ use crate::backend::program_snapshot::{
     ProgramArtifactMapping, ProgramFunction, ProgramSnapshot, ProjectConfiguration,
 };
 use crate::backend::reachability::matches_root;
+use crate::backend::state_data::{binding_type_name, scalar_type_name};
 use crate::backend::state_initialization::{
     ScalarStorageKind, StateInitializationPlan, TypedScalarDefault,
 };
@@ -1657,26 +1658,8 @@ impl JitProcess {
     }
 
     pub fn global_binding_type(&self, path: &str) -> Option<&'static str> {
-        let type_id = *self
-            .program_snapshot
-            .as_ref()?
-            .analysis
-            .global_path_types
-            .get(path)?;
-        if let Some(type_name) = scalar_type_name(type_id) {
-            return Some(type_name);
-        }
-        let type_table = self.program_snapshot.as_ref()?.types();
-        match type_table.type_info(type_id)?.category {
-            TypeCategory::AsciiFixed
-            | TypeCategory::AsciiView
-            | TypeCategory::Utf8Fixed
-            | TypeCategory::Utf8View => Some("string"),
-            TypeCategory::ArrayFixed | TypeCategory::ArrayView => {
-                scalar_type_name(type_table.indexed_element_type_id(type_id)?)
-            }
-            _ => None,
-        }
+        let snapshot = self.program_snapshot.as_ref()?;
+        binding_type_name(&snapshot.analysis.global_path_types, snapshot.types(), path)
     }
 
     pub fn global_binding_capacity(&self, path: &str) -> Option<i32> {
@@ -2803,19 +2786,6 @@ fn clear_jit_process_test_runtime() {
     stasis_dynload::clear_jit_f32_array_global_table();
     stasis_dynload::clear_jit_f64_array_global_table();
     stasis_dynload::clear_registered_global_memory();
-}
-
-fn scalar_type_name(type_id: u16) -> Option<&'static str> {
-    match type_id {
-        TYPE_ID_I32 => Some("i32"),
-        TYPE_ID_F32 => Some("f32"),
-        TYPE_ID_F64 => Some("f64"),
-        TYPE_ID_BOOL => Some("bool"),
-        TYPE_ID_U8 => Some("u8"),
-        TYPE_ID_U16 => Some("u16"),
-        TYPE_ID_U32 => Some("u32"),
-        _ => None,
-    }
 }
 
 fn jit_value_as_nonnegative_u64(value: JitScalarValue) -> Option<u64> {

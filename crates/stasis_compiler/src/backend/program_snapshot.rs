@@ -730,6 +730,14 @@ impl ProgramSnapshot {
         }
         .map(|default| default.bits)
     }
+    /// Bits the project's data files give to single elements of a lane.
+    pub fn state_lane_value_bits(&self, path: &str, lane: &str) -> Vec<(usize, u64)> {
+        self.state_initialization_plan()
+            .lane_values(path, lane)
+            .iter()
+            .map(|(index, value)| (*index, value.bits))
+            .collect()
+    }
     pub fn functions(&self) -> &[ProgramFunction] {
         &self.functions
     }

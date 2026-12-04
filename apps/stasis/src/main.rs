@@ -1975,6 +1975,7 @@ fn write_mobile_aot_engine_bundle(
     };
     let mut process = AotProcess::with_optimization_profile(AotOptimizationProfile::SpeedAndSize);
     process.set_project_configuration(project_settings.configuration.clone());
+    process.set_state_data(stasis::load_packaged_state_data(project_dir, entry_file)?);
     process.set_reachability_policy(ReachabilityPolicy::Release);
     process.set_import_base_dir(project_dir);
     process.set_target(target.aot_target());

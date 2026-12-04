@@ -14,6 +14,7 @@ use crate::backend::hash::hash_string_literal;
 use crate::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use crate::backend::reachability::matches_root;
 use crate::backend::state_blocks::LeafDefault;
+use crate::backend::state_data::{apply_state_data, StateDataBinding};
 use crate::backend::state_initialization::{ScalarStorageKind, TypedScalarDefault};
 use crate::backend::state_layout::{
     build_state_layout, collection_field_element_count, is_replay_host_or_presentation_path,
@@ -86,6 +87,7 @@ pub struct WasmProcess {
     copies_bytes: bool,
     program_snapshot: Option<ProgramSnapshot>,
     project_configuration: Option<ProjectConfiguration>,
+    state_data: Vec<StateDataBinding>,
     replay_state_snapshot_supported: bool,
 }
 
@@ -119,6 +121,12 @@ impl WasmProcess {
         self.compiler
             .set_project_settings_api_enabled(configuration.generated_api_enabled);
         self.project_configuration = Some(configuration);
+        self.program_snapshot = None;
+    }
+
+    /// Values from the project's data files, which the program starts with.
+    pub fn set_state_data(&mut self, state_data: Vec<StateDataBinding>) {
+        self.state_data = state_data;
         self.program_snapshot = None;
     }
 
@@ -177,7 +185,7 @@ impl WasmProcess {
             &self.required_roots,
             self.reachability_policy,
         );
-        let analysis = build_compile_analysis_cache(
+        let mut analysis = build_compile_analysis_cache(
             self.compiler.files(),
             self.compiler.module_graph(),
             self.compiler.functions(),
@@ -188,6 +196,7 @@ impl WasmProcess {
             },
         )
         .map_err(CompileError::Backend)?;
+        apply_state_data(&mut analysis, &types, &self.state_data).map_err(CompileError::Backend)?;
         *self.compiler.types_mut() = types.clone();
 
         let reachable = crate::backend::reachability::compute_reachable_function_ids_with_policy(
@@ -1200,7 +1209,14 @@ fn initial_i32_for_path(
         // separate Wasm storage bindings: this global is the metadata value,
         // while the memory binding is the user lane and gets its typed default
         // through `collection_lane_default` below.
-        Some(collection.len)
+        // A data-filled collection starts with the data's length.
+        let data_length = (*suffix == ".length")
+            .then(|| {
+                let plan = &analysis.initialization_plan;
+                plan.collection_lengths.get(collection_path).copied()
+            })
+            .flatten();
+        Some(data_length.unwrap_or(collection.len))
     })
 }
 
@@ -1985,30 +2001,27 @@ fn encode_module(
                 )?;
                 initial_memory.push((binding.offset, bytes));
             }
-        } else if let Some((collection_path, lane_path)) =
-            collection_lane_default_for_path(path, analysis)
-        {
-            if let Some(default) = analysis
-                .initialization_plan
-                .collection_lane_default(collection_path, lane_path)
-            {
-                let value = wasm_typed_default_bytes(
-                    default,
-                    binding.type_id,
-                    types,
-                    &analysis.named_struct_field_types,
-                    path,
-                )?;
-                let count = usize::try_from(binding.len)
-                    .map_err(|_| format!("negative web memory length for '{path}'"))?;
-                let mut bytes = Vec::with_capacity(
-                    count
-                        .checked_mul(value.len())
-                        .ok_or_else(|| "web memory initializer size overflow".to_string())?,
-                );
-                for _ in 0..count {
-                    bytes.extend_from_slice(&value);
-                }
+        } else {
+            // A path is a struct array's field lane, or an array's own elements.
+            let (collection_path, lane_path) =
+                collection_lane_default_for_path(path, analysis).unwrap_or((path.as_str(), ""));
+            let count = usize::try_from(binding.len)
+                .map_err(|_| format!("negative web memory length for '{path}'"))?;
+            if let Some(bytes) = analysis.initialization_plan.lane_bytes(
+                collection_path,
+                lane_path,
+                count,
+                binding.width as usize,
+                |value| {
+                    wasm_typed_default_bytes(
+                        value,
+                        binding.type_id,
+                        types,
+                        &analysis.named_struct_field_types,
+                        path,
+                    )
+                },
+            )? {
                 initial_memory.push((binding.offset, bytes));
             }
         }
