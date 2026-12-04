@@ -89,6 +89,9 @@ function(stasis_add_static_image_decoder format)
     _stasis_image_decoder_sources(sources ${format})
     add_library(stasis_image_${format} STATIC ${sources})
     _stasis_configure_image_decoder(stasis_image_${format} ${format})
+    if(NOT WIN32)
+        target_link_libraries(stasis_image_${format} PUBLIC m)
+    endif()
 endfunction()
 
 # stasis_image_<format>_plugin: loadable decoder placed beside the shared runtime.
@@ -106,6 +109,9 @@ function(stasis_add_image_decoder_plugin format runtime_target)
     endif()
     set_target_properties(${target} PROPERTIES
         OUTPUT_NAME stasis_image_${format}
+        # The import library must not share the static decoder's file name:
+        # release export finds prebuilt libraries by name.
+        ARCHIVE_OUTPUT_NAME stasis_image_${format}_plugin
         C_VISIBILITY_PRESET hidden
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"

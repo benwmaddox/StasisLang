@@ -3116,11 +3116,15 @@ static int sniff_image_format(const unsigned char* data, size_t size) {
 }
 
 /*
- * IMG_Load for PNG; JPEG and WebP (recognized by content) go to their optional
- * decoder when this build carries it. image_path is opened through SDL IO, so
- * Android package assets work.
+ * SDL_image first, so PNG loads exactly as before. What it cannot read, JPEG or
+ * WebP recognized by content, goes to that format's optional decoder when this
+ * build carries it. image_path is opened through SDL IO, so Android package
+ * assets work.
  */
 static SDL_Surface* load_raster_surface(const char* image_path) {
+    SDL_Surface* platform = IMG_Load(image_path);
+    if (platform) return platform;
+
     unsigned char header[12];
     size_t header_size = 0;
     SDL_IOStream* io = SDL_IOFromFile(image_path, "rb");
@@ -3129,19 +3133,15 @@ static SDL_Surface* load_raster_surface(const char* image_path) {
         SDL_CloseIO(io);
     }
     const int format = sniff_image_format(header, header_size);
-    if (format < 0) return IMG_Load(image_path);
+    if (format < 0) return NULL;
 
 #if defined(STASIS_IMAGE_PLUGINS)
     if (!g_image_decoders[format]) g_image_decoders[format] = load_image_decoder_plugin(format);
 #endif
     StasisImageDecodeFn decode = g_image_decoders[format];
     if (!decode) {
-        /* A platform SDL_image may still handle it (the iOS framework). */
-        SDL_Surface* platform = IMG_Load(image_path);
-        if (!platform) {
-            SDL_SetError("this build has no %s decoder", g_image_format_names[format]);
-        }
-        return platform;
+        SDL_SetError("this build has no %s decoder", g_image_format_names[format]);
+        return NULL;
     }
 
     size_t size = 0;
