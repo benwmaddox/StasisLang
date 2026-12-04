@@ -301,6 +301,31 @@ fn bulk_byte_ops_match_scalar_loops_in_jit() {
     assert_eq!(compile_jit().execute_i32_noarg_by_name("main"), Ok(0));
 }
 
+/// Functions that return text or an array have four results. A module with no
+/// byte operations must still declare that, or `wasm-opt` rejects it.
+#[test]
+fn text_returning_wasm_declares_multivalue_without_byte_ops() {
+    let mut wasm = WasmProcess::new();
+    wasm.set_required_emit_roots(&["main".to_string()]);
+    wasm.upsert_file(
+        "main.stasis",
+        "function word(): string { return \"hi\"; }
+function main(): i32 { let w: string = word(); return 0; }
+",
+    );
+    wasm.compile().expect("compile text-returning Wasm");
+    for declared in [
+        &b"+
+multivalue"[..],
+        b"+mutable-globals",
+    ] {
+        assert!(wasm
+            .module_bytes()
+            .windows(declared.len())
+            .any(|window| window == declared));
+    }
+}
+
 #[test]
 fn bulk_byte_ops_match_scalar_loops_in_node_wasm_without_imports() {
     let mut wasm = WasmProcess::new();

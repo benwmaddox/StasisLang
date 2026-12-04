@@ -2110,9 +2110,10 @@ fn encode_module(
             .collect()
     };
     append_name_section(&function_names, &mut module);
-    if !byte_ops.is_empty() {
-        append_target_features_section(byte_ops.iter().copied(), &mut module);
-    }
+    let multivalue = wasm_signatures
+        .iter()
+        .any(|signature| signature.results.len() > 1);
+    append_target_features_section(byte_ops.iter().copied(), multivalue, &mut module);
     let imported_symbols = imports.into_iter().map(|(_, symbol, _)| symbol).collect();
     Ok((
         module,
