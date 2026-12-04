@@ -174,6 +174,14 @@ compressed in the APK, and app data holds only saves and a verification marker
 of a few hundred bytes. Packaged files are read-only: a relative
 `gfx_dump_png`/`gfx_dump_bmp` path fails there.
 
+`package-mobile` scans the packaged assets and sets `STASIS_IMAGE_DECODERS` in the
+Android CMake file, so `libmain.so` links the JPEG or libwebp decoder only when the
+game ships that format. Prebuilt runtime kits carry both as separate static
+libraries. A development source build that needs WebP fetches the SHA-256-pinned
+libwebp source; for offline builds set `STASIS_LIBWEBP_SOURCE` to an extracted
+libwebp 1.6.0 tree. A game distributed with the WebP decoder must reproduce
+`LIBWEBP-LICENSE.txt` in its documentation or other materials.
+
 Before SDL starts, the shell hashes every asset declared by
 `assets/manifest.json` once per install, rejecting a bad package, and records
 package name, release identity, and manifest SHA-256 in the marker. Later

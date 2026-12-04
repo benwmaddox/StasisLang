@@ -58,6 +58,12 @@ RUNTIME_FILES = (
     "stasis_platform_services.c",
     "stasis_platform_services.h",
     "stb_truetype.h",
+    "stb_image.h",
+    "stasis_image_formats.h",
+    "stasis_image_jpg.c",
+    "stasis_image_webp.c",
+    "stasis_image_decoders.cmake",
+    "LIBWEBP-LICENSE.txt",
 )
 RUNTIME_DIRS = ("third_party/thorvg",)
 DESKTOP_NETWORK_ARTIFACT_SETS = (

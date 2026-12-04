@@ -15,7 +15,7 @@ KIT_RELATIVE = PurePosixPath("mobile/android-runtime/arm64-v8a")
 PACKAGE_KIT_RELATIVE = PurePosixPath("android/runtime")
 KIT_SCHEMA = "stasis.android_runtime.v1"
 RELEASE_SCHEMA = "stasis.release_provenance.v1"
-EXPECTED_SOURCE_HASHES = {"stasis_runtime", "sdl3", "sdl3_image"}
+EXPECTED_SOURCE_HASHES = {"stasis_runtime", "sdl3", "sdl3_image", "libwebp"}
 EXPECTED_VARIANTS = {
     "offline": "lib/libstasis_mobile_runtime_offline.a",
     "host": "lib/libstasis_mobile_runtime_host.a",
@@ -106,7 +106,7 @@ def validate_runtime_manifest(
         "cxx_runtime": "c++_static",
         "runtime_abi_version": 2,
         "graphics_abi_version": 4,
-        "dependencies": {"sdl3": "3.4.10", "sdl3_image": "3.4.4"},
+        "dependencies": {"sdl3": "3.4.10", "sdl3_image": "3.4.4", "libwebp": "1.6.0"},
     }
     for field, expected in expected_fields.items():
         require(manifest.get(field) == expected, f"Android runtime kit {field} differs from the accepted archive")

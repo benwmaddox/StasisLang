@@ -2617,6 +2617,20 @@ the rejected copy forms in all three compilers.
 Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1249
 passed) before a final wording edit; the 7 new tests passed after it.
 
+## 2026-12-04: Optional JPEG and WebP sprite decoders
+
+- Sprites load JPEG and still WebP, recognized by content. A final Windows or
+  Android build links a decoder only when its packaged assets contain that
+  format; the shared runtime loads it from a library beside itself.
+- Size over main with a PNG-only game: 0 bytes from source, 512 bytes with the
+  prebuilt Windows runtime, 768 bytes with the prebuilt Android arm64 kit.
+- iOS gets no new decoders. The libwebp license is not copied into game
+  packages.
+
+Verification: `stasis_image_formats_contract` on Windows (shared and static)
+and the shared runtime on Linux; a packaged Windows executable and an x86_64
+Android APK on an emulator drew PNG, JPEG and WebP with transparency.
+
 ## 2026-12-04: JIT debug instrumentation with struct, array and text bindings
 
 - Instrumented JIT compilation failed the Cranelift verifier for any function

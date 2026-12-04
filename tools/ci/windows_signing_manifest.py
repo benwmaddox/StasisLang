@@ -18,6 +18,8 @@ REQUIRED_STASIS_FILES = {
     "stasis-network-supervise.exe",
     "stasis_dynload.dll",
     "stasis_graphics.dll",
+    "stasis_image_jpg.dll",
+    "stasis_image_webp.dll",
 }
 THIRD_PARTY_NATIVE_PATHS = {
     "clang-cl.exe": "bundled LLVM toolchain",

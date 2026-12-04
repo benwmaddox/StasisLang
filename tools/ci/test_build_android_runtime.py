@@ -70,13 +70,16 @@ class AndroidRuntimeBuildTests(unittest.TestCase):
                 "/* SDL_image */\n", encoding="ascii"
             )
             (sdl_image / "LICENSE.txt").write_text("SDL_image license\n", encoding="ascii")
+            (runtime_source / "LIBWEBP-LICENSE.txt").write_text("libwebp license\n", encoding="ascii")
             build_root = root / "build-output"
-            build_root.mkdir(parents=True)
+            libwebp = build_root / "_deps/stasis_libwebp-src"
+            libwebp.mkdir(parents=True)
+            (libwebp / "COPYING").write_text("libwebp\n", encoding="ascii")
             for variant in BUILD.VARIANTS:
                 (build_root / f"libstasis_mobile_runtime_{variant}.a").write_bytes(
                     variant.encode("ascii")
                 )
-            for filename in ("libSDL3.a", "libSDL3_image.a", "libstasis_thorvg.a"):
+            for filename in BUILD.ARCHIVES.values():
                 (build_root / filename).write_bytes(filename.encode("ascii"))
             output = root / "kit"
             args = argparse.Namespace(

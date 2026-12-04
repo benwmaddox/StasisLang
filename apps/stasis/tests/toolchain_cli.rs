@@ -3563,6 +3563,8 @@ fn package_mobile_builds_android_and_ios_projects_from_one_entry() {
     assert!(android_cmake.contains("set(SDLIMAGE_PNG ON CACHE BOOL \"\" FORCE)"));
     assert!(android_cmake.contains("set(SDLIMAGE_VENDORED OFF CACHE BOOL \"\" FORCE)"));
     assert!(android_cmake.contains("set(SDLIMAGE_PNG_LIBPNG OFF CACHE BOOL \"\" FORCE)"));
+    // This project ships no JPEG or WebP, so the build links no optional decoder.
+    assert!(android_cmake.contains("set(STASIS_IMAGE_DECODERS \"\" CACHE STRING \"\" FORCE)"));
     assert!(project
         .join("android/android/app/src/main/assets/stasis_game/assets/manifest.json")
         .is_file());

@@ -19,11 +19,15 @@ ANDROID_ABI = "arm64-v8a"
 ANDROID_API = 26
 SDL3_VERSION = "3.4.10"
 SDL3_IMAGE_VERSION = "3.4.4"
+LIBWEBP_VERSION = "1.6.0"
 VARIANTS = ("offline", "host", "client")
 ARCHIVES = {
     "sdl3": "libSDL3.a",
     "sdl3_image": "libSDL3_image.a",
     "thorvg": "libstasis_thorvg.a",
+    # Optional decoders: a final build links one only when the game needs it.
+    "image_jpg": "libstasis_image_jpg.a",
+    "image_webp": "libstasis_image_webp.a",
 }
 
 
@@ -103,6 +107,7 @@ def build_runtime(
         "-DSTASIS_GRAPHICS_BUILD_STATIC=OFF",
         "-DSTASIS_BUILD_MOBILE_RUNTIME=ON",
         "-DSTASIS_BUILD_MOBILE_RUNTIME_VARIANTS=ON",
+        "-DSTASIS_BUILD_IMAGE_DECODER_KIT=ON",
         f"-DSTASIS_MOBILE_RUNTIME_NETWORK_INCLUDE_DIR={args.network_include.resolve()}",
         "-DSTASIS_BUILD_RUNNER=OFF",
         "-DSTASIS_BUILD_SYS=OFF",
@@ -117,6 +122,8 @@ def build_runtime(
         "SDL3-static",
         "SDL3_image-static",
         "stasis_thorvg",
+        "stasis_image_jpg",
+        "stasis_image_webp",
     ]
     run(
         [args.cmake, "--build", str(build_root), "--config", "Release", "--target", *targets],
@@ -135,7 +142,12 @@ def assemble(args: argparse.Namespace, build_root: Path) -> dict[str, object]:
     (staging / "include" / "stasis").mkdir(parents=True)
     (staging / "licenses").mkdir(parents=True)
 
-    for key in ("sdl3", "sdl3_image", "thorvg"):
+    # CMake fetched the pinned libwebp unless a local source was supplied.
+    supplied = os.environ.get("STASIS_LIBWEBP_SOURCE")
+    libwebp_source = Path(supplied) if supplied else build_root / "_deps" / "stasis_libwebp-src"
+    if not libwebp_source.is_dir():
+        raise BuildError(f"required source directory is missing: {libwebp_source}")
+    for key in ARCHIVES:
         shutil.copy2(find_archive(build_root, ARCHIVES[key]), staging / "lib" / ARCHIVES[key])
     runtime_variants: dict[str, str] = {}
     for variant in VARIANTS:
@@ -157,6 +169,7 @@ def assemble(args: argparse.Namespace, build_root: Path) -> dict[str, object]:
     for source, name in (
         (args.sdl3_source / "LICENSE.txt", "SDL3-LICENSE.txt"),
         (args.sdl3_image_source / "LICENSE.txt", "SDL3_image-LICENSE.txt"),
+        (args.runtime_source / "LIBWEBP-LICENSE.txt", "LIBWEBP-LICENSE.txt"),
     ):
         if not source.is_file():
             raise BuildError(f"required license is missing: {source}")
@@ -184,11 +197,13 @@ def assemble(args: argparse.Namespace, build_root: Path) -> dict[str, object]:
         "dependencies": {
             "sdl3": SDL3_VERSION,
             "sdl3_image": SDL3_IMAGE_VERSION,
+            "libwebp": LIBWEBP_VERSION,
         },
         "source_hashes": {
             "stasis_runtime": source_tree_hash(args.runtime_source),
             "sdl3": source_tree_hash(args.sdl3_source),
             "sdl3_image": source_tree_hash(args.sdl3_image_source),
+            "libwebp": source_tree_hash(libwebp_source),
         },
         "compile_contract": {
             "build_type": "Release",
@@ -198,6 +213,7 @@ def assemble(args: argparse.Namespace, build_root: Path) -> dict[str, object]:
                 "power", "sensor", "tray", "vulkan",
             ],
             "sdl_image_decoders": ["png-stb"],
+            "optional_image_decoders": ["jpg-stb", "webp-libwebp"],
             "runtime_variants": list(VARIANTS),
             "system_libraries": [
                 "m", "dl", "OpenSLES", "log", "android", "GLESv1_CM", "GLESv2",
@@ -207,6 +223,8 @@ def assemble(args: argparse.Namespace, build_root: Path) -> dict[str, object]:
             "sdl3": "lib/libSDL3.a",
             "sdl3_image": "lib/libSDL3_image.a",
             "thorvg": "lib/libstasis_thorvg.a",
+            "image_jpg": "lib/libstasis_image_jpg.a",
+            "image_webp": "lib/libstasis_image_webp.a",
         },
         "runtime_variants": runtime_variants,
         "files": files,

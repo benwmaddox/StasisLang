@@ -33,6 +33,21 @@ ASSET_PACKAGE_IDENTITY_VERSION = 1
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
+def required_image_decoders(root: Path) -> list[str]:
+    """Optional decoders for the packaged files, recognized by content."""
+    needed = set()
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            header = stream.read(12)
+        if header.startswith(b"\xff\xd8\xff"):
+            needed.add("jpg")
+        elif header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+            needed.add("webp")
+    return sorted(needed)
+
+
 def sha256(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -800,7 +815,12 @@ def verify_mobile_shells(
         not isinstance(launcher_resources, str) or not launcher_resources
     ):
         parser.error("mobile package Android launcher resources path is malformed")
+    packaged_assets = package_root / (
+        "android/app/src/main/assets/stasis_game"
+        if platform == "android" else "ios/StasisMobile/stasis_game"
+    )
     replacements = {
+        "@STASIS_IMAGE_DECODERS@": ";".join(required_image_decoders(packaged_assets)),
         "@STASIS_APP_NAME@": receipt.get("app_name") or receipt["name"],
         "@STASIS_SPRITE_ATLAS_PAGE_SIZE@": str(atlas_page_size),
         "@STASIS_ANDROID_ICON_ATTRIBUTES@": (
