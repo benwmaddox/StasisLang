@@ -2554,3 +2554,14 @@ web packages of TowerIdle and Brickout Defense played in the browser.
 
 Verification: 32 `hot_render` tests. The old and new analysis gave identical
 results on 17 games and 500 generated programs.
+
+## 2026-12-04: Windows unwind data for JIT functions
+
+- Cranelift's encoder gave wrong places for saved registers, so unwinding a
+  JIT frame corrupted its caller. `jit_unwind.rs` now encodes the data itself.
+  The upstream fix is first in Cranelift 0.138, which needs Rust 1.97.
+- The unsafe code of the unwind test moved to `stasis_dynload`, so
+  `check_unsafe_boundaries.py` passes again.
+
+Verification: `jit_windows_unwind` traps inside JIT code, lets Windows unwind
+it and compares the caller's registers. It fails with the old encoder.
