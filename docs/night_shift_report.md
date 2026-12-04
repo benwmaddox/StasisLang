@@ -2578,6 +2578,16 @@ it and compares the caller's registers. It fails with the old encoder.
 Verification: `nested_struct_views_jit_aot_wasm` runs the fixture in the JIT,
 linked Windows AOT and Wasm, and runs the stdlib sprite shape in the JIT.
 
+## 2026-12-04: Wasm array fields of viewed array elements
+
+- The web build rejected an array field reached through a struct parameter
+  when the struct existed only as an element of a global array. The address
+  already comes from the block layout, so the search for a global of that
+  struct type is removed.
+
+Verification: `element_view_array_fields_jit_aot_wasm` (JIT, linked Windows
+AOT, Wasm in node) failed first; `stasis_compiler` 1245 passed.
+
 ## 2026-12-04: Struct-array fields of views, and whole-struct copies
 
 - `self.spare` can now be passed as a `T[]` argument and iterated with

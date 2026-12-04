@@ -4260,7 +4260,8 @@ struct ReceiverArrayBinding<'a> {
     field_name: String,
     /// For an array of structs, the element field accessed.
     suffix: String,
-    candidates: Vec<&'a MemoryBinding>,
+    /// The member's declared element count.
+    len: i32,
 }
 
 fn receiver_array_binding<'a>(
@@ -4278,39 +4279,28 @@ fn receiver_array_binding<'a>(
     else {
         return Ok(None);
     };
+    let struct_name = web_type_name(context.types, receiver.type_id);
     let field_type = context
         .named_structs
         .get(&receiver.type_id)
         .and_then(|fields| fields.get(field_name))
         .copied()
         .ok_or_else(|| {
-            format!(
-                "web receiver array field '{}.{field_name}' has no supported layout",
-                receiver.type_id
-            )
+            format!("web receiver array field '{struct_name}.{field_name}' has no supported layout")
         })?;
     let collection_element_type = context
         .types
         .indexed_element_type_id(field_type)
-        .ok_or_else(|| {
-            format!(
-                "web struct field '{}.{field_name}' is not indexable",
-                receiver.type_id
-            )
-        })?;
+        .ok_or_else(|| format!("web struct field '{struct_name}.{field_name}' is not indexable"))?;
     let declared_len = context
         .types
         .fixed_collection_len(field_type)
         .ok_or_else(|| {
-            format!(
-                "web receiver array field '{}.{field_name}' requires a fixed layout",
-                receiver.type_id
-            )
+            format!("web receiver array field '{struct_name}.{field_name}' requires a fixed layout")
         })?;
     if suffix.is_empty() && context.named_structs.contains_key(&collection_element_type) {
         return Err(format!(
-            "web receiver struct array '{}.{field_name}' does not support whole-element access; access a named scalar field",
-            receiver.type_id
+            "web receiver struct array '{struct_name}.{field_name}' does not support whole-element access; access a named scalar field"
         ));
     }
     let element_type = if suffix.is_empty() {
@@ -4323,49 +4313,18 @@ fn receiver_array_binding<'a>(
             .copied()
             .ok_or_else(|| {
                 format!(
-                    "unknown web receiver array element field '{collection_element_type}.{suffix}'"
+                    "unknown web receiver array element field '{}.{suffix}'",
+                    web_type_name(context.types, collection_element_type)
                 )
             })?
     };
 
-    let mut candidates = Vec::new();
-    for (instance_path, instance_type) in context.global_types {
-        if *instance_type != receiver.type_id {
-            continue;
-        }
-        let memory_path = if suffix.is_empty() {
-            format!("{instance_path}.{field_name}")
-        } else {
-            format!("{instance_path}.{field_name}.{suffix}")
-        };
-        let memory = context.memory.get(&memory_path).ok_or_else(|| {
-            format!(
-                "web receiver array storage '{memory_path}' is missing for owner '{instance_path}'"
-            )
-        })?;
-        if memory.scalar
-            || memory.type_id != element_type
-            || memory.len != declared_len
-            || memory.width != memory.stride
-        {
-            return Err(format!(
-                "web receiver array storage '{memory_path}' has incompatible layout for element type {element_type} and length {declared_len}"
-            ));
-        }
-        candidates.push(memory);
-    }
-    if candidates.is_empty() {
-        return Err(format!(
-            "web struct array field '{}.{field_name}' has no caller-owned storage",
-            receiver.type_id
-        ));
-    }
     Ok(Some(ReceiverArrayBinding {
         receiver,
         element_type,
         field_name: field_name.to_string(),
         suffix: suffix.to_string(),
-        candidates,
+        len: declared_len,
     }))
 }
 
@@ -4489,7 +4448,7 @@ fn collection_len(context: &EncodeContext<'_>, collection_path: &str) -> Result<
         return Ok(len);
     }
     if let Some(binding) = receiver_array_binding(context, collection_path, "")? {
-        return Ok(binding.candidates[0].len);
+        return Ok(binding.len);
     }
     context
         .memory
@@ -4622,8 +4581,7 @@ fn receiver_array_meta_len(
     let Some(collection_path) = value.strip_suffix(".max_length") else {
         return Ok(None);
     };
-    Ok(receiver_array_binding(context, collection_path, "")?
-        .map(|binding| binding.candidates[0].len))
+    Ok(receiver_array_binding(context, collection_path, "")?.map(|binding| binding.len))
 }
 
 fn receiver_struct_array_field_type(
