@@ -188,12 +188,91 @@ pub(crate) fn instance_place<'a, Root>(
     })
 }
 
+/// Why the struct instance at `path` has no block: an array of structs inside
+/// each element of a struct array. Its fields would be spread across the
+/// elements, and the per-field storage entries describe one unbroken lane.
+/// Names the field and how to restructure it.
+pub(crate) fn nested_struct_array_obstacle(
+    path: &str,
+    analysis: &crate::backend::compile_analysis::CompileAnalysisCache,
+    types: &TypeTable,
+) -> Option<String> {
+    // Roots do not nest, so the shortest struct prefix of the path is its root.
+    let (root, root_type) = path
+        .match_indices('.')
+        .map(|(end, _)| end)
+        .chain([path.len()])
+        .find_map(|end| {
+            let root = &path[..end];
+            let type_id = *analysis.global_path_types.get(root)?;
+            (analysis.collection_infos.contains_key(root)
+                || analysis.struct_block_layouts.contains_key(&type_id))
+            .then_some((root, type_id))
+        })?;
+    match analysis.collection_infos.get(root) {
+        Some(info) => find_nested_struct_array(
+            &analysis.struct_block_layouts,
+            types,
+            types.indexed_element_type_id(root_type)?,
+            root,
+            Some((root, u64::try_from(info.len).ok()?)),
+        ),
+        None => {
+            find_nested_struct_array(&analysis.struct_block_layouts, types, root_type, root, None)
+        }
+    }
+}
+
+/// `array` is the enclosing struct array and its length, once inside one.
+fn find_nested_struct_array(
+    layouts: &StructBlockLayouts,
+    types: &TypeTable,
+    struct_type: TypeId,
+    path: &str,
+    array: Option<(&str, u64)>,
+) -> Option<String> {
+    let layout = layouts.get(&struct_type)?.as_ref().ok()?;
+    let name = |type_id| {
+        types
+            .type_info(type_id)
+            .map_or("?", |info| info.name.as_str())
+    };
+    layout.members.iter().find_map(|member| {
+        let member_path = format!("{path}.{}", member.name);
+        match member.kind {
+            MemberKind::Struct(inner) => {
+                find_nested_struct_array(layouts, types, inner, &member_path, array)
+            }
+            MemberKind::StructArray { element, len } => match array {
+                None => find_nested_struct_array(
+                    layouts,
+                    types,
+                    element,
+                    &member_path,
+                    Some((&member_path, len)),
+                ),
+                Some((array, count)) => {
+                    let (field, owner, element) =
+                        (&member.name, name(struct_type), name(element));
+                    let total = count.saturating_mul(len);
+                    Some(format!(
+                        "struct '{owner}' field '{field}' is an array of '{element}' inside each element of global array '{array}', which state blocks cannot store; move '{field}' out of '{owner}' into its own global array '{element}[{total}]' and index it with i * {len} + j, where i indexes '{array}' and j indexes '{field}'"
+                    ))
+                }
+            },
+            _ => None,
+        }
+    })
+}
+
 /// Struct block layouts, for addressing struct views by offset.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StructBlocks {
     layouts: StructBlockLayouts,
     /// Each struct type with an instance outside any block, and why it cannot be viewed.
     unplaced: BTreeMap<TypeId, String>,
+    /// Struct instances kept out of blocks by a nested struct array, by path.
+    obstacles: BTreeMap<String, String>,
 }
 
 impl StructBlocks {
@@ -203,6 +282,7 @@ impl StructBlocks {
         roots: &BTreeMap<String, Root>,
     ) -> Self {
         let mut unplaced = BTreeMap::new();
+        let mut obstacles = BTreeMap::new();
         for (path, type_id) in &analysis.global_path_types {
             let struct_type = if analysis.named_struct_field_types.contains_key(type_id) {
                 *type_id
@@ -215,13 +295,18 @@ impl StructBlocks {
                 continue;
             };
             if instance_place(path, roots, analysis, types).is_none() {
+                let obstacle = nested_struct_array_obstacle(path, analysis, types);
+                if let Some(obstacle) = &obstacle {
+                    obstacles.insert(path.clone(), obstacle.clone());
+                }
                 unplaced.entry(struct_type).or_insert_with(|| {
                     let name = types
                         .type_info(struct_type)
                         .map_or("?", |info| info.name.as_str());
                     let reason = match analysis.struct_block_layouts.get(&struct_type) {
                         Some(Err(reason)) => reason.clone(),
-                        _ => format!("'{path}' is not in a state block"),
+                        _ => obstacle
+                            .unwrap_or_else(|| format!("'{path}' is not in a state block")),
                     };
                     format!("fields of struct '{name}' cannot be reached through a parameter or local: {reason}")
                 });
@@ -230,7 +315,17 @@ impl StructBlocks {
         Self {
             layouts: analysis.struct_block_layouts.clone(),
             unplaced,
+            obstacles,
         }
+    }
+
+    /// Why the instance at `path` cannot be used as a struct view.
+    pub(crate) fn unplaced_instance(&self, path: &str) -> String {
+        let reason = self
+            .obstacles
+            .get(path)
+            .map_or("it is not in a state block", String::as_str);
+        format!("'{path}' cannot be used as a struct view: {reason}")
     }
 
     fn require_placed(&self, struct_type: TypeId) -> Result<(), String> {

@@ -350,12 +350,11 @@ fn emit_struct_instance(
     internal_calls: &mut InternalCallMode<'_>,
     path: &str,
 ) -> Result<(Value, Value), String> {
-    let instance = struct_view_storage(runtime_call_refs)?
+    let storage = struct_view_storage(runtime_call_refs)?;
+    let instance = storage
         .instances
         .get(path)
-        .ok_or_else(|| {
-            format!("'{path}' is not in a state block, so it cannot be used as a struct view")
-        })?;
+        .ok_or_else(|| storage.blocks.unplaced_instance(path))?;
     let offset = byte_offset(instance.offset)?;
     let base = match &instance.root {
         BlockAddress::Fixed(address) => {
