@@ -575,12 +575,12 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
             seam.validate_entry_failure_error_overlay(xml, diagnostic),
         )
 
-    def test_it022_storage_probe_requires_absent_staging_and_root(self):
+    def test_it022_storage_probe_requires_absent_marker_and_root(self):
         self.assertEqual(
-            {"staging_absent": True, "root_unpublished": True},
+            {"marker_absent": True, "root_unpublished": True},
             seam.validate_rejection_storage_state("absent\n", "absent\n"),
         )
-        with self.assertRaisesRegex(seam.SeamError, "published extraction state"):
+        with self.assertRaisesRegex(seam.SeamError, "left asset state"):
             seam.validate_rejection_storage_state("present", "absent")
 
     def test_it022_process_identity_accepts_original_pid_after_overlay(self):
@@ -1163,7 +1163,7 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
             stable = {
                 "event": "stable", "frame": 30, "state_checksum": 2310,
                 "accepted": 30, "presented": 30, "rejected": 0, "validation": 0,
-                "asset_root": "/data/user/0/com.example.seam/files/stasis_game",
+                "asset_root": "apk:stasis_game",
                 "asset_manifest_sha256": manifest_hash,
                 "sprite_handle": 1, "font_handle": 2, "cached_text_handle": 3,
                 "audio_handle": 4, "voice_handle": 5,
@@ -1206,7 +1206,7 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
                 package_manifest,
             )
             self.assertEqual(manifest_hash, result["manifest_sha256"])
-            self.assertEqual("/data/user/0/com.example.seam/files/stasis_game", result["asset_root"])
+            self.assertEqual("apk:stasis_game", result["asset_root"])
             self.assertEqual(1, result["identities"]["sprite"]["handle"])
             divergent_ready = {
                 **stable,
@@ -1227,23 +1227,15 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
                     {"package_id": "com.example.seam", "assets": "."},
                     package_manifest,
                 )
-            stable["asset_root"] = "/data/data/com.example.seam/files/stasis_game"
-            alias_result = seam.validate_asset_audio_markers(
-                markers,
-                {"stable_frame": 30, "state_checksum": 2310, "assets": {}},
-                {"package_id": "com.example.seam", "assets": "."},
-                package_manifest,
-            )
-            self.assertEqual(stable["asset_root"], alias_result["asset_root"])
             for malicious_root in (
-                "/data/data/com.other.seam/files/stasis_game",
-                "/data/user/0/com.example.seam/files/stasis_game/extra",
-                "/data/user/0/com.example.seam/files/../other",
+                "/data/user/0/com.example.seam/files/stasis_game",
+                "apk:stasis_game/extra",
+                "apk:other",
                 "",
             ):
                 stable["asset_root"] = malicious_root
                 with self.assertRaisesRegex(
-                    seam.SeamError, "asset_root expected one of.*actual"
+                    seam.SeamError, "asset_root expected.*actual"
                 ):
                     seam.validate_asset_audio_markers(
                         markers,
@@ -1251,7 +1243,7 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
                         {"package_id": "com.example.seam", "assets": "."},
                         package_manifest,
                     )
-            stable["asset_root"] = "/data/user/0/com.example.seam/files/stasis_game"
+            stable["asset_root"] = "apk:stasis_game"
             stable["audio_replay_matches"] = 0
             with self.assertRaisesRegex(seam.SeamError, "field audio_replay_matches"):
                 seam.validate_asset_audio_markers(

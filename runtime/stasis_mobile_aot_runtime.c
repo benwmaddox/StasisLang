@@ -1,5 +1,7 @@
 #include "stasis_mobile_aot_runtime.h"
 #include "stasis_platform_services.h"
+#define STASIS_ASSET_PATH_READERS
+#include "stasis_asset_path.h"
 
 #include <math.h>
 #include <inttypes.h>
@@ -1102,16 +1104,9 @@ int32_t stasis_mobile_network_start_from_asset_root(void) {
     char path[2048];
     int written = snprintf(path, sizeof(path), "%s/network_guest.bundle", root);
     if (written < 0 || (size_t)written >= sizeof(path)) return -1;
-    FILE *file = fopen(path, "rb");
-    if (file == NULL) return -1;
-    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return -1; }
-    long size = ftell(file);
-    if (size <= 0 || size > 32L * 1024L * 1024L || fseek(file, 0, SEEK_SET) != 0) { fclose(file); return -1; }
-    unsigned char *bundle = (unsigned char *)malloc((size_t)size);
-    if (bundle == NULL || fread(bundle, 1, (size_t)size, file) != (size_t)size) {
-        free(bundle); fclose(file); return -1;
-    }
-    fclose(file);
+    size_t size = 0;
+    unsigned char *bundle = stasis_asset_read_all(path, 32U * 1024U * 1024U, &size);
+    if (bundle == NULL || size == 0) { free(bundle); return -1; }
     uint16_t port = 0;
     stasis_network_host *host = stasis_network_host_start_bind(0, 0, bundle, (size_t)size, &port);
     free(bundle);
