@@ -178,12 +178,12 @@ pub(crate) fn analyze_hot_render_images(
     let mut causes = BTreeMap::new();
     let mut render_flow = FlowSummary::empty();
     let mut has_render_root = false;
+    let mut calls = CallState::default();
     let render_roots = functions
         .iter()
         .filter(|function| function.name == "render" && reachable.contains(&function.id));
     for root in render_roots {
         has_render_root = true;
-        let mut stack = BTreeSet::new();
         let env = BTreeMap::new();
         let root_flow = analyze_function(
             root,
@@ -192,7 +192,7 @@ pub(crate) fn analyze_hot_render_images(
             collection_capacities,
             &env,
             &all_images,
-            &mut stack,
+            &mut calls,
             &mut causes,
             loader_targets,
         );
@@ -629,7 +629,7 @@ fn const_string(expr: &SimpleExpr, constants: &ConstantValueMap) -> Option<Strin
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum IdentitySet {
     Known(BTreeSet<String>),
     Unknown,
@@ -693,6 +693,23 @@ impl FlowSummary {
         }
     }
 
+    /// Combines flows when at least one is unknown. An unknown flow already makes every
+    /// image count unknown, and transitions are published only for complete flows, so
+    /// keeping order or pairs here would only build an images-squared table nobody reads.
+    fn join_unknown(mut self, mut other: Self) -> Self {
+        let counts = if self.unknown_causes.is_empty() {
+            other.counts
+        } else {
+            self.counts
+        };
+        self.unknown_causes.append(&mut other.unknown_causes);
+        Self {
+            counts,
+            unknown_causes: self.unknown_causes,
+            ..Self::empty()
+        }
+    }
+
     fn sequential(mut self, next: Self) -> Self {
         if self.counts.is_empty()
             && self.transitions.is_empty()
@@ -707,6 +724,9 @@ impl FlowSummary {
             && next.may_be_empty
         {
             return self;
+        }
+        if !self.unknown_causes.is_empty() || !next.unknown_causes.is_empty() {
+            return self.join_unknown(next);
         }
         add_bound_maps(&mut self.counts, next.counts);
         merge_transition_bounds(&mut self.transitions, next.transitions);
@@ -740,6 +760,9 @@ impl FlowSummary {
     }
 
     fn branch(self, other: Self) -> Self {
+        if !self.unknown_causes.is_empty() || !other.unknown_causes.is_empty() {
+            return self.join_unknown(other);
+        }
         let mut transitions = branch_bound_maps(self.transitions, other.transitions);
         let mut transition_provenance = self.transition_provenance;
         merge_transition_provenance(&mut transition_provenance, other.transition_provenance);
@@ -805,8 +828,9 @@ impl FlowSummary {
         }
         self.transitions.clear();
         self.transition_provenance.clear();
-        self.first = all_images.clone();
-        self.last = all_images.clone();
+        self.first.clear();
+        self.last.clear();
+        self.may_be_empty = true;
     }
 }
 
@@ -865,6 +889,27 @@ fn multiply_bound_map<K: Ord>(map: BTreeMap<K, Bound>, factor: u64) -> BTreeMap<
         .collect()
 }
 
+/// Call-graph state for one `analyze_hot_render_images` run.
+#[derive(Default)]
+struct CallState {
+    stack: BTreeSet<FunctionId>,
+    /// Functions entered since the innermost `analyze_function` began.
+    entered: BTreeSet<FunctionId>,
+    summaries: BTreeMap<(FunctionId, BTreeMap<String, IdentitySet>), CachedSummary>,
+    #[cfg(test)]
+    bodies_analyzed: usize,
+}
+
+struct CachedSummary {
+    flow: FlowSummary,
+    /// Every function the analysis entered, including the summarized one.
+    entered: BTreeSet<FunctionId>,
+}
+
+/// A summary depends on the caller's stack only when the analysis reaches a function
+/// already on it (recursion), so summaries are stored and reused only when it does not.
+/// Skipping a repeated body cannot lose a cause: `poison_all` gives every image a cause,
+/// and the first cause wins.
 fn analyze_function(
     function: &FunctionMeta,
     hirs: &BTreeMap<FunctionId, FunctionHIR>,
@@ -872,20 +917,32 @@ fn analyze_function(
     capacities: &BTreeMap<String, i32>,
     env: &BTreeMap<String, IdentitySet>,
     all_images: &BTreeSet<String>,
-    stack: &mut BTreeSet<FunctionId>,
+    calls: &mut CallState,
     causes: &mut BTreeMap<String, String>,
     loader_targets: &SpriteRenderLoaderTargets,
 ) -> FlowSummary {
-    if !stack.insert(function.id) {
-        let mut unknown = FlowSummary::empty();
-        unknown.poison_all(
+    if calls.stack.contains(&function.id) {
+        calls.entered.insert(function.id);
+        return unknown_render_flow(
             all_images,
             causes,
             &format!("recursive call through {}", function.name),
         );
-        return unknown;
     }
-    let result = hirs
+    let key = (function.id, env.clone());
+    if let Some(summary) = calls.summaries.get(&key) {
+        if summary.entered.is_disjoint(&calls.stack) {
+            calls.entered.extend(&summary.entered);
+            return summary.flow.clone();
+        }
+    }
+    let caller_entered = std::mem::replace(&mut calls.entered, BTreeSet::from([function.id]));
+    calls.stack.insert(function.id);
+    #[cfg(test)]
+    {
+        calls.bodies_analyzed += 1;
+    }
+    let flow = hirs
         .get(&function.id)
         .map_or_else(FlowSummary::empty, |hir| {
             analyze_statements(
@@ -895,13 +952,19 @@ fn analyze_function(
                 capacities,
                 env,
                 all_images,
-                stack,
+                calls,
                 causes,
                 loader_targets,
             )
         });
-    stack.remove(&function.id);
-    result
+    calls.stack.remove(&function.id);
+    let entered = std::mem::replace(&mut calls.entered, caller_entered);
+    calls.entered.extend(&entered);
+    if entered.is_disjoint(&calls.stack) {
+        let flow = flow.clone();
+        calls.summaries.insert(key, CachedSummary { flow, entered });
+    }
+    flow
 }
 
 fn analyze_statements(
@@ -911,7 +974,7 @@ fn analyze_statements(
     capacities: &BTreeMap<String, i32>,
     env: &BTreeMap<String, IdentitySet>,
     all_images: &BTreeSet<String>,
-    stack: &mut BTreeSet<FunctionId>,
+    calls: &mut CallState,
     causes: &mut BTreeMap<String, String>,
     loader_targets: &SpriteRenderLoaderTargets,
 ) -> FlowSummary {
@@ -931,7 +994,7 @@ fn analyze_statements(
                     capacities,
                     env,
                     all_images,
-                    stack,
+                    calls,
                     causes,
                     loader_targets,
                 );
@@ -942,7 +1005,7 @@ fn analyze_statements(
                     capacities,
                     env,
                     all_images,
-                    stack,
+                    calls,
                     causes,
                     loader_targets,
                 );
@@ -957,7 +1020,7 @@ fn analyze_statements(
                                 capacities,
                                 env,
                                 all_images,
-                                stack,
+                                calls,
                                 causes,
                                 loader_targets,
                             )
@@ -977,7 +1040,7 @@ fn analyze_statements(
                     capacities,
                     env,
                     all_images,
-                    stack,
+                    calls,
                     causes,
                     loader_targets,
                 );
@@ -988,7 +1051,7 @@ fn analyze_statements(
                     capacities,
                     env,
                     all_images,
-                    stack,
+                    calls,
                     causes,
                     loader_targets,
                 );
@@ -999,7 +1062,7 @@ fn analyze_statements(
                     capacities,
                     env,
                     all_images,
-                    stack,
+                    calls,
                     causes,
                     loader_targets,
                 );
@@ -1010,7 +1073,7 @@ fn analyze_statements(
                     capacities,
                     env,
                     all_images,
-                    stack,
+                    calls,
                     causes,
                     loader_targets,
                 );
@@ -1064,7 +1127,7 @@ fn analyze_statements(
                     capacities,
                     env,
                     all_images,
-                    stack,
+                    calls,
                     causes,
                     loader_targets,
                 );
@@ -1088,7 +1151,7 @@ fn analyze_statements(
                 capacities,
                 env,
                 all_images,
-                stack,
+                calls,
                 causes,
                 loader_targets,
             ),
@@ -1106,26 +1169,25 @@ fn analyze_statement_calls(
     capacities: &BTreeMap<String, i32>,
     env: &BTreeMap<String, IdentitySet>,
     all_images: &BTreeSet<String>,
-    stack: &mut BTreeSet<FunctionId>,
+    calls: &mut CallState,
     causes: &mut BTreeMap<String, String>,
     loader_targets: &SpriteRenderLoaderTargets,
 ) -> FlowSummary {
     let mut out = FlowSummary::empty();
     visit_stmt_exprs(statement, &mut |target, args, resolved_target| {
-        out =
-            std::mem::replace(&mut out, FlowSummary::empty()).sequential(analyze_call_with_target(
-                target,
-                args,
-                hirs,
-                by_name,
-                capacities,
-                env,
-                all_images,
-                stack,
-                causes,
-                resolved_target,
-                loader_targets,
-            ));
+        out = std::mem::replace(&mut out, FlowSummary::empty()).sequential(analyze_resolved_call(
+            target,
+            args,
+            hirs,
+            by_name,
+            capacities,
+            env,
+            all_images,
+            calls,
+            causes,
+            resolved_target,
+            loader_targets,
+        ));
     });
     out
 }
@@ -1138,26 +1200,25 @@ fn analyze_condition_calls(
     capacities: &BTreeMap<String, i32>,
     env: &BTreeMap<String, IdentitySet>,
     all_images: &BTreeSet<String>,
-    stack: &mut BTreeSet<FunctionId>,
+    calls: &mut CallState,
     causes: &mut BTreeMap<String, String>,
     loader_targets: &SpriteRenderLoaderTargets,
 ) -> FlowSummary {
     let mut out = FlowSummary::empty();
     visit_condition_exprs(condition, &mut |target, args, resolved_target| {
-        out =
-            std::mem::replace(&mut out, FlowSummary::empty()).sequential(analyze_call_with_target(
-                target,
-                args,
-                hirs,
-                by_name,
-                capacities,
-                env,
-                all_images,
-                stack,
-                causes,
-                resolved_target,
-                loader_targets,
-            ));
+        out = std::mem::replace(&mut out, FlowSummary::empty()).sequential(analyze_resolved_call(
+            target,
+            args,
+            hirs,
+            by_name,
+            capacities,
+            env,
+            all_images,
+            calls,
+            causes,
+            resolved_target,
+            loader_targets,
+        ));
     });
     out
 }
@@ -1191,6 +1252,7 @@ fn analyze_call(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn analyze_call_with_target(
     target: &str,
     args: &[SimpleExpr],
@@ -1200,6 +1262,39 @@ fn analyze_call_with_target(
     env: &BTreeMap<String, IdentitySet>,
     all_images: &BTreeSet<String>,
     stack: &mut BTreeSet<FunctionId>,
+    causes: &mut BTreeMap<String, String>,
+    resolved_target: Option<&ResolvedCallTarget>,
+    loader_targets: &SpriteRenderLoaderTargets,
+) -> FlowSummary {
+    let mut calls = CallState {
+        stack: stack.clone(),
+        ..CallState::default()
+    };
+    analyze_resolved_call(
+        target,
+        args,
+        hirs,
+        by_name,
+        capacities,
+        env,
+        all_images,
+        &mut calls,
+        causes,
+        resolved_target,
+        loader_targets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_resolved_call(
+    target: &str,
+    args: &[SimpleExpr],
+    hirs: &BTreeMap<FunctionId, FunctionHIR>,
+    by_name: &BTreeMap<(&str, usize), Vec<&FunctionMeta>>,
+    capacities: &BTreeMap<String, i32>,
+    env: &BTreeMap<String, IdentitySet>,
+    all_images: &BTreeSet<String>,
+    calls: &mut CallState,
     causes: &mut BTreeMap<String, String>,
     resolved_target: Option<&ResolvedCallTarget>,
     loader_targets: &SpriteRenderLoaderTargets,
@@ -1339,7 +1434,7 @@ fn analyze_call_with_target(
             capacities,
             &callee_env,
             all_images,
-            stack,
+            calls,
             causes,
             loader_targets,
         )
@@ -2403,6 +2498,143 @@ mod tests {
             backend_constraints: "rgba8-premultiplied;linear-filter;runtime-page-limits"
                 .to_string(),
             reason: String::new(),
+        }
+    }
+
+    /// Functions `0..` named `f0`, `f1`, ... whose bodies are the given zero-argument
+    /// calls, where `draw` draws the `hero` image.
+    fn call_graph(bodies: &[&[&str]]) -> (Vec<FunctionMeta>, BTreeMap<FunctionId, FunctionHIR>) {
+        let path = CanonicalSourcePath::project_relative("main.stasis").expect("path");
+        bodies
+            .iter()
+            .enumerate()
+            .map(|(index, calls)| {
+                let id = u32::try_from(index).expect("function id");
+                let name = format!("f{index}");
+                let function = FunctionMeta {
+                    id,
+                    symbol_id: SymbolId::function(&path, &name, ""),
+                    storage_index: id,
+                    name,
+                    module_alias: String::new(),
+                    name_hash: 0,
+                    file_id: 0,
+                    source_range: 0..0,
+                    signature_range: 0..0,
+                    signature_hash: 0,
+                    body_hash: 0,
+                    param_names: Vec::new(),
+                    params: Vec::new(),
+                    return_type: 0,
+                    inline: false,
+                    host_export: None,
+                    effect_contract: None,
+                    requires_contract: None,
+                    dependencies: Vec::new(),
+                    dependents: Vec::new(),
+                    call_sites: Vec::new(),
+                    dirty: false,
+                };
+                let statements = calls
+                    .iter()
+                    .map(|target| {
+                        let args = match *target {
+                            "draw" => vec![SimpleExpr::Identifier("hero".to_string())],
+                            _ => Vec::new(),
+                        };
+                        SimpleStmt::Expr(SimpleExpr::Call {
+                            target: target.to_string(),
+                            args,
+                            source_span: None,
+                            resolved_target: None,
+                        })
+                    })
+                    .collect();
+                let hir = FunctionHIR {
+                    statements,
+                    debug_statements: Vec::new(),
+                };
+                (function, (id, hir))
+            })
+            .unzip()
+    }
+
+    fn analyze_call_graph(bodies: &[&[&str]]) -> (FlowSummary, CallState) {
+        let (functions, hirs) = call_graph(bodies);
+        let by_name = functions
+            .iter()
+            .map(|function| ((function.name.as_str(), 0), vec![function]))
+            .collect();
+        let mut calls = CallState::default();
+        let flow = analyze_function(
+            &functions[0],
+            &hirs,
+            &by_name,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::from(["hero".to_string()]),
+            &mut calls,
+            &mut BTreeMap::new(),
+            &SpriteRenderLoaderTargets::default(),
+        );
+        (flow, calls)
+    }
+
+    #[test]
+    fn deep_shared_callees_are_analyzed_once() {
+        const DEPTH: usize = 40;
+        let names = (0..=DEPTH)
+            .map(|index| format!("f{index}"))
+            .collect::<Vec<_>>();
+        let pairs = names[1..]
+            .iter()
+            .map(|name| [name.as_str(), name.as_str()])
+            .collect::<Vec<_>>();
+        let mut bodies = pairs.iter().map(|pair| &pair[..]).collect::<Vec<_>>();
+        bodies.push(&["draw"]);
+
+        let (flow, calls) = analyze_call_graph(&bodies);
+
+        let draws = 1_u64 << DEPTH;
+        let hero = "hero".to_string();
+        assert_eq!(calls.bodies_analyzed, DEPTH + 1);
+        assert_eq!(flow.counts.get(&hero), Some(&Bound::Finite(draws)));
+        assert_eq!(
+            flow.transitions.get(&(hero.clone(), hero)),
+            Some(&Bound::Finite(draws - 1))
+        );
+    }
+
+    #[test]
+    fn summaries_reached_through_recursion_are_not_reused() {
+        // f1 and f2 call each other. Analyzing f1 first must not leave behind a summary
+        // of f2 that only knows about the f1 half of the cycle.
+        let (flow, _) = analyze_call_graph(&[&["f1", "f2"], &["f2"], &["f1", "draw"]]);
+
+        assert_eq!(
+            flow.unknown_causes,
+            BTreeSet::from([
+                "recursive call through f1".to_string(),
+                "recursive call through f2".to_string(),
+            ])
+        );
+        assert_eq!(flow.counts.get("hero"), Some(&Bound::Unknown));
+    }
+
+    #[test]
+    fn unknown_flows_carry_no_transition_pairs() {
+        let images = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        let draw = FlowSummary::draw(images.clone());
+        let unknown = unknown_render_flow(&images, &mut BTreeMap::new(), "dynamic");
+        let known = draw.clone().sequential(draw);
+
+        for flow in [
+            known.clone().sequential(unknown.clone()),
+            unknown.clone().sequential(known.clone()),
+            known.clone().branch(unknown.clone()).repeat(3),
+            unknown.clone().branch(known),
+        ] {
+            assert_eq!(flow, unknown);
         }
     }
 }

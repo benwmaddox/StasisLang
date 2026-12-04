@@ -19,6 +19,10 @@ fn main() {
         .file(runtime.join("stasis_platform_services.c"))
         .include(&runtime)
         .compile("stasis_render_trace_native");
+    cc::Build::new()
+        .file("src/guarded_call.c")
+        .compile("stasis_guarded_call");
+    println!("cargo:rerun-if-changed=src/guarded_call.c");
     println!(
         "cargo:rerun-if-changed={}",
         runtime.join("stasis_render_trace.c").display()

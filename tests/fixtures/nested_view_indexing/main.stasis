@@ -9,7 +9,28 @@ struct App {
     a: Row[ROW_COUNT];
 }
 
+// Text shares the block with the fields a view reaches.
+struct Title {
+    marks: i32[2];
+    text: ascii[6];
+    width: i32;
+}
+
 global app: App;
+// A game may use the `host_` prefix for its own structs.
+global host_title: Title;
+
+function fill_title(target: Title, width: i32): void {
+    target.width = width;
+    target.marks[1] = target.width + 1;
+    target.text[5] = 33;
+}
+
+function title_is_intact(): bool {
+    host_title.text[0] = 72;
+    fill_title(host_title, 7);
+    return host_title.width == 7 && host_title.marks[0] == 0 && host_title.marks[1] == 8 && host_title.text[0] == 72 && host_title.text[5] == 33;
+}
 
 function selected_column(): i32 {
     return VALUE_COUNT - 1;
@@ -28,6 +49,9 @@ function main(): i32 {
         return -1;
     }
     if (app.a[1].b[app.a[0].b[1]] != 41) {
+        return -1;
+    }
+    if (!title_is_intact()) {
         return -1;
     }
     return app.a[row].b[selected_column()];

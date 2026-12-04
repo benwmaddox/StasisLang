@@ -849,13 +849,13 @@ class RuntimeAbiContractTests(unittest.TestCase):
         )
         self.assertTrue(any(failure.field == "HOST_I_DISPLAY_GENERATION" for failure in failures))
 
-    def test_generated_aot_registration_drift_is_rejected(self):
+    def test_generated_aot_array_length_drift_is_rejected(self):
         failures, _ = self.run_with(
             contract.AOT,
-            "gfx_cmd_f32, 146564);",
-            "gfx_cmd_f32, 126083);",
+            "float gfx_cmd_f32[146564]",
+            "float gfx_cmd_f32[126083]",
         )
-        self.assertTrue(any(failure.field == "gfx_cmd_f32.registration_length" for failure in failures))
+        self.assertTrue(any(failure.field == "gfx_cmd_f32.length" for failure in failures))
 
     def test_jni_must_reference_canonical_capacity_macros(self):
         overlays = copy.deepcopy(self.sources)

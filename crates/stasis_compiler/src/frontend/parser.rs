@@ -2598,7 +2598,7 @@ function actual(): i32 { return 1; }
     #[test]
     fn signature_catalog_includes_prototypes_without_changing_body_only_api() {
         let source = concat!(
-            "function @effects(graphics)@asset_path(path)@extern(\"stasis_jit_sprite_load_from\") ",
+            "function @effects(graphics)@asset_path(path)@extern(\"stasis_jit_sprite_load_path\") ",
             "load_from(self: Sprite, path: string, width: i32, height: i32): bool;\n",
             "function implementation(): i32 { return 0; }\n",
         );
@@ -2647,7 +2647,7 @@ function actual(): i32 { return 1; }
         assert!(load_sprite.body_range.is_empty());
         assert_eq!(
             &source[load_sprite.signature_range.clone()],
-            "function @effects(graphics)@asset_path(path)@extern(\"stasis_jit_sprite_load_from\") load_from(self: Sprite, path: string, width: i32, height: i32): bool"
+            "function @effects(graphics)@asset_path(path)@extern(\"stasis_jit_sprite_load_path\") load_from(self: Sprite, path: string, width: i32, height: i32): bool"
         );
     }
 

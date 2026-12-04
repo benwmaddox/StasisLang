@@ -60,6 +60,121 @@ function main(): i32 {{
     assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(9));
 }
 
+#[test]
+fn struct_literals_work_when_no_struct_field_has_a_default() {
+    // Regression: the literal catalog came back empty when the program had no
+    // field default at all, so every literal was an "unknown struct".
+    let source = "struct Spot { x: i32; y: i32; }
+struct Holder { spot: Spot; }
+global holder: Holder;
+global items: Spot[4];
+global spot: Spot;
+function main(): i32 {
+    holder.spot = Spot { x: 3, y: 4 };
+    items[1] = Spot { x: 5 };
+    spot = Spot { y: 6 };
+    return holder.spot.x * 1000 + holder.spot.y * 100 + items[1].x * 10 + items[1].y + spot.y + spot.x;
+}
+";
+    let mut jit = JitProcess::new();
+    jit.set_required_emit_roots(&["main".to_string()]);
+    jit.upsert_file("no_defaults.stasis", source);
+    jit.compile().expect("compile literals without defaults");
+    assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(3456));
+}
+
+#[test]
+fn struct_literals_work_next_to_a_generic_struct() {
+    let source = "struct Ring<N: i32> { values: i32[N]; count: i32; }
+struct Material { ramp: i32 = 2; gloss: i32; }
+struct Defs { materials: Material[2]; }
+global defs: Defs;
+global ring: Ring<4>;
+function main(): i32 {
+    defs.materials[0] = Material { gloss: 5 };
+    return defs.materials[0].ramp * 10 + defs.materials[0].gloss;
+}
+";
+    let mut jit = JitProcess::new();
+    jit.set_required_emit_roots(&["main".to_string()]);
+    jit.upsert_file("generic_neighbor.stasis", source);
+    jit.compile()
+        .expect("compile literal next to generic struct");
+    assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(25));
+
+    // Diagnostics keep the declared name, not the generated one.
+    jit.upsert_file(
+        "generic_neighbor.stasis",
+        source.replace("Material { gloss: 5 }", "Material { shine: 5 }"),
+    );
+    let error = format!("{:?}", jit.compile().expect_err("unknown field"));
+    assert!(
+        error.contains("struct 'Material' has no field 'shine'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn struct_literals_work_after_importing_stdlib_rig2d() {
+    let source = "import \"src/stdlib/rig2d.stasis\";
+struct Material { ramp: i32 = 2; gloss: i32; }
+struct Defs { materials: Material[2]; }
+global defs: Defs;
+function main(): i32 {
+    defs.materials[0] = Material { ramp: 1 };
+    return defs.materials[0].ramp * 10 + defs.materials[0].gloss;
+}
+";
+    let mut jit = JitProcess::new();
+    jit.set_required_emit_roots(&["main".to_string()]);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for module in ["rig2d", "math"] {
+        let path = format!("src/stdlib/{module}.stasis");
+        let text = fs::read_to_string(root.join(&path)).expect("read stdlib module");
+        jit.upsert_file(&path, text);
+    }
+    jit.upsert_file("rig_import.stasis", source);
+    jit.compile().expect("compile literal after rig2d import");
+    assert_eq!(jit.execute_i32_noarg_by_name("main"), Ok(10));
+}
+
+#[test]
+fn omitted_enum_fields_store_the_member_with_the_default_value() {
+    // There is no implicit i32 -> enum conversion, so the literal stores a member.
+    let source = |members: &str, default: &str| {
+        format!(
+            "enum Mode {{ {members} }}
+struct Unit {{ mode: Mode{default}; hp: i32; }}
+global unit: Unit;
+function main(): i32 {{
+    unit.mode = Mode.Fast;
+    unit = Unit {{ hp: 3 }};
+    return enum_to_i32(unit.mode);
+}}
+"
+        )
+    };
+    let run = |members: &str, default: &str| {
+        let mut jit = JitProcess::new();
+        jit.set_required_emit_roots(&["main".to_string()]);
+        jit.upsert_file("enum_default.stasis", source(members, default));
+        jit.compile()
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|_| jit.execute_i32_noarg_by_name("main"))
+    };
+    assert_eq!(run("Slow, Fast,", ""), Ok(0), "zero member");
+    assert_eq!(
+        run("Slow, Fast = 5,", " = Mode.Fast"),
+        Ok(5),
+        "declared default"
+    );
+    let error = run("Slow = 1, Fast = 2,", "").expect_err("no zero member");
+    assert!(
+        error.contains("must name field 'mode': enum Mode has no member with its default value 0"),
+        "{error}"
+    );
+}
+
 /// Compiles `body` as `main` next to the fixture's structs and returns the error.
 fn literal_error(body: &str) -> String {
     let structs = &FIXTURE[..FIXTURE

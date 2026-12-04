@@ -8,8 +8,10 @@ use crate::backend::compile_analysis::{
     TypedCollectionInfoMap,
 };
 use crate::backend::emit::{
-    debug_variable_slot, DirectStorageBinding, DirectStorageBindings, RuntimeHelperLinkage,
+    debug_variable_slot, DefinedTrampolines, DirectStorageBinding, DirectStorageBindings,
+    RuntimeHelperLinkage,
 };
+use crate::backend::jit_unwind::{define_jit_function, register_jit_unwind, JitUnwindEntry};
 use crate::backend::patch_plan::{
     capture_accepted_program, plan_patch, AcceptedProgram, FunctionKey, PatchReason,
     PatchReasonChain,
@@ -38,6 +40,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, Module};
 use serde_json::{json, Value as JsonValue};
+use stasis_dynload::StateName;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -506,8 +509,6 @@ pub struct JitProcess {
     accepted_program: Option<AcceptedProgram>,
     accepted_lowering_references: BTreeMap<FunctionKey, FunctionLoweringReferences>,
     accepted_lowering_contracts: BTreeMap<FunctionKey, u64>,
-    staged_string_literals: HashMap<i32, String>,
-    active_string_literals: HashMap<i32, String>,
     last_failed_source_diagnostic: Option<crate::SourceDiagnostic>,
     required_emit_roots: Vec<String>,
     local_runtime_helper_trampolines: bool,
@@ -615,8 +616,6 @@ impl JitProcess {
             accepted_program: None,
             accepted_lowering_references: BTreeMap::new(),
             accepted_lowering_contracts: BTreeMap::new(),
-            staged_string_literals: HashMap::new(),
-            active_string_literals: HashMap::new(),
             last_failed_source_diagnostic: None,
             required_emit_roots: Vec::new(),
             local_runtime_helper_trampolines: false,
@@ -698,8 +697,6 @@ impl JitProcess {
         candidate.accepted_program = self.accepted_program.clone();
         candidate.accepted_lowering_references = self.accepted_lowering_references.clone();
         candidate.accepted_lowering_contracts = self.accepted_lowering_contracts.clone();
-        candidate.staged_string_literals = self.staged_string_literals.clone();
-        candidate.active_string_literals = self.active_string_literals.clone();
         candidate.required_emit_roots = self.required_emit_roots.clone();
         candidate
             .compiler
@@ -815,10 +812,8 @@ impl JitProcess {
         let previous_accepted_program = self.accepted_program.clone();
         let previous_lowering_references = self.accepted_lowering_references.clone();
         let previous_lowering_contracts = self.accepted_lowering_contracts.clone();
-        let previous_literals = self.staged_string_literals.clone();
         let previous_active_compiler = self.active_compiler.clone();
         let previous_active_snapshot = self.active_program_snapshot.clone();
-        let previous_active_literals = self.active_string_literals.clone();
         let previous_module_count = self.modules.len();
         let report = self.compile_staged()?;
         match self.activate_staged_runtime() {
@@ -832,10 +827,8 @@ impl JitProcess {
                 self.accepted_program = previous_accepted_program;
                 self.accepted_lowering_references = previous_lowering_references;
                 self.accepted_lowering_contracts = previous_lowering_contracts;
-                self.staged_string_literals = previous_literals;
                 self.active_compiler = previous_active_compiler;
                 self.active_program_snapshot = previous_active_snapshot;
-                self.active_string_literals = previous_active_literals;
                 self.rebuild_artifact_index();
                 Err(crate::compiler::CompileError::Backend(error))
             }
@@ -843,13 +836,12 @@ impl JitProcess {
     }
 
     pub fn compile_staged(&mut self) -> CompileResult<CompileReport> {
-        let result = self.compile_candidate_staged();
+        let result = self.compile_internal();
         match result {
             Ok(report) => {
                 self.last_failed_source_diagnostic = None;
                 self.active_compiler = Some(self.compiler.clone());
                 self.active_program_snapshot = self.program_snapshot.clone();
-                self.active_string_literals = self.staged_string_literals.clone();
                 Ok(report)
             }
             Err(error) => {
@@ -877,16 +869,6 @@ impl JitProcess {
         }
     }
 
-    fn compile_candidate_staged(&mut self) -> CompileResult<CompileReport> {
-        stasis_dynload::begin_jit_string_literal_staging()
-            .map_err(crate::compiler::CompileError::Backend)?;
-        let result = self.compile_internal();
-        if result.is_err() {
-            let _ = stasis_dynload::finish_jit_string_literal_staging();
-        }
-        result
-    }
-
     fn restore_active_compiler_with_pending_sources(&mut self) {
         let pending_files = self.compiler.files().to_vec();
         self.compiler = self.active_compiler.clone().unwrap_or_default();
@@ -899,7 +881,6 @@ impl JitProcess {
             self.compiler.upsert_file(file.path, file.original_content);
         }
         self.program_snapshot = self.active_program_snapshot.clone();
-        self.staged_string_literals = self.active_string_literals.clone();
     }
 
     fn compile_internal(&mut self) -> CompileResult<CompileReport> {
@@ -1064,16 +1045,19 @@ impl JitProcess {
             false,
         )
         .map_err(crate::compiler::CompileError::Backend)?;
-        crate::backend::emit::attach_view_descriptor_plans(
-            &mut direct_storage,
-            &analysis.global_path_types,
-            &analysis.collection_infos,
-            &analysis.named_struct_field_types,
+        let block_addresses = state_blocks
+            .iter()
+            .map(|(plan, base)| {
+                let address = crate::backend::emit::BlockAddress::Fixed(*base);
+                (plan.path.clone(), address)
+            })
+            .collect();
+        direct_storage.struct_views = Arc::new(crate::backend::emit::StructViewStorage::new(
+            &analysis,
             self.compiler.types(),
-        );
+            &block_addresses,
+        ));
         bake_state_block_addresses(&mut direct_storage, &state_blocks)
-            .map_err(crate::compiler::CompileError::Backend)?;
-        crate::backend::emit::materialize_jit_view_descriptors(&mut direct_storage)
             .map_err(crate::compiler::CompileError::Backend)?;
         let plan_started = Instant::now();
         let patch_plan = plan_patch(
@@ -1140,7 +1124,8 @@ impl JitProcess {
             )
         };
         let mut staged_functions = Vec::with_capacity(emit_function_ids.len());
-        let mut defined_runtime_helper_trampolines = BTreeSet::new();
+        let mut defined_runtime_helper_trampolines = DefinedTrampolines::new();
+        let mut unwind_entries = Vec::new();
         let codegen_started = Instant::now();
         let inline_bodies = self.compiler.inline_bodies_for(
             &emit_function_ids,
@@ -1190,7 +1175,7 @@ impl JitProcess {
                         &mut defined_runtime_helper_trampolines,
                     )
                 }));
-                let (module, function_id, clif, executable_bytes) = match compiled {
+                let (module, function_id, clif, executable_bytes, unwind) = match compiled {
                     Ok(result) => result?,
                     Err(payload) => {
                         let message = payload
@@ -1205,6 +1190,7 @@ impl JitProcess {
                     }
                 };
                 staged_module = Some(module);
+                unwind_entries.extend(unwind);
                 let function_key = function_keys_by_id
                     .get(&meta.id)
                     .cloned()
@@ -1237,6 +1223,12 @@ impl JitProcess {
                     "failed to finalize selective JIT patch: {error}"
                 ))
             })?;
+            let trampolines = defined_runtime_helper_trampolines.values().copied();
+            register_jit_unwind(
+                module,
+                unwind_entries.into_iter().chain(trampolines.flatten()),
+            )
+            .map_err(crate::compiler::CompileError::Backend)?;
         }
         let finalize_micros = elapsed_micros(finalize_started);
         let executable_bytes = staged_functions
@@ -1393,13 +1385,6 @@ impl JitProcess {
             retained_jit_bytes,
             total_jit_bytes,
         };
-        stasis_dynload::finish_jit_string_literal_staging()
-            .map_err(crate::compiler::CompileError::Backend)?;
-        let staged_string_literals = snapshot
-            .literal_table()
-            .iter()
-            .map(|(id, value)| (*id, value.clone()))
-            .collect();
         drop(snapshot);
         let accepted_program = capture_accepted_program(
             self.compiler.functions(),
@@ -1433,7 +1418,6 @@ impl JitProcess {
         self.accepted_lowering_references = lowering_references;
         self.accepted_lowering_contracts = lowering_contracts;
         self.debug_metadata = staged_debug_metadata;
-        self.staged_string_literals = staged_string_literals;
         let report = CompileReport { index, emit };
         self.rebuild_artifact_index();
         Ok(report)
@@ -1544,10 +1528,6 @@ impl JitProcess {
             .or_else(|| self.compiler.last_source_diagnostic())
     }
 
-    pub fn activate_runtime_state(&self) {
-        stasis_dynload::replace_jit_string_literal_table(&self.staged_string_literals);
-    }
-
     pub fn activate_staged_runtime(&self) -> Result<(), String> {
         let snapshot = self
             .program_snapshot
@@ -1576,7 +1556,6 @@ impl JitProcess {
             &analysis.global_path_types,
             self.compiler.types(),
         )?;
-        stasis_dynload::replace_jit_string_literal_table(&self.staged_string_literals);
         Ok(())
     }
 
@@ -1652,7 +1631,7 @@ impl JitProcess {
     }
 
     pub fn read_i32_global_path(&self, path: &str) -> i32 {
-        stasis_dynload::stasis_jit_global_i32_load(hash_global_path(path))
+        stasis_dynload::stasis_jit_global_i32_load(StateName::of(path))
     }
 
     pub fn has_global_path(&self, path: &str) -> bool {
@@ -1946,61 +1925,42 @@ impl JitProcess {
                 "global collection path '{path}' index {index} is outside capacity {capacity}"
             ));
         }
-        let collection_hash = hash_global_path(path);
-        let field_hash = hash_foreach_field_suffix(field);
+        let collection = StateName::of(path);
+        let field_name = StateName::of(field);
         if field.is_empty() && self.global_fixed_text_capacity(path).is_some() {
             return Ok(JitScalarValue::U8(
-                stasis_dynload::stasis_jit_global_i32_array_load(collection_hash, field_hash, index)
+                stasis_dynload::stasis_jit_global_i32_array_load(collection, field_name, index)
                     as u8,
             ));
         }
         match type_id {
             TYPE_ID_I32 => Ok(JitScalarValue::I32(
-                stasis_dynload::stasis_jit_global_i32_array_load(
-                    collection_hash,
-                    field_hash,
-                    index,
-                ),
+                stasis_dynload::stasis_jit_global_i32_array_load(collection, field_name, index),
             )),
             TYPE_ID_F32 => Ok(JitScalarValue::F32(
-                stasis_dynload::stasis_jit_global_f32_array_load(
-                    collection_hash,
-                    field_hash,
-                    index,
-                ),
+                stasis_dynload::stasis_jit_global_f32_array_load(collection, field_name, index),
             )),
             TYPE_ID_F64 => Ok(JitScalarValue::F64(
-                stasis_dynload::stasis_jit_global_f64_array_load(
-                    collection_hash,
-                    field_hash,
-                    index,
-                ),
+                stasis_dynload::stasis_jit_global_f64_array_load(collection, field_name, index),
             )),
             TYPE_ID_BOOL => Ok(JitScalarValue::Bool(
-                stasis_dynload::stasis_jit_global_i32_array_load(
-                    collection_hash,
-                    field_hash,
-                    index,
-                ) != 0,
+                stasis_dynload::stasis_jit_global_i32_array_load(collection, field_name, index)
+                    != 0,
             )),
             type_id if is_u8_type(self.compiler.types(), type_id) => Ok(JitScalarValue::U8(
-                stasis_dynload::stasis_jit_global_i32_array_load(collection_hash, field_hash, index)
+                stasis_dynload::stasis_jit_global_i32_array_load(collection, field_name, index)
                     as u8,
             )),
             TYPE_ID_U16 => Ok(JitScalarValue::U16(
-                stasis_dynload::stasis_jit_global_i32_array_load(collection_hash, field_hash, index)
+                stasis_dynload::stasis_jit_global_i32_array_load(collection, field_name, index)
                     as u16,
             )),
             TYPE_ID_U32 => Ok(JitScalarValue::U32(
-                stasis_dynload::stasis_jit_global_i32_array_load(collection_hash, field_hash, index)
+                stasis_dynload::stasis_jit_global_i32_array_load(collection, field_name, index)
                     as u32,
             )),
             type_id if self.is_named_i32_collection_scalar(type_id) => Ok(JitScalarValue::I32(
-                stasis_dynload::stasis_jit_global_i32_array_load(
-                    collection_hash,
-                    field_hash,
-                    index,
-                ),
+                stasis_dynload::stasis_jit_global_i32_array_load(collection, field_name, index),
             )),
             _ => Err(format!(
                 "global collection path '{path}' field '{field}' is not a supported scalar"
@@ -2021,8 +1981,8 @@ impl JitProcess {
                 "global collection path '{path}' index {index} is outside capacity {capacity}"
             ));
         }
-        let collection_hash = hash_global_path(path);
-        let field_hash = hash_foreach_field_suffix(field);
+        let collection = StateName::of(path);
+        let field_name = StateName::of(field);
         if field.is_empty() && self.global_fixed_text_capacity(path).is_some() {
             let JitScalarValue::U8(value) = value else {
                 return Err(format!(
@@ -2031,8 +1991,8 @@ impl JitProcess {
                 ));
             };
             stasis_dynload::stasis_jit_global_i32_array_store(
-                collection_hash,
-                field_hash,
+                collection,
+                field_name,
                 index,
                 i32::from(value),
             );
@@ -2041,56 +2001,47 @@ impl JitProcess {
         match (type_id, value) {
             (TYPE_ID_I32, JitScalarValue::I32(value)) => {
                 stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection_hash,
-                    field_hash,
-                    index,
-                    value,
+                    collection, field_name, index, value,
                 )
             }
             (TYPE_ID_F32, JitScalarValue::F32(value)) => {
                 stasis_dynload::stasis_jit_global_f32_array_store(
-                    collection_hash,
-                    field_hash,
-                    index,
-                    value,
+                    collection, field_name, index, value,
                 )
             }
             (TYPE_ID_F64, JitScalarValue::F64(value)) => {
                 stasis_dynload::stasis_jit_global_f64_array_store(
-                    collection_hash,
-                    field_hash,
-                    index,
-                    value,
+                    collection, field_name, index, value,
                 )
             }
             (TYPE_ID_BOOL, JitScalarValue::Bool(value)) => {
                 stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection_hash,
-                    field_hash,
+                    collection,
+                    field_name,
                     index,
                     i32::from(value),
                 )
             }
             (type_id, JitScalarValue::U8(value)) if is_u8_type(self.compiler.types(), type_id) => {
                 stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection_hash,
-                    field_hash,
+                    collection,
+                    field_name,
                     index,
                     i32::from(value),
                 )
             }
             (TYPE_ID_U16, JitScalarValue::U16(value)) => {
                 stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection_hash,
-                    field_hash,
+                    collection,
+                    field_name,
                     index,
                     i32::from(value),
                 )
             }
             (TYPE_ID_U32, JitScalarValue::U32(value)) => {
                 stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection_hash,
-                    field_hash,
+                    collection,
+                    field_name,
                     index,
                     value as i32,
                 )
@@ -2099,10 +2050,7 @@ impl JitProcess {
                 if self.is_named_i32_collection_scalar(type_id) =>
             {
                 stasis_dynload::stasis_jit_global_i32_array_store(
-                    collection_hash,
-                    field_hash,
-                    index,
-                    value,
+                    collection, field_name, index, value,
                 )
             }
             (_, value) => {
@@ -2117,31 +2065,31 @@ impl JitProcess {
 
     pub fn read_global_scalar(&self, path: &str) -> Result<JitScalarValue, String> {
         let type_id = self.global_path_type(path)?;
-        let path_hash = hash_global_path(path);
+        let name = StateName::of(path);
         match type_id {
             TYPE_ID_I32 => Ok(JitScalarValue::I32(
-                stasis_dynload::stasis_jit_global_i32_load(path_hash),
+                stasis_dynload::stasis_jit_global_i32_load(name),
             )),
             TYPE_ID_F32 => Ok(JitScalarValue::F32(
-                stasis_dynload::stasis_jit_global_f32_load(path_hash),
+                stasis_dynload::stasis_jit_global_f32_load(name),
             )),
             TYPE_ID_F64 => Ok(JitScalarValue::F64(
-                stasis_dynload::stasis_jit_global_f64_load(path_hash),
+                stasis_dynload::stasis_jit_global_f64_load(name),
             )),
             TYPE_ID_BOOL => Ok(JitScalarValue::Bool(
-                stasis_dynload::stasis_jit_global_i32_load(path_hash) != 0,
+                stasis_dynload::stasis_jit_global_i32_load(name) != 0,
             )),
             TYPE_ID_U8 => Ok(JitScalarValue::U8(
-                stasis_dynload::stasis_jit_global_i32_array_load(path_hash, 0, 0) as u8,
+                stasis_dynload::stasis_jit_global_i32_array_load(name, StateName::NONE, 0) as u8,
             )),
             TYPE_ID_U16 => Ok(JitScalarValue::U16(
-                stasis_dynload::stasis_jit_global_i32_array_load(path_hash, 0, 0) as u16,
+                stasis_dynload::stasis_jit_global_i32_array_load(name, StateName::NONE, 0) as u16,
             )),
             TYPE_ID_U32 => Ok(JitScalarValue::U32(
-                stasis_dynload::stasis_jit_global_i32_load(path_hash) as u32,
+                stasis_dynload::stasis_jit_global_i32_load(name) as u32,
             )),
             type_id if self.is_named_i32_state_scalar(path, type_id) => Ok(JitScalarValue::I32(
-                stasis_dynload::stasis_jit_global_i32_load(path_hash),
+                stasis_dynload::stasis_jit_global_i32_load(name),
             )),
             _ => Err(format!("global path '{path}' is not a supported scalar")),
         }
@@ -2149,33 +2097,43 @@ impl JitProcess {
 
     pub fn write_global_scalar(&self, path: &str, value: JitScalarValue) -> Result<(), String> {
         let type_id = self.global_path_type(path)?;
-        let path_hash = hash_global_path(path);
+        let name = StateName::of(path);
         match (type_id, value) {
             (TYPE_ID_I32, JitScalarValue::I32(value)) => {
-                stasis_dynload::stasis_jit_global_i32_store(path_hash, value)
+                stasis_dynload::stasis_jit_global_i32_store(name, value)
             }
             (TYPE_ID_F32, JitScalarValue::F32(value)) => {
-                stasis_dynload::stasis_jit_global_f32_store(path_hash, value)
+                stasis_dynload::stasis_jit_global_f32_store(name, value)
             }
             (TYPE_ID_F64, JitScalarValue::F64(value)) => {
-                stasis_dynload::stasis_jit_global_f64_store(path_hash, value)
+                stasis_dynload::stasis_jit_global_f64_store(name, value)
             }
             (TYPE_ID_BOOL, JitScalarValue::Bool(value)) => {
-                stasis_dynload::stasis_jit_global_i32_store(path_hash, i32::from(value))
+                stasis_dynload::stasis_jit_global_i32_store(name, i32::from(value))
             }
             (TYPE_ID_U8, JitScalarValue::U8(value)) => {
-                stasis_dynload::stasis_jit_global_i32_array_store(path_hash, 0, 0, i32::from(value))
+                stasis_dynload::stasis_jit_global_i32_array_store(
+                    name,
+                    StateName::NONE,
+                    0,
+                    i32::from(value),
+                )
             }
             (TYPE_ID_U16, JitScalarValue::U16(value)) => {
-                stasis_dynload::stasis_jit_global_i32_array_store(path_hash, 0, 0, i32::from(value))
+                stasis_dynload::stasis_jit_global_i32_array_store(
+                    name,
+                    StateName::NONE,
+                    0,
+                    i32::from(value),
+                )
             }
             (TYPE_ID_U32, JitScalarValue::U32(value)) => {
-                stasis_dynload::stasis_jit_global_i32_store(path_hash, value as i32)
+                stasis_dynload::stasis_jit_global_i32_store(name, value as i32)
             }
             (type_id, JitScalarValue::I32(value))
                 if self.is_named_i32_state_scalar(path, type_id) =>
             {
-                stasis_dynload::stasis_jit_global_i32_store(path_hash, value)
+                stasis_dynload::stasis_jit_global_i32_store(name, value)
             }
             (_, value) => {
                 return Err(format!(
@@ -2384,8 +2342,8 @@ impl JitProcess {
     ) -> Result<(), String> {
         let (type_id, _) = self.global_collection_value_type(path, field)?;
         let capacity = capacity as usize;
-        let collection_hash = hash_global_path(path);
-        let field_hash = hash_foreach_field_suffix(field);
+        let collection = StateName::of(path);
+        let field_name = StateName::of(field);
         let i32_capacity = if grow {
             stasis_dynload::ensure_jit_i32_array_capacity
         } else {
@@ -2412,21 +2370,21 @@ impl JitProcess {
             stasis_dynload::preflight_jit_u8_array_capacity
         };
         if field.is_empty() && self.global_fixed_text_capacity(path).is_some() {
-            return i32_capacity(collection_hash, field_hash, capacity);
+            return i32_capacity(collection, field_name, capacity);
         }
         match type_id {
             TYPE_ID_I32 | TYPE_ID_BOOL | TYPE_ID_U32 => {
-                i32_capacity(collection_hash, field_hash, capacity)
+                i32_capacity(collection, field_name, capacity)
             }
             type_id if self.is_named_i32_collection_scalar(type_id) => {
-                i32_capacity(collection_hash, field_hash, capacity)
+                i32_capacity(collection, field_name, capacity)
             }
-            TYPE_ID_F32 => f32_capacity(collection_hash, field_hash, capacity),
-            TYPE_ID_F64 => f64_capacity(collection_hash, field_hash, capacity),
+            TYPE_ID_F32 => f32_capacity(collection, field_name, capacity),
+            TYPE_ID_F64 => f64_capacity(collection, field_name, capacity),
             type_id if is_u8_type(self.compiler.types(), type_id) => {
-                u8_capacity(collection_hash, field_hash, capacity)
+                u8_capacity(collection, field_name, capacity)
             }
-            TYPE_ID_U16 => u16_capacity(collection_hash, field_hash, capacity),
+            TYPE_ID_U16 => u16_capacity(collection, field_name, capacity),
             _ => Err(format!(
                 "global collection path '{path}' field '{field}' is not resizable"
             )),
@@ -2434,7 +2392,7 @@ impl JitProcess {
     }
 
     pub fn write_i32_global_path(&self, path: &str, value: i32) {
-        stasis_dynload::stasis_jit_global_i32_store(hash_global_path(path), value);
+        stasis_dynload::stasis_jit_global_i32_store(StateName::of(path), value);
     }
 
     pub fn execute_string_noarg_by_name(&self, name: &str) -> Result<String, String> {
@@ -2457,8 +2415,9 @@ impl JitProcess {
         let artifact = self
             .artifact_for_function_id(function.id)
             .ok_or_else(|| format!("compiled artifact missing for function '{name}'"))?;
-        let handle = stasis_dynload::invoke_noarg_i32(artifact.code_ptr as usize)?;
-        stasis_dynload::jit_string_value(handle)
+        // String functions write their array words into a record the caller passes as a hidden
+        // last parameter; the text is read at those addresses.
+        stasis_dynload::invoke_text_noarg(artifact.code_ptr as usize)
     }
 
     /// Execute either supported test contract and return an optional failure message.
@@ -2495,7 +2454,7 @@ impl JitProcess {
         let artifact = self
             .artifact_for_function_id(function.id)
             .ok_or_else(|| format!("compiled artifact missing for function '{name}'"))?;
-        let raw = stasis_dynload::invoke_noarg_u64(artifact.code_ptr as usize)?;
+        let raw = stasis_dynload::invoke_noarg_u64_guarded(artifact.code_ptr as usize)?;
         Ok((raw as u32) != 0)
     }
 
@@ -2843,7 +2802,6 @@ fn clear_jit_process_test_runtime() {
     stasis_dynload::clear_jit_i32_array_global_table();
     stasis_dynload::clear_jit_f32_array_global_table();
     stasis_dynload::clear_jit_f64_array_global_table();
-    stasis_dynload::clear_jit_string_literal_table();
     stasis_dynload::clear_registered_global_memory();
 }
 
@@ -3185,7 +3143,6 @@ fn build_direct_storage_bindings_with_initialization(
     initialization_plan: Option<&StateInitializationPlan>,
 ) -> Result<DirectStorageBindings, String> {
     let mut bindings = DirectStorageBindings::default();
-    let mut claimed_slots = BTreeMap::<(u8, i32, i32), String>::new();
     for (path, type_id) in global_path_types {
         if collection_infos.contains_key(path) {
             continue;
@@ -3195,15 +3152,8 @@ fn build_direct_storage_bindings_with_initialization(
                 .then_some(stasis_dynload::JitStorageKind::I32)
         });
         if let Some(kind) = kind {
-            let path_hash = crate::backend::emit::hash_global_path(path);
-            claim_jit_storage_slot(
-                &mut claimed_slots,
-                kind,
-                path_hash,
-                0,
-                &format!("scalar path '{path}'"),
-            )?;
-            let address = stasis_dynload::direct_scalar_storage_slot_address(kind, path_hash)?;
+            let name = StateName::of(path);
+            let address = stasis_dynload::direct_scalar_storage_slot_address(kind, name)?;
             if provision {
                 let default_bits = initialization_plan
                     .and_then(|plan| plan.scalar_default(path))
@@ -3217,7 +3167,7 @@ fn build_direct_storage_bindings_with_initialization(
                     .transpose()?;
                 stasis_dynload::provision_direct_scalar_storage_with_default(
                     kind,
-                    path_hash,
+                    name,
                     default_bits,
                 )?;
             }
@@ -3233,7 +3183,7 @@ fn build_direct_storage_bindings_with_initialization(
         if is_nested_fixed_array_collection_path(path, collection_infos, type_table) {
             continue;
         }
-        let path_hash = crate::backend::emit::hash_global_path(path);
+        let name = StateName::of(path);
         if let Some(type_id) = info.element_type {
             let text_storage = global_path_types
                 .get(path)
@@ -3252,14 +3202,8 @@ fn build_direct_storage_bindings_with_initialization(
             .ok_or_else(|| {
                 format!("unsupported direct storage element type {type_id} for '{path}'")
             })?;
-            let address = stasis_dynload::direct_array_storage_slot_address(kind, path_hash, 0)?;
-            claim_jit_storage_slot(
-                &mut claimed_slots,
-                kind,
-                path_hash,
-                0,
-                &format!("array lane '{path}'"),
-            )?;
+            let address =
+                stasis_dynload::direct_array_storage_slot_address(kind, name, StateName::NONE)?;
             if provision {
                 let default_bits = initialization_plan
                     .and_then(|plan| plan.collection_lane_default(path, ""))
@@ -3273,8 +3217,8 @@ fn build_direct_storage_bindings_with_initialization(
                     .transpose()?;
                 stasis_dynload::provision_direct_array_storage_with_default(
                     kind,
-                    path_hash,
-                    0,
+                    name,
+                    StateName::NONE,
                     info.len as usize,
                     default_bits,
                 )?;
@@ -3303,16 +3247,9 @@ fn build_direct_storage_bindings_with_initialization(
             let kind = array_storage_kind(type_table, lane_type).ok_or_else(|| {
                 format!("unsupported direct storage field type {type_id} for '{path}.{field}'")
             })?;
-            let field_hash = crate::backend::emit::hash_foreach_field_suffix(field);
-            claim_jit_storage_slot(
-                &mut claimed_slots,
-                kind,
-                path_hash,
-                field_hash,
-                &format!("array lane '{path}.{field}'"),
-            )?;
+            let field_name = StateName::of(field);
             let address =
-                stasis_dynload::direct_array_storage_slot_address(kind, path_hash, field_hash)?;
+                stasis_dynload::direct_array_storage_slot_address(kind, name, field_name)?;
             if provision {
                 let default_bits = initialization_plan
                     .and_then(|plan| plan.collection_lane_default(path, field))
@@ -3326,8 +3263,8 @@ fn build_direct_storage_bindings_with_initialization(
                     .transpose()?;
                 stasis_dynload::provision_direct_array_storage_with_default(
                     kind,
-                    path_hash,
-                    field_hash,
+                    name,
+                    field_name,
                     lane_len as usize,
                     default_bits,
                 )?;
@@ -3347,7 +3284,7 @@ fn build_direct_storage_bindings_with_initialization(
     for (path, descriptor) in typed_collection_descriptors {
         for lane in &descriptor.lanes {
             let lane_path = format!("{path}.{}", lane.name);
-            let path_hash = crate::backend::emit::hash_global_path(&lane_path);
+            let name = StateName::of(&lane_path);
             let lane_label = format!("typed collection lane '{lane_path}'");
             if matches!(lane.name.as_str(), "count" | "head" | "next_order") {
                 let kind = scalar_storage_kind(type_table, lane.type_id).ok_or_else(|| {
@@ -3356,8 +3293,7 @@ fn build_direct_storage_bindings_with_initialization(
                         lane.type_id
                     )
                 })?;
-                claim_jit_storage_slot(&mut claimed_slots, kind, path_hash, 0, &lane_label)?;
-                let address = stasis_dynload::direct_scalar_storage_slot_address(kind, path_hash)?;
+                let address = stasis_dynload::direct_scalar_storage_slot_address(kind, name)?;
                 if provision {
                     let default_bits = initialization_plan
                         .and_then(|plan| plan.collection_lane_default(path, &lane.name))
@@ -3367,7 +3303,7 @@ fn build_direct_storage_bindings_with_initialization(
                         .transpose()?;
                     stasis_dynload::provision_direct_scalar_storage_with_default(
                         kind,
-                        path_hash,
+                        name,
                         default_bits,
                     )?;
                 }
@@ -3384,24 +3320,17 @@ fn build_direct_storage_bindings_with_initialization(
                         lane.type_id
                     )
                 })?;
-                let field_hash = crate::backend::emit::hash_foreach_field_suffix(&lane.name);
+                let field_name = StateName::of(&lane.name);
                 let length = usize::try_from(lane.element_count).map_err(|_| {
                     format!(
                         "typed collection '{path}' lane '{}' element count {} does not fit usize",
                         lane.name, lane.element_count
                     )
                 })?;
-                claim_jit_storage_slot(
-                    &mut claimed_slots,
-                    kind,
-                    crate::backend::emit::hash_global_path(path),
-                    field_hash,
-                    &lane_label,
-                )?;
                 let address = stasis_dynload::direct_array_storage_slot_address(
                     kind,
-                    crate::backend::emit::hash_global_path(path),
-                    field_hash,
+                    StateName::of(path),
+                    field_name,
                 )?;
                 if provision {
                     let default_bits = initialization_plan
@@ -3412,8 +3341,8 @@ fn build_direct_storage_bindings_with_initialization(
                         .transpose()?;
                     stasis_dynload::provision_direct_array_storage_with_default(
                         kind,
-                        crate::backend::emit::hash_global_path(path),
-                        field_hash,
+                        StateName::of(path),
+                        field_name,
                         length,
                         default_bits,
                     )?;
@@ -3545,33 +3474,6 @@ fn checked_initialization_default_bits(
     let mut padded = [0u8; 8];
     padded[..width].copy_from_slice(&bytes);
     Ok(u64::from_le_bytes(padded))
-}
-
-fn claim_jit_storage_slot(
-    claimed_slots: &mut BTreeMap<(u8, i32, i32), String>,
-    kind: stasis_dynload::JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
-    semantic_lane: &str,
-) -> Result<(), String> {
-    let key = (jit_storage_kind_tag(kind), collection_hash, field_hash);
-    if let Some(previous_lane) = claimed_slots.get(&key) {
-        return Err(format!(
-            "JIT direct storage slot collision for ({kind:?}, {collection_hash}, {field_hash}): semantic lanes '{previous_lane}' and '{semantic_lane}'"
-        ));
-    }
-    claimed_slots.insert(key, semantic_lane.to_string());
-    Ok(())
-}
-
-fn jit_storage_kind_tag(kind: stasis_dynload::JitStorageKind) -> u8 {
-    match kind {
-        stasis_dynload::JitStorageKind::I32 => 0,
-        stasis_dynload::JitStorageKind::F32 => 1,
-        stasis_dynload::JitStorageKind::F64 => 2,
-        stasis_dynload::JitStorageKind::U8 => 3,
-        stasis_dynload::JitStorageKind::U16 => 4,
-    }
 }
 
 fn insert_jit_scalar_binding(
@@ -3760,14 +3662,23 @@ fn builtin_host_symbol_address(symbol: &str) -> Option<usize> {
         | "stasis_jit_gfx_measure_text_cached_height" => {
             function_address(stasis_dynload::stasis_jit_gfx_measure_text_cached_height as *const ())
         }
-        "stasis_jit_sprite_load_from" => {
-            function_address(stasis_dynload::stasis_jit_sprite_load_from as *const ())
+        "stasis_jit_sprite_load_path" => {
+            function_address(stasis_dynload::stasis_jit_sprite_load_path as *const ())
         }
-        "stasis_jit_text_run_load_from" => {
-            function_address(stasis_dynload::stasis_jit_text_run_load_from as *const ())
+        "stasis_jit_gfx_published_generation" => {
+            function_address(stasis_dynload::stasis_jit_gfx_published_generation as *const ())
         }
-        "stasis_jit_text_run_replace_from" => {
-            function_address(stasis_dynload::stasis_jit_text_run_replace_from as *const ())
+        "stasis_jit_sprite_from_indexed" => {
+            function_address(stasis_dynload::stasis_jit_sprite_from_indexed as *const ())
+        }
+        "stasis_jit_sprite_from_rgba" => {
+            function_address(stasis_dynload::stasis_jit_sprite_from_rgba as *const ())
+        }
+        "stasis_jit_text_run_load" => {
+            function_address(stasis_dynload::stasis_jit_text_run_load as *const ())
+        }
+        "stasis_jit_text_run_replace" => {
+            function_address(stasis_dynload::stasis_jit_text_run_replace as *const ())
         }
         "time" | "stasis_time" | "stasis_jit_time" | "stasis_get_time_ms" => {
             function_address(stasis_dynload::stasis_get_time_ms as *const ())
@@ -4028,30 +3939,6 @@ fn builtin_host_symbol_address(symbol: &str) -> Option<usize> {
         "cos_fast" | "stasis_jit_cos_fast" => {
             function_address(stasis_dynload::stasis_jit_cos_fast as *const ())
         }
-        "stasis_jit_global_i32_load" => {
-            function_address(stasis_dynload::stasis_jit_global_i32_load as *const ())
-        }
-        "stasis_jit_global_i32_store" => {
-            function_address(stasis_dynload::stasis_jit_global_i32_store as *const ())
-        }
-        "stasis_jit_global_f32_load" => {
-            function_address(stasis_dynload::stasis_jit_global_f32_load as *const ())
-        }
-        "stasis_jit_global_f32_store" => {
-            function_address(stasis_dynload::stasis_jit_global_f32_store as *const ())
-        }
-        "stasis_jit_global_f64_load" => {
-            function_address(stasis_dynload::stasis_jit_global_f64_load as *const ())
-        }
-        "stasis_jit_global_f64_store" => {
-            function_address(stasis_dynload::stasis_jit_global_f64_store as *const ())
-        }
-        "stasis_jit_collection_i32_load" => {
-            function_address(stasis_dynload::stasis_jit_collection_i32_load as *const ())
-        }
-        "stasis_jit_collection_i32_store" => {
-            function_address(stasis_dynload::stasis_jit_collection_i32_store as *const ())
-        }
         "sys_index_of_u8" | "stasis_jit_sys_index_of_u8" => {
             function_address(stasis_dynload::stasis_jit_sys_index_of_u8 as *const ())
         }
@@ -4144,7 +4031,7 @@ fn seed_fixed_collection_max_length_headers(
 
 fn seed_collection_max_length(path: &str, max_length: i32) {
     let max_length_path = format!("{path}.max_length");
-    stasis_dynload::stasis_jit_global_i32_store(hash_global_path(&max_length_path), max_length);
+    stasis_dynload::stasis_jit_global_i32_store(StateName::of(&max_length_path), max_length);
 }
 
 fn new_stasis_jit_builder() -> Result<JITBuilder, String> {
@@ -4176,23 +4063,6 @@ fn runtime_helper_addresses() -> BTreeMap<String, usize> {
         stasis_jit_print_string,
         stasis_jit_sin_fast,
         stasis_jit_cos_fast,
-        stasis_jit_global_i32_load,
-        stasis_jit_global_i32_store,
-        stasis_jit_global_f32_load,
-        stasis_jit_global_f32_store,
-        stasis_jit_global_f64_load,
-        stasis_jit_global_f64_store,
-        stasis_jit_collection_i32_load,
-        stasis_jit_collection_i32_store,
-        stasis_jit_global_i32_array_load,
-        stasis_jit_global_i32_array_store,
-        stasis_jit_global_i32_array_ptr,
-        stasis_jit_global_f32_array_load,
-        stasis_jit_global_f32_array_store,
-        stasis_jit_global_f32_array_ptr,
-        stasis_jit_global_f64_array_load,
-        stasis_jit_global_f64_array_store,
-        stasis_jit_global_f64_array_ptr,
         stasis_jit_reject_code_swap,
         stasis_jit_debug_frame_enter,
         stasis_jit_debug_frame_leave,
@@ -4246,8 +4116,17 @@ fn compile_function_into_jit_module(
     local_runtime_helper_trampolines: bool,
     debug_instrumentation: bool,
     profile_instrumentation: bool,
-    defined_runtime_helper_trampolines: &mut BTreeSet<String>,
-) -> Result<(JITModule, cranelift_module::FuncId, String, usize), String> {
+    defined_runtime_helper_trampolines: &mut DefinedTrampolines,
+) -> Result<
+    (
+        JITModule,
+        cranelift_module::FuncId,
+        String,
+        usize,
+        Option<JitUnwindEntry>,
+    ),
+    String,
+> {
     let runtime_helper_addresses = local_runtime_helper_trampolines.then(|| {
         let mut addresses = runtime_helper_addresses();
         addresses.extend(
@@ -4264,7 +4143,7 @@ fn compile_function_into_jit_module(
         });
     let clif = Rc::new(RefCell::new(String::new()));
     let clif_capture = Rc::clone(&clif);
-    let (module, function_id, executable_bytes) = compile_function_with_module(
+    let (module, function_id, executable_bytes, unwind) = compile_function_with_module(
         module,
         meta,
         hir,
@@ -4289,19 +4168,18 @@ fn compile_function_into_jit_module(
             *clif_capture.borrow_mut() = function.display().to_string();
         },
         |mut module, function_id, mut context| {
-            module
-                .define_function(function_id, &mut context)
+            let unwind = define_jit_function(&mut module, function_id, &mut context)
                 .map_err(|error| format!("failed to define JIT function {symbol}: {error:?}"))?;
             let executable_bytes = context
                 .compiled_code()
                 .map(|code| code.code_buffer().len())
                 .unwrap_or(0);
             module.clear_context(&mut context);
-            Ok((module, function_id, executable_bytes))
+            Ok((module, function_id, executable_bytes, unwind))
         },
     )?;
     let clif = clif.borrow().clone();
-    Ok((module, function_id, clif, executable_bytes))
+    Ok((module, function_id, clif, executable_bytes, unwind))
 }
 
 #[cfg(test)]
@@ -5706,8 +5584,8 @@ function main(): i32 {
             assert_eq!(
                 stasis_dynload::direct_array_storage_slot_len_for_test(
                     stasis_dynload::JitStorageKind::I32,
-                    hash_global_path("actors"),
-                    crate::backend::emit::hash_foreach_field_suffix("values"),
+                    StateName::of("actors"),
+                    StateName::of("values"),
                 ),
                 Some(capacity as usize),
                 "JIT provisioned typed pool values lane must retain descriptor capacity"
@@ -5765,8 +5643,8 @@ function main(): i32 {
                 assert_eq!(
                     stasis_dynload::direct_array_storage_slot_len_for_test(
                         stasis_dynload::JitStorageKind::U8,
-                        hash_global_path("actors"),
-                        crate::backend::emit::hash_foreach_field_suffix("occupied"),
+                        StateName::of("actors"),
+                        StateName::of("occupied"),
                     ),
                     Some(capacity as usize),
                     "JIT provisioned stable-pool occupied lane must retain descriptor capacity"
@@ -5774,8 +5652,8 @@ function main(): i32 {
                 assert_eq!(
                     stasis_dynload::direct_array_storage_slot_len_for_test(
                         stasis_dynload::JitStorageKind::I32,
-                        hash_global_path("actors"),
-                        crate::backend::emit::hash_foreach_field_suffix("values"),
+                        StateName::of("actors"),
+                        StateName::of("values"),
                     ),
                     Some(capacity as usize),
                     "JIT provisioned stable-pool values lane must retain descriptor capacity"
@@ -5847,8 +5725,8 @@ function main(): i32 {
                         assert_eq!(
                             stasis_dynload::direct_array_storage_slot_len_for_test(
                                 storage_kind,
-                                hash_global_path("collection"),
-                                crate::backend::emit::hash_foreach_field_suffix(field),
+                                StateName::of("collection"),
+                                StateName::of(field),
                             ),
                             Some(capacity as usize),
                             "JIT provisioned {kind} {field} lane must retain descriptor capacity"
@@ -5905,8 +5783,8 @@ function main(): i32 {
                 assert_eq!(
                     stasis_dynload::direct_array_storage_slot_len_for_test(
                         stasis_dynload::JitStorageKind::I32,
-                        hash_global_path("actors"),
-                        crate::backend::emit::hash_foreach_field_suffix("values"),
+                        StateName::of("actors"),
+                        StateName::of("values"),
                     ),
                     Some(capacity as usize),
                     "JIT provisioned typed queue values lane must retain descriptor capacity"
@@ -5968,8 +5846,8 @@ function main(): i32 {
                     assert_eq!(
                         stasis_dynload::direct_array_storage_slot_len_for_test(
                             storage_kind,
-                            hash_global_path("actors"),
-                            crate::backend::emit::hash_foreach_field_suffix(field),
+                            StateName::of("actors"),
+                            StateName::of(field),
                         ),
                         Some(capacity as usize),
                         "JIT provisioned priority-queue {field} lane must retain descriptor capacity"
@@ -6026,8 +5904,8 @@ function main(): i32 {
                 assert_eq!(
                     stasis_dynload::direct_array_storage_slot_len_for_test(
                         stasis_dynload::JitStorageKind::I32,
-                        hash_global_path("actors"),
-                        crate::backend::emit::hash_foreach_field_suffix("values"),
+                        StateName::of("actors"),
+                        StateName::of("values"),
                     ),
                     Some(capacity as usize),
                     "JIT provisioned typed ring-buffer values lane must retain descriptor capacity"
@@ -6087,8 +5965,8 @@ function main(): i32 {
             assert_eq!(
                 stasis_dynload::direct_array_storage_slot_len_for_test(
                     stasis_dynload::JitStorageKind::I32,
-                    hash_global_path(path),
-                    crate::backend::emit::hash_foreach_field_suffix(field),
+                    StateName::of(path),
+                    StateName::of(field),
                 ),
                 Some(expected_len as usize),
                 "provisioned storage length must match {path}.{field} descriptor lane"
@@ -6637,16 +6515,16 @@ function stable_zero_run(): i32 {
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::U8,
-                hash_global_path("typed_stable_zero_exec_147"),
-                crate::backend::emit::hash_foreach_field_suffix("occupied"),
+                StateName::of("typed_stable_zero_exec_147"),
+                StateName::of("occupied"),
             ),
             Some(0)
         );
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::I32,
-                hash_global_path("typed_stable_zero_exec_147"),
-                crate::backend::emit::hash_foreach_field_suffix("values"),
+                StateName::of("typed_stable_zero_exec_147"),
+                StateName::of("values"),
             ),
             Some(0)
         );
@@ -6946,8 +6824,8 @@ function set_zero_run(): i32 {
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::U8,
-                hash_global_path("typed_map_zero_exec_147"),
-                crate::backend::emit::hash_foreach_field_suffix("occupied"),
+                StateName::of("typed_map_zero_exec_147"),
+                StateName::of("occupied"),
             ),
             Some(0)
         );
@@ -7034,8 +6912,8 @@ function set_zero_run(): i32 {
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::U8,
-                hash_global_path("typed_set_zero_exec_147"),
-                crate::backend::emit::hash_foreach_field_suffix("occupied"),
+                StateName::of("typed_set_zero_exec_147"),
+                StateName::of("occupied"),
             ),
             Some(0)
         );
@@ -7065,8 +6943,8 @@ function set_zero_run(): i32 {
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::I32,
-                hash_global_path("typed_pool_zero_exec_147"),
-                crate::backend::emit::hash_foreach_field_suffix("values"),
+                StateName::of("typed_pool_zero_exec_147"),
+                StateName::of("values"),
             ),
             Some(0)
         );
@@ -7675,8 +7553,8 @@ function priority_queue_preflight_max_order(): i32 {
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::I32,
-                hash_global_path("typed_queue_zero_exec_147"),
-                crate::backend::emit::hash_foreach_field_suffix("values"),
+                StateName::of("typed_queue_zero_exec_147"),
+                StateName::of("values"),
             ),
             Some(0)
         );
@@ -8073,8 +7951,8 @@ function ring_zero_run(): i32 {
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::I32,
-                hash_global_path("typed_ring_zero_exec_147"),
-                crate::backend::emit::hash_foreach_field_suffix("values"),
+                StateName::of("typed_ring_zero_exec_147"),
+                StateName::of("values"),
             ),
             Some(0)
         );
@@ -8094,26 +7972,26 @@ function ring_zero_run(): i32 {
         let scores = Box::leak(Box::new([5, 6]));
         let weights = Box::leak(Box::new([1.0]));
         stasis_dynload::register_global_i32_array(
-            hash_global_path("rebound_nums_172"),
-            0,
+            StateName::of("rebound_nums_172"),
+            StateName::NONE,
             nums.as_mut_ptr(),
             nums.len(),
         );
         stasis_dynload::register_global_u8_array(
-            hash_global_path("rebound_bytes_172"),
-            0,
+            StateName::of("rebound_bytes_172"),
+            StateName::NONE,
             bytes.as_mut_ptr(),
             bytes.len(),
         );
         stasis_dynload::register_global_i32_array(
-            hash_global_path("rebound_items_172"),
-            crate::backend::emit::hash_foreach_field_suffix("score"),
+            StateName::of("rebound_items_172"),
+            StateName::of("score"),
             scores.as_mut_ptr(),
             scores.len(),
         );
         stasis_dynload::register_global_f32_array(
-            hash_global_path("rebound_items_172"),
-            crate::backend::emit::hash_foreach_field_suffix("weight"),
+            StateName::of("rebound_items_172"),
+            StateName::of("weight"),
             weights.as_mut_ptr(),
             weights.len(),
         );
@@ -8841,41 +8719,6 @@ function ring_zero_run(): i32 {
             .execute_i32_noarg_by_name("main")
             .expect("execute main");
         assert_eq!(value, 1);
-    }
-
-    #[test]
-    fn jit_process_stages_string_literals_until_runtime_activation() {
-        let mut process = JitProcess::new();
-        let live_id = crate::backend::emit::hash_string_literal("live");
-        let candidate_id = crate::backend::emit::hash_string_literal("candidate");
-        stasis_dynload::upsert_jit_string_literal(live_id, "live");
-        process.upsert_file(
-            "sample.stasis",
-            "function main(): i32 { print_string(\"candidate\"); return 0; }\n",
-        );
-
-        process.compile_staged().expect("staged compile");
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(live_id).as_deref(),
-            Some("live")
-        );
-        assert_eq!(stasis_dynload::jit_string_literal_value(candidate_id), None);
-
-        process
-            .activate_staged_runtime()
-            .expect("runtime activation");
-        assert_eq!(stasis_dynload::jit_string_literal_value(live_id), None);
-        assert_eq!(
-            stasis_dynload::jit_string_literal_value(candidate_id).as_deref(),
-            Some("candidate")
-        );
-
-        process.upsert_file("sample.stasis", "function main(): i32 { return 1; }\n");
-        process.compile_staged().expect("replacement compile");
-        process
-            .activate_staged_runtime()
-            .expect("replacement activation");
-        assert_eq!(stasis_dynload::jit_string_literal_value(candidate_id), None);
     }
 
     #[cfg(windows)]
@@ -10186,7 +10029,7 @@ function main(): i32 { return read(0); }
         process.upsert_file(fixture_path.to_string_lossy().to_string(), source);
         process.compile().expect("compile");
 
-        let snapshot_mode_hash = hash_global_path("snapshot_mode");
+        let snapshot_mode_hash = StateName::of("snapshot_mode");
         stasis_dynload::stasis_jit_global_i32_store(snapshot_mode_hash, 1);
 
         let tick_value = process
@@ -10195,14 +10038,13 @@ function main(): i32 { return read(0); }
         assert_eq!(tick_value, 1);
 
         let pointer_count =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("model_pointer_count"));
+            stasis_dynload::stasis_jit_global_i32_load(StateName::of("model_pointer_count"));
         let escape_down =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("model_escape_down"));
+            stasis_dynload::stasis_jit_global_i32_load(StateName::of("model_escape_down"));
         let first_went_down =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("model_first_went_down"));
-        let first_x = stasis_dynload::stasis_jit_global_f32_load(hash_global_path("model_first_x"));
-        let latched =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("last_tick_code"));
+            stasis_dynload::stasis_jit_global_i32_load(StateName::of("model_first_went_down"));
+        let first_x = stasis_dynload::stasis_jit_global_f32_load(StateName::of("model_first_x"));
+        let latched = stasis_dynload::stasis_jit_global_i32_load(StateName::of("last_tick_code"));
         assert_eq!(pointer_count, 1);
         assert_eq!(escape_down, 1);
         assert_eq!(first_went_down, 1);
@@ -10216,7 +10058,7 @@ function main(): i32 { return read(0); }
             .expect("execute quit tick");
         assert_eq!(quit_tick, -1);
         let quit_latched =
-            stasis_dynload::stasis_jit_global_i32_load(hash_global_path("last_tick_code"));
+            stasis_dynload::stasis_jit_global_i32_load(StateName::of("last_tick_code"));
         assert_eq!(quit_latched, -1);
     }
 
@@ -10538,7 +10380,7 @@ function main(): i32 { return read(0); }
                 "unexpected {function} provenance; summaries={summaries:#?}"
             );
         }
-        // Whole structs and elements share one descriptor addressing path, so mixed
+        // Whole structs and elements share one address rule, so mixed
         // callers need neither a runtime branch nor a runtime lookup.
         let leaf_clif = process.clif_for_function_name("leaf").expect("leaf CLIF");
         assert!(
@@ -11388,7 +11230,7 @@ function main(): i32 { return read(0); }
         );
         process.compile().expect("compile f32 bitcast intrinsics");
         stasis_dynload::stasis_jit_global_f32_store(
-            stasis_dynload::global_path_hash("value"),
+            stasis_dynload::StateName::of("value"),
             -0.0_f32,
         );
         process
@@ -11447,7 +11289,7 @@ function main(): i32 { return read(0); }
         let mut process = JitProcess::new();
         process.upsert_file(
             "sample.stasis",
-            "extern function global_i32_load(path_hash: i32): i32;\nfunction main(): i32 { return global_i32_load(123) + 1; }\n",
+            "extern function print_i32(value: i32): void;\nfunction main(): i32 { print_i32(7); return 1; }\n",
         );
         process.compile().expect("compile");
         let value = process
@@ -11462,7 +11304,7 @@ function main(): i32 { return read(0); }
         let mut process = JitProcess::new();
         process.upsert_file(
             "sample.stasis",
-            "function @extern(\"stasis_jit_global_i32_load\") host_load(path_hash: i32): i32;\nfunction main(): i32 { return host_load(456) + 2; }\n",
+            "function @extern(\"stasis_jit_print_i32\") host_print(value: i32): void;\nfunction main(): i32 { host_print(9); return 2; }\n",
         );
         process.compile().expect("compile");
         let value = process
@@ -12025,10 +11867,10 @@ function main(): i32 { return read(0); }
             "global value: i32;\nfunction main(): i32 { value += 1; return value; }\n",
         );
         process.compile().expect("compile rebind fixture");
-        let path_hash = hash_global_path("value");
+        let name = StateName::of("value");
         let first = Box::leak(Box::new(40));
         let second = Box::leak(Box::new(90));
-        stasis_dynload::register_global_i32_ptr(path_hash, first);
+        stasis_dynload::register_global_i32_ptr(name, first);
         assert_eq!(
             process
                 .execute_i32_noarg_by_name("main")
@@ -12037,7 +11879,7 @@ function main(): i32 { return read(0); }
         );
         {
             let _execution = stasis_dynload::JitExecutionGuard::enter();
-            stasis_dynload::register_global_i32_ptr(path_hash, second);
+            stasis_dynload::register_global_i32_ptr(name, second);
         }
         assert_eq!(
             process
@@ -12046,7 +11888,7 @@ function main(): i32 { return read(0); }
             42
         );
         assert_eq!(*second, 90);
-        stasis_dynload::register_global_i32_ptr(path_hash, second);
+        stasis_dynload::register_global_i32_ptr(name, second);
         assert_eq!(
             process
                 .execute_i32_noarg_by_name("main")
@@ -12146,14 +11988,19 @@ function main(): i32 { return read(0); }
             "global values: i32[2];\nfunction main(): i32 { return values[3]; }\n",
         );
         process.compile().expect("compile resize fixture");
-        let hash = hash_global_path("values");
+        let hash = StateName::of("values");
         let expanded = Box::leak(Box::new([1, 2, 3, 44]));
-        stasis_dynload::register_global_i32_array(hash, 0, expanded.as_mut_ptr(), expanded.len());
+        stasis_dynload::register_global_i32_array(
+            hash,
+            StateName::NONE,
+            expanded.as_mut_ptr(),
+            expanded.len(),
+        );
         assert_eq!(
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::I32,
                 hash,
-                0,
+                StateName::NONE,
             ),
             Some(expanded.len())
         );
@@ -12161,7 +12008,7 @@ function main(): i32 { return read(0); }
         let contracted = Box::leak(Box::new([9]));
         stasis_dynload::register_global_i32_array(
             hash,
-            0,
+            StateName::NONE,
             contracted.as_mut_ptr(),
             contracted.len(),
         );
@@ -12169,7 +12016,7 @@ function main(): i32 { return read(0); }
             stasis_dynload::direct_array_storage_slot_len_for_test(
                 stasis_dynload::JitStorageKind::I32,
                 hash,
-                0,
+                StateName::NONE,
             ),
             Some(expanded.len()),
             "short host backing replaced compiled fixed-array storage"
@@ -14098,8 +13945,8 @@ function main(): i32 { batch.update(0); return 0; }
 
         let host_values = Box::leak(Box::new([0_i32]));
         stasis_dynload::register_global_i32_array(
-            hash_global_path("task175_activation_values"),
-            0,
+            StateName::of("task175_activation_values"),
+            StateName::NONE,
             host_values.as_mut_ptr(),
             host_values.len(),
         );

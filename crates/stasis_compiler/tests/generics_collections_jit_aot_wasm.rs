@@ -263,13 +263,12 @@ fn compile_wasm_fixture(
 }
 
 fn run_wasm_node(module: &WasmProcess, script: &str, label: &str) -> String {
+    // Tests run in parallel, and two can read the same clock value.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let wasm_path = std::env::temp_dir().join(format!(
         "stasis_generics_focused_{}_{}.wasm",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&wasm_path, module.module_bytes()).expect("write focused Wasm fixture");
     let output = Command::new("node")
@@ -923,7 +922,7 @@ fn receiver_compound_assignment_preserves_nested_view_indices_and_owners() {
 }
 
 #[test]
-fn zero_extent_generic_views_have_distinct_tokens_and_trap_without_side_effect_replay() {
+fn zero_extent_generic_views_pass_their_extent_and_trap_without_side_effect_replay() {
     let wasm = compile_wasm_fixture(
         "focused/zero_extent_view_identity.stasis",
         ZERO_EXTENT_VIEW_IDENTITY,
@@ -935,7 +934,7 @@ fn zero_extent_generic_views_have_distinct_tokens_and_trap_without_side_effect_r
         r#"const fs=require('node:fs');
 const module=new WebAssembly.Module(fs.readFileSync(process.argv[1]));
 const seen=[];
-const env={capture:(token,slot)=>{seen[slot]=token;return 0;}};
+const env={capture:(data,len,lengthAddr,charLengthAddr,slot)=>{seen[slot]=data+'/'+len;return 0;}};
 WebAssembly.instantiate(module,{env}).then((instance)=>{
   const e=instance.exports;
   const trapped=(call)=>{try{call();return false;}catch(error){return error instanceof WebAssembly.RuntimeError;}};
@@ -944,13 +943,13 @@ WebAssembly.instantiate(module,{env}).then((instance)=>{
   const counters=e.tick();
   const minusOneTrapped=trapped(()=>e.render(-1));
   const zeroTrapped=trapped(()=>e.render(2));
-  const unique=new Set(seen.slice(0,3)).size===3;
+  const extents=seen.slice(0,3).map(token=>token.split('/')[1]).join(' ')==='0 0 2';
   const returned=seen[3]===seen[0];
-  process.stdout.write([e.__stasis_collection_view_abi_version.value,digest,unique,returned,writeTrapped,counters,minusOneTrapped,zeroTrapped].join(','));
+  process.stdout.write([e.__stasis_collection_view_abi_version.value,digest,extents,returned,writeTrapped,counters,minusOneTrapped,zeroTrapped].join(','));
 }).catch((error)=>{console.error(error);process.exit(1);});"#,
         "zero-extent generic view identity",
     );
-    assert_eq!(output, "2,16,true,true,true,11,true,true");
+    assert_eq!(output, "3,16,true,true,true,11,true,true");
 }
 
 #[test]
@@ -1082,7 +1081,7 @@ fn generic_collection_sample_tests_pass_in_the_production_jit_shape() {
         507
     );
     assert_eq!(
-        stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::global_path_hash(
+        stasis_dynload::stasis_jit_global_i32_load(stasis_dynload::StateName::of(
             "math_oracle_raw_digest_value"
         )),
         EXPECTED_MATH_ORACLE_RAW_DIGEST,

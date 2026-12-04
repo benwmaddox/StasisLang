@@ -1,9 +1,8 @@
 use stasis_compiler::backend::jit::JitProcess;
-use stasis_compiler::backend::wasm::{wasm_global_hash, WasmProcess};
+use stasis_compiler::backend::wasm::WasmProcess;
 use stasis_compiler::backend::EngineEntrypoints;
 use stasis_dynload::{
-    global_path_hash, register_global_f32_array, register_global_i32_array,
-    register_global_u8_array,
+    register_global_f32_array, register_global_i32_array, register_global_u8_array, StateName,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,20 +116,20 @@ fn typed_presentation_list_preserves_order_in_jit_and_compiles_for_wasm() {
     let mut f32s = vec![0.0; 146_564];
     let mut u8s = vec![0; 65_536];
     register_global_i32_array(
-        global_path_hash("gfx_cmd_i32"),
-        0,
+        StateName::of("gfx_cmd_i32"),
+        stasis_dynload::StateName::NONE,
         i32s.as_mut_ptr(),
         i32s.len(),
     );
     register_global_f32_array(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        stasis_dynload::StateName::NONE,
         f32s.as_mut_ptr(),
         f32s.len(),
     );
     register_global_u8_array(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        stasis_dynload::StateName::NONE,
         u8s.as_mut_ptr(),
         u8s.len(),
     );
@@ -163,20 +162,20 @@ fn negotiated_render_entry_owns_publication_and_rejects_invalid_construction() {
     let mut f32s = vec![0.0; 146_564];
     let mut u8s = vec![0; 65_536];
     register_global_i32_array(
-        global_path_hash("gfx_cmd_i32"),
-        0,
+        StateName::of("gfx_cmd_i32"),
+        stasis_dynload::StateName::NONE,
         i32s.as_mut_ptr(),
         i32s.len(),
     );
     register_global_f32_array(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        stasis_dynload::StateName::NONE,
         f32s.as_mut_ptr(),
         f32s.len(),
     );
     register_global_u8_array(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        stasis_dynload::StateName::NONE,
         u8s.as_mut_ptr(),
         u8s.len(),
     );
@@ -270,10 +269,11 @@ fn negotiated_render_entry_owns_publication_and_rejects_invalid_construction() {
     assert_eq!(i32s[24], 1);
 
     let mut wasm = configured_wasm(FIXTURE_PATH, FIXTURE);
+    // Exports every global by name, so the probe sets `render_mode` directly.
+    wasm.set_debug_symbols(true);
     wasm.compile()
         .expect("compile negotiated construction fixture for Wasm");
     let i32_offset = wasm.memory_layout()["gfx_cmd_i32"].offset;
-    let render_mode_hash = wasm_global_hash("render_mode");
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -295,7 +295,7 @@ WebAssembly.instantiate(module, {env}).then(instance => {
   const e = instance.exports;
   const i32 = new Int32Array(e.memory.buffer, Number(process.argv[2]), 67888);
   const run = mode => {
-    e.__stasis_global_set_i32(Number(process.argv[3]), mode);
+    e.render_mode.value = mode;
     e.gfx_cmd_construction_reset();
     const result = e.gfx_cmd_construction_finish(e.render());
     return [result, i32[2], i32[24], i32[10]];
@@ -308,7 +308,6 @@ WebAssembly.instantiate(module, {env}).then(instance => {
         .args(["-e", script])
         .arg(&wasm_path)
         .arg(i32_offset.to_string())
-        .arg(render_mode_hash.to_string())
         .output()
         .expect("execute negotiated Wasm fixture");
     let _ = fs::remove_file(&wasm_path);

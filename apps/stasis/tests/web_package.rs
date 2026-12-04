@@ -310,12 +310,6 @@ function literal_bytes_ok(): i32 {
     if (literal_utf8_byte("é", 1) != 169) {
         return 0;
     }
-    if (literal_utf8_byte("é", 2) != 0) {
-        return 0;
-    }
-    if (literal_utf8_byte("é", -1) != 0) {
-        return 0;
-    }
     return 1;
 }
 
@@ -545,7 +539,7 @@ function render(): i32 {
     let output = package(&workspace, Path::new("build/web-package"));
     let runtime = fs::read_to_string(output.join("game.js")).expect("byte memcpy runtime");
     let game = runtime_config(&runtime);
-    assert_eq!(game["collectionViewAbiVersion"], serde_json::json!(2));
+    assert_eq!(game["collectionViewAbiVersion"], serde_json::json!(3));
     for path in ["source", "destination"] {
         assert_eq!(
             game["memory"][path]["byte_backed"],
@@ -553,17 +547,13 @@ function render(): i32 {
             "release metadata omitted byte-backed marker for {path}"
         );
         assert!(
-            game["memory"][path]["handle"].as_i64().is_some(),
-            "release metadata omitted collection handle for {path}"
-        );
-        assert!(
             game["memory"][path]["offset"].as_u64().is_some(),
             "release metadata omitted physical memory offset for {path}"
         );
     }
     assert_ne!(
-        game["memory"]["source"]["handle"],
-        game["memory"]["destination"]["handle"]
+        game["memory"]["source"]["offset"],
+        game["memory"]["destination"]["offset"]
     );
     let execution = execute_web_main(&output.join("game.wasm"));
     assert!(

@@ -19,6 +19,16 @@ extern void stasis_aot_bind_runtime_globals(void);
 extern int32_t stasis_mobile_main_entry(void);
 extern int32_t stasis_mobile_tick_entry(void);
 extern int32_t stasis_mobile_render_entry(void);
+extern int32_t stasis_state_scalar__seam_audio_event_order;
+extern int32_t stasis_state_scalar__seam_audio_handle;
+extern int32_t stasis_state_scalar__seam_cached_handle;
+extern int32_t stasis_state_scalar__seam_effect_handle;
+extern int32_t stasis_state_scalar__seam_effect_played;
+extern int32_t stasis_state_scalar__seam_font_handle;
+extern int32_t stasis_state_scalar__seam_music_handle;
+extern int32_t stasis_state_scalar__seam_music_played;
+extern int32_t stasis_state_scalar__seam_sprite_handle;
+extern int32_t stasis_state_scalar__seam_voice_handle;
 extern int stasis_set_asset_root(const char *path);
 extern int stasis_init_window(int width, int height, const char *title);
 extern void stasis_gfx_submit_u8(int32_t *i32s, const float *f32s, const uint8_t *u8s);
@@ -33,15 +43,6 @@ extern int stasis_host_copy_runtime_error(char *output, size_t output_size);
 float stasis_gfx_measure_text_cached_height(int handle) {
     (void)handle;
     return 0.0f;
-}
-
-static int32_t hash_path(const char *text) {
-    uint32_t hash = 2166136261u;
-    while (*text != '\0') {
-        hash ^= (uint8_t)*text++;
-        hash *= 16777619u;
-    }
-    return (int32_t)hash;
 }
 
 static int near(float actual, float expected) {
@@ -183,30 +184,27 @@ int main(int argc, char **argv) {
     CHECK(stasis_mobile_main_entry() == 0);
     for (int tick = 0; tick < 1000; tick++) {
         CHECK(stasis_mobile_tick_entry() == 0);
-        if (stasis_jit_global_i32_load(hash_path("seam_audio_event_order")) == 12) {
+        if (stasis_state_scalar__seam_audio_event_order == 12) {
             break;
         }
         stasis_sleep_ms(1);
     }
-    CHECK(stasis_jit_global_i32_load(hash_path("seam_audio_event_order")) == 12);
-    CHECK(stasis_jit_global_i32_load(hash_path("seam_music_handle")) > 0);
-    CHECK(stasis_jit_global_i32_load(hash_path("seam_effect_handle")) > 0);
-    CHECK(stasis_jit_global_i32_load(hash_path("seam_music_played")) == 1);
-    CHECK(stasis_jit_global_i32_load(hash_path("seam_effect_played")) == 1);
+    CHECK(stasis_state_scalar__seam_audio_event_order == 12);
+    CHECK(stasis_state_scalar__seam_music_handle > 0);
+    CHECK(stasis_state_scalar__seam_effect_handle > 0);
+    CHECK(stasis_state_scalar__seam_music_played == 1);
+    CHECK(stasis_state_scalar__seam_effect_played == 1);
     CHECK(stasis_mobile_render_entry() == 0);
 
-    gfx_i32 = stasis_jit_global_i32_array_ptr(hash_path("gfx_cmd_i32"), 0, 67888);
-    gfx_f32 = stasis_jit_global_f32_array_ptr(hash_path("gfx_cmd_f32"), 0, 146564);
-    gfx_u8 = stasis_jit_global_u8_array_ptr(hash_path("gfx_cmd_u8"), 0, 65536);
+    gfx_i32 = stasis_mobile_host_globals()->gfx_cmd_i32;
+    gfx_f32 = stasis_mobile_host_globals()->gfx_cmd_f32;
+    gfx_u8 = stasis_mobile_host_globals()->gfx_cmd_u8;
     CHECK(gfx_i32 != NULL && gfx_f32 != NULL && gfx_u8 != NULL);
     CHECK(gfx_i32[4] == 1 && gfx_i32[7] == 2 && gfx_i32[22] == 3);
     CHECK(memcmp(gfx_u8, "BUNDLE", 6) == 0);
-    const int32_t sprite_handle =
-        stasis_jit_global_i32_load(hash_path("seam_sprite_handle"));
-    const int32_t font_handle =
-        stasis_jit_global_i32_load(hash_path("seam_font_handle"));
-    const int32_t cached_handle =
-        stasis_jit_global_i32_load(hash_path("seam_cached_handle"));
+    const int32_t sprite_handle = stasis_state_scalar__seam_sprite_handle;
+    const int32_t font_handle = stasis_state_scalar__seam_font_handle;
+    const int32_t cached_handle = stasis_state_scalar__seam_cached_handle;
     CHECK(sprite_handle > 0 && font_handle > 0 && cached_handle > 0);
     const uint32_t expected_trace =
         it015_expected_frame_trace(sprite_handle, font_handle, cached_handle);
@@ -272,13 +270,13 @@ int main(int argc, char **argv) {
         sprite_handle,
         font_handle,
         cached_handle,
-        stasis_jit_global_i32_load(hash_path("seam_audio_handle")),
-        stasis_jit_global_i32_load(hash_path("seam_voice_handle")),
-        stasis_jit_global_i32_load(hash_path("seam_music_handle")),
-        stasis_jit_global_i32_load(hash_path("seam_effect_handle")),
-        stasis_jit_global_i32_load(hash_path("seam_audio_event_order")),
-        stasis_jit_global_i32_load(hash_path("seam_music_played")),
-        stasis_jit_global_i32_load(hash_path("seam_effect_played")),
+        stasis_state_scalar__seam_audio_handle,
+        stasis_state_scalar__seam_voice_handle,
+        stasis_state_scalar__seam_music_handle,
+        stasis_state_scalar__seam_effect_handle,
+        stasis_state_scalar__seam_audio_event_order,
+        stasis_state_scalar__seam_music_played,
+        stasis_state_scalar__seam_effect_played,
         actual_trace,
         output[2], output[3], diagnostic);
     stasis_audio_assets_release(&repeat_store, repeat_music);

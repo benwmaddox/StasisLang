@@ -15,7 +15,7 @@ use crate::frontend::module_graph::ModuleGraph;
 use crate::frontend::parser::{parse_top_level_extern_functions, parse_top_level_type_layout};
 use crate::frontend::types::{
     TypeCategory, TypeId, TypeTable, TypedCollectionDescriptor, TypedCollectionKind, TYPE_ID_BOOL,
-    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_VOID,
+    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_I64, TYPE_ID_U32, TYPE_ID_VOID,
 };
 use crate::ir::hir::{
     asset_path_call, AssignOp, AssignTarget, ComparisonOp, CompileTimeValueId,
@@ -989,6 +989,50 @@ fn semantic_builtin_call_result(
         return Ok(None);
     }
     let name = target.rsplit_once('.').map_or(target, |(_, name)| name);
+    if name == "enum_from_i32" || name == "enum_has_i32" {
+        // enum_from_i32(value, fallback): Enum / enum_has_i32(example, value): bool.
+        let [first, second] = args else {
+            return Err(format!(
+                "compiler intrinsic '{name}' expects 2 argument(s), found {}",
+                args.len()
+            ));
+        };
+        let (value, enum_argument, enum_role) = if name == "enum_from_i32" {
+            (first, second, "an enum fallback as its second argument")
+        } else {
+            (second, first, "an enum as its first argument")
+        };
+        let enum_type = semantic_expression_type(enum_argument, context, local_types)
+            .filter(|type_id| is_enum_type(*type_id, context))
+            .ok_or_else(|| format!("compiler intrinsic '{name}' requires {enum_role}"))?;
+        if semantic_expression_type(value, context, local_types) != Some(TYPE_ID_I32) {
+            return Err(format!(
+                "compiler intrinsic '{name}' requires an i32 value to convert"
+            ));
+        }
+        return Ok(Some(if name == "enum_from_i32" {
+            enum_type
+        } else {
+            TYPE_ID_BOOL
+        }));
+    }
+    if name == "enum_to_i32" {
+        let [argument] = args else {
+            return Err(format!(
+                "compiler intrinsic 'enum_to_i32' expects 1 argument(s), found {}",
+                args.len()
+            ));
+        };
+        let found = semantic_expression_type(argument, context, local_types).ok_or_else(|| {
+            "compiler intrinsic 'enum_to_i32' argument 1 type could not be inferred".to_string()
+        })?;
+        if !is_enum_type(found, context) {
+            return Err(format!(
+                "compiler intrinsic 'enum_to_i32' requires an enum argument, found type {found}"
+            ));
+        }
+        return Ok(Some(TYPE_ID_I32));
+    }
     let signature = match name {
         "i32_to_f32" => Some((&[TYPE_ID_I32][..], TYPE_ID_F32)),
         "f32_to_i32" | "f32_to_bits" => Some((&[TYPE_ID_F32][..], TYPE_ID_I32)),
@@ -1001,6 +1045,9 @@ fn semantic_builtin_call_result(
         "f32_min" | "f32_max" => Some((&[TYPE_ID_F32, TYPE_ID_F32][..], TYPE_ID_F32)),
         "f64_min" | "f64_max" => Some((&[TYPE_ID_F64, TYPE_ID_F64][..], TYPE_ID_F64)),
         "fixed32_from_i32" | "fixed32_to_i32" => Some((&[TYPE_ID_I32][..], TYPE_ID_I32)),
+        "i32_to_i64" => Some((&[TYPE_ID_I32][..], TYPE_ID_I64)),
+        "u32_to_i64" => Some((&[TYPE_ID_U32][..], TYPE_ID_I64)),
+        "i64_to_i32" => Some((&[TYPE_ID_I64][..], TYPE_ID_I32)),
         "fixed32_mul" | "fixed32_div" | "fixed32_from_ratio" => {
             Some((&[TYPE_ID_I32, TYPE_ID_I32][..], TYPE_ID_I32))
         }
@@ -1027,7 +1074,7 @@ fn semantic_builtin_call_result(
                     &format!("compiler intrinsic '{name}' argument {}", index + 1),
                     *expected,
                     found,
-                    context.types,
+                    context,
                 ));
             }
         }
@@ -1583,12 +1630,12 @@ fn validate_statements(
                     ));
                 }
                 if let (Some(expected), Some(found)) = (*type_id, expression_type) {
-                    if !assignment_types_compatible(expected, found, context.types) {
+                    if !assignment_types_compatible(expected, found, context) {
                         return Err(type_mismatch(
                             &format!("let binding '{name}'"),
                             expected,
                             found,
-                            context.types,
+                            context,
                         ));
                     }
                 }
@@ -1624,13 +1671,12 @@ fn validate_statements(
                                 "typed collection values cannot be used in assignments".to_string()
                             );
                         }
-                        if !assignment_types_compatible(target_type, expression_type, context.types)
-                        {
+                        if !assignment_types_compatible(target_type, expression_type, context) {
                             return Err(type_mismatch(
                                 "assignment",
                                 target_type,
                                 expression_type,
-                                context.types,
+                                context,
                             ));
                         }
                     }
@@ -1809,12 +1855,12 @@ fn validate_statements(
                                 .to_string(),
                         );
                     }
-                    if !assignment_types_compatible(return_type, expression_type, context.types) {
+                    if !assignment_types_compatible(return_type, expression_type, context) {
                         return Err(type_mismatch(
                             "return expression",
                             return_type,
                             expression_type,
-                            context.types,
+                            context,
                         ));
                     }
                 }
@@ -3394,11 +3440,31 @@ fn semantic_expression_type_with_expected(
     }) {
         return Some(expected);
     }
+    // An `i64` context also takes integer literals and arithmetic on them: they
+    // are typed `i32` otherwise, and `i32` never converts to `i64` implicitly.
+    if expected == Some(TYPE_ID_I64) && is_integer_literal_tree(expression) {
+        return Some(TYPE_ID_I64);
+    }
     let inferred = semantic_expression_type(expression, context, local_types);
     if expected == Some(TYPE_ID_F64) && inferred == Some(TYPE_ID_F32) {
         return Some(TYPE_ID_F64);
     }
     inferred
+}
+
+/// Integer literals joined by unary and binary integer operators.
+fn is_integer_literal_tree(expression: &SimpleExpr) -> bool {
+    match expression {
+        SimpleExpr::Int(_) => true,
+        SimpleExpr::Unary {
+            op: ExprUnaryOp::Negate | ExprUnaryOp::BitwiseNot,
+            operand,
+        } => is_integer_literal_tree(operand),
+        SimpleExpr::Binary { lhs, rhs, .. } => {
+            is_integer_literal_tree(lhs) && is_integer_literal_tree(rhs)
+        }
+        _ => false,
+    }
 }
 
 fn contextual_ascii_literal_type(
@@ -4084,7 +4150,7 @@ fn typed_collection_operation(
                 &format!("{target} {argument_name} argument"),
                 expected_type,
                 value_type,
-                context.types,
+                context,
             ));
         }
     }
@@ -4236,7 +4302,22 @@ fn validate_condition_access(
     match condition {
         SimpleCondition::Comparison { lhs, rhs, .. } => {
             validate_expression_access(lhs, context, local_types)?;
-            validate_expression_access(rhs, context, local_types)
+            validate_expression_access(rhs, context, local_types)?;
+            let lhs_type = semantic_expression_type(lhs, context, local_types);
+            let rhs_type = semantic_expression_type(rhs, context, local_types);
+            for (enum_side, other_side) in [(lhs_type, rhs_type), (rhs_type, lhs_type)] {
+                let Some(enum_type) = enum_side.filter(|type_id| is_enum_type(*type_id, context))
+                else {
+                    continue;
+                };
+                if other_side != Some(enum_type) {
+                    return Err(format!(
+                        "comparison with enum {} requires the same enum on both sides; convert with enum_to_i32 to compare integers",
+                        type_name(enum_type, context.types)
+                    ));
+                }
+            }
+            Ok(())
         }
         SimpleCondition::Expr(expression) => {
             validate_expression_access(expression, context, local_types)
@@ -4277,6 +4358,20 @@ fn validate_expression_access_with_expected(
         );
     }
 
+    // Only an `i64` context may take a literal beyond `i32`; an `i32` context
+    // keeps the strict lane check that the operand-level tolerance relaxes.
+    if expected == Some(TYPE_ID_I32)
+        && expression.is_contextual_integer_expression()
+        && expression.contextual_integer_literal_value().is_some()
+    {
+        return validate_contextual_integer_expression_lane(
+            expression,
+            TYPE_ID_I32,
+            context,
+            local_types,
+        );
+    }
+
     match expression {
         SimpleExpr::Condition(condition) => {
             validate_condition_access(condition, context, local_types)
@@ -4288,8 +4383,10 @@ fn validate_expression_access_with_expected(
             nested_index,
         } => {
             validate_expression_access(index, context, local_types)?;
+            reject_enum_as_integer(index, "an index", context, local_types)?;
             if let Some(nested_index) = nested_index {
                 validate_expression_access(nested_index, context, local_types)?;
+                reject_enum_as_integer(nested_index, "an index", context, local_types)?;
             }
             if is_typed_collection_path_or_descendant(collection_path, context, local_types)
                 || is_typed_collection_path_or_descendant(
@@ -4349,6 +4446,15 @@ fn validate_expression_access_with_expected(
             match semantic_builtin_call_result(target, args, context, local_types) {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) => {}
+                // The enum intrinsics have one diagnostic for every backend.
+                Err(message)
+                    if matches!(
+                        target.as_str(),
+                        "enum_to_i32" | "enum_from_i32" | "enum_has_i32"
+                    ) =>
+                {
+                    return Err(message)
+                }
                 // Other compiler intrinsics and host calls retain their
                 // backend-owned diagnostics; the f32 math signatures above
                 // are validated here before reachability pruning.
@@ -4377,18 +4483,28 @@ fn validate_expression_access_with_expected(
             }
         }
         SimpleExpr::Unary { op, operand } => {
+            reject_enum_as_integer(operand, "an operator", context, local_types)?;
             if expression.is_contextual_integer_expression() {
-                return validate_contextual_integer_expression_lane(
+                let checked = validate_contextual_integer_expression_lane(
                     expression,
                     TYPE_ID_I32,
                     context,
                     local_types,
                 );
+                // A negative literal beyond `i32` may be an `i64` operand. Its
+                // lane comes from the enclosing context, and code generation
+                // rejects it there when that lane cannot hold it.
+                return match (checked, expression.contextual_integer_literal_value()) {
+                    (Err(_), Some(_)) => Ok(()),
+                    (checked, _) => checked,
+                };
             }
             validate_expression_access(operand, context, local_types)?;
             unary_result_type(*op, operand, context, local_types, &BTreeMap::new()).map(|_| ())
         }
         SimpleExpr::Binary { lhs, op, rhs } => {
+            reject_enum_as_integer(lhs, "an operator", context, local_types)?;
+            reject_enum_as_integer(rhs, "an operator", context, local_types)?;
             if !op.requires_integer_operands() {
                 validate_expression_access(lhs, context, local_types)?;
                 validate_expression_access(rhs, context, local_types)?;
@@ -4539,7 +4655,7 @@ fn validate_f32_math_intrinsic_signature(
             &format!("math intrinsic '{target}' argument"),
             TYPE_ID_F32,
             actual_type,
-            context.types,
+            context,
         ));
     }
     Ok(true)
@@ -4614,16 +4730,64 @@ fn validate_contextual_integer_expression_lane(
 fn assignment_types_compatible(
     target_type: TypeId,
     expression_type: TypeId,
-    types: &TypeTable,
+    context: &AnalysisContext<'_>,
 ) -> bool {
-    types.assignment_types_are_compatible(target_type, expression_type)
+    // docs/spec.md section 8: an enum only exchanges values with itself.
+    if target_type != expression_type
+        && (is_enum_type(target_type, context) || is_enum_type(expression_type, context))
+    {
+        return false;
+    }
+    context
+        .types
+        .assignment_types_are_compatible(target_type, expression_type)
 }
 
-fn type_mismatch(subject: &str, expected: TypeId, found: TypeId, types: &TypeTable) -> String {
+/// Whether `type_id` is a declared enum: a nominal type that owns member constants.
+fn is_enum_type(type_id: TypeId, context: &AnalysisContext<'_>) -> bool {
+    // SpriteRef is compiler-owned and keeps its own sealed-handle rules.
+    !context.types.is_sealed_sprite_ref(type_id)
+        && context
+            .types
+            .type_info(type_id)
+            .is_some_and(|info| info.category == TypeCategory::Named)
+        && context
+            .constant_types
+            .values()
+            .any(|owner| *owner == type_id)
+}
+
+/// Rejects an enum value where `usage` needs an integer.
+fn reject_enum_as_integer(
+    expression: &SimpleExpr,
+    usage: &str,
+    context: &AnalysisContext<'_>,
+    local_types: &BTreeMap<String, TypeId>,
+) -> Result<(), String> {
+    match semantic_expression_type(expression, context, local_types) {
+        Some(type_id) if is_enum_type(type_id, context) => Err(format!(
+            "{usage} cannot use enum {} as an integer; convert it with enum_to_i32",
+            type_name(type_id, context.types)
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn type_mismatch(
+    subject: &str,
+    expected: TypeId,
+    found: TypeId,
+    context: &AnalysisContext<'_>,
+) -> String {
+    let hint = if is_enum_type(found, context) && expected == TYPE_ID_I32 {
+        "; convert it with enum_to_i32"
+    } else {
+        ""
+    };
     format!(
-        "{subject} expected {} expression but found {}",
-        type_name(expected, types),
-        type_name(found, types)
+        "{subject} expected {} expression but found {}{hint}",
+        type_name(expected, context.types),
+        type_name(found, context.types)
     )
 }
 
@@ -6574,11 +6738,17 @@ fn builtin_host_effect(target: &str) -> Option<&'static str> {
 fn is_pure_intrinsic(target: &str) -> bool {
     matches!(
         target,
-        "fixed32_from_i32"
+        "enum_to_i32"
+            | "enum_from_i32"
+            | "enum_has_i32"
+            | "fixed32_from_i32"
             | "fixed32_to_i32"
             | "fixed32_mul"
             | "fixed32_div"
             | "fixed32_from_ratio"
+            | "i32_to_i64"
+            | "u32_to_i64"
+            | "i64_to_i32"
             | "i32_to_f32"
             | "f32_to_i32"
             | "f32_sqrt"

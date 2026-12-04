@@ -5,8 +5,7 @@
 A field access in compiled Stasis code is index arithmetic on an address the code already holds,
 followed by one load or store. No compiled access looks storage up by name, and none goes through
 a table. This applies to struct parameters (`self: Frame`, `enemy: Enemy`), array parameters
-(`values: i32[]`, `all: Enemy[]`) and direct global access, in JIT and AOT. Wasm already lays
-globals out in linear memory at compile-time offsets.
+(`values: i32[]`, `all: Enemy[]`) and direct global access, in JIT, AOT and Wasm.
 
 The first Stasis compiler (C#, December 2025) planned field offsets this way. The Rust rewrite moved
 to per-field storage looked up by name hash (struct-view ABI, March 2026). This document restores the
@@ -53,8 +52,8 @@ The block is aligned to 8 bytes.
   callers that pass only whole structs, the compiler knows `len = 1` and `index = 0`, and the
   address is `base + W_k`.
 - A nested view (`self.player`, `self.pointers[j]`) is plain arithmetic on the parent's base.
-- An array parameter is `{data, len}`: the first element's address and the element count. For now
-  it also carries the array's name hash for host externs (see Status).
+- An array parameter is `{data, len}`: the first element's address and the element count, plus
+  the addresses of its `.length` and `.char_length` cells.
 
 ## Storage and the runtime
 
@@ -67,19 +66,24 @@ field by name. Only compiled guest code changes.
   block as a constant, so a field access is one load. This holds because a block never moves, a
   block lane never grows in place, and a layout change gives a new block and re-lowers every
   function. A global outside any struct is not in a block and still goes through its slot.
-- **AOT:** one data object per instance, initialized with the defaults at their offsets. Startup
-  registration records each field's address inside it.
+- **AOT:** one data object per instance, initialized with the defaults at their offsets.
 - **Hot swap:** a layout change allocates new blocks and copies values field by field, as
   migration does now. Every function that bakes an offset or a block address depends on the layout
   digest, so the swap re-lowers it.
+
+Packaged games register nothing at startup and contain no registry. The mobile runtime gets the
+globals it uses every frame as addresses, in `StasisHostGlobals`. In development builds, seeding,
+migration, inspect, replay and the Android Workshop find a global by its exact name (`StateName`).
 
 ## Not in blocks
 
 The following keep their own storage and are not addressable through a struct view:
 
 - storage the host binds (input tables, graphics command buffers);
-- typed collections (pools, maps, queues);
-- text arrays, until text headers have offsets.
+- typed collections (pools, maps, queues).
+
+A struct's text bytes (`hud: ascii[48]`) are a lane of its block, but its `.length` cells are outside
+the block. A struct view reaches the bytes (`self.hud[i]`), not the length.
 
 A struct that contains one of these is rejected as a view parameter with a clear diagnostic. There
 is no hashed fallback.
@@ -90,22 +94,56 @@ is no hashed fallback.
    activates it with defaults when the generation goes live. A fresh block takes over each field's
    current values, so growth keeps the old rows. Snapshot and rollback copy whole blocks.
    Activation checks that every block field's registry entry and slot point into the block.
-   Compiled code uses block addresses as constants, and JIT view descriptor entries hold the
-   field's address in the block instead of its slot.
-2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<hash>_<digest>`) holding
-   the defaults at their offsets. A covered field binds to `block symbol + offset`, and startup
-   registration records it there. Standalone executables define the blocks in their storage
+   Compiled code uses block addresses as constants.
+2. Done: AOT blocks. Each block is one data object (`stasis_state_block_<instance>_<digest>`) holding
+   the defaults at their offsets. A covered field binds to `block symbol + offset`. Standalone executables define the blocks in their storage
    object. Bundle and Android builds define them in the generated C storage, from
    `ProgramSnapshot::state_blocks()`, with the same bytes. The replay snapshot bridge reads and
    writes a block-held field at its place inside the block.
-3. Base + offset lowering: views become `{base, index, len}`, and the descriptor tables are
-   removed. Host-bound externs look the instance's path hash up from the base address.
-4. Array parameters by address. Done for arrays of `i32`, `bool`, `u32`, `f32` and `f64`: the
-   parameter is `{hash, data, len}`. The callee loads and stores at `data + index x width` after one
-   bounds check against `len`, and `.max_length` is `len`. The caller supplies `data` and `len`
-   from the array's storage, or passes its own parameter's words on. `hash` is the array's name
-   hash and is used only when the array goes to a host extern, which still takes it by name; it
-   goes away when host externs take addresses.
-   Still by name hash: `u8[]`, `u16[]` and text (`ascii[]`, `utf8[]`). Text and string literals are
-   passed where `u8[]` is expected, and a text value's length lives in separate scalars, so these
-   need text headers in blocks first.
+3. Done: base + offset lowering. A native view is `{base, index, len}`, and an array-of-structs
+   parameter is `{base, len}`. The descriptor tables are deleted. Native and Wasm code take every
+   offset from the same layout code (`state_blocks.rs`).
+4. Array parameters by address. Done for arrays of `u8`, `u16`, `i32`, `bool`, `u32`, `f32`,
+   `f64` and enums (an enum value is an `i32`) and for text (`ascii[]`, `utf8[]`): the parameter is
+   `{data, len, length, char_length}`. The callee loads and stores at
+   `data + index x width` after one bounds check against `len`, and `.max_length` is `len`.
+   `length` and `char_length` are the addresses of the array's `.length` and `.char_length` cells,
+   so reading or setting them is one load or store. For text other than `utf8`, `char_length` is
+   the `.length` cell. The caller supplies the words from the array's storage, or passes its own
+   parameter's words on. Native code carries no name hash for an array.
+   Text shares the `u8[]` ABI because text is passed where `u8[]` is expected. A string literal
+   has no storage, so it is passed as constant data: a writable copy that starts with its
+   `.length` and `.char_length` (two `i32`) and then holds its bytes. The JIT bakes in the address
+   of a process-lifetime copy; AOT emits a data object. A write through such a parameter changes
+   only that copy.
+   A function that returns an array returns nothing and writes its four words to a record the
+   caller passes as a hidden last parameter (four values do not fit in return registers). The JIT
+   test runner reads a test's returned message from that record. Such
+   a function is never expanded inline. Any other array expression is a compile error. The
+   emitter no longer imports any runtime helper that finds storage by name hash: a global, array
+   element or field without direct storage is a compile error.
+   `crates/stasis_compiler/tests/no_name_hash_lookups.rs` checks the AOT objects of the Brickout
+   Defense and Swarm Field samples for such calls.
+5. Done: Wasm struct views. Wasm lays each root struct instance and struct collection out as a
+   block in linear memory (never at offset 0, which hosts read as "none"). A view is
+   `{block offset, index, len}` and every field is `base + len x W + index x row`, including
+   nested structs and array-of-struct members reached through `self`. The compare chains that
+   picked a field's storage by the view's base are gone. A struct type with an instance outside
+   any block is a compile error when used as a view. The web host reads view fields at their
+   offsets (`collectionViewAbiVersion` 3). Enum fields are `i32` members in every target's blocks.
+6. Done: Wasm arrays by address. An array argument is four `i32` words, `{data, len, length,
+   char_length}`, and a function that returns an array returns four values. Each string literal
+   sits in memory as `{length, char_length}` and then its bytes, so a literal is passed like any
+   array (`binding.offset` still points at the bytes). The `.length` and `.char_length` cells of
+   top-level text globals are memory cells, and the web host reads them at their offsets. The
+   lookups that found an array's storage, length cell or literal bytes by handle are deleted.
+7. Done: host externs take arrays by address (`docs/host_extern_arrays.md`). Every array or text
+   argument of a host extern is the array's words without the hash: `{data, len, length,
+   char_length}`, pointers in native code and memory offsets in Wasm. The native, Android and
+   web hosts read and write the array in place; their name-hash and literal-id resolvers are
+   deleted. A string literal is a constant copy that any array operation may read, including the
+   bulk byte operations, which check the range against `len`.
+8. Done: a host extern's struct parameter is one address per field, in field-name order
+   (`docs/host_extern_arrays.md`). The native lowering passed the struct's path hash, and the
+   hosts looked each field up by name (native) or through a base-to-path table (web); both are
+   deleted. Only scalar fields are allowed. Sprites pass a handle back instead of a struct.

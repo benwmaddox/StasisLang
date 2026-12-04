@@ -7,6 +7,22 @@ global fallback_owner: Sprite;
 global fallback_ref: SpriteRef;
 global font: i32;
 global label: TextRun;
+// A sprite painted by the game: the host keeps no copy, so it is published
+// again whenever the host reports that published pixels were lost.
+global painted_pixels: u8[4096];
+global painted_palette: i32[2];
+global painted: Sprite;
+global painted_generation: i32;
+
+function publish_painted(): bool {
+    painted_palette[0] = 0;
+    painted_palette[1] = sprite_tint(40, 90, 255, 255);
+    for (let i: i32 = 0; i < 4096; i += 1) {
+        painted_pixels[i] = 1;
+    }
+    painted_generation = published_sprite_generation();
+    return painted.publish_indexed(painted_pixels, 0, 64, 64, painted_palette);
+}
 
 function main(): i32 {
     init_window(640, 360, "Stasis Android Resource Restore");
@@ -30,12 +46,18 @@ function main(): i32 {
     if (!label.load_text_from(font, "cached restore text")) {
         return 13;
     }
+    if (!publish_painted()) {
+        return 15;
+    }
     return 0;
 }
 
 function tick(): i32 {
     ticks = ticks + 1;
     seam_state_checksum = 2000 + ticks * 7;
+    if (published_sprite_generation() != painted_generation) {
+        publish_painted();
+    }
     return 0;
 }
 
@@ -48,6 +70,7 @@ function render(): i32 {
     draw_sprite(fallback_ref, 264.0, 124.0, 112.0, 112.0, 0, 255);
     draw_text(font, "DIRECT AOT", 260.0, 68.0, 1.0, 1.0, 1.0, 1.0);
     label.draw(448.0, 156.0, 0.0666667, 0.9058824, 0.8627451, 1.0);
+    draw_sprite(painted.reference(), 488.0, 236.0, 64.0, 64.0, 0, 255);
     return 0;
 }
 

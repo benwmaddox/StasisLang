@@ -870,7 +870,7 @@ Archived priority override (2026-02-13, historical):
 - Implement conversion semantics:
 - Mutating `from_*` operations.
 - Pure `to_*` operations.
-- Explicit enum conversion surface `enum_to_i32(value: EnumType): i32` (no implicit enum/int conversion).
+- Explicit enum conversion surface `enum_to_i32(value: EnumType): i32`, `enum_from_i32(value: i32, fallback: EnumType): EnumType` and `enum_has_i32(example: EnumType, value: i32): bool` (no implicit enum/int conversion).
 - Seed-compiler compatibility path exists only for bring-up; steady-state path is self-hosted intrinsic implementation.
 - Deliverable:
 - `enemy.damage(5)` and `damage(enemy, 5)` both resolve correctly.

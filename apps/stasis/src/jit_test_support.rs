@@ -33,5 +33,4 @@ fn clear_runtime() {
     stasis_dynload::clear_jit_i32_array_global_table();
     stasis_dynload::clear_jit_f32_array_global_table();
     stasis_dynload::clear_jit_f64_array_global_table();
-    stasis_dynload::clear_jit_string_literal_table();
 }

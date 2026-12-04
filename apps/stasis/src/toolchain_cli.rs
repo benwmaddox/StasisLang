@@ -31,7 +31,7 @@ use stasis_compiler::backend::jit::{JitExternProfile, JitProcess};
 use stasis_compiler::backend::program_snapshot::{ProgramSnapshot, ProjectConfiguration};
 use stasis_compiler::backend::state_migration::MAX_STATE_SNAPSHOT_BYTES;
 use stasis_compiler::backend::wasm::{
-    WasmProcess, COLLECTION_VIEW_ABI_VERSION, STRING_LITERAL_TABLE_VERSION,
+    WasmProcess, COLLECTION_VIEW_ABI_VERSION, STRING_LITERAL_TABLE_VERSION, WEB_HOST_GLOBALS,
 };
 use stasis_compiler::backend::ReachabilityPolicy;
 use stasis_compiler::frontend::formatter::format_source;
@@ -8183,7 +8183,6 @@ fn strip_web_runtime_feature(source: &str, feature: &str, enabled: bool) -> Stri
 
 // Keep these aligned with the metadata reads in runtime/web/game.js. Development
 // packages retain the complete reflection tables for inspection and tooling.
-const WEB_RESOURCE_BINDING_FIELDS: [&str; 5] = ["sprite_ref", "handle", "width", "height", "font"];
 const WEB_RUNTIME_BUFFERS: [&str; 5] = [
     "gfx_cmd_i32",
     "gfx_cmd_f32",
@@ -8191,13 +8190,6 @@ const WEB_RUNTIME_BUFFERS: [&str; 5] = [
     "host_i32",
     "host_f32",
 ];
-const WEB_HOST_GLOBALS: [&str; 4] = [
-    "host_req_seq",
-    "host_req_flags",
-    "host_req_window_w_px",
-    "host_req_window_h_px",
-];
-
 fn web_runtime_config(
     workspace: &Workspace,
     process: &WasmProcess,
@@ -8220,29 +8212,12 @@ fn web_runtime_config(
             (
                 path.clone(),
                 json!({
-                    "hash": stasis_compiler::backend::wasm::wasm_global_hash(path),
-                    "handle": layout.handle,
                     "offset": layout.offset,
                     "type_id": layout.type_id,
                     "length": layout.length,
                     "stride": layout.stride,
                     "byte_backed": layout.byte_backed,
                 }),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    let views = process
-        .struct_views()
-        .iter()
-        .map(|(base, fields)| (base.to_string(), json!(fields)))
-        .collect::<serde_json::Map<_, _>>();
-    let globals = process
-        .global_types()
-        .iter()
-        .map(|(path, type_id)| {
-            (
-                path.clone(),
-                json!({"hash": stasis_compiler::backend::wasm::wasm_global_hash(path), "type_id": type_id}),
             )
         })
         .collect::<serde_json::Map<_, _>>();
@@ -8272,8 +8247,6 @@ fn web_runtime_config(
         "stringLiteralTable": string_literal_table,
         "stringLiteralTableVersion": STRING_LITERAL_TABLE_VERSION,
         "memory": memory,
-        "views": views,
-        "globals": globals,
         "assets": {},
         "collectionViewAbiVersion": COLLECTION_VIEW_ABI_VERSION,
         "host_exports": process.host_exports(),
@@ -8305,10 +8278,19 @@ fn web_runtime_config(
 fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTreeSet<String>) {
     let retain_byte_backed_memory = [
         "sys_memcpy_u8",
+        "stasis_jit_sprite_from_indexed",
         "stasis_jit_storage_load_ascii",
         "stasis_jit_storage_save_ascii",
         "stasis_jit_clipboard_load_ascii",
         "stasis_jit_clipboard_save_ascii",
+    ]
+    .iter()
+    .any(|symbol| imported_symbols.contains(*symbol));
+    // Published pixels read guest i32 palettes and packed colors.
+    let retain_i32_memory = [
+        "sys_memcpy_i32",
+        "stasis_jit_sprite_from_indexed",
+        "stasis_jit_sprite_from_rgba",
     ]
     .iter()
     .any(|symbol| imported_symbols.contains(*symbol));
@@ -8319,24 +8301,7 @@ fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTree
     ]
     .iter()
     .any(|symbol| imported_symbols.contains(*symbol));
-    let views = config["views"].as_object_mut().expect("generated views");
-    views.retain(|_, fields| {
-        let fields = fields.as_object_mut().expect("generated view fields");
-        fields.retain(|field, _| WEB_RESOURCE_BINDING_FIELDS.contains(&field.as_str()));
-        !fields.is_empty()
-    });
-    let retained_paths = views
-        .values()
-        .flat_map(|fields| {
-            fields
-                .as_object()
-                .expect("generated view fields")
-                .values()
-                .filter_map(Value::as_str)
-        })
-        .map(str::to_string)
-        .collect::<BTreeSet<_>>();
-    let dynamic_text_paths = if imported_symbols.contains("stasis_jit_text_run_replace_from")
+    let dynamic_text_paths = if imported_symbols.contains("stasis_jit_text_run_replace")
         || imported_symbols.contains("stasis_jit_open_external_url")
     {
         config["memory"]
@@ -8353,23 +8318,12 @@ fn prune_release_web_runtime_config(config: &mut Value, imported_symbols: &BTree
         .as_object_mut()
         .expect("generated memory layouts")
         .retain(|path, layout| {
-            retained_paths.contains(path.as_str())
-                || WEB_RUNTIME_BUFFERS.contains(&path.as_str())
+            WEB_RUNTIME_BUFFERS.contains(&path.as_str())
+                || WEB_HOST_GLOBALS.contains(&path.as_str())
                 || dynamic_text_paths.contains(path)
                 || (retain_byte_backed_memory && layout["byte_backed"].as_bool() == Some(true))
-                || (imported_symbols.contains("sys_memcpy_i32")
-                    && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_I32)))
+                || (retain_i32_memory && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_I32)))
                 || (retain_f32_memory && layout["type_id"].as_i64() == Some(i64::from(TYPE_ID_F32)))
-        });
-    config["globals"]
-        .as_object_mut()
-        .expect("generated globals")
-        .retain(|path, _| {
-            retained_paths.contains(path.as_str())
-                || WEB_HOST_GLOBALS.contains(&path.as_str())
-                || path
-                    .strip_suffix(".length")
-                    .is_some_and(|collection| dynamic_text_paths.contains(collection))
         });
 }
 
@@ -14499,12 +14453,12 @@ mod tests {
     fn sprite_asset_tasks_survive_audio_feature_stripping() {
         let runtime = strip_web_runtime_feature(WEB_RUNTIME_JS, "audio", false);
         assert!(runtime.contains("const assetTasks = new Map()"));
-        assert!(runtime.contains("const requestSprite = (pathId, width, height) =>"));
+        assert!(runtime.contains("const requestSprite = (path, width, height) =>"));
         assert!(runtime.contains("const releaseSprite = handle =>"));
         assert!(runtime.contains("stasis_jit_asset_request_sprite"));
         assert!(runtime.contains("stasis_jit_asset_task_poll"));
         assert!(runtime.contains("stasis_jit_gfx_release_sprite"));
-        assert!(!runtime.contains("const requestAudio = pathId =>"));
+        assert!(!runtime.contains("const requestAudio = path =>"));
         assert!(!runtime.contains("stasis_jit_asset_request_audio"));
         assert!(!runtime.contains("let audioContext"));
         assert!(!runtime.contains("@stasis-feature audio"));
@@ -14575,63 +14529,26 @@ mod tests {
             release["replayCompatibility"]["state_snapshot"]["support"],
             "canonical_bytes"
         );
-        let release_views = release["views"].as_object().expect("release views");
-        assert!(!release_views.is_empty());
-        assert!(release_views.values().all(|fields| fields
-            .as_object()
-            .expect("release view fields")
-            .keys()
-            .all(|field| WEB_RESOURCE_BINDING_FIELDS.contains(&field.as_str()))));
-        assert!(release_views.values().any(|fields| fields
-            .as_object()
-            .expect("release view fields")
-            .contains_key("handle")));
-        assert!(release_views.values().any(|fields| fields
-            .as_object()
-            .expect("release view fields")
-            .contains_key("sprite_ref")));
-        let retained_view_paths = release_views
-            .values()
-            .flat_map(|fields| fields.as_object().expect("release view fields").values())
-            .filter_map(Value::as_str)
-            .collect::<BTreeSet<_>>();
+        // Text runs pass field addresses, so no struct view table ships.
+        assert!(release.get("views").is_none());
         let release_memory = release["memory"].as_object().expect("release memory");
         assert!(release_memory
             .iter()
-            .all(|(path, layout)| retained_view_paths.contains(path.as_str())
-                || WEB_RUNTIME_BUFFERS.contains(&path.as_str())
-                || (process
-                    .imported_symbols()
-                    .contains("stasis_jit_text_run_replace_from")
-                    && layout["byte_backed"].as_bool() == Some(true))));
-        let retained_dynamic_text_paths = release_memory
-            .iter()
-            .filter(|(_, layout)| layout["byte_backed"].as_bool() == Some(true))
-            .map(|(path, _)| path.as_str())
-            .collect::<BTreeSet<_>>();
-        let release_globals = release["globals"].as_object().expect("release globals");
-        assert!(release_globals.keys().all(|path| {
-            WEB_HOST_GLOBALS.contains(&path.as_str())
-                || retained_view_paths.contains(path.as_str())
-                || path
-                    .strip_suffix(".length")
-                    .is_some_and(|collection| retained_dynamic_text_paths.contains(collection))
-        }));
-        for path in retained_view_paths {
-            assert!(release_memory.contains_key(path) || release_globals.contains_key(path));
-        }
+            .all(
+                |(path, layout)| WEB_RUNTIME_BUFFERS.contains(&path.as_str())
+                    || WEB_HOST_GLOBALS.contains(&path.as_str())
+                    || (process
+                        .imported_symbols()
+                        .contains("stasis_jit_text_run_replace")
+                        && layout["byte_backed"].as_bool() == Some(true))
+            ));
+        // The host reads exported Wasm globals or memory offsets, never a globals table.
+        assert!(release.get("globals").is_none());
 
         let development = web_runtime_config(&workspace, &process, true);
-        assert!(development.get("views").is_some());
-        assert!(development.get("globals").is_some());
+        assert!(development.get("views").is_none());
+        assert!(development.get("globals").is_none());
         assert!(development.get("memory").is_some());
-        assert!(
-            development["views"]
-                .as_object()
-                .expect("development views")
-                .len()
-                >= release_views.len()
-        );
         assert!(
             serde_json::to_vec(&release)
                 .expect("encode release runtime")
@@ -14667,20 +14584,12 @@ mod tests {
                 .get(path)
                 .unwrap_or_else(|| panic!("release omitted u8 layout {path}"));
             assert_eq!(layout["type_id"], json!(TYPE_ID_U8));
-            assert_eq!(
-                layout["hash"],
-                json!(stasis_compiler::backend::wasm::wasm_global_hash(path))
-            );
         }
         for path in ["source_utf8", "destination_ascii"] {
             let layout = memory
                 .get(path)
                 .unwrap_or_else(|| panic!("release omitted byte-backed layout {path}"));
             assert_eq!(layout["byte_backed"], json!(true));
-            assert_eq!(
-                layout["hash"],
-                json!(stasis_compiler::backend::wasm::wasm_global_hash(path))
-            );
         }
         assert!(!memory.contains_key("unrelated"));
 
@@ -14692,8 +14601,6 @@ mod tests {
     fn release_web_runtime_retains_layouts_for_direct_collection_host_calls() {
         let runtime_config = || {
             json!({
-                "views": {},
-                "globals": {},
                 "memory": {
                     "text": { "byte_backed": true, "type_id": TYPE_ID_U8 },
                     "samples": { "byte_backed": false, "type_id": TYPE_ID_F32 },
@@ -14730,6 +14637,24 @@ mod tests {
             assert!(!memory.contains_key("text"));
             assert!(!memory.contains_key("unrelated"));
         }
+
+        // Published pixels read guest u8 indices and i32 palettes or colors.
+        let mut config = runtime_config();
+        prune_release_web_runtime_config(
+            &mut config,
+            &BTreeSet::from(["stasis_jit_sprite_from_indexed".to_string()]),
+        );
+        let memory = config["memory"].as_object().expect("release memory");
+        assert!(memory.contains_key("text") && memory.contains_key("unrelated"));
+        assert!(!memory.contains_key("samples"));
+        let mut config = runtime_config();
+        prune_release_web_runtime_config(
+            &mut config,
+            &BTreeSet::from(["stasis_jit_sprite_from_rgba".to_string()]),
+        );
+        let memory = config["memory"].as_object().expect("release memory");
+        assert!(memory.contains_key("unrelated"));
+        assert!(!memory.contains_key("text") && !memory.contains_key("samples"));
     }
 
     #[test]
@@ -14753,11 +14678,10 @@ mod tests {
         process.compile().expect("compile Web dynamic text fixture");
         assert!(process
             .imported_symbols()
-            .contains("stasis_jit_text_run_replace_from"));
+            .contains("stasis_jit_text_run_replace"));
 
         let release = web_runtime_config(&workspace, &process, false);
         assert_eq!(release["memory"]["text"]["byte_backed"], json!(true));
-        assert!(release["globals"].get("text.length").is_some());
     }
 
     #[test]
@@ -14777,7 +14701,6 @@ mod tests {
 
         let release = web_runtime_config(&workspace, &process, false);
         assert_eq!(release["memory"]["url"]["byte_backed"], json!(true));
-        assert!(release["globals"].get("url.length").is_some());
         let runtime = link_web_runtime(&process, false, false).expect("link Web runtime");
         assert!(runtime.contains("stasis_jit_open_external_url: openExternalUrl"));
     }
@@ -14843,10 +14766,6 @@ mod tests {
                     .get(path)
                     .unwrap_or_else(|| panic!("release omitted typed layout {path}"));
                 assert_eq!(layout["type_id"], json!(type_id));
-                assert_eq!(
-                    layout["hash"],
-                    json!(stasis_compiler::backend::wasm::wasm_global_hash(path))
-                );
                 assert_eq!(
                     layout["offset"],
                     json!(
@@ -15740,6 +15659,29 @@ mod tests {
             "the logical relative path must remain part of snapshot identity"
         );
         remove_temp(&root);
+    }
+
+    #[test]
+    fn bundled_projects_record_the_hash_of_their_vendored_library() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut projects = vec![root.join("mobile/android/app/src/main/assets/workshop_sample")];
+        for entry in fs::read_dir(root.join("samples")).expect("read samples") {
+            projects.push(entry.expect("read sample").path());
+        }
+        projects.retain(|project| project.join("vendor/stasis").is_dir());
+        assert!(
+            projects.len() > 1,
+            "no bundled project has a vendored library"
+        );
+        for project in projects {
+            let workspace = load_workspace(Some(&project)).expect("load bundled project");
+            validate_read_only_vendor(&project, &workspace.manifest).unwrap_or_else(|error| {
+                panic!(
+                    "run 'stasis vendor update' in {}: {error}",
+                    project.display()
+                )
+            });
+        }
     }
 
     #[test]

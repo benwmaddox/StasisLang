@@ -250,31 +250,11 @@ fn compile_project_json(input: &[u8]) -> Result<CompiledArtifact, String> {
             (
                 path.clone(),
                 json!({
-                    "hash": stasis_compiler::backend::wasm::wasm_global_hash(path),
-                    "handle": layout.handle,
                     "offset": layout.offset,
                     "type_id": layout.type_id,
                     "length": layout.length,
                     "stride": layout.stride,
                     "byte_backed": layout.byte_backed,
-                }),
-            )
-        })
-        .collect::<Map<_, _>>();
-    let views = process
-        .struct_views()
-        .iter()
-        .map(|(base, fields)| (base.to_string(), json!(fields)))
-        .collect::<Map<_, _>>();
-    let globals = process
-        .global_types()
-        .iter()
-        .map(|(path, type_id)| {
-            (
-                path.clone(),
-                json!({
-                    "hash": stasis_compiler::backend::wasm::wasm_global_hash(path),
-                    "type_id": type_id,
                 }),
             )
         })
@@ -320,8 +300,6 @@ fn compile_project_json(input: &[u8]) -> Result<CompiledArtifact, String> {
         "stringLiteralTable": string_literal_table,
         "stringLiteralTableVersion": stasis_compiler::backend::wasm::STRING_LITERAL_TABLE_VERSION,
         "memory": memory,
-        "views": views,
-        "globals": globals,
         "assets": {},
         "collectionViewAbiVersion": stasis_compiler::backend::wasm::COLLECTION_VIEW_ABI_VERSION,
         "host_exports": host_exports,
@@ -618,14 +596,11 @@ mod tests {
         assert_eq!(metadata["entrypoints"]["main"]["returnType"], "i32");
         assert_eq!(metadata["hookPresent"], false);
         assert_eq!(metadata["imports"], json!([]));
-        assert_eq!(metadata["config"]["collectionViewAbiVersion"], 2);
+        assert_eq!(metadata["config"]["collectionViewAbiVersion"], 3);
         assert_eq!(metadata["config"]["stringLiteralTableVersion"], 1);
         assert_eq!(metadata["stateLayout"]["scalars"][0]["path"], "score");
         assert!(metadata["config"]["memory"].is_object());
-        assert_eq!(
-            metadata["config"]["globals"]["score"]["type_id"],
-            TYPE_ID_I32
-        );
+        assert!(metadata["config"].get("globals").is_none());
         assert_eq!(metadata["layoutDigest"].as_str().unwrap().len(), 64);
         assert!(metadata["provenance"]["buildIdentity"].is_string());
 

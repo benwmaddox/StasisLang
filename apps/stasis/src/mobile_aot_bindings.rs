@@ -3,8 +3,11 @@ use crate::compiler_backend::{
     append_replay_state_snapshot_bridge_source, replay_snapshot_bridge_can_emit, state_block_places,
 };
 use stasis_assets::{load_project_asset_manifest, AssetFormat, AssetLimits, ResolvedAssetManifest};
+use stasis_compiler::backend::input_usage::{HOST_F32_COUNT, HOST_I32_COUNT};
 use stasis_compiler::backend::program_snapshot::{ProgramReplayStateSnapshot, ProgramSnapshot};
-use stasis_compiler::backend::state_layout::StateLayout;
+use stasis_compiler::backend::state_layout::{
+    aot_storage_symbol, AotStorageSymbolKind, StateLayout,
+};
 use std::fs;
 use std::path::Path;
 
@@ -118,17 +121,14 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
         .ok_or_else(|| "mobile AOT manifest missing functions array".to_string())?;
     let render_lifecycle_version = mobile_aot_render_lifecycle_version(manifest, functions)?;
     let host_exports = stasis_compiler::host_exports::HostExports::from_manifest(manifest)?;
-    let literals = manifest
-        .get("string_literals")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "mobile AOT manifest missing string_literals array".to_string())?;
     let mut out = String::from(
         "#include <stdint.h>\n#include <string.h>\n#include \"stasis_mobile_aot_runtime.h\"\n\n\
 #if defined(_WIN32)\n#define STASIS_EXPORT __declspec(dllexport)\n#else\n#define STASIS_EXPORT __attribute__((visibility(\"default\")))\n#endif\n\n",
     );
-    let (direct_storage_source, direct_storage_register_lines) =
-        build_aot_direct_storage_source(state_layout, Some(program))?;
-    out.push_str(&direct_storage_source);
+    out.push_str(&build_aot_direct_storage_source(
+        state_layout,
+        Some(program),
+    )?);
     if let Some(snapshot) =
         replay_state_snapshot.filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot))
     {
@@ -203,21 +203,6 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
             ));
         }
     }
-    for literal in literals {
-        let id = literal
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| "mobile AOT string literal missing id".to_string())?;
-        let value = literal
-            .get("value")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "mobile AOT string literal missing value".to_string())?;
-        out.push_str(&format!(
-            "static const char stasis_mobile_literal_{}[] = \"{}\";\n",
-            id.unsigned_abs(),
-            escape_mobile_c_string_literal(value)
-        ));
-    }
     out.push_str("\ntypedef struct { const char *path; int32_t handle; } StasisPublishedSprite;\n");
     out.push_str("static const StasisPublishedSprite stasis_published_sprites[] = {\n");
     for asset in assets
@@ -243,21 +228,11 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
          \x20   return 0;\n\
          }\n",
     );
+    let host_globals = host_global_addresses(state_layout, &mut out)?;
     out.push_str("\nvoid stasis_aot_bind_runtime_globals(void) {\n");
-    for line in direct_storage_register_lines {
-        out.push_str(&format!("    {line}\n"));
-    }
-    out.push_str("    stasis_jit_clear_string_literal_table();\n");
-    for literal in literals {
-        let id = literal
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| "mobile AOT string literal missing id".to_string())?;
-        out.push_str(&format!(
-            "    stasis_jit_upsert_string_literal({id}, stasis_mobile_literal_{});\n",
-            id.unsigned_abs()
-        ));
-    }
+    out.push_str(&format!(
+        "    stasis_mobile_bind_host_globals(&(StasisHostGlobals){{{host_globals}}});\n"
+    ));
     for name in profile_functions {
         let function = functions
             .iter()
@@ -285,6 +260,72 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
             output_path.display()
         )
     })
+}
+
+/// The initializer of the C `StasisHostGlobals`: the address of each global
+/// the host uses, in field order. A global the program left out gets its own
+/// unused storage.
+fn host_global_addresses(layout: &StateLayout, out: &mut String) -> Result<String, String> {
+    const GLOBALS: [(&str, &str, Option<usize>); 9] = [
+        ("host_i32", "int32_t", Some(HOST_I32_COUNT)),
+        ("host_f32", "float", Some(HOST_F32_COUNT)),
+        (
+            "gfx_cmd_i32",
+            "int32_t",
+            Some(stasis_dynload::STASIS_RENDER_I32_COUNT),
+        ),
+        (
+            "gfx_cmd_f32",
+            "float",
+            Some(stasis_dynload::STASIS_RENDER_F32_COUNT),
+        ),
+        (
+            "gfx_cmd_u8",
+            "uint8_t",
+            Some(stasis_dynload::STASIS_RENDER_U8_COUNT),
+        ),
+        ("host_req_seq", "int32_t", None),
+        ("host_req_flags", "int32_t", None),
+        ("host_req_window_w_px", "int32_t", None),
+        ("host_req_window_h_px", "int32_t", None),
+    ];
+    let mut addresses = Vec::new();
+    for (path, c_type, length) in GLOBALS {
+        let (kind, present) = match length {
+            None => (
+                AotStorageSymbolKind::Scalar,
+                layout.scalars.iter().any(|scalar| scalar.path == path),
+            ),
+            Some(length) => {
+                let capacity = layout
+                    .collections
+                    .iter()
+                    .find(|collection| collection.path == path)
+                    .map(|collection| collection.capacity);
+                if let Some(capacity) =
+                    capacity.filter(|capacity| i64::from(*capacity) < length as i64)
+                {
+                    return Err(format!(
+                        "host global '{path}' holds {capacity} values, but the host needs {length}"
+                    ));
+                }
+                (AotStorageSymbolKind::Array, capacity.is_some())
+            }
+        };
+        let symbol = if present {
+            aot_storage_symbol(kind, path, "")
+        } else {
+            let symbol = format!("stasis_unused_{path}");
+            out.push_str(&format!(
+                "static {c_type} {symbol}[{}];\n",
+                length.unwrap_or(1)
+            ));
+            symbol
+        };
+        let reference = if present && length.is_none() { "&" } else { "" };
+        addresses.push(format!("{reference}{symbol}"));
+    }
+    Ok(addresses.join(", "))
 }
 
 pub fn audit_mobile_aot_bindings(

@@ -76,4 +76,5 @@ and [`tests/stasis/seams/mobile_packaged_assets_probe.stasis`](../tests/stasis/s
 The compiler resolves these calls using the type of the first argument, so
 same-name APIs on distinct receiver types remain distinct in method and
 function form. Asset loader annotations stay attached to the path parameter;
-the sprite host extern remains `stasis_jit_sprite_load_from`.
+`Sprite.load_from` is a Stasis wrapper that stores the sprite returned by the
+host extern `stasis_jit_sprite_load_path`.

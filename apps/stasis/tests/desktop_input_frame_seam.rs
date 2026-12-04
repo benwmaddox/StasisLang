@@ -3,8 +3,8 @@
 use serde_json::json;
 use stasis_compiler::backend::jit::JitProcess;
 use stasis_dynload::{
-    global_path_hash, invoke_noarg_void, register_global_f32_array, register_global_i32_array,
-    register_global_u8_array, Library, StasisGraphicsApi, STASIS_RENDER_F32_COUNT,
+    invoke_noarg_void, register_global_f32_array, register_global_i32_array,
+    register_global_u8_array, Library, StasisGraphicsApi, StateName, STASIS_RENDER_F32_COUNT,
     STASIS_RENDER_I32_COUNT, STASIS_RENDER_U8_COUNT,
 };
 use std::fs;
@@ -61,11 +61,11 @@ fn evidence_path() -> PathBuf {
 }
 
 fn scalar_i32(path: &str) -> i32 {
-    stasis_dynload::stasis_jit_global_i32_load(global_path_hash(path))
+    stasis_dynload::stasis_jit_global_i32_load(StateName::of(path))
 }
 
 fn scalar_f32(path: &str) -> f32 {
-    stasis_dynload::stasis_jit_global_f32_load(global_path_hash(path))
+    stasis_dynload::stasis_jit_global_f32_load(StateName::of(path))
 }
 
 fn assert_close(actual: f32, expected: f32, field: &str) {
@@ -133,11 +133,20 @@ fn run_guest_frame(
 
     let trace = unsafe {
         stasis_dynload::stasis_jit_render_trace(
-            global_path_hash("gfx_cmd_i32"),
+            gfx_i32.as_ptr().cast(),
             gfx_i32.len() as i32,
-            global_path_hash("gfx_cmd_f32"),
+            std::ptr::null(),
+            std::ptr::null(),
+            gfx_i32.len() as i32,
+            gfx_f32.as_ptr().cast(),
             gfx_f32.len() as i32,
-            global_path_hash("gfx_cmd_u8"),
+            std::ptr::null(),
+            std::ptr::null(),
+            gfx_f32.len() as i32,
+            gfx_u8.as_ptr().cast(),
+            gfx_u8.len() as i32,
+            std::ptr::null(),
+            std::ptr::null(),
             gfx_u8.len() as i32,
         )
     };
@@ -174,32 +183,32 @@ fn desktop_sdl_input_changes_jit_state_and_submitted_frame_on_the_intended_tick(
     assert_eq!(gfx_f32.len(), STASIS_RENDER_F32_COUNT);
     assert_eq!(gfx_u8.len(), STASIS_RENDER_U8_COUNT);
     register_global_i32_array(
-        global_path_hash("host_i32"),
-        0,
+        StateName::of("host_i32"),
+        stasis_dynload::StateName::NONE,
         host_i32.as_mut_ptr(),
         host_i32.len(),
     );
     register_global_f32_array(
-        global_path_hash("host_f32"),
-        0,
+        StateName::of("host_f32"),
+        stasis_dynload::StateName::NONE,
         host_f32.as_mut_ptr(),
         host_f32.len(),
     );
     register_global_i32_array(
-        global_path_hash("gfx_cmd_i32"),
-        0,
+        StateName::of("gfx_cmd_i32"),
+        stasis_dynload::StateName::NONE,
         gfx_i32.as_mut_ptr(),
         gfx_i32.len(),
     );
     register_global_f32_array(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        stasis_dynload::StateName::NONE,
         gfx_f32.as_mut_ptr(),
         gfx_f32.len(),
     );
     register_global_u8_array(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        stasis_dynload::StateName::NONE,
         gfx_u8.as_mut_ptr(),
         gfx_u8.len(),
     );

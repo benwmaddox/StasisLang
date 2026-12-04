@@ -1,8 +1,6 @@
 //! Source-derived compiler analysis shared by all target backends.
 #![allow(clippy::type_complexity)]
 
-#[cfg(feature = "native")]
-use crate::backend::hash::hash_string_literal;
 use crate::backend::runtime_exports::is_aot_runtime_export_symbol;
 use crate::compiler::{FunctionId, FunctionMeta, SourceFile};
 use crate::frontend::asset_folder::ASSET_PATHS_TYPE_NAME;
@@ -16,11 +14,51 @@ use crate::frontend::parser::{
 };
 use crate::frontend::types::{
     SourceTypeOrigin, TypeCategory, TypeId, TypeTable, TypedCollectionDescriptor, TYPE_ID_BOOL,
-    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8, TYPE_ID_VOID,
+    TYPE_ID_F32, TYPE_ID_F64, TYPE_ID_I32, TYPE_ID_I64, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8,
+    TYPE_ID_VOID,
 };
-use crate::ir::hir::{ExternCallIdentity, FunctionHIR, SimpleCondition, SimpleExpr, SimpleStmt};
+use crate::ir::hir::{
+    ComparisonOp, ExternCallIdentity, FunctionHIR, SimpleCondition, SimpleExpr, SimpleStmt,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+
+/// `ascii` and `utf8` text, including `string`.
+pub(crate) fn is_text_type(type_id: TypeId, type_table: &TypeTable) -> bool {
+    type_table.type_info(type_id).is_some_and(|info| {
+        matches!(
+            info.category,
+            TypeCategory::AsciiFixed
+                | TypeCategory::AsciiView
+                | TypeCategory::Utf8Fixed
+                | TypeCategory::Utf8View
+        )
+    })
+}
+
+/// Why a comparison with an array or text on at least one side cannot compile,
+/// if it cannot.
+pub(crate) fn array_comparison_error(
+    op: ComparisonOp,
+    lhs: TypeId,
+    rhs: TypeId,
+    type_table: &TypeTable,
+) -> Option<String> {
+    if is_text_type(lhs, type_table) && is_text_type(rhs, type_table) {
+        return (!matches!(op, ComparisonOp::Eq | ComparisonOp::Ne))
+            .then(|| "text can only be compared with '==' or '!='".to_string());
+    }
+    let name = |type_id: TypeId| {
+        type_table
+            .type_info(type_id)
+            .map_or_else(|| type_id.to_string(), |info| info.name.clone())
+    };
+    Some(format!(
+        "cannot compare {} and {}: text can only be compared with text, and arrays element by element",
+        name(lhs),
+        name(rhs)
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CallSignature {
@@ -331,6 +369,7 @@ pub(crate) fn is_supported_call_lane_type(
     }
     type_id == TYPE_ID_F32
         || type_id == TYPE_ID_F64
+        || type_id == TYPE_ID_I64
         || is_i32_abi_compatible_type(type_id, type_table)
 }
 
@@ -356,6 +395,7 @@ pub(crate) fn collect_supported_extern_call_signatures(
                 ) || crate::frontend::module_graph::is_explicit_graphics_test_seam_path(&file.path);
             signature.source_start = declaration.name_range.start;
             signature.source_end = declaration.name_range.end;
+            reject_i64_in_extern_signatures(std::slice::from_ref(&signature))?;
             out.push(signature);
         }
     }
@@ -504,6 +544,18 @@ pub(crate) fn build_compile_analysis_cache_from_resolved_externs_with_index(
         type_table,
         &constant_values,
     )?;
+    reject_i64_storage(
+        &global_path_types,
+        &collection_infos,
+        &named_struct_field_types,
+        type_table,
+    )?;
+    reject_non_scalar_struct_extern_params(
+        &resolved_extern_signatures,
+        &struct_definitions(&normalized_layouts)?,
+        &named_struct_field_types,
+        type_table,
+    )?;
     let struct_block_layouts = crate::backend::state_blocks::plan_struct_blocks(
         &struct_definitions(&normalized_layouts)?,
         type_table,
@@ -540,6 +592,111 @@ pub(crate) fn build_compile_analysis_cache_from_resolved_externs_with_index(
         extern_symbol_addresses,
         initialization_plan,
     })
+}
+
+const I64_STORAGE_NOTE: &str =
+    "i64 is supported only as a local, parameter or return type; storage, constants and extern signatures are not supported yet";
+
+/// `i64` has no storage lane: state layout, replay, hot swap and the host
+/// runtimes are 32-bit. Refuse it everywhere it would be stored, so it can never
+/// be silently narrowed.
+fn reject_i64_storage(
+    global_path_types: &GlobalPathTypeMap,
+    collection_infos: &CollectionInfoMap,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    types: &TypeTable,
+) -> Result<(), String> {
+    let is_i64 = |type_id: TypeId| {
+        type_id == TYPE_ID_I64 || types.indexed_element_type_id(type_id) == Some(TYPE_ID_I64)
+    };
+    for (path, type_id) in global_path_types {
+        if is_i64(*type_id) {
+            return Err(format!("'{path}' has type i64: {I64_STORAGE_NOTE}"));
+        }
+    }
+    for (path, info) in collection_infos {
+        if info.element_type.is_some_and(is_i64) || info.field_types.values().any(|ty| is_i64(*ty))
+        {
+            return Err(format!(
+                "collection '{path}' holds i64 values: {I64_STORAGE_NOTE}"
+            ));
+        }
+    }
+    for fields in named_struct_field_types.values() {
+        if let Some((field, _)) = fields.iter().find(|(_, type_id)| is_i64(**type_id)) {
+            return Err(format!(
+                "struct field '{field}' has type i64: {I64_STORAGE_NOTE}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A host extern's struct parameter is passed as one address per field, in
+/// field-name order (`docs/host_extern_arrays.md`). Native and Wasm lowering
+/// both take the order from here.
+pub(crate) fn host_struct_param_fields(
+    type_id: TypeId,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+) -> Option<impl Iterator<Item = (&str, TypeId)>> {
+    named_struct_field_types
+        .get(&type_id)
+        .map(|fields| fields.iter().map(|(name, ty)| (name.as_str(), *ty)))
+}
+
+/// Field addresses only make sense for scalar fields; a struct with an array
+/// or nested struct field has no host ABI and is refused on every backend.
+/// The leaf map types an array field by its element, so the declared field
+/// types decide: no arrays, no nested structs.
+fn reject_non_scalar_struct_extern_params(
+    signatures: &[ResolvedExternCallSignature],
+    declared_fields: &BTreeMap<String, Vec<ParsedField>>,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    types: &TypeTable,
+) -> Result<(), String> {
+    for signature in signatures {
+        for param in &signature.params {
+            let Some(leaves) = named_struct_field_types.get(param) else {
+                continue;
+            };
+            let type_name = types
+                .type_info(*param)
+                .map_or_else(|| param.to_string(), |info| info.name.clone());
+            let non_scalar = declared_fields
+                .get(&type_name)
+                .into_iter()
+                .flatten()
+                .find(|field| {
+                    field.type_name.contains('[')
+                        || declared_fields.contains_key(&field.type_name)
+                        || !leaves.get(&field.name).is_some_and(|ty| {
+                            *ty == TYPE_ID_F32
+                                || *ty == TYPE_ID_F64
+                                || is_i32_abi_compatible_type(*ty, types)
+                        })
+                })
+                .map(|field| field.name.as_str());
+            if let Some(field) = non_scalar {
+                return Err(format!(
+                    "host extern '{}' cannot take struct type '{type_name}': field '{field}' is not a scalar",
+                    signature.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_i64_in_extern_signatures(signatures: &[ExternCallSignature]) -> Result<(), String> {
+    for signature in signatures {
+        if signature.return_type == TYPE_ID_I64 || signature.params.contains(&TYPE_ID_I64) {
+            return Err(format!(
+                "extern function '{}' uses i64: {I64_STORAGE_NOTE}",
+                signature.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_state_field_defaults(
@@ -687,6 +844,9 @@ pub(crate) enum StructLiteralFieldKind {
     /// Storage a literal cannot reset field by field (arrays, text buffers);
     /// the literal must name it.
     Unsupported(String),
+    /// An enum field whose default value (or zero) is not one of its members;
+    /// the literal must name it. Holds the enum name and the value.
+    EnumWithoutDefaultMember(String, i32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -756,25 +916,54 @@ pub(crate) fn struct_literal_catalog(
         constant_index,
     )
     .map_err(|error| error.message)?;
-    let struct_names: BTreeSet<&str> = initializers
-        .structs
-        .values()
-        .filter(|structure| structure.definition.generic_parameters.is_empty())
-        .map(|structure| structure.definition.name.as_str())
+    // Declarations come from the layouts: the initializer catalog only
+    // carries them when the program has at least one explicit default.
+    let concrete_structs = || {
+        files
+            .iter()
+            .filter_map(|file| Some((&file.path, layouts.get(&file.path)?)))
+            .flat_map(|(path, layout)| layout.structs.iter().map(move |s| (path, s)))
+            .filter(|(_, structure)| structure.generic_parameters.is_empty())
+    };
+    let struct_names: BTreeSet<&str> = concrete_structs()
+        .map(|(_, structure)| structure.name.as_str())
+        .collect();
+    let enum_names: BTreeSet<&str> = files
+        .iter()
+        .filter_map(|file| layouts.get(&file.path))
+        .flat_map(|layout| layout.enums.iter().map(|item| item.name.as_str()))
         .collect();
     let mut catalog = StructLiteralCatalog::new();
-    for ((path, name), structure) in &initializers.structs {
-        if !structure.definition.generic_parameters.is_empty() {
-            continue;
-        }
+    for (path, structure) in concrete_structs() {
+        let name = &structure.name;
         let mut fields = Vec::new();
-        for field in &structure.definition.fields {
+        for field in &structure.fields {
             let type_name = field.type_name.trim();
             let bare = type_name.rsplit('.').next().unwrap_or(type_name);
             let kind = if type_name.contains('[') || type_name == "string" {
                 StructLiteralFieldKind::Unsupported(type_name.to_string())
             } else if struct_names.contains(bare) {
                 StructLiteralFieldKind::Struct(bare.to_string())
+            } else if enum_names.contains(bare) {
+                // There is no implicit i32 -> enum conversion (docs/spec.md
+                // section 8), so an omitted enum field stores the member that
+                // has its default value.
+                let wanted = initializers
+                    .struct_defaults
+                    .get(&(path.clone(), name.clone(), field.name.clone()))
+                    .map_or(0, |default| default.bits as u32 as i32);
+                let prefix = format!("{bare}.");
+                let member = constants.iter().find_map(|(constant, value)| {
+                    let member = constant.strip_prefix(&prefix)?;
+                    matches!(value, ConstantValue::I32 { value, .. } if *value == wanted)
+                        .then_some(member)
+                });
+                match member {
+                    Some(member) => StructLiteralFieldKind::Scalar(format!("{type_name}.{member}")),
+                    None => {
+                        StructLiteralFieldKind::EnumWithoutDefaultMember(bare.to_string(), wanted)
+                    }
+                }
             } else {
                 let default = initializers.struct_defaults.get(&(
                     path.clone(),
@@ -1657,6 +1846,48 @@ pub(crate) fn build_extern_symbol_candidates(
     out
 }
 
+/// Whether `type_id` is a declared enum: a nominal type that owns integer
+/// member constants (docs/spec.md section 8).
+pub(crate) fn is_enum_type(
+    type_id: TypeId,
+    type_table: &TypeTable,
+    constant_values: &ConstantValueMap,
+) -> bool {
+    !type_table.is_sealed_sprite_ref(type_id)
+        && type_table
+            .type_info(type_id)
+            .is_some_and(|info| info.category == TypeCategory::Named)
+        && constant_values.values().any(|constant| {
+            matches!(constant, ConstantValue::I32 { type_id: owner, .. } if *owner == type_id)
+        })
+}
+
+/// The member values of enum `type_id` as sorted inclusive ranges, so a
+/// membership test costs one comparison per run of consecutive values.
+pub(crate) fn enum_member_ranges(
+    type_id: TypeId,
+    constant_values: &ConstantValueMap,
+) -> Vec<(i32, i32)> {
+    let values: BTreeSet<i32> = constant_values
+        .values()
+        .filter_map(|constant| match constant {
+            ConstantValue::I32 {
+                value,
+                type_id: owner,
+            } if *owner == type_id => Some(*value),
+            _ => None,
+        })
+        .collect();
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    for value in values {
+        match ranges.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(value) => *last = value,
+            _ => ranges.push((value, value)),
+        }
+    }
+    ranges
+}
+
 pub(crate) fn is_i32_abi_compatible_type(type_id: TypeId, type_table: &TypeTable) -> bool {
     if type_table.is_typed_collection_type(type_id) {
         return false;
@@ -1942,6 +2173,9 @@ pub(crate) fn is_i32_numeric_type(type_id: TypeId, type_table: &TypeTable) -> bo
         return false;
     }
     if type_table.is_sealed_sprite_ref(type_id) {
+        return false;
+    }
+    if type_id == TYPE_ID_I64 {
         return false;
     }
     if type_table.is_integer(type_id) {
@@ -2342,6 +2576,7 @@ pub(crate) fn collect_top_level_constant_values(
         }
         for parsed_enum in parsed.enums {
             let enum_type_id = type_table.resolve_or_intern(&parsed_enum.name)?;
+            type_table.mark_enum(enum_type_id);
             let mut next_value: i32 = 0;
             for variant in parsed_enum.variants {
                 let value = if let Some(explicit) = variant.value {
@@ -2425,6 +2660,11 @@ pub(crate) fn parse_top_level_constant_literal(
             type_name, name
         )
     })?;
+    if type_id == TYPE_ID_I64 {
+        return Err(format!(
+            "constant '{name}' has type i64: {I64_STORAGE_NOTE}"
+        ));
+    }
     if type_table.is_integer(type_id) {
         let value = parse_integer_initializer(name, initializer, type_id, type_table)?;
         return Ok(Some(ConstantValue::I32 { value, type_id }));
@@ -2459,8 +2699,6 @@ pub(crate) fn parse_top_level_constant_literal(
         TypeCategory::AsciiView | TypeCategory::Utf8View
     ) {
         let value = parse_constant_string_initializer(name, initializer)?;
-        #[cfg(feature = "native")]
-        stasis_dynload::upsert_jit_string_literal(hash_string_literal(&value), &value);
         return Ok(Some(ConstantValue::String { value, type_id }));
     }
     Ok(None)
@@ -2919,6 +3157,12 @@ pub(crate) fn build_collection_info_for_element_type(
             .ok_or_else(|| {
                 format!("collection element type '{element_type_name}' has no indexed lane")
             })?;
+        // One element is one value; text has no per-element storage.
+        if type_table.is_array_or_text(element_type) {
+            return Err(format!(
+                "an array cannot hold '{element_type_name}' elements; keep each text in its own global"
+            ));
+        }
         return Ok(ForeachCollectionInfo {
             len: 0,
             element_type: Some(element_type),
@@ -2937,6 +3181,26 @@ pub(crate) fn build_collection_info_for_element_type(
         &mut field_types,
         visiting_structs,
     )?;
+    // An element holds one value per field lane; text has no per-element byte
+    // or length storage, so it must not be stored as a stand-in value.
+    if let Some(field) = field_types.iter().find_map(|(field, type_id)| {
+        type_table
+            .type_info(*type_id)
+            .is_some_and(|info| {
+                matches!(
+                    info.category,
+                    TypeCategory::AsciiFixed
+                        | TypeCategory::AsciiView
+                        | TypeCategory::Utf8Fixed
+                        | TypeCategory::Utf8View
+                )
+            })
+            .then_some(field)
+    }) {
+        return Err(format!(
+            "an array of '{element_type_name}' cannot hold text field '{field}'; keep the text in its own global, or use a single '{element_type_name}'"
+        ));
+    }
     Ok(ForeachCollectionInfo {
         len: 0,
         element_type: None,
@@ -3284,13 +3548,13 @@ mod tests {
         let previous = ResolvedExternCallSignature {
             identity: extern_identity(
                 "load_from",
-                "stasis_jit_sprite_load_from",
+                "stasis_jit_sprite_load_path",
                 "stdlib/graphics.stasis",
                 &["i32"],
                 "void",
             ),
             name: "load_from".to_string(),
-            symbol: "stasis_jit_sprite_load_from".to_string(),
+            symbol: "stasis_jit_sprite_load_path".to_string(),
             source_path: "stdlib/graphics.stasis".to_string(),
             trusted_graphics_source: true,
             source_start: 100,

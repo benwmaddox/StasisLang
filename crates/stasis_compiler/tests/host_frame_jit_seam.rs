@@ -1,7 +1,7 @@
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use stasis_compiler::backend::jit::JitProcess;
-use stasis_dynload::{global_path_hash, register_global_f32_array, register_global_i32_array};
+use stasis_dynload::{register_global_f32_array, register_global_i32_array, StateName};
 use std::path::PathBuf;
 
 const RAW_HOST_FRAME: &str = include_str!("../../../src/stdlib/internal/host_frame_raw.stasis");
@@ -343,26 +343,26 @@ fn run_probe(raw_host_source: &str, pointer_count: i32, mutate_writer: bool) -> 
     let probe_i32 = Box::leak(vec![0; I32_FIELDS.len()].into_boxed_slice());
     let probe_f32 = Box::leak(vec![0.0; F32_FIELDS.len()].into_boxed_slice());
     register_global_i32_array(
-        global_path_hash("host_i32"),
-        0,
+        StateName::of("host_i32"),
+        stasis_dynload::StateName::NONE,
         host_i32.as_mut_ptr(),
         host_i32.len(),
     );
     register_global_f32_array(
-        global_path_hash("host_f32"),
-        0,
+        StateName::of("host_f32"),
+        stasis_dynload::StateName::NONE,
         host_f32.as_mut_ptr(),
         host_f32.len(),
     );
     register_global_i32_array(
-        global_path_hash("probe_i32"),
-        0,
+        StateName::of("probe_i32"),
+        stasis_dynload::StateName::NONE,
         probe_i32.as_mut_ptr(),
         probe_i32.len(),
     );
     register_global_f32_array(
-        global_path_hash("probe_f32"),
-        0,
+        StateName::of("probe_f32"),
+        stasis_dynload::StateName::NONE,
         probe_f32.as_mut_ptr(),
         probe_f32.len(),
     );

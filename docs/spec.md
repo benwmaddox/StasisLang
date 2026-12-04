@@ -67,8 +67,17 @@ Additional reserved keywords may be introduced later.
 ### 4.1 Primitive Types
 
 ```text
-u8 u16 u32 i32 f32 f64 bool void
+u8 u16 u32 i32 i64 f32 f64 bool void
 ```
+
+`i64` is a signed 64-bit integer lane for values only: locals, parameters,
+returns, literals, arithmetic, comparison, bitwise operations and shifts. It
+cannot be stored in globals, arrays, struct fields or extern signatures, and it
+never mixes implicitly with other lanes. Convert explicitly with `i32_to_i64`,
+`u32_to_i64` (widening) and `i64_to_i32` (wrapping to the low 32 bits). An
+unsuffixed literal takes the `i64` lane from its context. Division or remainder
+by zero, and `i64::MIN / -1`, trap. A shift count is reduced to its low 6 bits;
+`>>` is arithmetic. Host exports do not yet accept or return `i64`.
 
 ### 4.2 Composite Types
 
@@ -395,6 +404,8 @@ state.agents[i] = AgentSettings { health: 50 };
   `return`, condition, or compound assignment is a compile-time error.
 - Each named field is stored from its expression. Each omitted scalar or enum
   field stores its declared default (section 4.2.3), or zero when it has none.
+  An omitted enum field stores the member that has that value; if the enum has
+  no such member, the literal must name the field.
   An omitted nested struct field is filled the same way; a nested struct field
   may also be given its own literal (`Segment { from: Point { x: 1 } }`).
 - Fields may be named in any order. Naming a field twice, naming a field the
@@ -508,11 +519,14 @@ Arithmetic and comparison are infix only:
 
 Method-style arithmetic/comparison forms are not part of the language surface.
 
+`==` and `!=` on text (`string`, `ascii` or `utf8`) compare contents: equal `.length`, then equal bytes.
+Text compares only with text, and the ordering operators reject it.
+
 ### 5.2 Integer Bitwise and Shift Operators
 
 Integer bitwise operators are `&`, `^`, and `|`; unary `~` complements every
 bit in its integer lane. Shifts use `<<` and `>>`. These operators accept only
-the builtin integer lanes `u8`, `u16`, `u32`, and `i32`; booleans, floating
+the builtin integer lanes `u8`, `u16`, `u32`, `i32`, and `i64`; booleans, floating
 point values, and named types are not integer lanes.
 
 Bitwise binary operands for `&`, `^`, and `|` must use the same lane, and the
@@ -978,50 +992,38 @@ Reference/view bindings for struct/element parameters are not rebindable inside 
 
 #### 7.1.1 Struct View ABI (Lowering Model)
 
-Struct and struct-element parameters lower to an explicit "struct view" ABI. On native backends
-(JIT and AOT) a view is three words:
-- `desc: i64`, the address of the backing instance's view descriptor
+Struct and struct-element parameters lower to an explicit "struct view" ABI of three words:
+- `base`, the address of the block that holds the instance (a pointer in native code, a memory
+  offset in Wasm)
 - `index: i32`
-- `len: i32`
-
-Every global struct instance and every global collection of structs has one immutable descriptor,
-built from the state layout. It holds one entry per leaf field of the struct type, in sorted field
-order. Each entry is that field's storage (a scalar, a lane of a struct collection, or a fixed-array
-field), or the descriptor of an array-of-structs field. Its header records the instance kind, its
-element count and its path hash. `docs/view_slot_tables.md` gives the layout.
+- `len: i32`, the block's element count
 
 Interpretation:
 - Single struct view (for example a global `pipe: Pipe` passed as `read_active(pipe)`):
-  `desc = pipe's descriptor`, `index = 0`, `len = 1`. A whole struct is a collection of one.
+  `base = pipe's address`, `index = 0`, `len = 1`. A whole struct is a block of one element.
 - Array element view (for example `enemies[i]` passed as `damage(enemies[i], 5)`):
-  `desc = enemies' descriptor`, `index = i`, `len = enemies.max_length`.
+  `base = enemies' address`, `index = i`, `len = enemies.max_length`.
 
 Field access on a struct view:
-- A field is reached by address: the field's descriptor entry gives its storage, and the element
-  is `index` values along it. No field is looked up by name at run time, and there is no runtime
-  branch between whole-struct and element views.
+- A field is at `base + len * scale + index * row`, where `scale` and `row` are compile-time
+  constants of the struct type (`docs/state_blocks.md`). An access is one load or store. Nothing
+  is looked up by name or through a table.
 - `index` is checked against `len` unless lowering has proven it.
-- A fixed-array field `self.items[j]` is row `index` of the field's lane, checked against the
-  array's fixed length. An array-of-structs field `self.items[j].f` goes through the nested
-  collection's descriptor; it is addressable through a whole-struct view.
-- An array-of-structs parameter (`all: Enemy[]`) is passed as its collection descriptor's
-  address. Element access, `foreach` and `.max_length` read through that descriptor.
+- A fixed-array field `self.items[j]` is checked against the array's fixed length. An
+  array-of-structs field `self.items[j].f` is a block inside the instance, addressed the same way.
+- An array-of-structs parameter (`all: Enemy[]`) is the array's address and element count.
+- A struct type with an instance outside any block, such as one that holds a pool, cannot be
+  accessed through a view. That is a compile error.
 - Creating an alias to an arbitrarily indexed element of a statically named fixed collection
   performs the fatal bounds check once. Every field load or store through that unchanged alias
-  reuses the validated `{desc, index, len}` instead of repeating the check. A compiler-proven
+  reuses the validated `{base, index, len}` instead of repeating the check. A compiler-proven
   index omits even the alias-creation check.
 
-Host-bound externs (for example `Sprite.load_from`) keep the earlier host ABI `(path hash, index,
-len)`, with a whole struct as `index = -1, len = 0`. Guest code converts a view to that form only at
-the extern call. Wasm keeps its own view lowering; its field accesses are already linear-memory
-addresses.
+A host extern's struct parameter is one address per field (`docs/host_extern_arrays.md`).
 
 Rationale:
 - One signature accepts either a single global struct or an element of a struct array.
-- Descriptor addresses are fixed when the code is compiled, so a field access costs a few loads
-  rather than a hash and a runtime lookup.
-- A layout change rebuilds the descriptors, and re-lowers every function that bakes their field
-  positions or addresses.
+- A layout change re-lowers every function that bakes the changed offsets.
 
 ### 7.2 Receiver-Scoped Resolution
 
@@ -1189,14 +1191,28 @@ Rules:
 - Enum comparisons and assignments must be type-correct.
 - Enum underlying type is `i32`.
 - Explicit enum member values must be within `i32` range; out-of-range values are compile-time errors.
-- No implicit enum <-> `i32` conversion is allowed.
+- No implicit enum <-> `i32` conversion is allowed. An enum value is only assigned to, returned
+  as, passed as, or compared with its own enum type. Using an enum where an integer is needed
+  (an `i32` target, arithmetic or bitwise operator, array index, or comparison with an integer)
+  is a compile-time error, and so is storing an integer or another enum into an enum.
+- Two values of the same enum compare with `==`, `!=`, `<`, `<=`, `>` and `>=`.
 - Enum typed locals are valid and preferred for enum state:
 ```stasis
 let phase: Phase = Phase.Play;
 ```
 - Enum/integer conversion uses explicit conversion calls.
-- Current conversion surface: `enum_to_i32(value: EnumType): i32`.
-- `enum_to_i32` is a compiler intrinsic with a stable call shape.
+- Conversion surface: `enum_to_i32`, `enum_from_i32` and `enum_has_i32`.
+- `enum_to_i32(value: EnumType): i32` returns the member's integer value.
+- `enum_to_i32` is a compiler intrinsic with a stable call shape. Its one argument must be an
+  enum value; the result is the member's integer value.
+- `enum_from_i32(value: i32, fallback: EnumType): EnumType` returns the member of the fallback's
+  enum that has integer value `value`, or `fallback` when no member has it. It never produces a
+  value outside the enum, so loading a saved integer is safe:
+  `phase = enum_from_i32(saved, Phase.Idle);`
+- `enum_has_i32(example: EnumType, value: i32): bool` reports whether some member of the example's
+  enum has integer value `value`. The example only names the enum:
+  `enum_has_i32(Phase.Idle, saved)`.
+- Both are compiler intrinsics; arguments are evaluated once, in order.
 
 ## 9. Modules and Imports
 
@@ -1301,6 +1317,8 @@ Ordinary floating-point replay retains the same-target profile from section 4.3.
 - No dynamic allocation.
 - No hidden copies (no implicit copy temporaries inserted by language semantics).
 - Struct arrays lower from AoS syntax to SoA backing storage.
+- An array of structs cannot hold a text field (`ascii[N]` or `utf8[N]`, directly or in a nested
+  struct); that is a compile error. A single struct may hold text.
 - Layout is deterministic and compile-time known.
 - Every global struct and every global array of structs is one contiguous block. Its members
   are ordered by alignment, largest first, then by name, so no member needs padding; a struct's

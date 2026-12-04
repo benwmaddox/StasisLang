@@ -2435,3 +2435,122 @@ and module-size tests failed before the fix and pass after. A `stasis new`
 project with the array packages to a 9,349-byte `game.wasm` that Node loads.
 
 Visual evidence: not applicable.
+
+## 2026-12-02 - Struct literal, web print, enum_to_i32 and snapshot-size fixes
+
+Five issues found while building a game against a toolchain from main (56a9edf7):
+
+- Struct literals failed with "unknown struct" when no struct field in the
+  program had a default: the literal catalog read struct declarations from the
+  scalar-default catalog, which is empty in that case. It now reads the
+  normalized layouts. `global = Name { ... }`, struct fields and struct array
+  elements all work, as spec 4.2.4 says.
+- Any generic struct in the program (stdlib `rig2d` declares one) broke every
+  literal: generic expansion renames ordinary struct declarations to generated
+  names but skipped the name in `= Name { ... }`. The rename now covers literal
+  heads, and body-parse errors show the declared name.
+- The web backend typed the host `print_string` import as a plain i32 and
+  rejected the text handle the stdlib `print(value: string)` /
+  `print(value: ascii[])` overloads forward to it. It now accepts any i32-ABI
+  value, as the native backends do.
+- `enum_to_i32` (spec section 8) was documented but never implemented. It is
+  now a typed intrinsic on JIT, AOT and web.
+- The pre-swap runtime-state capture stored each array element as a 16-byte
+  tagged scalar (a `u8[32768]` field cost 524 KB). Lanes are captured and
+  counted at their element width. The 8 MiB live limit is unchanged.
+
+- Implicit enum conversion is now rejected (spec section 8), as the owner asked:
+  an enum only exchanges values with its own type, and using one as an integer
+  (i32 target, operator, index, integer comparison) needs `enum_to_i32`.
+  Assignments, `let`, returns, operators, indexes and comparisons were all
+  loose before; only call arguments were checked. A struct literal now fills an
+  omitted enum field with the member that has the default value.
+- `enum_from_i32(value, fallback)` converts an integer to the member with that
+  value, or the fallback when none has it; `enum_has_i32(example, value)` is the
+  validity check. Both run on JIT, AOT and web.
+
+Verification: `struct_literals_jit_aot_wasm`, `web_print_overloads_wasm`,
+`enum_to_i32_jit_aot_wasm` and the `state_migration` unit tests; each new test
+failed before its fix.
+
+Visual evidence: not applicable.
+
+## 2026-12-02 - Wasm struct views use state-block offsets
+
+- Wasm now lays every root struct instance and struct collection out as a state
+  block (`docs/state_blocks.md`). A struct view is `{block offset, index, len}`,
+  and each field, nested struct and `self.items[j]` member is offset arithmetic
+  plus one load or store. The compare chains that chose a field's storage by the
+  view's base, one branch per instance, are deleted.
+- Enum fields are `i32` block members in every target (the planner rejected them
+  by name before). Text fields (`ascii[48]`) are block lanes in Wasm only; native
+  builds keep their registered storage until text length cells have offsets.
+- The web host reads view fields at their offsets; its hash-getter branch for
+  whole structs is gone. `collectionViewAbiVersion` is 3.
+- Module sizes: brickout_defense 248316 -> 227059 bytes, swarm_field 21306 ->
+  20617, Bannerfall 89658 -> 86685, DollyHouse 65215 -> 62505, RobotTournaments
+  123793 -> 81635 (same 97 functions), TowerIdle 126535 -> 121464.
+
+Verification: `wasm_struct_view_offsets` (view code does not grow with the
+number of instances), the compiler lib suite, every `*_wasm` target, the native
+state-block and view targets, the `stasis_jit`/`stasis_dynload`/`stasis_runner`
+libs and the web host node tests.
+
+## 2026-12-02 - Wasm arrays by address
+
+- Wasm array arguments are five `i32` words: handle, data address, capacity,
+  and the addresses of the `.length` and `.char_length` cells
+  (`docs/state_blocks.md`, Status 6). Array-returning functions return five
+  values. Indexing a parameter is one bounds check and one load or store, and
+  `.length` is one load.
+- String literals carry an 8-byte `{length, char_length}` header in memory, so
+  a literal is passed like any array. Top-level text `.length` cells are memory
+  cells, read by the web host at their offsets.
+- Deleted the registered-collection, collection-meta, literal-meta and byte-op
+  lookup chains (1600 literal-meta, 576 byte-op, 148 meta and 19 store
+  chain sites across six games before).
+- The checked byte operations (`index_of_byte`, `index_of_non_ascii`,
+  `fill_bytes`, `copy_bytes`) trap for arrays outside global state, as JIT and
+  AOT do, with one compare against the end of the state.
+- Module sizes (B1 -> B2): brickout_defense 227059 -> 201116, swarm_field
+  20617 -> 20654, Bannerfall 86685 -> 88035, DollyHouse 62505 -> 63412,
+  RobotTournaments 81635 -> 82038, TowerIdle 121464 -> 103998. Games with few
+  arrays grow slightly from the wider argument words.
+
+Verification: `wasm_array_param_offsets` (fails before this change: 3975 vs
+1672 bytes of growth from 2 to 8 arrays; passes after), the compiler lib
+suite, every `*_wasm` target, `no_name_hash_lookups`, the web host node tests.
+
+## 2026-12-02 - Host externs take arrays by address
+
+- Every array or text argument of a host extern is passed as the array's
+  words, `{data, len, length, char_length}` (`docs/host_extern_arrays.md`,
+  `docs/state_blocks.md` Status 7): pointers in JIT, AOT and Android, memory
+  offsets on the web. The hosts read and write in place.
+- Deleted the hosts' name-hash and literal-id resolvers for these arguments:
+  dynload `jit_text_arg_bytes` and its helpers, the Android runtime's
+  `resolve_text`, and the web host's handle-keyed layout maps and literal
+  table lookups. Web storage scope and key now accept runtime text buffers.
+- Wasm arrays drop the handle word (five words to four).
+- String literals are valid arguments to the bulk byte operations (user
+  decision); every `sys_*` op checks its range against `len`. The native
+  copy helper no longer allocates.
+- Module sizes (B2 -> C1): brickout_defense 201116 -> 197866, swarm_field
+  20654 -> 20645, Bannerfall 88035 -> 86068, DollyHouse 63412 -> 63799,
+  RobotTournaments 82038 -> 82344, TowerIdle 103998 -> 103385.
+
+Verification: `stasis_compiler` lib and all 50 test targets (1226 tests),
+`stasis_dynload`/`stasis_runner`/`stasis_browser_compiler` libs (165), the
+Android runtime C test, web host node tests (322), the desktop input seam,
+web packages of TowerIdle and Brickout Defense played in the browser.
+
+## 2026-12-03: hot-render analysis on image-heavy games
+
+- A flow with an unknown render bound no longer carries ordered draw pairs.
+  With 311 images that table reached about 96,000 string pairs, merged at
+  every call. Nothing published reads it once a bound is unknown.
+- Each function body is analyzed once per set of image arguments.
+- Hamster Haven Tycoon, one trivial test, release build: 88.1 s -> 1.7 s.
+
+Verification: 32 `hot_render` tests. The old and new analysis gave identical
+results on 17 games and 500 generated programs.

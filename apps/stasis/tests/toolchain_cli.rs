@@ -5314,3 +5314,59 @@ fn desktop_package_rejects_adapter_for_standalone_guest_and_keeps_plain_standalo
         "plain standalone desktop package was not published"
     );
 }
+
+#[test]
+fn test_reports_a_trapping_test_by_name_and_runs_the_rest() {
+    let project = temp_dir("trapping_test");
+    fs::create_dir_all(project.join("src")).expect("source directory");
+    fs::create_dir_all(project.join("tests")).expect("test directory");
+    fs::write(
+        project.join("stasis.json"),
+        r#"{"manifest_version":1,"name":"trapping_test","entry":"src/main.stasis","tests":"tests","output":"build"}"#,
+    )
+    .expect("workspace manifest");
+    fs::write(
+        project.join("src/main.stasis"),
+        "function main(): i32 { return 0; }
+",
+    )
+    .expect("entry source");
+    fs::write(
+        project.join("tests/main.test.stasis"),
+        concat!(
+            "global period: i32;
+",
+            "global values: i32[4];
+",
+            "function due(tick: i32): bool { return tick % period == 0; }
+",
+            "test `divides by zero`(): bool { return due(7); }
+",
+            "test `divides by zero in text`(): string { if (due(7)) { return \"due\"; } return \"\"; }
+",
+            "test `reads out of bounds`(): bool { return values[period + 9] == 0; }
+",
+            "test `still runs`(): bool { return period == 0; }
+",
+        ),
+    )
+    .expect("test source");
+
+    let tested = stasis(&["--json", "test"], &project);
+    assert_eq!(tested.status.code(), Some(1), "{tested:?}");
+    let result = &json_stderr(&tested)["result"];
+    assert_eq!(result["tests_passed"], 1, "{result}");
+    let failures = result["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 3, "{result}");
+    for (failure, (name, cause)) in failures.iter().zip([
+        ("divides by zero", "integer division by zero"),
+        ("divides by zero in text", "integer division by zero"),
+        ("reads out of bounds", "index out of bounds"),
+    ]) {
+        let failure = failure.as_str().expect("failure text");
+        assert!(failure.contains(&format!(":: {name} ::")), "{failure}");
+        assert!(failure.contains(cause), "{failure}");
+    }
+
+    fs::remove_dir_all(project).ok();
+}

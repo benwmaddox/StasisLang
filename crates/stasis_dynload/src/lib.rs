@@ -15,14 +15,15 @@ use std::time::{Duration, Instant};
 mod atlas_native_bridge;
 mod atlas_placement;
 mod dynamic_library;
+mod guarded_call;
 pub use atlas_native_bridge::*;
 pub use atlas_placement::*;
 pub use dynamic_library::{atomic_rename_no_replace, Library};
 
-#[cfg(windows)]
-mod aot_probe_session;
-#[cfg(windows)]
-pub use aot_probe_session::{AotProbeSession, AotProbeStorageDescriptor, AotProbeStorageKind};
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod jit_unwind;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use jit_unwind::register_jit_unwind_table;
 
 #[cfg(feature = "cross-atlas-research")]
 mod cross_atlas_research;
@@ -1469,6 +1470,19 @@ pub fn invoke_noarg_u64(address: usize) -> Result<u64, String> {
     }
 }
 
+/// Like [`invoke_noarg_u64`], but a trap in the guest returns an error.
+pub fn invoke_noarg_u64_guarded(address: usize) -> Result<u64, String> {
+    if address == 0 {
+        return Err("cannot invoke null function pointer".to_string());
+    }
+    let _dispatch_lock = jit_dispatch_lock()
+        .lock()
+        .expect("jit dispatch lock mutex poisoned");
+    let _execution = JitExecutionGuard::enter();
+    // SAFETY: the caller passes a no-argument guest function, which ignores the argument.
+    unsafe { guarded_call::guarded_call(address, std::ptr::null_mut()) }
+}
+
 pub fn invoke_noarg_i32(address: usize) -> Result<i32, String> {
     if address == 0 {
         return Err("cannot invoke null function pointer".to_string());
@@ -1576,6 +1590,33 @@ pub fn invoke_i32_to_i32(address: usize, arg0: i32) -> Result<i32, String> {
     }
 }
 
+/// Calls a no-argument guest function that returns text and copies the text.
+/// A trap in the guest returns an error.
+/// The function writes the array's words to the record it is given
+/// (`{data, length, char_length, len}`, as `ArrayReturnRecord` lays them out).
+pub fn invoke_text_noarg(address: usize) -> Result<String, String> {
+    if address == 0 {
+        return Err("cannot invoke null function pointer".to_string());
+    }
+    let mut record = [0u64; 4];
+    {
+        let _dispatch_lock = jit_dispatch_lock()
+            .lock()
+            .expect("jit dispatch lock mutex poisoned");
+        let _execution = JitExecutionGuard::enter();
+        // SAFETY: text functions take a pointer to this record.
+        unsafe { guarded_call::guarded_call(address, record.as_mut_ptr().cast()) }?;
+    }
+    let data = record[0] as usize as *const u8;
+    let length = record[1] as usize as *const i32;
+    let len = record[3] as u32 as i32;
+    // SAFETY: the guest wrote words that satisfy the array contract; the text
+    // lives in guest storage or a process-lifetime literal copy.
+    let bytes = unsafe { bounded_text_arg(data, len, length, 1_048_576) }
+        .ok_or_else(|| "returned text has an invalid or oversized length".to_string())?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| "returned text is not valid UTF-8".to_string())
+}
+
 pub fn invoke_i32_i32_to_i32(address: usize, left: i32, right: i32) -> Result<i32, String> {
     if address == 0 {
         return Err("cannot invoke null function pointer".to_string());
@@ -1657,64 +1698,6 @@ pub fn invoke_i32_i32_i32_to_void(
     let callback: extern "C" fn(i32, i32, i32) = unsafe { std::mem::transmute(address) };
     callback(arg0, arg1, arg2);
     Ok(())
-}
-
-pub fn invoke_i32_i32_i32_i32_to_void(
-    address: usize,
-    arg0: i32,
-    arg1: i32,
-    arg2: i32,
-    arg3: i32,
-) -> Result<(), String> {
-    if address == 0 {
-        return Err("cannot invoke null function pointer".to_string());
-    }
-    let _dispatch_lock = jit_dispatch_lock()
-        .lock()
-        .expect("jit dispatch lock mutex poisoned");
-    let _execution = JitExecutionGuard::enter();
-    #[cfg(windows)]
-    {
-        let callback: extern "system" fn(i32, i32, i32, i32) =
-            unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        return Ok(());
-    }
-    #[cfg(not(windows))]
-    {
-        let callback: extern "C" fn(i32, i32, i32, i32) = unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        Ok(())
-    }
-}
-
-pub fn invoke_i32_i32_i32_f32_to_void(
-    address: usize,
-    arg0: i32,
-    arg1: i32,
-    arg2: i32,
-    arg3: f32,
-) -> Result<(), String> {
-    if address == 0 {
-        return Err("cannot invoke null function pointer".to_string());
-    }
-    let _dispatch_lock = jit_dispatch_lock()
-        .lock()
-        .expect("jit dispatch lock mutex poisoned");
-    let _execution = JitExecutionGuard::enter();
-    #[cfg(windows)]
-    {
-        let callback: extern "system" fn(i32, i32, i32, f32) =
-            unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        return Ok(());
-    }
-    #[cfg(not(windows))]
-    {
-        let callback: extern "C" fn(i32, i32, i32, f32) = unsafe { std::mem::transmute(address) };
-        callback(arg0, arg1, arg2, arg3);
-        Ok(())
-    }
 }
 
 // ============================================================
@@ -2837,6 +2820,8 @@ impl StasisGraphicsApi {
 struct StasisGraphicsAssetsApi {
     _lib: Library,
     stasis_gfx_load_sprite: usize,
+    stasis_gfx_create_sprite_rgba: Option<usize>,
+    stasis_gfx_published_generation: Option<usize>,
     stasis_gfx_set_next_sprite_atlas_policy_v3: Option<usize>,
     stasis_asset_request_sprite_with_policy_v3: Option<usize>,
     stasis_asset_request_sprite: Option<usize>,
@@ -2915,6 +2900,10 @@ impl StasisGraphicsAssetsApi {
         verify_graphics_runtime_abi(&lib, path)?;
         Ok(Self {
             stasis_gfx_load_sprite: lib.symbol_address("stasis_gfx_load_sprite")?,
+            stasis_gfx_create_sprite_rgba: lib.symbol_address("stasis_gfx_create_sprite_rgba").ok(),
+            stasis_gfx_published_generation: lib
+                .symbol_address("stasis_gfx_published_generation")
+                .ok(),
             stasis_gfx_set_next_sprite_atlas_policy_v3: lib
                 .symbol_address("stasis_gfx_set_next_sprite_atlas_policy_v3")
                 .ok(),
@@ -3124,94 +3113,13 @@ fn runtime_library_file_names() -> &'static [&'static str] {
     &["libstasis_graphics.so", "stasis_graphics.so"]
 }
 
-pub fn clear_jit_string_literal_table() {
-    let table = jit_string_literal_table();
-    let mut guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return;
-    }
-    guard.clear();
-}
-
-pub fn begin_jit_string_literal_staging() -> Result<(), String> {
-    JIT_STRING_LITERAL_STAGE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_some() {
-            return Err("JIT string literal staging is already active on this thread".to_string());
-        }
-        *slot = Some(JitStringLiteralStage::default());
-        Ok(())
-    })
-}
-
-pub fn finish_jit_string_literal_staging() -> Result<HashMap<i32, String>, String> {
-    JIT_STRING_LITERAL_STAGE.with(|slot| {
-        let stage = slot
-            .borrow_mut()
-            .take()
-            .ok_or_else(|| "JIT string literal staging is not active".to_string())?;
-        if let Some(error) = stage.collision {
-            Err(error)
-        } else {
-            Ok(stage.literals)
-        }
-    })
-}
-
-pub fn replace_jit_string_literal_table(literals: &HashMap<i32, String>) {
-    let table = jit_string_literal_table();
-    let mut guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return;
-    }
-    guard.clear();
-    guard.extend(literals.iter().map(|(id, value)| (*id, value.clone())));
-}
-
-pub fn upsert_jit_string_literal(id: i32, value: &str) {
-    let staged = JIT_STRING_LITERAL_STAGE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(stage) = slot.as_mut() else {
-            return false;
-        };
-        if let Some(previous) = stage.literals.get(&id) {
-            if previous != value && stage.collision.is_none() {
-                stage.collision = Some(format!(
-                    "JIT string literal hash collision for id {id}: '{previous}' vs '{value}'"
-                ));
-            }
-        } else {
-            stage.literals.insert(id, value.to_string());
-        }
-        true
-    });
-    if staged {
-        return;
-    }
-    let table = jit_string_literal_table();
-    let mut guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return;
-    }
-    guard.insert(id, value.to_string());
-}
-
 /// Stops the process, with a message, on an x86-64 CPU that lacks SSE4.1.
 ///
 /// Ahead-of-time compiled Stasis code for x86-64 uses SSE4.1 instructions
-/// (`AOT_X86_64_FEATURES` in the compiler). Every such program registers its
-/// state or its string literals with this runtime before it runs guest code,
-/// so the first registration is where an unsupported CPU is reported, instead
-/// of the program dying later on an illegal instruction.
+/// (`AOT_X86_64_FEATURES` in the compiler). Such a program registers its state
+/// or calls `stasis_aot_require_cpu` before it runs guest code, so an
+/// unsupported CPU is reported there, instead of the program dying later on an
+/// illegal instruction.
 fn require_aot_cpu_features() {
     #[cfg(target_arch = "x86_64")]
     {
@@ -3227,39 +3135,44 @@ fn require_aot_cpu_features() {
     }
 }
 
+/// The CPU check for an ahead-of-time program that may register no state.
 #[no_mangle]
-pub extern "C" fn stasis_jit_clear_string_literal_table() {
+pub extern "C" fn stasis_aot_require_cpu() {
     require_aot_cpu_features();
-    clear_jit_string_literal_table();
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_upsert_string_literal(id: i32, value: *const c_char) {
-    if value.is_null() {
-        return;
-    }
-    #[cfg(windows)]
-    let text = unsafe { std::ffi::CStr::from_ptr(value) };
-    #[cfg(not(windows))]
-    let text = unsafe { std::ffi::CStr::from_ptr(value) };
-    if let Ok(text) = text.to_str() {
-        upsert_jit_string_literal(id, text);
-    }
-}
-
-pub fn jit_string_literal_value(id: i32) -> Option<String> {
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard.get(&id).cloned()
 }
 
 // ============================================================
 // Registered global memory (in-process engine)
 // ============================================================
 
-type ArrayKey = (i32, i32); // (collection_hash, field_hash)
+/// The exact name of a global, a collection or a field, as a small copyable id.
+/// Two ids are equal only when the names are, for the life of the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StateName(u32);
+
+impl StateName {
+    /// No field: the global or the whole collection itself.
+    pub const NONE: Self = Self(0);
+
+    pub fn of(name: &str) -> Self {
+        static NAMES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+        if name.is_empty() {
+            return Self::NONE;
+        }
+        let mut names = NAMES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("state name table mutex poisoned");
+        if let Some(id) = names.get(name) {
+            return Self(*id);
+        }
+        let id = names.len() as u32 + 1;
+        names.insert(name.to_string(), id);
+        Self(id)
+    }
+}
+
+type ArrayKey = (StateName, StateName); // (collection, field)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JitStorageKind {
@@ -3286,7 +3199,7 @@ impl JitStorageSlot {
 unsafe impl Send for JitStorageSlot {}
 unsafe impl Sync for JitStorageSlot {}
 
-type StorageKey = (JitStorageKind, i32, i32);
+type StorageKey = (JitStorageKind, StateName, StateName);
 
 fn direct_storage_slots() -> &'static Mutex<HashMap<StorageKey, Box<JitStorageSlot>>> {
     static TABLE: OnceLock<Mutex<HashMap<StorageKey, Box<JitStorageSlot>>>> = OnceLock::new();
@@ -3327,10 +3240,6 @@ impl Drop for JitExecutionGuard {
 }
 
 fn ensure_rebind_allowed() -> Result<(), String> {
-    #[cfg(windows)]
-    if !aot_probe_session::current_thread_owns_session() {
-        return Err("the active AOT probe session owns the runtime storage registry".to_string());
-    }
     (guest_execution_count().load(Ordering::Acquire) == 0)
         .then_some(())
         .ok_or_else(|| {
@@ -3360,39 +3269,39 @@ fn update_direct_storage_slot(key: StorageKey, data: usize, len: usize) {
 
 pub fn direct_scalar_storage_slot_address(
     kind: JitStorageKind,
-    path_hash: i32,
+    name: StateName,
 ) -> Result<usize, String> {
-    direct_storage_slot_address(kind, path_hash, 0)
+    direct_storage_slot_address(kind, name, StateName::NONE)
 }
 
 pub fn direct_array_storage_slot_address(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<usize, String> {
-    direct_storage_slot_address(kind, collection_hash, field_hash)
+    direct_storage_slot_address(kind, collection, field)
 }
 
 #[doc(hidden)]
 pub fn direct_array_storage_slot_len_for_test(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Option<usize> {
     direct_storage_slots()
         .lock()
         .expect("direct storage slot table mutex poisoned")
-        .get(&(kind, collection_hash, field_hash))
+        .get(&(kind, collection, field))
         .map(|slot| slot.len)
 }
 
 fn direct_storage_slot_address(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<usize, String> {
-    let key = (kind, collection_hash, field_hash);
-    let current = registered_storage(kind, collection_hash, field_hash);
+    let key = (kind, collection, field);
+    let current = registered_storage(kind, collection, field);
     let (data, actual_len) = current.unwrap_or((0, 0));
     let mut slots = direct_storage_slots()
         .lock()
@@ -3407,22 +3316,22 @@ fn direct_storage_slot_address(
 }
 
 /// One field of a state block (docs/state_blocks.md), registered where per-field
-/// storage would be: scalars by path hash, lanes and arrays by
-/// `(collection_hash, field_hash)`.
+/// storage would be: scalars by name, lanes and arrays by
+/// `(collection, field)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StateBlockField {
     pub kind: JitStorageKind,
-    pub collection_hash: i32,
-    pub field_hash: i32,
+    pub collection: StateName,
+    pub field: StateName,
     /// Byte offset of the field's first value in the block.
     pub offset: usize,
     /// `None` for a scalar; `Some(n)` for an array or lane of `n` values.
     pub len: Option<usize>,
 }
 
-/// A block is identified by its instance path hash and layout digest, so a layout
+/// A block is identified by its instance's name and layout digest, so a layout
 /// change gets a new block while code compiled for the old layout keeps its own.
-pub type StateBlockKey = (i32, u64);
+pub type StateBlockKey = (StateName, u64);
 
 struct StateBlock {
     words: Box<[u64]>,
@@ -3437,8 +3346,9 @@ fn state_blocks() -> &'static Mutex<HashMap<StateBlockKey, StateBlock>> {
 
 /// Array keys whose storage is a state block lane. They never grow in place: a
 /// capacity change is a layout change and gets a new block.
-fn block_lane_keys() -> &'static Mutex<HashSet<(JitStorageKind, i32, i32)>> {
-    static TABLE: OnceLock<Mutex<HashSet<(JitStorageKind, i32, i32)>>> = OnceLock::new();
+fn block_lane_keys() -> &'static Mutex<HashSet<(JitStorageKind, StateName, StateName)>> {
+    static TABLE: OnceLock<Mutex<HashSet<(JitStorageKind, StateName, StateName)>>> =
+        OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
@@ -3502,8 +3412,7 @@ pub fn activate_state_block(
     if takes_over {
         for field in fields {
             let width = state_block_field_width(field.kind);
-            let Ok((address, len)) =
-                registered_storage(field.kind, field.collection_hash, field.field_hash)
+            let Ok((address, len)) = registered_storage(field.kind, field.collection, field.field)
             else {
                 continue;
             };
@@ -3535,17 +3444,17 @@ pub fn activate_state_block(
                     JitStorageKind::I32 => jit_i32_global_table()
                         .lock()
                         .expect("jit i32 global table mutex poisoned")
-                        .remove(&field.collection_hash)
+                        .remove(&field.collection)
                         .map(|value| value.to_le_bytes().to_vec()),
                     JitStorageKind::F32 => jit_f32_global_table()
                         .lock()
                         .expect("jit f32 global table mutex poisoned")
-                        .remove(&field.collection_hash)
+                        .remove(&field.collection)
                         .map(|value| value.to_le_bytes().to_vec()),
                     JitStorageKind::F64 => jit_f64_global_table()
                         .lock()
                         .expect("jit f64 global table mutex poisoned")
-                        .remove(&field.collection_hash)
+                        .remove(&field.collection)
                         .map(|value| value.to_le_bytes().to_vec()),
                     JitStorageKind::U8 | JitStorageKind::U16 => None,
                 };
@@ -3596,25 +3505,25 @@ fn register_state_block_fields(base: usize, fields: &[StateBlockField]) {
         .expect("block lane key table mutex poisoned");
     for field in fields {
         let address = base + field.offset;
-        let key = (field.collection_hash, field.field_hash);
+        let key = (field.collection, field.field);
         match (field.kind, field.len) {
             (JitStorageKind::I32, None) => {
                 registered_i32_ptrs()
                     .lock()
                     .expect("registered i32 ptr table mutex poisoned")
-                    .insert(field.collection_hash, address);
+                    .insert(field.collection, address);
             }
             (JitStorageKind::F32, None) => {
                 registered_f32_ptrs()
                     .lock()
                     .expect("registered f32 ptr table mutex poisoned")
-                    .insert(field.collection_hash, address);
+                    .insert(field.collection, address);
             }
             (JitStorageKind::F64, None) => {
                 registered_f64_ptrs()
                     .lock()
                     .expect("registered f64 ptr table mutex poisoned")
-                    .insert(field.collection_hash, address);
+                    .insert(field.collection, address);
             }
             (kind, len) => {
                 // u8 and u16 scalars are one-element arrays.
@@ -3633,7 +3542,7 @@ fn register_state_block_fields(base: usize, fields: &[StateBlockField]) {
                 lanes.insert((kind, key.0, key.1));
             }
         }
-        let slot_key = (field.kind, field.collection_hash, field.field_hash);
+        let slot_key = (field.kind, field.collection, field.field);
         let len = field.len.unwrap_or(1);
         update_direct_storage_slot(slot_key, address, len);
     }
@@ -3653,11 +3562,11 @@ pub fn verify_state_block(key: StateBlockKey) -> Result<(), String> {
     };
     for field in fields {
         let expected = (base + field.offset, field.len.unwrap_or(1));
-        let actual = registered_storage(field.kind, field.collection_hash, field.field_hash)?;
+        let actual = registered_storage(field.kind, field.collection, field.field)?;
         let slot = direct_storage_slots()
             .lock()
             .expect("direct storage slot table mutex poisoned")
-            .get(&(field.kind, field.collection_hash, field.field_hash))
+            .get(&(field.kind, field.collection, field.field))
             .map(|slot| (slot.data, slot.len));
         if actual.0 != expected.0 || slot.is_some_and(|slot| slot.0 != expected.0) {
             return Err(format!(
@@ -3674,7 +3583,7 @@ pub fn verify_state_block(key: StateBlockKey) -> Result<(), String> {
 fn state_block_is_registered(base: usize, fields: &[StateBlockField]) -> bool {
     !fields.is_empty()
         && fields.iter().all(|field| {
-            registered_storage(field.kind, field.collection_hash, field.field_hash)
+            registered_storage(field.kind, field.collection, field.field)
                 .is_ok_and(|(address, _)| address == base + field.offset)
         })
 }
@@ -3750,84 +3659,58 @@ fn restore_state_blocks(snapshot: &HashMap<StateBlockKey, StateBlockSnapshot>) {
     }
 }
 
-fn view_descriptors() -> &'static Mutex<HashMap<Vec<u64>, Box<[u64]>>> {
-    static TABLE: OnceLock<Mutex<HashMap<Vec<u64>, Box<[u64]>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Words a view descriptor keeps before its first field entry: kind, length and
-/// the instance's path hash (see docs/view_slot_tables.md).
-pub const VIEW_DESCRIPTOR_HEADER_WORDS: usize = 3;
-
-/// Interns an immutable struct-view descriptor and returns the address of its
-/// first field entry. Identical words always return the same address, so code
-/// compiled for an unchanged layout keeps a valid descriptor; the table is only
-/// cleared together with the storage slots its entries point to.
-pub fn intern_view_descriptor(words: &[u64]) -> Result<usize, String> {
-    if words.len() < VIEW_DESCRIPTOR_HEADER_WORDS {
-        return Err("view descriptor is missing its header".to_string());
-    }
-    let mut table = view_descriptors()
-        .lock()
-        .expect("view descriptor table mutex poisoned");
-    let stored = table
-        .entry(words.to_vec())
-        .or_insert_with(|| words.to_vec().into_boxed_slice());
-    Ok(stored.as_ptr() as usize + VIEW_DESCRIPTOR_HEADER_WORDS * std::mem::size_of::<u64>())
-}
-
 /// Provision direct scalar storage, using `default_bits` only when this runtime
 /// first creates its owned backing. The bit pattern is interpreted according
 /// to `kind`; existing owned, fallback, and externally registered values are
 /// preserved.
 pub fn provision_direct_scalar_storage_with_default(
     kind: JitStorageKind,
-    path_hash: i32,
+    name: StateName,
     default_bits: Option<u64>,
 ) -> Result<(), String> {
     let _rebind = acquire_rebind_guard()?;
     match kind {
         JitStorageKind::I32 => ensure_owned_i32_scalar_with_initial(
-            path_hash,
+            name,
             default_bits
                 .map(|bits| bits as u32 as i32)
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F32 => ensure_owned_f32_scalar_with_initial(
-            path_hash,
+            name,
             default_bits
                 .map(|bits| f32::from_bits(bits as u32))
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F64 => ensure_owned_f64_scalar_with_initial(
-            path_hash,
+            name,
             default_bits.map(f64::from_bits).unwrap_or_default(),
         )?,
         JitStorageKind::U8 => ensure_jit_u8_array_capacity_unlocked_with_initial(
-            path_hash,
-            0,
+            name,
+            StateName::NONE,
             1,
             default_bits.map(|bits| bits as u8).unwrap_or_default(),
         )?,
         JitStorageKind::U16 => ensure_jit_u16_array_capacity_unlocked_with_initial(
-            path_hash,
-            0,
+            name,
+            StateName::NONE,
             1,
             default_bits.map(|bits| bits as u16).unwrap_or_default(),
         )?,
     }
-    let (data, len) = registered_storage(kind, path_hash, 0)?;
-    update_direct_storage_slot((kind, path_hash, 0), data, len);
+    let (data, len) = registered_storage(kind, name, StateName::NONE)?;
+    update_direct_storage_slot((kind, name, StateName::NONE), data, len);
     Ok(())
 }
 
 pub fn provision_direct_array_storage(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     len: usize,
 ) -> Result<(), String> {
-    provision_direct_array_storage_with_default(kind, collection_hash, field_hash, len, None)
+    provision_direct_array_storage_with_default(kind, collection, field, len, None)
 }
 
 /// Provision a direct array lane, using `default_bits` only for its new
@@ -3835,50 +3718,50 @@ pub fn provision_direct_array_storage(
 /// remain untouched.
 pub fn provision_direct_array_storage_with_default(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     len: usize,
     default_bits: Option<u64>,
 ) -> Result<(), String> {
     let _rebind = acquire_rebind_guard()?;
-    let key = (kind, collection_hash, field_hash);
+    let key = (kind, collection, field);
     match kind {
         JitStorageKind::I32 => ensure_jit_i32_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits
                 .map(|bits| bits as u32 as i32)
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F32 => ensure_jit_f32_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits
                 .map(|bits| f32::from_bits(bits as u32))
                 .unwrap_or_default(),
         )?,
         JitStorageKind::F64 => ensure_jit_f64_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits.map(f64::from_bits).unwrap_or_default(),
         )?,
         JitStorageKind::U8 => ensure_jit_u8_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits.map(|bits| bits as u8).unwrap_or_default(),
         )?,
         JitStorageKind::U16 => ensure_jit_u16_array_capacity_unlocked_with_initial(
-            collection_hash,
-            field_hash,
+            collection,
+            field,
             len,
             default_bits.map(|bits| bits as u16).unwrap_or_default(),
         )?,
     }
-    let (data, actual_len) = registered_storage(kind, collection_hash, field_hash)?;
+    let (data, actual_len) = registered_storage(kind, collection, field)?;
     direct_array_required_lengths()
         .lock()
         .expect("direct array required-length table mutex poisoned")
@@ -3887,18 +3770,18 @@ pub fn provision_direct_array_storage_with_default(
     Ok(())
 }
 
-fn registered_i32_ptrs() -> &'static Mutex<HashMap<i32, usize>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, usize>>> = OnceLock::new();
+fn registered_i32_ptrs() -> &'static Mutex<HashMap<StateName, usize>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, usize>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn registered_f32_ptrs() -> &'static Mutex<HashMap<i32, usize>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, usize>>> = OnceLock::new();
+fn registered_f32_ptrs() -> &'static Mutex<HashMap<StateName, usize>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, usize>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn registered_f64_ptrs() -> &'static Mutex<HashMap<i32, usize>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, usize>>> = OnceLock::new();
+fn registered_f64_ptrs() -> &'static Mutex<HashMap<StateName, usize>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, usize>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -3952,32 +3835,32 @@ fn owned_f64_arrays() -> &'static Mutex<HashMap<ArrayKey, Vec<f64>>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn owned_i32_scalars() -> &'static Mutex<HashMap<i32, Box<i32>>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, Box<i32>>>> = OnceLock::new();
+fn owned_i32_scalars() -> &'static Mutex<HashMap<StateName, Box<i32>>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, Box<i32>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn owned_f32_scalars() -> &'static Mutex<HashMap<i32, Box<f32>>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, Box<f32>>>> = OnceLock::new();
+fn owned_f32_scalars() -> &'static Mutex<HashMap<StateName, Box<f32>>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, Box<f32>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn owned_f64_scalars() -> &'static Mutex<HashMap<i32, Box<f64>>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, Box<f64>>>> = OnceLock::new();
+fn owned_f64_scalars() -> &'static Mutex<HashMap<StateName, Box<f64>>> {
+    static TABLE: OnceLock<Mutex<HashMap<StateName, Box<f64>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn ensure_owned_scalar<T: Copy>(
-    path_hash: i32,
+    name: StateName,
     initial: T,
-    owned: &Mutex<HashMap<i32, Box<T>>>,
-    registered: &Mutex<HashMap<i32, usize>>,
-    fallback: &Mutex<HashMap<i32, T>>,
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
+    registered: &Mutex<HashMap<StateName, usize>>,
+    fallback: &Mutex<HashMap<StateName, T>>,
 ) -> Result<(), String> {
     if registered
         .lock()
         .expect("registered scalar table mutex poisoned")
-        .contains_key(&path_hash)
+        .contains_key(&name)
     {
         return Ok(());
     }
@@ -3985,21 +3868,21 @@ fn ensure_owned_scalar<T: Copy>(
     let initial = fallback
         .lock()
         .expect("fallback scalar table mutex poisoned")
-        .remove(&path_hash)
+        .remove(&name)
         .unwrap_or(initial);
     let mut owned = owned.lock().expect("owned scalar table mutex poisoned");
-    let value = owned.entry(path_hash).or_insert_with(|| Box::new(initial));
+    let value = owned.entry(name).or_insert_with(|| Box::new(initial));
     let address = value.as_mut() as *mut T as usize;
     registered
         .lock()
         .expect("registered scalar table mutex poisoned")
-        .insert(path_hash, address);
+        .insert(name, address);
     Ok(())
 }
 
-fn ensure_owned_i32_scalar_with_initial(path_hash: i32, initial: i32) -> Result<(), String> {
+fn ensure_owned_i32_scalar_with_initial(name: StateName, initial: i32) -> Result<(), String> {
     ensure_owned_scalar(
-        path_hash,
+        name,
         initial,
         owned_i32_scalars(),
         registered_i32_ptrs(),
@@ -4007,9 +3890,9 @@ fn ensure_owned_i32_scalar_with_initial(path_hash: i32, initial: i32) -> Result<
     )
 }
 
-fn ensure_owned_f32_scalar_with_initial(path_hash: i32, initial: f32) -> Result<(), String> {
+fn ensure_owned_f32_scalar_with_initial(name: StateName, initial: f32) -> Result<(), String> {
     ensure_owned_scalar(
-        path_hash,
+        name,
         initial,
         owned_f32_scalars(),
         registered_f32_ptrs(),
@@ -4017,9 +3900,9 @@ fn ensure_owned_f32_scalar_with_initial(path_hash: i32, initial: f32) -> Result<
     )
 }
 
-fn ensure_owned_f64_scalar_with_initial(path_hash: i32, initial: f64) -> Result<(), String> {
+fn ensure_owned_f64_scalar_with_initial(name: StateName, initial: f64) -> Result<(), String> {
     ensure_owned_scalar(
-        path_hash,
+        name,
         initial,
         owned_f64_scalars(),
         registered_f64_ptrs(),
@@ -4029,73 +3912,73 @@ fn ensure_owned_f64_scalar_with_initial(path_hash: i32, initial: f64) -> Result<
 
 fn registered_storage(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<(usize, usize), String> {
     let value = match kind {
-        JitStorageKind::I32 if field_hash == 0 => registered_i32_ptrs()
+        JitStorageKind::I32 if field == StateName::NONE => registered_i32_ptrs()
             .lock()
             .expect("registered i32 ptr table mutex poisoned")
-            .get(&collection_hash)
+            .get(&collection)
             .copied()
             .map(|ptr| (ptr, 1))
             .or_else(|| {
                 registered_i32_arrays()
                     .lock()
                     .expect("registered i32 array table mutex poisoned")
-                    .get(&(collection_hash, field_hash))
+                    .get(&(collection, field))
                     .copied()
             }),
         JitStorageKind::I32 => registered_i32_arrays()
             .lock()
             .expect("registered i32 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
-        JitStorageKind::F32 if field_hash == 0 => registered_f32_ptrs()
+        JitStorageKind::F32 if field == StateName::NONE => registered_f32_ptrs()
             .lock()
             .expect("registered f32 ptr table mutex poisoned")
-            .get(&collection_hash)
+            .get(&collection)
             .copied()
             .map(|ptr| (ptr, 1))
             .or_else(|| {
                 registered_f32_arrays()
                     .lock()
                     .expect("registered f32 array table mutex poisoned")
-                    .get(&(collection_hash, field_hash))
+                    .get(&(collection, field))
                     .copied()
             }),
         JitStorageKind::F32 => registered_f32_arrays()
             .lock()
             .expect("registered f32 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
-        JitStorageKind::F64 if field_hash == 0 => registered_f64_ptrs()
+        JitStorageKind::F64 if field == StateName::NONE => registered_f64_ptrs()
             .lock()
             .expect("registered f64 ptr table mutex poisoned")
-            .get(&collection_hash)
+            .get(&collection)
             .copied()
             .map(|ptr| (ptr, 1))
             .or_else(|| {
                 registered_f64_arrays()
                     .lock()
                     .expect("registered f64 array table mutex poisoned")
-                    .get(&(collection_hash, field_hash))
+                    .get(&(collection, field))
                     .copied()
             }),
         JitStorageKind::F64 => registered_f64_arrays()
             .lock()
             .expect("registered f64 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
         JitStorageKind::U8 => registered_u8_arrays()
             .lock()
             .expect("registered u8 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
         JitStorageKind::U16 => registered_u16_arrays()
             .lock()
             .expect("registered u16 array table mutex poisoned")
-            .get(&(collection_hash, field_hash))
+            .get(&(collection, field))
             .copied(),
     };
     value.ok_or_else(|| "direct storage backing was not provisioned".to_string())
@@ -4199,12 +4082,12 @@ fn preflight_owned_array_capacity<T>(
 }
 
 pub fn preflight_jit_i32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_i32_arrays(),
         registered_i32_arrays(),
@@ -4213,11 +4096,11 @@ pub fn preflight_jit_i32_array_capacity(
 
 /// Returns the registered/owned capacity without growing or mutating a JIT
 /// collection. Realtime ABI wrappers use this before every bounded load/store.
-pub fn jit_i32_array_capacity(collection_hash: i32, field_hash: i32) -> Option<usize> {
+pub fn jit_i32_array_capacity(collection: StateName, field: StateName) -> Option<usize> {
     if let Some((_, len)) = registered_i32_arrays()
         .lock()
         .expect("registered i32 array table mutex poisoned")
-        .get(&(collection_hash, field_hash))
+        .get(&(collection, field))
         .copied()
     {
         return Some(len);
@@ -4225,7 +4108,7 @@ pub fn jit_i32_array_capacity(collection_hash: i32, field_hash: i32) -> Option<u
     if let Some(len) = owned_i32_arrays()
         .lock()
         .expect("owned i32 array table mutex poisoned")
-        .get(&(collection_hash, field_hash))
+        .get(&(collection, field))
         .map(Vec::len)
     {
         return Some(len);
@@ -4235,19 +4118,19 @@ pub fn jit_i32_array_capacity(collection_hash: i32, field_hash: i32) -> Option<u
         .expect("jit i32 array table mutex poisoned");
     let max_index = fallback
         .keys()
-        .filter(|(collection, field, _)| *collection == collection_hash && *field == field_hash)
+        .filter(|(owner, lane, _)| *owner == collection && *lane == field)
         .map(|(_, _, index)| *index)
         .max()?;
     usize::try_from(max_index).ok()?.checked_add(1)
 }
 
 pub fn preflight_jit_f32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_f32_arrays(),
         registered_f32_arrays(),
@@ -4255,12 +4138,12 @@ pub fn preflight_jit_f32_array_capacity(
 }
 
 pub fn preflight_jit_f64_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_f64_arrays(),
         registered_f64_arrays(),
@@ -4270,7 +4153,7 @@ pub fn preflight_jit_f64_array_capacity(
 fn migrate_fallback_array<T: Copy>(
     key: ArrayKey,
     owned: &Mutex<HashMap<ArrayKey, Vec<T>>>,
-    fallback: &Mutex<HashMap<(i32, i32, i32), T>>,
+    fallback: &Mutex<HashMap<(StateName, StateName, i32), T>>,
 ) {
     let mut owned_guard = owned.lock().expect("owned array table mutex poisoned");
     let Some(array) = owned_guard.get_mut(&key) else {
@@ -4289,7 +4172,7 @@ fn migrate_fallback_array<T: Copy>(
 fn migrate_integer_fallback_array<T: Copy>(
     key: ArrayKey,
     owned: &Mutex<HashMap<ArrayKey, Vec<T>>>,
-    fallback: &Mutex<HashMap<(i32, i32, i32), i32>>,
+    fallback: &Mutex<HashMap<(StateName, StateName, i32), i32>>,
     convert: impl Fn(i32) -> T,
 ) {
     let mut owned_guard = owned.lock().expect("owned array table mutex poisoned");
@@ -4309,45 +4192,40 @@ fn migrate_integer_fallback_array<T: Copy>(
 
 fn direct_array_rebind_guard(
     kind: JitStorageKind,
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
 ) -> Result<Option<MutexGuard<'static, ()>>, String> {
     let has_direct_slot = direct_storage_slots()
         .lock()
         .expect("direct storage slot table mutex poisoned")
-        .contains_key(&(kind, collection_hash, field_hash));
+        .contains_key(&(kind, collection, field));
     has_direct_slot.then(acquire_rebind_guard).transpose()
 }
 
 pub fn ensure_jit_i32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::I32, collection_hash, field_hash)?;
-    ensure_jit_i32_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::I32, collection, field)?;
+    ensure_jit_i32_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_i32_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_i32_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0,
-    )
+    ensure_jit_i32_array_capacity_unlocked_with_initial(collection, field, requested_len, 0)
 }
 
 fn ensure_jit_i32_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: i32,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::I32);
     ensure_owned_array_capacity(
         key,
@@ -4369,34 +4247,29 @@ fn ensure_jit_i32_array_capacity_unlocked_with_initial(
 }
 
 pub fn ensure_jit_f32_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::F32, collection_hash, field_hash)?;
-    ensure_jit_f32_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::F32, collection, field)?;
+    ensure_jit_f32_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_f32_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_f32_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0.0,
-    )
+    ensure_jit_f32_array_capacity_unlocked_with_initial(collection, field, requested_len, 0.0)
 }
 
 fn ensure_jit_f32_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: f32,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     ensure_owned_array_capacity(
         key,
         requested_len,
@@ -4417,34 +4290,29 @@ fn ensure_jit_f32_array_capacity_unlocked_with_initial(
 }
 
 pub fn ensure_jit_f64_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::F64, collection_hash, field_hash)?;
-    ensure_jit_f64_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::F64, collection, field)?;
+    ensure_jit_f64_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_f64_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_f64_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0.0,
-    )
+    ensure_jit_f64_array_capacity_unlocked_with_initial(collection, field, requested_len, 0.0)
 }
 
 fn ensure_jit_f64_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: f64,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     ensure_owned_array_capacity(
         key,
         requested_len,
@@ -4465,34 +4333,29 @@ fn ensure_jit_f64_array_capacity_unlocked_with_initial(
 }
 
 pub fn ensure_jit_u8_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::U8, collection_hash, field_hash)?;
-    ensure_jit_u8_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::U8, collection, field)?;
+    ensure_jit_u8_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_u8_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_u8_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0,
-    )
+    ensure_jit_u8_array_capacity_unlocked_with_initial(collection, field, requested_len, 0)
 }
 
 fn ensure_jit_u8_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: u8,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U8);
     ensure_owned_array_capacity(
         key,
@@ -4518,12 +4381,12 @@ fn ensure_jit_u8_array_capacity_unlocked_with_initial(
 }
 
 pub fn preflight_jit_u8_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_u8_arrays(),
         registered_u8_arrays(),
@@ -4531,12 +4394,12 @@ pub fn preflight_jit_u8_array_capacity(
 }
 
 pub fn preflight_jit_u16_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
     preflight_owned_array_capacity(
-        (collection_hash, field_hash),
+        (collection, field),
         requested_len,
         owned_u16_arrays(),
         registered_u16_arrays(),
@@ -4544,34 +4407,29 @@ pub fn preflight_jit_u16_array_capacity(
 }
 
 pub fn ensure_jit_u16_array_capacity(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    let _rebind = direct_array_rebind_guard(JitStorageKind::U16, collection_hash, field_hash)?;
-    ensure_jit_u16_array_capacity_unlocked(collection_hash, field_hash, requested_len)
+    let _rebind = direct_array_rebind_guard(JitStorageKind::U16, collection, field)?;
+    ensure_jit_u16_array_capacity_unlocked(collection, field, requested_len)
 }
 
 fn ensure_jit_u16_array_capacity_unlocked(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
 ) -> Result<(), String> {
-    ensure_jit_u16_array_capacity_unlocked_with_initial(
-        collection_hash,
-        field_hash,
-        requested_len,
-        0,
-    )
+    ensure_jit_u16_array_capacity_unlocked_with_initial(collection, field, requested_len, 0)
 }
 
 fn ensure_jit_u16_array_capacity_unlocked_with_initial(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     requested_len: usize,
     initial: u16,
 ) -> Result<(), String> {
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U16);
     ensure_owned_array_capacity(
         key,
@@ -4674,11 +4532,6 @@ fn clear_registered_global_storage_unlocked() {
         .lock()
         .expect("block lane key table mutex poisoned")
         .clear();
-    // Descriptors hold slot addresses, so they share the slots' lifetime.
-    view_descriptors()
-        .lock()
-        .expect("view descriptor table mutex poisoned")
-        .clear();
     direct_array_required_lengths()
         .lock()
         .expect("direct array required-length table mutex poisoned")
@@ -4701,9 +4554,9 @@ pub struct JitRuntimeStateSnapshot {
     i32_array_globals: JitI32ArrayGlobalMap,
     f32_array_globals: JitF32ArrayGlobalMap,
     f64_array_globals: JitF64ArrayGlobalMap,
-    owned_i32_scalars: HashMap<i32, i32>,
-    owned_f32_scalars: HashMap<i32, f32>,
-    owned_f64_scalars: HashMap<i32, f64>,
+    owned_i32_scalars: HashMap<StateName, i32>,
+    owned_f32_scalars: HashMap<StateName, f32>,
+    owned_f64_scalars: HashMap<StateName, f64>,
     owned_i32_arrays: HashMap<ArrayKey, Vec<i32>>,
     owned_f32_arrays: HashMap<ArrayKey, Vec<f32>>,
     owned_f64_arrays: HashMap<ArrayKey, Vec<f64>>,
@@ -4768,9 +4621,9 @@ pub fn snapshot_jit_runtime_state_bounded(
 }
 
 fn snapshot_owned_scalars<T: Copy>(
-    owned: &Mutex<HashMap<i32, Box<T>>>,
-    registered: &Mutex<HashMap<i32, usize>>,
-) -> HashMap<i32, T> {
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
+    registered: &Mutex<HashMap<StateName, usize>>,
+) -> HashMap<StateName, T> {
     let owned = owned.lock().expect("owned scalar table mutex poisoned");
     let registered = registered
         .lock()
@@ -4865,7 +4718,7 @@ fn runtime_snapshot_bytes() -> Result<usize, String> {
 
 fn add_owned_scalar_bytes<T>(
     add: &mut impl FnMut(usize, usize) -> Result<(), String>,
-    table: &Mutex<HashMap<i32, Box<T>>>,
+    table: &Mutex<HashMap<StateName, Box<T>>>,
     item_bytes: usize,
 ) -> Result<(), String> {
     add(
@@ -4968,16 +4821,16 @@ fn refresh_direct_storage_slots() {
         .keys()
         .copied()
         .collect::<Vec<_>>();
-    for (kind, collection_hash, field_hash) in keys {
-        let (data, len) = registered_storage(kind, collection_hash, field_hash).unwrap_or((0, 0));
-        update_direct_storage_slot((kind, collection_hash, field_hash), data, len);
+    for (kind, collection, field) in keys {
+        let (data, len) = registered_storage(kind, collection, field).unwrap_or((0, 0));
+        update_direct_storage_slot((kind, collection, field), data, len);
     }
 }
 
 fn restore_owned_scalars<T: Copy>(
-    snapshot: &HashMap<i32, T>,
-    owned: &Mutex<HashMap<i32, Box<T>>>,
-    registered: &Mutex<HashMap<i32, usize>>,
+    snapshot: &HashMap<StateName, T>,
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
+    registered: &Mutex<HashMap<StateName, usize>>,
 ) {
     let mut owned = owned.lock().expect("owned scalar table mutex poisoned");
     let previous_addresses = owned
@@ -5026,65 +4879,82 @@ fn restore_owned_arrays<T: Clone>(
     }
 }
 
-pub fn register_global_i32_ptr(path_hash: i32, ptr: *mut i32) {
+pub fn register_global_i32_ptr(name: StateName, ptr: *mut i32) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    remove_replaced_owned_scalar(path_hash, ptr as usize, owned_i32_scalars());
+    remove_replaced_owned_scalar(name, ptr as usize, owned_i32_scalars());
     let table = registered_i32_ptrs();
     let mut guard = table
         .lock()
         .expect("registered i32 ptr table mutex poisoned");
-    guard.insert(path_hash, ptr as usize);
-    update_direct_storage_slot((JitStorageKind::I32, path_hash, 0), ptr as usize, 1);
+    guard.insert(name, ptr as usize);
+    update_direct_storage_slot(
+        (JitStorageKind::I32, name, StateName::NONE),
+        ptr as usize,
+        1,
+    );
 }
 
-pub fn register_global_f32_ptr(path_hash: i32, ptr: *mut f32) {
+pub fn register_global_f32_ptr(name: StateName, ptr: *mut f32) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    remove_replaced_owned_scalar(path_hash, ptr as usize, owned_f32_scalars());
+    remove_replaced_owned_scalar(name, ptr as usize, owned_f32_scalars());
     let table = registered_f32_ptrs();
     let mut guard = table
         .lock()
         .expect("registered f32 ptr table mutex poisoned");
-    guard.insert(path_hash, ptr as usize);
-    update_direct_storage_slot((JitStorageKind::F32, path_hash, 0), ptr as usize, 1);
+    guard.insert(name, ptr as usize);
+    update_direct_storage_slot(
+        (JitStorageKind::F32, name, StateName::NONE),
+        ptr as usize,
+        1,
+    );
 }
 
-pub fn register_global_f64_ptr(path_hash: i32, ptr: *mut f64) {
+pub fn register_global_f64_ptr(name: StateName, ptr: *mut f64) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    remove_replaced_owned_scalar(path_hash, ptr as usize, owned_f64_scalars());
+    remove_replaced_owned_scalar(name, ptr as usize, owned_f64_scalars());
     let table = registered_f64_ptrs();
     let mut guard = table
         .lock()
         .expect("registered f64 ptr table mutex poisoned");
-    guard.insert(path_hash, ptr as usize);
-    update_direct_storage_slot((JitStorageKind::F64, path_hash, 0), ptr as usize, 1);
+    guard.insert(name, ptr as usize);
+    update_direct_storage_slot(
+        (JitStorageKind::F64, name, StateName::NONE),
+        ptr as usize,
+        1,
+    );
 }
 
-pub fn register_global_i32_array(collection_hash: i32, field_hash: i32, ptr: *mut i32, len: usize) {
+pub fn register_global_i32_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut i32,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::I32, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::I32, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::I32);
     remove_replaced_owned_array(key, ptr as usize, owned_i32_arrays());
     let table = registered_i32_arrays();
@@ -5092,16 +4962,12 @@ pub fn register_global_i32_array(collection_hash: i32, field_hash: i32, ptr: *mu
         .lock()
         .expect("registered i32 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::I32, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::I32, collection, field), ptr as usize, len);
 }
 
 pub fn fill_registered_global_i32_array(
-    collection_hash: i32,
-    field_hash: i32,
+    collection: StateName,
+    field: StateName,
     start: usize,
     len: usize,
     value: i32,
@@ -5114,7 +4980,7 @@ pub fn fill_registered_global_i32_array(
         .lock()
         .map_err(|_| "registered i32 array table mutex poisoned".to_string())?;
     let (ptr, registered_len) = guard
-        .get(&(collection_hash, field_hash))
+        .get(&(collection, field))
         .copied()
         .ok_or_else(|| "registered i32 array was not found".to_string())?;
     if end > registered_len {
@@ -5129,52 +4995,54 @@ pub fn fill_registered_global_i32_array(
     Ok(())
 }
 
-pub fn register_global_f32_array(collection_hash: i32, field_hash: i32, ptr: *mut f32, len: usize) {
+pub fn register_global_f32_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut f32,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::F32, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::F32, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     remove_replaced_owned_array(key, ptr as usize, owned_f32_arrays());
     let table = registered_f32_arrays();
     let mut guard = table
         .lock()
         .expect("registered f32 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::F32, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::F32, collection, field), ptr as usize, len);
 }
 
-pub fn register_global_f64_array(collection_hash: i32, field_hash: i32, ptr: *mut f64, len: usize) {
+pub fn register_global_f64_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut f64,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::F64, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::F64, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     remove_replaced_owned_array(key, ptr as usize, owned_f64_arrays());
     let table = registered_f64_arrays();
     let mut guard = table
         .lock()
         .expect("registered f64 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::F64, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::F64, collection, field), ptr as usize, len);
 }
 
 fn remove_replaced_owned_array<T>(
@@ -5192,9 +5060,9 @@ fn remove_replaced_owned_array<T>(
 }
 
 fn remove_replaced_owned_scalar<T>(
-    key: i32,
+    key: StateName,
     registered_ptr: usize,
-    owned: &Mutex<HashMap<i32, Box<T>>>,
+    owned: &Mutex<HashMap<StateName, Box<T>>>,
 ) {
     let mut guard = owned.lock().expect("owned scalar table mutex poisoned");
     if guard
@@ -5238,41 +5106,42 @@ fn discard_integer_array_lane(key: ArrayKey, retained: JitStorageKind) {
     }
 }
 
-pub fn register_global_u16_array(collection_hash: i32, field_hash: i32, ptr: *mut u16, len: usize) {
+pub fn register_global_u16_array(
+    collection: StateName,
+    field: StateName,
+    ptr: *mut u16,
+    len: usize,
+) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::U16, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::U16, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U16);
     remove_replaced_owned_array(key, ptr as usize, owned_u16_arrays());
     registered_u16_arrays()
         .lock()
         .expect("registered u16 array table mutex poisoned")
         .insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::U16, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::U16, collection, field), ptr as usize, len);
 }
 
-pub fn register_global_u8_array(collection_hash: i32, field_hash: i32, ptr: *mut u8, len: usize) {
+pub fn register_global_u8_array(collection: StateName, field: StateName, ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
     let Ok(_rebind) = acquire_rebind_guard() else {
         return;
     };
-    if !accepts_direct_array_rebind((JitStorageKind::U8, collection_hash, field_hash), len) {
+    if !accepts_direct_array_rebind((JitStorageKind::U8, collection, field), len) {
         return;
     }
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     discard_integer_array_lane(key, JitStorageKind::U8);
     remove_replaced_owned_array(key, ptr as usize, owned_u8_arrays());
     let table = registered_u8_arrays();
@@ -5280,105 +5149,12 @@ pub fn register_global_u8_array(collection_hash: i32, field_hash: i32, ptr: *mut
         .lock()
         .expect("registered u8 array table mutex poisoned");
     guard.insert(key, (ptr as usize, len));
-    update_direct_storage_slot(
-        (JitStorageKind::U8, collection_hash, field_hash),
-        ptr as usize,
-        len,
-    );
+    update_direct_storage_slot((JitStorageKind::U8, collection, field), ptr as usize, len);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_i32_ptr(path_hash: i32, ptr: *mut i32) {
-    require_aot_cpu_features();
-    register_global_i32_ptr(path_hash, ptr);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f32_ptr(path_hash: i32, ptr: *mut f32) {
-    require_aot_cpu_features();
-    register_global_f32_ptr(path_hash, ptr);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f64_ptr(path_hash: i32, ptr: *mut f64) {
-    require_aot_cpu_features();
-    register_global_f64_ptr(path_hash, ptr);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_i32_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut i32,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_i32_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f32_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut f32,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_f32_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_f64_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut f64,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_f64_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_u8_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut u8,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_u8_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_register_global_u16_array(
-    collection_hash: i32,
-    field_hash: i32,
-    ptr: *mut u16,
-    len: i32,
-) {
-    require_aot_cpu_features();
-    if len <= 0 {
-        return;
-    }
-    register_global_u16_array(collection_hash, field_hash, ptr, len as usize);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_array_ptr(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_i32_array_ptr(
+    collection: StateName,
+    field: StateName,
     len: i32,
 ) -> *mut i32 {
     if len <= 0 {
@@ -5386,7 +5162,7 @@ pub extern "C" fn stasis_jit_global_i32_array_ptr(
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_i32_arrays()
         .lock()
         .expect("registered i32 array table mutex poisoned")
@@ -5397,7 +5173,7 @@ pub extern "C" fn stasis_jit_global_i32_array_ptr(
             return ptr as *mut i32;
         }
     }
-    if ensure_jit_i32_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_i32_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_i32_arrays()
@@ -5407,10 +5183,9 @@ pub extern "C" fn stasis_jit_global_i32_array_ptr(
         .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut i32)
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_array_ptr(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f32_array_ptr(
+    collection: StateName,
+    field: StateName,
     len: i32,
 ) -> *mut f32 {
     if len <= 0 {
@@ -5418,7 +5193,7 @@ pub extern "C" fn stasis_jit_global_f32_array_ptr(
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_f32_arrays()
         .lock()
         .expect("registered f32 array table mutex poisoned")
@@ -5429,7 +5204,7 @@ pub extern "C" fn stasis_jit_global_f32_array_ptr(
             return ptr as *mut f32;
         }
     }
-    if ensure_jit_f32_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_f32_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_f32_arrays()
@@ -5439,13 +5214,52 @@ pub extern "C" fn stasis_jit_global_f32_array_ptr(
         .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut f32)
 }
 
-fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut u8 {
+/// Address of the header of string literal `id`'s process-lifetime writable
+/// copy, for code the JIT compiles with that address as a constant: `.length`
+/// and `.char_length` as two `i32`, then the bytes and a zero.
+pub fn literal_bytes_address(id: i32, value: &str) -> usize {
+    literal_text_copy(id, value.to_string()) as usize
+}
+
+/// Bytes before a literal copy's text: its `.length` and `.char_length`.
+pub const LITERAL_HEADER_BYTES: usize = 8;
+
+fn literal_text_copy(id: i32, text: String) -> *mut u8 {
+    static COPIES: OnceLock<Mutex<HashMap<i32, (String, usize)>>> = OnceLock::new();
+    let mut copies = COPIES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("literal byte copy table mutex poisoned");
+    if let Some((value, address)) = copies.get(&id) {
+        if *value == text {
+            return *address as *mut u8;
+        }
+    }
+    let len = i32::try_from(text.len()).unwrap_or(i32::MAX);
+    let char_len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+    // Words keep the header aligned. Never freed: a pointer handed to compiled
+    // code must stay valid even if the literal table is replaced while that
+    // code runs.
+    let words = (LITERAL_HEADER_BYTES + text.len() + 1).div_ceil(4);
+    let storage: &'static mut [u32] = Box::leak(vec![0u32; words].into_boxed_slice());
+    let header = storage.as_mut_ptr().cast::<u8>();
+    // Safety: `storage` holds the header, the text and its zero.
+    unsafe {
+        header.cast::<i32>().write(len);
+        header.add(4).cast::<i32>().write(char_len);
+        std::ptr::copy_nonoverlapping(text.as_ptr(), header.add(LITERAL_HEADER_BYTES), text.len());
+    }
+    copies.insert(id, (text, header as usize));
+    header
+}
+
+fn global_u8_array_ptr(collection: StateName, field: StateName, len: i32) -> *mut u8 {
     if len <= 0 {
         return std::ptr::null_mut();
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_u8_arrays()
         .lock()
         .expect("registered u8 array table mutex poisoned")
@@ -5456,7 +5270,7 @@ fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut 
             return ptr as *mut u8;
         }
     }
-    if ensure_jit_u8_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_u8_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_u8_arrays()
@@ -5466,10 +5280,9 @@ fn global_u8_array_ptr(collection_hash: i32, field_hash: i32, len: i32) -> *mut 
         .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut u8)
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_array_ptr(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f64_array_ptr(
+    collection: StateName,
+    field: StateName,
     len: i32,
 ) -> *mut f64 {
     if len <= 0 {
@@ -5477,7 +5290,7 @@ pub extern "C" fn stasis_jit_global_f64_array_ptr(
     }
 
     let requested_len = len as usize;
-    let key = (collection_hash, field_hash);
+    let key = (collection, field);
     if let Some((ptr, registered_len)) = registered_f64_arrays()
         .lock()
         .expect("registered f64 array table mutex poisoned")
@@ -5488,7 +5301,7 @@ pub extern "C" fn stasis_jit_global_f64_array_ptr(
             return ptr as *mut f64;
         }
     }
-    if ensure_jit_f64_array_capacity(collection_hash, field_hash, requested_len).is_err() {
+    if ensure_jit_f64_array_capacity(collection, field, requested_len).is_err() {
         return std::ptr::null_mut();
     }
     registered_f64_arrays()
@@ -5503,19 +5316,19 @@ pub extern "C" fn stasis_jit_print_i32(value: i32) {
     write_jit_output(&value.to_string());
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_print_string(value_id: i32) {
-    if let Some(bytes) = jit_text_arg_bytes(value_id) {
-        write_jit_output(&String::from_utf8_lossy(&bytes));
-        return;
-    }
-
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    if let Some(text) = guard.get(&value_id) {
-        write_jit_output(text);
+pub unsafe extern "C" fn stasis_jit_print_string(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) {
+    // SAFETY: forwarded from this function's contract.
+    if let Some(bytes) = unsafe { text_arg(data, len, length) } {
+        write_jit_output(&String::from_utf8_lossy(bytes));
     }
 }
 
@@ -5573,16 +5386,6 @@ pub struct RenderActiveCounts {
     pub clips: usize,
 }
 
-/// Returns the stable identifier used by JIT global registration and lookup.
-pub fn global_path_hash(path: &str) -> i32 {
-    let mut hash = 2_166_136_261u32;
-    for byte in path.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    hash as i32
-}
-
 /// Copies only the active spans of the canonical JIT render buffers.
 ///
 /// The destination retains production offsets so the Android GLES adapter consumes the exact
@@ -5598,8 +5401,8 @@ pub fn copy_jit_render_active(
     {
         return Err("production render destination has the wrong capacity".to_string());
     }
-    let i32_id = global_path_hash("gfx_cmd_i32");
-    let i32_header_ptr = stasis_jit_global_i32_array_ptr(i32_id, 0, 2);
+    let i32_id = StateName::of("gfx_cmd_i32");
+    let i32_header_ptr = stasis_jit_global_i32_array_ptr(i32_id, StateName::NONE, 2);
     if i32_header_ptr.is_null() {
         return Err("production render buffers were not registered by the JIT".to_string());
     }
@@ -5609,15 +5412,16 @@ pub fn copy_jit_render_active(
             "JIT frame has unsupported gfx_cmd version {version}; expected {STASIS_RENDER_VERSION}"
         ));
     }
-    let i32_ptr = stasis_jit_global_i32_array_ptr(i32_id, 0, STASIS_RENDER_I32_COUNT as i32);
+    let i32_ptr =
+        stasis_jit_global_i32_array_ptr(i32_id, StateName::NONE, STASIS_RENDER_I32_COUNT as i32);
     let f32_ptr = stasis_jit_global_f32_array_ptr(
-        global_path_hash("gfx_cmd_f32"),
-        0,
+        StateName::of("gfx_cmd_f32"),
+        StateName::NONE,
         STASIS_RENDER_F32_COUNT as i32,
     );
     let u8_ptr = global_u8_array_ptr(
-        global_path_hash("gfx_cmd_u8"),
-        0,
+        StateName::of("gfx_cmd_u8"),
+        StateName::NONE,
         STASIS_RENDER_U8_COUNT as i32,
     );
     if i32_ptr.is_null() || f32_ptr.is_null() || u8_ptr.is_null() {
@@ -5787,83 +5591,211 @@ pub fn current_render_trace(cmd_i32: &[i32], cmd_f32: &[f32], cmd_u8: &[u8]) -> 
     unsafe { stasis_render_trace_native(cmd_i32.as_ptr(), cmd_f32.as_ptr(), cmd_u8.as_ptr()) }
 }
 
+/// Computes the render command trace over the three command arrays, read in place.
+///
+/// # Safety
+/// Each array must satisfy the host extern array contract (`docs/host_extern_arrays.md`) for
+/// the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn stasis_jit_render_trace(
-    cmd_i32_id: i32,
+    cmd_i32_data: *const u8,
+    cmd_i32_cap: i32,
+    _cmd_i32_length: *const i32,
+    _cmd_i32_char_length: *const i32,
     cmd_i32_len: i32,
-    cmd_f32_id: i32,
+    cmd_f32_data: *const u8,
+    cmd_f32_cap: i32,
+    _cmd_f32_length: *const i32,
+    _cmd_f32_char_length: *const i32,
     cmd_f32_len: i32,
-    cmd_u8_id: i32,
+    cmd_u8_data: *const u8,
+    cmd_u8_cap: i32,
+    _cmd_u8_length: *const i32,
+    _cmd_u8_char_length: *const i32,
     cmd_u8_len: i32,
 ) -> i32 {
     if cmd_i32_len as usize != STASIS_RENDER_I32_COUNT
         || cmd_f32_len as usize != STASIS_RENDER_F32_COUNT
         || cmd_u8_len != STASIS_RENDER_U8_COUNT as i32
+        || cmd_i32_cap < cmd_i32_len
+        || cmd_f32_cap < cmd_f32_len
+        || cmd_u8_cap < cmd_u8_len
     {
         return 0;
     }
-    let cmd_i32_header = stasis_jit_global_i32_array_ptr(cmd_i32_id, 0, 2);
-    if cmd_i32_header.is_null() {
+    // SAFETY: forwarded from this function's contract; the capacities were checked above.
+    let (Some(cmd_i32), Some(cmd_f32), Some(cmd_u8)) = (unsafe {
+        (
+            array_arg::<i32>(cmd_i32_data, cmd_i32_len),
+            array_arg::<f32>(cmd_f32_data, cmd_f32_len),
+            array_arg::<u8>(cmd_u8_data, cmd_u8_len),
+        )
+    }) else {
         return 0;
-    }
-    let magic = *cmd_i32_header;
-    let version = *cmd_i32_header.add(1);
+    };
+    let magic = cmd_i32[0];
+    let version = cmd_i32[1];
     if magic != STASIS_RENDER_MAGIC
         || (version != STASIS_RENDER_VERSION && version != STASIS_RENDER_LEGACY_VERSION)
     {
         return 0;
     }
-    let cmd_i32 = stasis_jit_global_i32_array_ptr(cmd_i32_id, 0, cmd_i32_len);
-    let cmd_f32 = stasis_jit_global_f32_array_ptr(cmd_f32_id, 0, cmd_f32_len);
-    let cmd_u8 = global_u8_array_ptr(cmd_u8_id, 0, STASIS_RENDER_U8_COUNT as i32);
-    if cmd_i32.is_null() || cmd_f32.is_null() || cmd_u8.is_null() {
-        return 0;
+    // SAFETY: the slices have the exact canonical lengths the native tracer reads.
+    unsafe {
+        stasis_render_trace_native(cmd_i32.as_ptr(), cmd_f32.as_ptr(), cmd_u8.as_ptr()) as i32
     }
-    stasis_render_trace_native(cmd_i32, cmd_f32, cmd_u8) as i32
-}
-fn jit_text_buffer_is_registered(value_id: i32) -> bool {
-    if jit_collection_runtime_metadata_is_registered(value_id) {
-        return true;
-    }
-    if registered_u8_arrays()
-        .lock()
-        .expect("registered u8 array table mutex poisoned")
-        .contains_key(&(value_id, 0))
-    {
-        return true;
-    }
-    if registered_i32_arrays()
-        .lock()
-        .expect("registered i32 array table mutex poisoned")
-        .contains_key(&(value_id, 0))
-    {
-        return true;
-    }
-    jit_i32_array_global_table()
-        .lock()
-        .expect("jit i32 array global table mutex poisoned")
-        .keys()
-        .any(|(collection_hash, field_hash, _)| *collection_hash == value_id && *field_hash == 0)
 }
 
-fn jit_global_text_bytes(value_id: i32) -> Option<Vec<u8>> {
-    if !jit_text_buffer_is_registered(value_id) {
-        return None;
-    }
-    let byte_len = stasis_jit_collection_i32_load(value_id, 1);
-    if byte_len < 0 {
-        return None;
-    }
+// ---------------------------------------------------------------------------
+// Host extern array words (docs/host_extern_arrays.md)
+//
+// Compiled code passes every array or text argument of a host extern as four
+// words `(data, len, length, char_length)`. The helpers below turn those words
+// into checked slices. Every host extern that takes such words is an
+// `unsafe extern "C" fn` whose contract is: the words describe live guest
+// storage (`data` points at `len` elements, `length`/`char_length` are null or
+// point at aligned i32 cells) for the duration of the call, and no other
+// reference to that storage is used while the host holds the slice.
+// ---------------------------------------------------------------------------
 
-    let mut bytes = Vec::with_capacity(byte_len as usize);
-    for index in 0..byte_len {
-        let byte = stasis_jit_global_i32_array_load(value_id, 0, index);
-        let Ok(byte) = u8::try_from(byte) else {
-            return None;
-        };
-        bytes.push(byte);
+/// The text `data[..*length]`, or `None` when the words do not describe valid
+/// text (negative or oversized length, null `length`, null `data` for a
+/// non-empty text, or a misaligned `length` cell).
+///
+/// # Safety
+/// `data` points at `len` readable bytes and `length` is null or points at a
+/// readable i32, for the lifetime `'a` chosen by the caller (the call).
+unsafe fn text_arg<'a>(data: *const u8, len: i32, length: *const i32) -> Option<&'a [u8]> {
+    if length.is_null() || !length.is_aligned() || len < 0 {
+        return None;
     }
-    Some(bytes)
+    // SAFETY: `length` is non-null and aligned; the caller guarantees it is readable.
+    let count = usize::try_from(unsafe { *length }).ok()?;
+    if count > len as usize || (count > 0 && data.is_null()) {
+        return None;
+    }
+    if count == 0 {
+        return Some(&[]);
+    }
+    // SAFETY: `count <= len` readable bytes at the non-null `data`.
+    Some(unsafe { std::slice::from_raw_parts(data, count) })
+}
+
+/// Like [`text_arg`], rejecting text longer than `limit` bytes.
+///
+/// # Safety
+/// Same as [`text_arg`].
+unsafe fn bounded_text_arg<'a>(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    limit: usize,
+) -> Option<&'a [u8]> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { text_arg(data, len, length) }.filter(|text| text.len() <= limit)
+}
+
+/// Like [`text_arg`], rejecting text that is not valid UTF-8.
+///
+/// # Safety
+/// Same as [`text_arg`].
+unsafe fn utf8_text_arg<'a>(data: *const u8, len: i32, length: *const i32) -> Option<&'a [u8]> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { text_arg(data, len, length) }.filter(|text| std::str::from_utf8(text).is_ok())
+}
+
+/// The bytes of an input buffer that is text (`length` non-null: `data[..*length]`) or a
+/// plain `u8[]` (`length` null: all `len` bytes).
+///
+/// # Safety
+/// Same as [`text_arg`].
+#[cfg(feature = "network")]
+unsafe fn byte_buffer_arg<'a>(data: *const u8, len: i32, length: *const i32) -> Option<&'a [u8]> {
+    if length.is_null() {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { array_arg::<u8>(data, len) }
+    } else {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { text_arg(data, len, length) }
+    }
+}
+
+/// The `len` elements of a numeric array, or `None` for a negative length, a null
+/// non-empty array, or a misaligned address.
+///
+/// # Safety
+/// `data` points at `len` readable elements of `T` for the lifetime `'a`.
+unsafe fn array_arg<'a, T>(data: *const u8, len: i32) -> Option<&'a [T]> {
+    let count = usize::try_from(len).ok()?;
+    if count == 0 {
+        return Some(&[]);
+    }
+    let data = data.cast::<T>();
+    if data.is_null() || !data.is_aligned() {
+        return None;
+    }
+    // SAFETY: non-null, aligned, and the caller guarantees `count` readable elements.
+    Some(unsafe { std::slice::from_raw_parts(data, count) })
+}
+
+/// Mutable form of [`array_arg`].
+///
+/// # Safety
+/// `data` points at `len` writable elements of `T`, with no other live reference.
+unsafe fn array_arg_mut<'a, T>(data: *mut u8, len: i32) -> Option<&'a mut [T]> {
+    let count = usize::try_from(len).ok()?;
+    if count == 0 {
+        return Some(&mut []);
+    }
+    let data = data.cast::<T>();
+    if data.is_null() || !data.is_aligned() {
+        return None;
+    }
+    // SAFETY: non-null, aligned, and the caller guarantees `count` writable elements.
+    Some(unsafe { std::slice::from_raw_parts_mut(data, count) })
+}
+
+/// Writes `bytes` at `data` and records the count in `*length` (and `chars` in
+/// `*char_length` when that cell exists and is distinct). False, writing nothing,
+/// when the text does not fit in `len` or the length cell is missing.
+///
+/// # Safety
+/// `data` points at `len` writable bytes; `length` and `char_length` are null or
+/// point at writable, aligned i32 cells.
+unsafe fn write_text_out(
+    data: *mut u8,
+    len: i32,
+    length: *mut i32,
+    char_length: *mut i32,
+    bytes: &[u8],
+    chars: usize,
+) -> bool {
+    if length.is_null()
+        || !length.is_aligned()
+        || len < 0
+        || bytes.len() > len as usize
+        || (!bytes.is_empty() && data.is_null())
+        || (!char_length.is_null() && !char_length.is_aligned())
+    {
+        return false;
+    }
+    if !bytes.is_empty() {
+        // SAFETY: `data` is non-null with `len >= bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    }
+    // SAFETY: `length` is non-null and aligned; `char_length` is checked below.
+    unsafe {
+        *length = bytes.len() as i32;
+        if !char_length.is_null() && char_length != length {
+            *char_length = chars as i32;
+        }
+    }
+    true
+}
+
+fn bytes_to_cstring(bytes: &[u8]) -> Result<CString, String> {
+    CString::new(bytes)
+        .map_err(|_| "string contains interior NUL byte; cannot pass to C runtime".to_string())
 }
 
 #[no_mangle]
@@ -5900,7 +5832,13 @@ pub extern "C" fn stasis_jit_offline_web_network_status() -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn stasis_jit_offline_web_network_poll(_out_id: i32, capacity: i32) -> i32 {
+pub extern "C" fn stasis_jit_offline_web_network_poll(
+    _out_data: *mut u8,
+    _out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
+    capacity: i32,
+) -> i32 {
     if !(0..=OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES).contains(&capacity) {
         return -1;
     }
@@ -5908,7 +5846,13 @@ pub extern "C" fn stasis_jit_offline_web_network_poll(_out_id: i32, capacity: i3
 }
 
 #[no_mangle]
-pub extern "C" fn stasis_jit_offline_web_network_send(_payload_id: i32, length: i32) -> i32 {
+pub extern "C" fn stasis_jit_offline_web_network_send(
+    _payload_data: *const u8,
+    _payload_len: i32,
+    _payload_length: *const i32,
+    _payload_char_length: *const i32,
+    length: i32,
+) -> i32 {
     if !(0..=OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES).contains(&length) {
         return -1;
     }
@@ -5945,14 +5889,39 @@ pub extern "C" fn stasis_jit_network_host_random_seed() -> i32 {
     }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start(content_id: i32, content_length: i32) -> i32 {
-    stasis_jit_network_host_start_bind(content_id, content_length, 0x7f000001)
+pub unsafe extern "C" fn stasis_jit_network_host_start(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    char_length: *const i32,
+    content_length: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_network_host_start_bind(
+            data,
+            len,
+            length,
+            char_length,
+            content_length,
+            0x7f000001,
+        )
+    }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start_bind(
-    content_id: i32,
+pub unsafe extern "C" fn stasis_jit_network_host_start_bind(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
     content_length: i32,
     bind_ipv4: i32,
 ) -> i32 {
@@ -5961,7 +5930,7 @@ pub extern "C" fn stasis_jit_network_host_start_bind(
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = (content_id, content_length, bind_ipv4);
+        let _ = (data, len, length, bind_ipv4);
         return -4;
     }
     #[cfg(feature = "network")]
@@ -5969,7 +5938,8 @@ pub extern "C" fn stasis_jit_network_host_start_bind(
         let Ok(mut reservation) = NetworkHostReservation::claim() else {
             return -2;
         };
-        let Some(content) = jit_text_arg_bytes(content_id) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(content) = (unsafe { byte_buffer_arg(data, len, length) }) else {
             return -1;
         };
         let length = content_length as usize;
@@ -5997,35 +5967,53 @@ pub extern "C" fn stasis_jit_network_host_start_bind(
     }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start_text(content_id: i32) -> i32 {
-    #[cfg(not(feature = "network"))]
-    {
-        let _ = content_id;
-        return -4;
-    }
-    #[cfg(feature = "network")]
-    {
-        let Some(content) = jit_text_arg_bytes(content_id) else {
-            return -1;
-        };
-        stasis_jit_network_host_start_bind(content_id, content.len() as i32, 0x7f000001)
-    }
+pub unsafe extern "C" fn stasis_jit_network_host_start_text(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { stasis_jit_network_host_start_bind_text(data, len, length, char_length, 0x7f000001) }
 }
 
+/// # Safety
+/// The content words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_start_bind_text(content_id: i32, bind_ipv4: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_network_host_start_bind_text(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    char_length: *const i32,
+    bind_ipv4: i32,
+) -> i32 {
     #[cfg(not(feature = "network"))]
     {
-        let _ = (content_id, bind_ipv4);
-        return -4;
+        let _ = (data, len, length, char_length, bind_ipv4);
+        -4
     }
     #[cfg(feature = "network")]
     {
-        let Some(content) = jit_text_arg_bytes(content_id) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(content) = (unsafe { text_arg(data, len, length) }) else {
             return -1;
         };
-        stasis_jit_network_host_start_bind(content_id, content.len() as i32, bind_ipv4)
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            stasis_jit_network_host_start_bind(
+                data,
+                len,
+                length,
+                char_length,
+                content.len() as i32,
+                bind_ipv4,
+            )
+        }
     }
 }
 
@@ -6088,19 +6076,32 @@ pub extern "C" fn stasis_jit_network_host_port() -> i32 {
         0
     }
 }
+/// # Safety
+/// Both i32 arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_poll(
-    out_fields_id: i32,
+pub unsafe extern "C" fn stasis_jit_network_host_poll(
+    fields_data: *mut u8,
+    fields_len: i32,
+    _fields_length: *mut i32,
+    _fields_char_length: *mut i32,
     out_field_capacity: i32,
-    out_payload_id: i32,
+    payload_data: *mut u8,
+    payload_len: i32,
+    _payload_length: *mut i32,
+    _payload_char_length: *mut i32,
     out_payload_capacity: i32,
 ) -> i32 {
-    if out_field_capacity < 3 || out_payload_capacity < 0 {
+    if out_field_capacity < 3
+        || out_payload_capacity < 0
+        || fields_len < out_field_capacity
+        || payload_len < out_payload_capacity
+    {
         return -1;
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = (out_fields_id, out_payload_id);
+        let _ = (fields_data, payload_data);
         return -4;
     }
     #[cfg(feature = "network")]
@@ -6129,31 +6130,40 @@ pub extern "C" fn stasis_jit_network_host_poll(
         if event.length as usize > out_payload_capacity as usize {
             return -1;
         }
-        for (index, value) in [
+        // One slice is live at a time, so aliasing outputs stay sound.
+        // SAFETY: forwarded from this function's contract.
+        let Some(fields) = (unsafe { array_arg_mut::<i32>(fields_data, fields_len) }) else {
+            return -1;
+        };
+        fields[..3].copy_from_slice(&[
             event.kind as i32,
             event.connection as i32,
             event.length as i32,
-        ]
-        .into_iter()
-        .enumerate()
+        ]);
+        // SAFETY: forwarded from this function's contract.
+        let Some(payload) = (unsafe { array_arg_mut::<i32>(payload_data, payload_len) }) else {
+            return -1;
+        };
+        for (slot, byte) in payload
+            .iter_mut()
+            .zip(&event.payload[..event.length as usize])
         {
-            stasis_jit_global_i32_array_store(out_fields_id, 0, index as i32, value);
-        }
-        for index in 0..event.length as usize {
-            stasis_jit_global_i32_array_store(
-                out_payload_id,
-                0,
-                index as i32,
-                i32::from(event.payload[index]),
-            );
+            *slot = i32::from(*byte);
         }
         result
     }
 }
+
+/// # Safety
+/// The payload array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_network_host_send(
+pub unsafe extern "C" fn stasis_jit_network_host_send(
     connection: i32,
-    payload_id: i32,
+    payload_data: *const u8,
+    payload_len: i32,
+    _payload_length: *const i32,
+    _payload_char_length: *const i32,
     payload_length: i32,
 ) -> i32 {
     if connection <= 0 || payload_length < 0 || payload_length as usize > 64 * 1024 {
@@ -6161,16 +6171,22 @@ pub extern "C" fn stasis_jit_network_host_send(
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = payload_id;
+        let _ = (payload_data, payload_len);
         return -4;
     }
     #[cfg(feature = "network")]
     {
-        let mut payload = Vec::with_capacity(payload_length as usize);
-        for index in 0..payload_length {
-            let value = stasis_jit_global_i32_array_load(payload_id, 0, index);
-            let Ok(value) = u8::try_from(value) else {
-                return -30 - index;
+        // SAFETY: forwarded from this function's contract.
+        let Some(values) = (unsafe { array_arg::<i32>(payload_data, payload_len) }) else {
+            return -1;
+        };
+        let Some(values) = values.get(..payload_length as usize) else {
+            return -1;
+        };
+        let mut payload = Vec::with_capacity(values.len());
+        for (index, value) in values.iter().enumerate() {
+            let Ok(value) = u8::try_from(*value) else {
+                return -30 - index as i32;
             };
             payload.push(value);
         }
@@ -6281,22 +6297,32 @@ pub extern "C" fn stasis_jit_realtime_stop() -> i32 {
     }
 }
 
+/// # Safety
+/// The payload array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_submit_payload(payload_id: i32, payload_length: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_realtime_submit_payload(
+    payload_data: *const u8,
+    payload_len: i32,
+    _payload_length: *const i32,
+    _payload_char_length: *const i32,
+    payload_length: i32,
+) -> i32 {
     if payload_length < 0 || payload_length as usize > stasis_network_payload_limit() {
         return -1;
     }
-    if jit_i32_array_capacity(payload_id, 0)
-        .is_none_or(|capacity| capacity < payload_length as usize)
-    {
+    if payload_len < payload_length {
         return -11;
     }
     #[cfg(feature = "network")]
     {
+        // SAFETY: forwarded from this function's contract.
+        let Some(values) = (unsafe { array_arg::<i32>(payload_data, payload_len) }) else {
+            return -11;
+        };
         let mut payload = Vec::with_capacity(payload_length as usize);
-        for index in 0..payload_length {
-            let value = stasis_jit_global_i32_array_load(payload_id, 0, index);
-            let Ok(value) = u8::try_from(value) else {
+        for value in &values[..payload_length as usize] {
+            let Ok(value) = u8::try_from(*value) else {
                 return -1;
             };
             payload.push(value);
@@ -6305,14 +6331,20 @@ pub extern "C" fn stasis_jit_realtime_submit_payload(payload_id: i32, payload_le
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = payload_id;
+        let _ = payload_data;
         -4
     }
 }
 
+/// # Safety
+/// The output array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_build_payload(
-    out_payload_id: i32,
+pub unsafe extern "C" fn stasis_jit_realtime_build_payload(
+    out_data: *mut u8,
+    out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
     capacity: i32,
     seat: i32,
     epoch: i32,
@@ -6340,9 +6372,7 @@ pub extern "C" fn stasis_jit_realtime_build_payload(
     }
     #[cfg(feature = "network")]
     {
-        if jit_i32_array_capacity(out_payload_id, 0)
-            .is_none_or(|registered| registered < capacity as usize)
-        {
+        if out_len < capacity {
             return -11;
         }
         let mut payload = vec![0_i32; capacity as usize];
@@ -6362,14 +6392,16 @@ pub extern "C" fn stasis_jit_realtime_build_payload(
         if length < 0 {
             return length;
         }
-        for (index, value) in payload.into_iter().take(length as usize).enumerate() {
-            stasis_jit_global_i32_array_store(out_payload_id, 0, index as i32, value);
-        }
+        // SAFETY: forwarded from this function's contract.
+        let Some(out) = (unsafe { array_arg_mut::<i32>(out_data, out_len) }) else {
+            return -11;
+        };
+        out[..length as usize].copy_from_slice(&payload[..length as usize]);
         return length;
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = out_payload_id;
+        let _ = (out_data, out_len);
         -4
     }
 }
@@ -6399,49 +6431,88 @@ pub extern "C" fn stasis_jit_realtime_record_hash(tick: i32, hash_low: i32, hash
     }
 }
 
+/// # Safety
+/// Every array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_apply_snapshot(
+pub unsafe extern "C" fn stasis_jit_realtime_apply_snapshot(
     revision: i32,
     tick: i32,
     seat_count: i32,
-    buttons_id: i32,
-    axis_x_id: i32,
-    axis_y_id: i32,
-    sequences_id: i32,
-    epochs_id: i32,
-    active_id: i32,
+    buttons_data: *const u8,
+    buttons_len: i32,
+    _buttons_length: *const i32,
+    _buttons_char_length: *const i32,
+    axis_x_data: *const u8,
+    axis_x_len: i32,
+    _axis_x_length: *const i32,
+    _axis_x_char_length: *const i32,
+    axis_y_data: *const u8,
+    axis_y_len: i32,
+    _axis_y_length: *const i32,
+    _axis_y_char_length: *const i32,
+    sequences_data: *const u8,
+    sequences_len: i32,
+    _sequences_length: *const i32,
+    _sequences_char_length: *const i32,
+    epochs_data: *const u8,
+    epochs_len: i32,
+    _epochs_length: *const i32,
+    _epochs_char_length: *const i32,
+    active_data: *const u8,
+    active_len: i32,
+    _active_length: *const i32,
+    _active_char_length: *const i32,
 ) -> i32 {
     if revision <= 0 || tick < 0 || seat_count <= 0 || seat_count > 8 {
         return -1;
     }
     let count = seat_count as usize;
-    for id in [
-        buttons_id,
-        axis_x_id,
-        axis_y_id,
-        sequences_id,
-        epochs_id,
-        active_id,
-    ] {
-        if jit_i32_array_capacity(id, 0).is_none_or(|capacity| capacity < count) {
-            return -11;
-        }
+    if [
+        buttons_len,
+        axis_x_len,
+        axis_y_len,
+        sequences_len,
+        epochs_len,
+        active_len,
+    ]
+    .into_iter()
+    .any(|len| len < seat_count)
+    {
+        return -11;
     }
     #[cfg(feature = "network")]
     {
+        // SAFETY: forwarded from this function's contract; each array has at
+        // least `count` elements (checked above) and is only read.
+        let arrays = unsafe {
+            [
+                array_arg::<i32>(buttons_data, buttons_len),
+                array_arg::<i32>(axis_x_data, axis_x_len),
+                array_arg::<i32>(axis_y_data, axis_y_len),
+                array_arg::<i32>(sequences_data, sequences_len),
+                array_arg::<i32>(epochs_data, epochs_len),
+                array_arg::<i32>(active_data, active_len),
+            ]
+        };
+        let [Some(buttons_in), Some(axis_x_in), Some(axis_y_in), Some(sequences_in), Some(epochs_in), Some(active_in)] =
+            arrays
+        else {
+            return -11;
+        };
         let mut buttons = Vec::<i32>::with_capacity(count);
         let mut axis_x = Vec::<i32>::with_capacity(count);
         let mut axis_y = Vec::<i32>::with_capacity(count);
         let mut sequences = Vec::<i32>::with_capacity(count);
         let mut epochs = Vec::<i32>::with_capacity(count);
         let mut active = Vec::<i32>::with_capacity(count);
-        for index in 0..seat_count {
-            let button = stasis_jit_global_i32_array_load(buttons_id, 0, index);
-            let x = stasis_jit_global_i32_array_load(axis_x_id, 0, index);
-            let y = stasis_jit_global_i32_array_load(axis_y_id, 0, index);
-            let sequence = stasis_jit_global_i32_array_load(sequences_id, 0, index);
-            let epoch = stasis_jit_global_i32_array_load(epochs_id, 0, index);
-            let is_active = stasis_jit_global_i32_array_load(active_id, 0, index);
+        for index in 0..count {
+            let button = buttons_in[index];
+            let x = axis_x_in[index];
+            let y = axis_y_in[index];
+            let sequence = sequences_in[index];
+            let epoch = epochs_in[index];
+            let is_active = active_in[index];
             if button < 0
                 || button > i32::from(u16::MAX)
                 || !(-128..=127).contains(&x)
@@ -6477,12 +6548,13 @@ pub extern "C" fn stasis_jit_realtime_apply_snapshot(
     #[cfg(not(feature = "network"))]
     {
         let _ = (
-            buttons_id,
-            axis_x_id,
-            axis_y_id,
-            sequences_id,
-            epochs_id,
-            active_id,
+            count,
+            buttons_data,
+            axis_x_data,
+            axis_y_data,
+            sequences_data,
+            epochs_data,
+            active_data,
         );
         -4
     }
@@ -6555,20 +6627,29 @@ pub extern "C" fn stasis_jit_realtime_advance() -> i32 {
     }
 }
 
+/// # Safety
+/// The three output arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_realtime_read_control(
+pub unsafe extern "C" fn stasis_jit_realtime_read_control(
     seat: i32,
-    out_buttons_id: i32,
-    out_axis_x_id: i32,
-    out_axis_y_id: i32,
+    buttons_data: *mut u8,
+    buttons_len: i32,
+    _buttons_length: *mut i32,
+    _buttons_char_length: *mut i32,
+    axis_x_data: *mut u8,
+    axis_x_len: i32,
+    _axis_x_length: *mut i32,
+    _axis_x_char_length: *mut i32,
+    axis_y_data: *mut u8,
+    axis_y_len: i32,
+    _axis_y_length: *mut i32,
+    _axis_y_char_length: *mut i32,
 ) -> i32 {
     if seat < 0 {
         return -1;
     }
-    if [out_buttons_id, out_axis_x_id, out_axis_y_id]
-        .into_iter()
-        .any(|id| jit_i32_array_capacity(id, 0).is_none_or(|capacity| capacity < 1))
-    {
+    if buttons_len < 1 || axis_x_len < 1 || axis_y_len < 1 {
         return -11;
     }
     #[cfg(feature = "network")]
@@ -6585,15 +6666,24 @@ pub extern "C" fn stasis_jit_realtime_read_control(
             )
         };
         if result == 0 {
-            stasis_jit_global_i32_array_store(out_buttons_id, 0, 0, buttons as i32);
-            stasis_jit_global_i32_array_store(out_axis_x_id, 0, 0, axis_x);
-            stasis_jit_global_i32_array_store(out_axis_y_id, 0, 0, axis_y);
+            // One slice is live at a time, so aliasing outputs stay sound.
+            for (data, len, value) in [
+                (buttons_data, buttons_len, buttons),
+                (axis_x_data, axis_x_len, axis_x),
+                (axis_y_data, axis_y_len, axis_y),
+            ] {
+                // SAFETY: forwarded from this function's contract.
+                let Some(out) = (unsafe { array_arg_mut::<i32>(data, len) }) else {
+                    return -11;
+                };
+                out[0] = value;
+            }
         }
         return result;
     }
     #[cfg(not(feature = "network"))]
     {
-        let _ = (out_buttons_id, out_axis_x_id, out_axis_y_id);
+        let _ = (buttons_data, axis_x_data, axis_y_data);
         -4
     }
 }
@@ -6668,48 +6758,6 @@ pub extern "C" fn stasis_jit_realtime_rematch() -> i32 {
     }
 }
 
-fn jit_text_arg_bytes(value_id: i32) -> Option<Vec<u8>> {
-    if let Some(bytes) = jit_global_text_bytes(value_id) {
-        return Some(bytes);
-    }
-
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard.get(&value_id).map(|text| text.as_bytes().to_vec())
-}
-
-// Check the guest length before allocating or copying any text.
-fn bounded_jit_text_arg_bytes(value_id: i32, limit: usize) -> Option<Vec<u8>> {
-    if jit_text_buffer_is_registered(value_id) {
-        let length = usize::try_from(stasis_jit_collection_i32_load(value_id, 1)).ok()?;
-        if length > limit {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(length);
-        for index in 0..length {
-            bytes.push(
-                u8::try_from(stasis_jit_global_i32_array_load(value_id, 0, index as i32)).ok()?,
-            );
-        }
-        return Some(bytes);
-    }
-    let guard = jit_string_literal_table()
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    let text = guard.get(&value_id)?;
-    (text.len() <= limit).then(|| text.as_bytes().to_vec())
-}
-
-/// Copy a guest string handle into owned UTF-8 text while the runtime is active.
-pub fn jit_string_value(value_id: i32) -> Result<String, String> {
-    let bytes = bounded_jit_text_arg_bytes(value_id, 1_048_576)
-        .ok_or_else(|| format!("invalid or oversized JIT string handle {value_id}"))?;
-    String::from_utf8(bytes)
-        .map_err(|_| format!("JIT string handle {value_id} contains invalid UTF-8"))
-}
-
 thread_local! {
     static EXTERNAL_URL_HOST: std::cell::Cell<Option<fn(&[u8]) -> i32>> =
         const { std::cell::Cell::new(None) };
@@ -6735,9 +6783,18 @@ pub fn set_external_url_host(host: Option<fn(&[u8]) -> i32>) {
     EXTERNAL_URL_HOST.with(|slot| slot.set(host));
 }
 
+/// # Safety
+/// The URL words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_open_external_url(value_id: i32) -> i32 {
-    let Some(value) = bounded_jit_text_arg_bytes(value_id, 2048) else {
+pub unsafe extern "C" fn stasis_jit_open_external_url(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(value) = (unsafe { bounded_text_arg(data, len, length, 2048) }) else {
         return -1;
     };
     if unsafe { stasis_external_url_validate(value.as_ptr().cast(), value.len() as i32) } == 0 {
@@ -6747,7 +6804,7 @@ pub extern "C" fn stasis_jit_open_external_url(value_id: i32) -> i32 {
         return 0;
     }
     if let Some(host) = EXTERNAL_URL_HOST.with(|slot| slot.get()) {
-        return host(&value);
+        return host(value);
     }
     let Ok(api) = stasis_graphics_assets_api() else {
         return 0;
@@ -6790,42 +6847,14 @@ pub extern "C" fn stasis_jit_ad_release(_handle: i32) {}
 #[no_mangle]
 pub extern "C" fn stasis_jit_portal_lifecycle(_event: i32) {}
 
-fn validated_jit_text_arg_bytes(value_id: i32) -> Option<Vec<u8>> {
-    let bytes = jit_text_arg_bytes(value_id)?;
-    std::str::from_utf8(&bytes).ok()?;
-    Some(bytes)
-}
-
-thread_local! {
-    static JIT_TEXT_SCRATCH: std::cell::RefCell<Vec<u8>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn with_jit_text_arg_bytes<R>(value_id: i32, mut callback: impl FnMut(&[u8]) -> R) -> Option<R> {
-    if jit_text_buffer_is_registered(value_id) {
-        let byte_len = usize::try_from(stasis_jit_collection_i32_load(value_id, 1)).ok()?;
-        return JIT_TEXT_SCRATCH.with(|scratch| {
-            let mut bytes = scratch.borrow_mut();
-            bytes.clear();
-            bytes.try_reserve(byte_len).ok()?;
-            for index in 0..byte_len {
-                let byte = stasis_jit_global_i32_array_load(value_id, 0, index as i32);
-                bytes.push(u8::try_from(byte).ok()?);
-            }
-            Some(callback(&bytes))
-        });
-    }
-
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard.get(&value_id).map(|text| callback(text.as_bytes()))
-}
-
 #[derive(Clone, Copy)]
 pub struct EmbeddedGraphicsHost {
     pub load_sprite: fn(&[u8], i32, i32) -> i32,
+    /// Creates a sprite from straight-alpha RGBA bytes (width x height).
+    pub create_sprite_rgba: fn(&[u8], i32, i32) -> i32,
+    /// Changes when published sprites lost their pixels and must be
+    /// published again.
+    pub published_generation: fn() -> i32,
     pub release_sprite: fn(i32),
     pub load_font: fn(&[u8], i32) -> i32,
     pub font_status: fn(i32) -> i32,
@@ -6891,27 +6920,35 @@ fn embedded_graphics_host() -> Option<EmbeddedGraphicsHost> {
     EMBEDDED_GRAPHICS_HOST.with(|slot| slot.get())
 }
 
-fn jit_text_arg_to_cstring(value_id: i32) -> Result<CString, String> {
-    let bytes = jit_text_arg_bytes(value_id).ok_or_else(|| {
-        format!("missing jit text handle for id={value_id} (neither literal nor utf8 buffer)")
-    })?;
-    CString::new(bytes)
-        .map_err(|_| "string contains interior NUL byte; cannot pass to C runtime".to_string())
+// JIT string->C bridge for startup/asset extern calls.
+// Compiled code passes `string` as its address words; the host reads the text in place and
+// copies it into a NUL-terminated `const char*` for the C runtime.
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn stasis_jit_gfx_load_sprite(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+    max_w: i32,
+    max_h: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        eprintln!("gfx_load_sprite failed: invalid path text");
+        return 0;
+    };
+    gfx_load_sprite_bytes(path, max_w, max_h)
 }
 
-// JIT string->C bridge for startup/asset extern calls.
-// The language-level `string` currently lowers to an i32 handle in the JIT path, so we must
-// translate that into a stable `const char*` when calling the C runtime.
-#[no_mangle]
-pub extern "C" fn stasis_jit_gfx_load_sprite(path_id: i32, max_w: i32, max_h: i32) -> i32 {
+fn gfx_load_sprite_bytes(path: &[u8], max_w: i32, max_h: i32) -> i32 {
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "load_sprite",
             &[
-                asset_extern_seam_text_hex(&path),
+                asset_extern_seam_text_hex(path),
                 max_w.to_string(),
                 max_h.to_string(),
                 "101".to_string(),
@@ -6923,22 +6960,20 @@ pub extern "C" fn stasis_jit_gfx_load_sprite(path_id: i32, max_w: i32, max_h: i3
             0
         };
     }
-    let atlas_policy = if let Some(path) = jit_text_arg_bytes(path_id) {
-        let path_text = String::from_utf8_lossy(&path);
+    let atlas_policy = {
+        let path_text = String::from_utf8_lossy(path);
         u32::try_from(max_w)
             .ok()
             .zip(u32::try_from(max_h).ok())
             .map_or_else(HotRenderAtlasPolicy::default, |(width, height)| {
                 hot_render_atlas_policy(&path_text, width, height)
             })
-    } else {
-        HotRenderAtlasPolicy::default()
     };
-    if let (Some(host), Some(path)) = (embedded_graphics_host(), jit_text_arg_bytes(path_id)) {
-        return (host.load_sprite)(&path, max_w, max_h);
+    if let Some(host) = embedded_graphics_host() {
+        return (host.load_sprite)(path, max_w, max_h);
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
-        eprintln!("gfx_load_sprite failed: unknown string handle {path_id}");
+    let Ok(path) = bytes_to_cstring(path) else {
+        eprintln!("gfx_load_sprite failed: path contains an interior NUL byte");
         return 0;
     };
     let api = match stasis_graphics_assets_api() {
@@ -6977,19 +7012,32 @@ pub extern "C" fn stasis_jit_gfx_load_sprite(path_id: i32, max_w: i32, max_h: i3
     handle
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_asset_request_sprite(path_id: i32, max_w: i32, max_h: i32) -> i32 {
-    let atlas_policy =
-        jit_text_arg_bytes(path_id).map_or_else(HotRenderAtlasPolicy::default, |path| {
-            let path_text = String::from_utf8_lossy(&path);
-            u32::try_from(max_w)
-                .ok()
-                .zip(u32::try_from(max_h).ok())
-                .map_or_else(HotRenderAtlasPolicy::default, |(width, height)| {
-                    hot_render_atlas_policy(&path_text, width, height)
-                })
-        });
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+pub unsafe extern "C" fn stasis_jit_asset_request_sprite(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+    max_w: i32,
+    max_h: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path_bytes) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
+    let atlas_policy = {
+        let path_text = String::from_utf8_lossy(path_bytes);
+        u32::try_from(max_w)
+            .ok()
+            .zip(u32::try_from(max_h).ok())
+            .map_or_else(HotRenderAtlasPolicy::default, |(width, height)| {
+                hot_render_atlas_policy(&path_text, width, height)
+            })
+    };
+    let Ok(path) = bytes_to_cstring(path_bytes) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7044,9 +7092,21 @@ pub extern "C" fn stasis_jit_asset_request_sprite(path_id: i32, max_w: i32, max_
     callback(path.as_ptr(), max_w, max_h)
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_asset_request_audio(path_id: i32) -> i32 {
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+pub unsafe extern "C" fn stasis_jit_asset_request_audio(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7301,31 +7361,48 @@ fn printable_ascii(bytes: &[u8]) -> bool {
     bytes.iter().all(|byte| (32..=126).contains(byte))
 }
 
-fn write_jit_ascii_buffer(out_id: i32, capacity: i32, bytes: &[u8]) -> i32 {
+/// Copies printable ASCII `bytes` into the output text buffer. The guest sets `.length`
+/// from the returned count, so only the bytes are written.
+///
+/// # Safety
+/// `data` points at `len` writable bytes.
+unsafe fn write_jit_ascii_buffer(data: *mut u8, len: i32, capacity: i32, bytes: &[u8]) -> i32 {
     let Ok(capacity) = usize::try_from(capacity) else {
         return -1;
     };
-    if bytes.len() > capacity || !printable_ascii(bytes) {
+    if bytes.len() > capacity
+        || capacity > len as usize
+        || !printable_ascii(bytes)
+        || (!bytes.is_empty() && data.is_null())
+    {
         return -1;
     }
-    for (index, byte) in bytes.iter().enumerate() {
-        stasis_jit_global_i32_array_store(out_id, 0, index as i32, i32::from(*byte));
+    if !bytes.is_empty() {
+        // SAFETY: `data` is non-null with `len >= bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
     }
     bytes.len() as i32
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_platform_service_submit(
+pub unsafe extern "C" fn stasis_jit_platform_service_submit(
     service: i32,
     action: i32,
     request_id: i32,
-    key_id: i32,
-    key_length: i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    explicit_length: i32,
 ) -> i32 {
-    let Some(key) = jit_text_arg_bytes(key_id) else {
+    // SAFETY: forwarded from this function's contract.
+    let Some(key) = (unsafe { text_arg(key_data, key_len, key_length) }) else {
         return -1;
     };
-    let Ok(key_length_usize) = usize::try_from(key_length) else {
+    let Ok(key_length_usize) = usize::try_from(explicit_length) else {
         return -1;
     };
     if key_length_usize == 0
@@ -7340,46 +7417,71 @@ pub extern "C" fn stasis_jit_platform_service_submit(
             action,
             request_id,
             key.as_ptr().cast::<c_char>(),
-            key_length,
+            explicit_length,
         )
     }
 }
 
+/// # Safety
+/// Both output arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_platform_service_poll(
-    out_fields_id: i32,
+pub unsafe extern "C" fn stasis_jit_platform_service_poll(
+    fields_data: *mut u8,
+    fields_len: i32,
+    _fields_length: *mut i32,
+    _fields_char_length: *mut i32,
     out_field_capacity: i32,
-    out_text_id: i32,
+    text_data: *mut u8,
+    text_len: i32,
+    text_length: *mut i32,
+    text_char_length: *mut i32,
     out_text_capacity: i32,
 ) -> i32 {
-    if out_field_capacity < 5 || out_text_capacity <= 0 {
+    if out_field_capacity < 5
+        || out_text_capacity <= 0
+        || fields_len < out_field_capacity
+        || text_len < out_text_capacity
+    {
         return -1;
     }
-    stasis_jit_collection_i32_store(out_text_id, 1, 0);
-    stasis_jit_collection_i32_store(out_text_id, 3, 0);
+    // SAFETY: forwarded from this function's contract.
+    if !unsafe { write_text_out(text_data, text_len, text_length, text_char_length, &[], 0) } {
+        return -1;
+    }
     let mut response: NativePlatformServiceResponse = unsafe { std::mem::zeroed() };
     let result = unsafe { stasis_platform_service_poll_native(&mut response, out_text_capacity) };
     if result != 1 {
         return result;
     }
-    for (index, value) in [
+    // SAFETY: forwarded from this function's contract.
+    let Some(fields) = (unsafe { array_arg_mut::<i32>(fields_data, fields_len) }) else {
+        return -1;
+    };
+    fields[..5].copy_from_slice(&[
         response.service,
         response.action,
         response.request_id,
         response.status,
         response.value,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        stasis_jit_global_i32_array_store(out_fields_id, 0, index as i32, value);
+    ]);
+    let text_bytes: Vec<u8> = response.text[..response.text_length.clamp(0, 512) as usize]
+        .iter()
+        .map(|byte| *byte as u8)
+        .collect();
+    // SAFETY: forwarded from this function's contract.
+    if !unsafe {
+        write_text_out(
+            text_data,
+            text_len,
+            text_length,
+            text_char_length,
+            &text_bytes,
+            response.text_char_length.max(0) as usize,
+        )
+    } {
+        return -1;
     }
-    for index in 0..response.text_length {
-        let byte = response.text[index as usize] as u8;
-        stasis_jit_global_i32_array_store(out_text_id, 0, index, i32::from(byte));
-    }
-    stasis_jit_collection_i32_store(out_text_id, 1, response.text_length);
-    stasis_jit_collection_i32_store(out_text_id, 3, response.text_char_length);
     1
 }
 
@@ -7421,11 +7523,23 @@ fn portable_storage_save_ascii(scope: &[u8], key: &[u8], value: &[u8]) -> bool {
     true
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_load_ascii(
-    scope_id: i32,
-    key_id: i32,
-    out_id: i32,
+pub unsafe extern "C" fn stasis_jit_storage_load_ascii(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    out_data: *mut u8,
+    out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
     capacity: i32,
 ) -> i32 {
     if capacity <= 0 {
@@ -7433,10 +7547,15 @@ pub extern "C" fn stasis_jit_storage_load_ascii(
     }
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (
-            jit_text_arg_to_cstring(scope_id),
-            jit_text_arg_to_cstring(key_id),
-        ) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(scope) = (unsafe { text_arg(scope_data, scope_len, scope_length) }) else {
+            return -1;
+        };
+        // SAFETY: forwarded from this function's contract.
+        let Some(key) = (unsafe { text_arg(key_data, key_len, key_length) }) else {
+            return -1;
+        };
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return -1;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7457,33 +7576,56 @@ pub extern "C" fn stasis_jit_storage_load_ascii(
         if loaded < 0 || loaded > capacity {
             return -1;
         }
-        return write_jit_ascii_buffer(out_id, capacity, &bytes[..loaded as usize]);
+        // SAFETY: forwarded from this function's contract.
+        return unsafe {
+            write_jit_ascii_buffer(out_data, out_len, capacity, &bytes[..loaded as usize])
+        };
     }
     #[cfg(not(windows))]
     {
-        let (Some(scope), Some(key)) = (jit_text_arg_bytes(scope_id), jit_text_arg_bytes(key_id))
-        else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(scope) = (unsafe { text_arg(scope_data, scope_len, scope_length) }) else {
             return -1;
         };
-        let Some(bytes) = portable_storage_load_ascii(&scope, &key, capacity) else {
+        // SAFETY: forwarded from this function's contract.
+        let Some(key) = (unsafe { text_arg(key_data, key_len, key_length) }) else {
             return -1;
         };
-        write_jit_ascii_buffer(out_id, capacity, &bytes)
+        let Some(bytes) = portable_storage_load_ascii(scope, key, capacity) else {
+            return -1;
+        };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { write_jit_ascii_buffer(out_data, out_len, capacity, &bytes) }
     }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_save_ascii(
-    scope_id: i32,
-    key_id: i32,
-    value_id: i32,
+pub unsafe extern "C" fn stasis_jit_storage_save_ascii(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    value_data: *const u8,
+    value_len: i32,
+    value_length: *const i32,
+    _value_char_length: *const i32,
     length: i32,
 ) -> i32 {
-    let (Some(scope), Some(key), Some(value)) = (
-        jit_text_arg_bytes(scope_id),
-        jit_text_arg_bytes(key_id),
-        jit_text_arg_bytes(value_id),
-    ) else {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(scope), Some(key), Some(value)) = (unsafe {
+        (
+            text_arg(scope_data, scope_len, scope_length),
+            text_arg(key_data, key_len, key_length),
+            text_arg(value_data, value_len, value_length),
+        )
+    }) else {
         return 0;
     };
     let Ok(length) = usize::try_from(length) else {
@@ -7494,7 +7636,7 @@ pub extern "C" fn stasis_jit_storage_save_ascii(
     }
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (CString::new(scope), CString::new(key)) else {
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return 0;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7514,12 +7656,21 @@ pub extern "C" fn stasis_jit_storage_save_ascii(
     }
     #[cfg(not(windows))]
     {
-        portable_storage_save_ascii(&scope, &key, &value[..length]) as i32
+        portable_storage_save_ascii(scope, key, &value[..length]) as i32
     }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_clipboard_load_ascii(out_id: i32, capacity: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_clipboard_load_ascii(
+    out_data: *mut u8,
+    out_len: i32,
+    _out_length: *mut i32,
+    _out_char_length: *mut i32,
+    capacity: i32,
+) -> i32 {
     if capacity <= 0 {
         return -1;
     }
@@ -7539,12 +7690,23 @@ pub extern "C" fn stasis_jit_clipboard_load_ascii(out_id: i32, capacity: i32) ->
     if loaded < 0 || loaded > capacity {
         return -1;
     }
-    write_jit_ascii_buffer(out_id, capacity, &bytes[..loaded as usize])
+    // SAFETY: forwarded from this function's contract.
+    unsafe { write_jit_ascii_buffer(out_data, out_len, capacity, &bytes[..loaded as usize]) }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_clipboard_save_ascii(value_id: i32, length: i32) -> i32 {
-    let Some(value) = jit_text_arg_bytes(value_id) else {
+pub unsafe extern "C" fn stasis_jit_clipboard_save_ascii(
+    value_data: *const u8,
+    value_len: i32,
+    value_length: *const i32,
+    _value_char_length: *const i32,
+    length: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(value) = (unsafe { text_arg(value_data, value_len, value_length) }) else {
         return 0;
     };
     let Ok(length) = usize::try_from(length) else {
@@ -7568,14 +7730,33 @@ pub extern "C" fn stasis_jit_clipboard_save_ascii(value_id: i32, length: i32) ->
     callback(value.as_ptr().cast::<c_char>(), length as i32)
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_load_i32(scope_id: i32, key_id: i32, fallback: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_storage_load_i32(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    fallback: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(scope), Some(key)) = (unsafe {
+        (
+            text_arg(scope_data, scope_len, scope_length),
+            text_arg(key_data, key_len, key_length),
+        )
+    }) else {
+        return fallback;
+    };
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (
-            jit_text_arg_to_cstring(scope_id),
-            jit_text_arg_to_cstring(key_id),
-        ) else {
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return fallback;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7590,22 +7771,37 @@ pub extern "C" fn stasis_jit_storage_load_i32(scope_id: i32, key_id: i32, fallba
     }
     #[cfg(not(windows))]
     {
-        let (Some(scope), Some(key)) = (jit_text_arg_bytes(scope_id), jit_text_arg_bytes(key_id))
-        else {
-            return fallback;
-        };
-        portable_storage_load_i32(&scope, &key, fallback)
+        portable_storage_load_i32(scope, key, fallback)
     }
 }
 
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_storage_save_i32(scope_id: i32, key_id: i32, value: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_storage_save_i32(
+    scope_data: *const u8,
+    scope_len: i32,
+    scope_length: *const i32,
+    _scope_char_length: *const i32,
+    key_data: *const u8,
+    key_len: i32,
+    key_length: *const i32,
+    _key_char_length: *const i32,
+    value: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(scope), Some(key)) = (unsafe {
+        (
+            text_arg(scope_data, scope_len, scope_length),
+            text_arg(key_data, key_len, key_length),
+        )
+    }) else {
+        return 0;
+    };
     #[cfg(windows)]
     {
-        let (Ok(scope), Ok(key)) = (
-            jit_text_arg_to_cstring(scope_id),
-            jit_text_arg_to_cstring(key_id),
-        ) else {
+        let (Ok(scope), Ok(key)) = (bytes_to_cstring(scope), bytes_to_cstring(key)) else {
             return 0;
         };
         let Ok(api) = stasis_graphics_assets_api() else {
@@ -7620,23 +7816,28 @@ pub extern "C" fn stasis_jit_storage_save_i32(scope_id: i32, key_id: i32, value:
     }
     #[cfg(not(windows))]
     {
-        let (Some(scope), Some(key)) = (jit_text_arg_bytes(scope_id), jit_text_arg_bytes(key_id))
-        else {
-            return 0;
-        };
-        portable_storage_save_i32(&scope, &key, value) as i32
+        portable_storage_save_i32(scope, key, value) as i32
     }
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_gfx_dump_bmp(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_gfx_dump_bmp(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "dump_bmp",
-            &[asset_extern_seam_text_hex(&path), "11".to_string()],
+            &[asset_extern_seam_text_hex(path), "11".to_string()],
         ) == Some(true)
         {
             11
@@ -7644,7 +7845,7 @@ pub extern "C" fn stasis_jit_gfx_dump_bmp(path_id: i32) -> i32 {
             0
         };
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7659,15 +7860,24 @@ pub extern "C" fn stasis_jit_gfx_dump_bmp(path_id: i32) -> i32 {
     callback(path.as_ptr())
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_gfx_dump_png(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_gfx_dump_png(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "dump_png",
-            &[asset_extern_seam_text_hex(&path), "12".to_string()],
+            &[asset_extern_seam_text_hex(path), "12".to_string()],
         ) == Some(true)
         {
             12
@@ -7675,7 +7885,7 @@ pub extern "C" fn stasis_jit_gfx_dump_png(path_id: i32) -> i32 {
             0
         };
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7692,16 +7902,26 @@ pub extern "C" fn stasis_jit_gfx_dump_png(path_id: i32) -> i32 {
     callback(path.as_ptr())
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_load_font(path_id: i32, size: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_load_font(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+    size: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(path) = jit_text_arg_bytes(path_id) else {
-            return 0;
-        };
         return if record_asset_extern_seam_call(
             "load_font",
             &[
-                asset_extern_seam_text_hex(&path),
+                asset_extern_seam_text_hex(path),
                 size.to_string(),
                 "202".to_string(),
             ],
@@ -7712,10 +7932,10 @@ pub extern "C" fn stasis_jit_load_font(path_id: i32, size: i32) -> i32 {
             0
         };
     }
-    if let (Some(host), Some(path)) = (embedded_graphics_host(), jit_text_arg_bytes(path_id)) {
-        return (host.load_font)(&path, size);
+    if let Some(host) = embedded_graphics_host() {
+        return (host.load_font)(path, size);
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7730,17 +7950,27 @@ pub extern "C" fn stasis_jit_load_font(path_id: i32, size: i32) -> i32 {
     callback(path.as_ptr(), size)
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_measure_text(font: i32, text_id: i32) -> f32 {
+pub unsafe extern "C" fn stasis_jit_measure_text(
+    font: i32,
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> f32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { text_arg(data, len, length) }) else {
+        return 0.0;
+    };
     if asset_extern_seam_evidence_path().is_some() {
-        let Some(text) = jit_text_arg_bytes(text_id) else {
-            return 0.0;
-        };
         return if record_asset_extern_seam_call(
             "measure_text",
             &[
                 font.to_string(),
-                asset_extern_seam_text_hex(&text),
+                asset_extern_seam_text_hex(text),
                 18.75_f32.to_bits().to_string(),
             ],
         ) == Some(true)
@@ -7751,13 +7981,9 @@ pub extern "C" fn stasis_jit_measure_text(font: i32, text_id: i32) -> f32 {
         };
     }
     if let Some(host) = embedded_graphics_host() {
-        if let Some(width) =
-            with_jit_text_arg_bytes(text_id, |text| (host.measure_text)(font, text))
-        {
-            return width;
-        }
+        return (host.measure_text)(font, text);
     }
-    let Ok(text) = jit_text_arg_to_cstring(text_id) else {
+    let Ok(text) = bytes_to_cstring(text) else {
         return 0.0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7772,17 +7998,31 @@ pub extern "C" fn stasis_jit_measure_text(font: i32, text_id: i32) -> f32 {
     callback(font, text.as_ptr())
 }
 
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_gfx_cache_text(font: i32, text_id: i32) -> i32 {
-    let Some(text) = validated_jit_text_arg_bytes(text_id) else {
+pub unsafe extern "C" fn stasis_jit_gfx_cache_text(
+    font: i32,
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { utf8_text_arg(data, len, length) }) else {
         return 0;
     };
+    cache_text_bytes(font, text)
+}
+
+fn cache_text_bytes(font: i32, text: &[u8]) -> i32 {
     if asset_extern_seam_evidence_path().is_some() {
         return if record_asset_extern_seam_call(
             "cache_text",
             &[
                 font.to_string(),
-                asset_extern_seam_text_hex(&text),
+                asset_extern_seam_text_hex(text),
                 "303".to_string(),
             ],
         ) == Some(true)
@@ -7793,9 +8033,9 @@ pub extern "C" fn stasis_jit_gfx_cache_text(font: i32, text_id: i32) -> i32 {
         };
     }
     if let Some(host) = embedded_graphics_host() {
-        return (host.cache_text)(font, &text);
+        return (host.cache_text)(font, text);
     }
-    let Ok(text) = CString::new(text) else {
+    let Ok(text) = bytes_to_cstring(text) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7810,12 +8050,9 @@ pub extern "C" fn stasis_jit_gfx_cache_text(font: i32, text_id: i32) -> i32 {
     callback(font, text.as_ptr())
 }
 
-fn replace_cached_text(run_handle: i32, font: i32, text_id: i32) -> i32 {
-    let Some(text) = jit_text_arg_bytes(text_id) else {
-        return 0;
-    };
+fn replace_cached_text(run_handle: i32, font: i32, text: &[u8]) -> i32 {
     if asset_extern_seam_evidence_path().is_some() {
-        let result = if std::str::from_utf8(&text).is_ok() {
+        let result = if std::str::from_utf8(text).is_ok() {
             404
         } else {
             0
@@ -7825,7 +8062,7 @@ fn replace_cached_text(run_handle: i32, font: i32, text_id: i32) -> i32 {
             &[
                 run_handle.to_string(),
                 font.to_string(),
-                asset_extern_seam_text_hex(&text),
+                asset_extern_seam_text_hex(text),
                 result.to_string(),
             ],
         ) == Some(true)
@@ -7836,9 +8073,9 @@ fn replace_cached_text(run_handle: i32, font: i32, text_id: i32) -> i32 {
         };
     }
     if let Some(host) = embedded_graphics_host() {
-        return (host.replace_text)(run_handle, font, &text);
+        return (host.replace_text)(run_handle, font, text);
     }
-    let Ok(text) = CString::new(text) else {
+    let Ok(text) = bytes_to_cstring(text) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -7941,123 +8178,312 @@ pub extern "C" fn stasis_jit_gfx_measure_text_cached_height(run_handle: i32) -> 
     callback(run_handle)
 }
 
-fn struct_field_path_hash(base_hash: i32, suffix: &str) -> i32 {
-    let mut hash = base_hash as u32;
-    hash ^= u32::from(b'.');
-    hash = hash.wrapping_mul(16_777_619);
-    for byte in suffix.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    hash as i32
-}
-
-fn struct_view_i32_load(base: i32, index: i32, suffix: &str) -> i32 {
-    if index < 0 {
-        stasis_jit_global_i32_load(struct_field_path_hash(base, suffix))
-    } else {
-        stasis_jit_global_i32_array_load(base, global_path_hash(suffix), index)
-    }
-}
-
-fn struct_view_i32_store(base: i32, index: i32, len: i32, suffix: &str, value: i32) {
-    if index < 0 {
-        stasis_jit_global_i32_store(struct_field_path_hash(base, suffix), value);
-    } else if index < len {
-        stasis_jit_global_i32_array_store(base, global_path_hash(suffix), index, value);
-    }
-}
-
-fn struct_view_f32_store(base: i32, index: i32, len: i32, suffix: &str, value: f32) {
-    if index < 0 {
-        stasis_jit_global_f32_store(struct_field_path_hash(base, suffix), value);
-    } else if index < len {
-        stasis_jit_global_f32_array_store(base, global_path_hash(suffix), index, value);
-    }
-}
-
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sprite_load_from(
-    base: i32,
-    index: i32,
-    len: i32,
-    path_id: i32,
+pub unsafe extern "C" fn stasis_jit_sprite_load_path(
+    path_data: *const u8,
+    path_len: i32,
+    path_length: *const i32,
+    _path_char_length: *const i32,
     width: i32,
     height: i32,
 ) -> i32 {
-    if width <= 0 || height <= 0 || (index >= 0 && index >= len) {
+    if width <= 0 || height <= 0 {
         return 0;
     }
-    let loaded_handle = stasis_jit_gfx_load_sprite(path_id, width, height);
-    if loaded_handle == 0 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(path_data, path_len, path_length) }) else {
         return 0;
-    }
-    let old_handle = struct_view_i32_load(base, index, "sprite_ref");
-    struct_view_i32_store(base, index, len, "sprite_ref", loaded_handle);
-    struct_view_i32_store(base, index, len, "width", width);
-    struct_view_i32_store(base, index, len, "height", height);
-    if old_handle != 0 {
-        stasis_jit_gfx_release_sprite(old_handle);
-    }
-    1
+    };
+    gfx_load_sprite_bytes(path, width, height)
 }
 
+// ============================================================
+// Sprites published from guest-painted pixels
+// ============================================================
+
+/// Pixel count of a publishable image, or None for an empty or oversized one.
+fn published_pixel_count(width: i32, height: i32) -> Option<usize> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)
+}
+
+/// Appends one packed 0xRRGGBBAA color as straight-alpha RGBA bytes.
+fn push_packed_rgba(out: &mut Vec<u8>, color: i32) {
+    out.extend_from_slice(&(color as u32).to_be_bytes());
+}
+
+/// Expands `width * height` palette indices from `indices[at..]` through
+/// `palette` (packed 0xRRGGBBAA). Any index outside the palette fails the
+/// whole image rather than guessing a color.
+fn indexed_pixels_to_rgba(
+    indices: &[u8],
+    at: i32,
+    width: i32,
+    height: i32,
+    palette: &[i32],
+) -> Result<Vec<u8>, String> {
+    let count = published_pixel_count(width, height)
+        .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
+    let indices = usize::try_from(at)
+        .ok()
+        .and_then(|start| indices.get(start..start.checked_add(count)?))
+        .ok_or_else(|| format!("indices need {count} bytes from index {at} inside the u8 array"))?;
+    let mut rgba = Vec::with_capacity(count * 4);
+    for &index in indices {
+        let color = palette.get(usize::from(index)).ok_or_else(|| {
+            format!(
+                "palette index {index} is outside the {}-entry palette",
+                palette.len()
+            )
+        })?;
+        push_packed_rgba(&mut rgba, *color);
+    }
+    Ok(rgba)
+}
+
+fn packed_pixels_to_rgba(
+    pixels: &[i32],
+    at: i32,
+    width: i32,
+    height: i32,
+) -> Result<Vec<u8>, String> {
+    let count = published_pixel_count(width, height)
+        .ok_or_else(|| format!("image size {width}x{height} is not publishable"))?;
+    let pixels = usize::try_from(at)
+        .ok()
+        .and_then(|start| pixels.get(start..start.checked_add(count)?))
+        .ok_or_else(|| {
+            format!("pixels need {count} values from index {at} inside the i32 array")
+        })?;
+    let mut rgba = Vec::with_capacity(count * 4);
+    for color in pixels {
+        push_packed_rgba(&mut rgba, *color);
+    }
+    Ok(rgba)
+}
+
+fn create_sprite_rgba(rgba: &[u8], width: i32, height: i32) -> i32 {
+    if let Some(host) = embedded_graphics_host() {
+        return (host.create_sprite_rgba)(rgba, width, height);
+    }
+    let api = match stasis_graphics_assets_api() {
+        Ok(api) => api,
+        Err(error) => {
+            eprintln!("sprite publish failed: {error}");
+            return 0;
+        }
+    };
+    let Some(address) = api.stasis_gfx_create_sprite_rgba else {
+        eprintln!(
+            "sprite publish failed: the graphics runtime has no stasis_gfx_create_sprite_rgba"
+        );
+        return 0;
+    };
+    #[cfg(windows)]
+    let create: extern "system" fn(*const u8, i32, i32) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    #[cfg(not(windows))]
+    let create: extern "C" fn(*const u8, i32, i32) -> i32 = unsafe { std::mem::transmute(address) };
+    create(rgba.as_ptr(), width, height)
+}
+
+/// A new sprite from RGBA bytes, or 0.
+fn publish_sprite_rgba(rgba: Result<Vec<u8>, String>, width: i32, height: i32) -> i32 {
+    match rgba {
+        Ok(rgba) => create_sprite_rgba(&rgba, width, height),
+        Err(error) => {
+            eprintln!("sprite publish failed: {error}");
+            0
+        }
+    }
+}
+
+/// Changes when the host lost the pixels of published sprites (it keeps no
+/// copy), so the guest knows to publish them again. Hosts that never lose
+/// them report a constant.
 #[no_mangle]
-pub extern "C" fn stasis_jit_text_run_load_from(
-    base: i32,
-    index: i32,
-    len: i32,
-    font: i32,
-    text_id: i32,
+pub extern "C" fn stasis_jit_gfx_published_generation() -> i32 {
+    if let Some(host) = embedded_graphics_host() {
+        return (host.published_generation)();
+    }
+    let Ok(api) = stasis_graphics_assets_api() else {
+        return 1;
+    };
+    let Some(address) = api.stasis_gfx_published_generation else {
+        return 1;
+    };
+    #[cfg(windows)]
+    let generation: extern "system" fn() -> i32 = unsafe { std::mem::transmute(address) };
+    #[cfg(not(windows))]
+    let generation: extern "C" fn() -> i32 = unsafe { std::mem::transmute(address) };
+    generation()
+}
+
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn stasis_jit_sprite_from_indexed(
+    indices_data: *const u8,
+    indices_len: i32,
+    _indices_length: *const i32,
+    _indices_char_length: *const i32,
+    at: i32,
+    width: i32,
+    height: i32,
+    palette_data: *const u8,
+    palette_len: i32,
+    _palette_length: *const i32,
+    _palette_char_length: *const i32,
 ) -> i32 {
-    if font <= 0 || (index >= 0 && index >= len) {
+    // SAFETY: forwarded from this function's contract.
+    let (Some(indices), Some(palette)) = (unsafe {
+        (
+            array_arg::<u8>(indices_data, indices_len),
+            array_arg::<i32>(palette_data, palette_len),
+        )
+    }) else {
+        return 0;
+    };
+    let rgba = indexed_pixels_to_rgba(indices, at, width, height, palette);
+    publish_sprite_rgba(rgba, width, height)
+}
+
+/// # Safety
+/// Every text or array argument must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn stasis_jit_sprite_from_rgba(
+    pixels_data: *const u8,
+    pixels_len: i32,
+    _pixels_length: *const i32,
+    _pixels_char_length: *const i32,
+    at: i32,
+    width: i32,
+    height: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(pixels) = (unsafe { array_arg::<i32>(pixels_data, pixels_len) }) else {
+        return 0;
+    };
+    let rgba = packed_pixels_to_rgba(pixels, at, width, height);
+    publish_sprite_rgba(rgba, width, height)
+}
+
+/// A TextRun's field cells, in the host ABI's field-name order
+/// (`docs/host_extern_arrays.md`).
+struct TextRunCells {
+    font: *mut i32,
+    handle: *mut i32,
+    height: *mut f32,
+    width: *mut f32,
+}
+
+impl TextRunCells {
+    fn valid(&self) -> bool {
+        !(self.font.is_null()
+            || self.handle.is_null()
+            || self.height.is_null()
+            || self.width.is_null())
+    }
+
+    /// # Safety
+    /// Every cell must be valid for writes.
+    unsafe fn store(&self, font: i32, handle: i32) {
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            *self.font = font;
+            *self.handle = handle;
+            *self.width = stasis_jit_gfx_measure_text_cached(handle);
+            *self.height = stasis_jit_gfx_measure_text_cached_height(handle);
+        }
+    }
+}
+
+/// # Safety
+/// The field cells must be valid for reads and writes, and the text words must
+/// satisfy the host extern array contract (`docs/host_extern_arrays.md`), for
+/// the duration of the call.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn stasis_jit_text_run_load(
+    font_cell: *mut i32,
+    handle_cell: *mut i32,
+    height_cell: *mut f32,
+    width_cell: *mut f32,
+    font: i32,
+    text_data: *const u8,
+    text_len: i32,
+    text_length: *const i32,
+    _text_char_length: *const i32,
+) -> i32 {
+    let cells = TextRunCells {
+        font: font_cell,
+        handle: handle_cell,
+        height: height_cell,
+        width: width_cell,
+    };
+    if font <= 0 || !cells.valid() {
         return 0;
     }
-    let loaded_handle = stasis_jit_gfx_cache_text(font, text_id);
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { utf8_text_arg(text_data, text_len, text_length) }) else {
+        return 0;
+    };
+    let loaded_handle = cache_text_bytes(font, text);
     if loaded_handle <= 0 {
         return 0;
     }
-    struct_view_i32_store(base, index, len, "font", font);
-    struct_view_i32_store(base, index, len, "handle", loaded_handle);
-    struct_view_f32_store(
-        base,
-        index,
-        len,
-        "width",
-        stasis_jit_gfx_measure_text_cached(loaded_handle),
-    );
-    struct_view_f32_store(
-        base,
-        index,
-        len,
-        "height",
-        stasis_jit_gfx_measure_text_cached_height(loaded_handle),
-    );
+    // SAFETY: the cells were checked above and are live for the call.
+    unsafe { cells.store(font, loaded_handle) };
     1
 }
 
+/// # Safety
+/// The field cells must be valid for reads and writes, and the text words must
+/// satisfy the host extern array contract (`docs/host_extern_arrays.md`), for
+/// the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_text_run_replace_from(
-    base: i32,
-    index: i32,
-    len: i32,
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn stasis_jit_text_run_replace(
+    font_cell: *mut i32,
+    handle_cell: *mut i32,
+    height_cell: *mut f32,
+    width_cell: *mut f32,
     font: i32,
-    text_id: i32,
+    text_data: *const u8,
+    text_len: i32,
+    text_length: *const i32,
+    _text_char_length: *const i32,
 ) -> i32 {
-    if font <= 0 || (index >= 0 && index >= len) {
+    let cells = TextRunCells {
+        font: font_cell,
+        handle: handle_cell,
+        height: height_cell,
+        width: width_cell,
+    };
+    if font <= 0 || !cells.valid() {
         return 0;
     }
-    let old_handle = struct_view_i32_load(base, index, "handle");
-    let loaded_handle = replace_cached_text(old_handle, font, text_id);
+    // SAFETY: forwarded from this function's contract.
+    let Some(text) = (unsafe { text_arg(text_data, text_len, text_length) }) else {
+        return 0;
+    };
+    // SAFETY: the cells were checked above and are live for the call.
+    let old_handle = unsafe { *cells.handle };
+    let loaded_handle = replace_cached_text(old_handle, font, text);
     if loaded_handle <= 0 {
         return 0;
     }
-    let width = stasis_jit_gfx_measure_text_cached(loaded_handle);
-    let height = stasis_jit_gfx_measure_text_cached_height(loaded_handle);
-    struct_view_i32_store(base, index, len, "font", font);
-    struct_view_i32_store(base, index, len, "handle", loaded_handle);
-    struct_view_f32_store(base, index, len, "width", width);
-    struct_view_f32_store(base, index, len, "height", height);
+    // SAFETY: as above.
+    unsafe { cells.store(font, loaded_handle) };
     1
 }
 
@@ -8104,9 +8530,19 @@ pub extern "C" fn stasis_get_time_us() -> i32 {
 
 // Some stdlib externs use explicit `stasis_gfx_*` symbol names. Provide aliases so AOT bundles can
 // link against the same shim layer used by the JIT runner.
+/// # Safety
+/// The text words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_gfx_cache_text(font: i32, text_id: i32) -> i32 {
-    stasis_jit_gfx_cache_text(font, text_id)
+pub unsafe extern "C" fn stasis_gfx_cache_text(
+    font: i32,
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { stasis_jit_gfx_cache_text(font, data, len, length, _char_length) }
 }
 
 #[no_mangle]
@@ -8144,31 +8580,29 @@ fn jit_dispatch_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_load(path_hash: i32) -> i32 {
+pub fn stasis_jit_global_i32_load(name: StateName) -> i32 {
     {
         let table = registered_i32_ptrs();
         let guard = table
             .lock()
             .expect("registered i32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             return unsafe { *(ptr as *mut i32) };
         }
     }
     let table = jit_i32_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
-    guard.get(&path_hash).copied().unwrap_or_default()
+    guard.get(&name).copied().unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_store(path_hash: i32, value: i32) {
+pub fn stasis_jit_global_i32_store(name: StateName, value: i32) {
     {
         let table = registered_i32_ptrs();
         let guard = table
             .lock()
             .expect("registered i32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             unsafe { *(ptr as *mut i32) = value };
             return;
@@ -8176,109 +8610,32 @@ pub extern "C" fn stasis_jit_global_i32_store(path_hash: i32, value: i32) {
     }
     let table = jit_i32_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert(path_hash, value);
+    guard.insert(name, value);
 }
 
-fn fnv1a_extend_u32(mut hash: u32, suffix: &[u8]) -> u32 {
-    for byte in suffix {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(16777619);
-    }
-    hash
-}
-
-fn jit_i32_slot_is_registered(path_hash: i32) -> bool {
-    if registered_i32_ptrs()
-        .lock()
-        .expect("registered i32 ptr table mutex poisoned")
-        .contains_key(&path_hash)
-    {
-        return true;
-    }
-    jit_i32_global_table()
-        .lock()
-        .expect("jit global table mutex poisoned")
-        .contains_key(&path_hash)
-}
-
-fn jit_collection_runtime_metadata_is_registered(collection_hash: i32) -> bool {
-    let max_length_hash = fnv1a_extend_u32(collection_hash as u32, b".max_length") as i32;
-    jit_i32_slot_is_registered(max_length_hash)
-}
-
-fn stasis_meta_suffix_bytes(meta_kind: i32) -> Option<&'static [u8]> {
-    // NOTE: These are intentionally hardcoded so Stasis can access collection header-like
-    // fields (length/max_length/char_length) via a simple i32 handle (the base path hash)
-    // without exposing negative indexing in Stasis source.
-    match meta_kind {
-        1 => Some(b".length"),
-        2 => Some(b".max_length"),
-        3 => Some(b".char_length"),
-        _ => None,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_collection_i32_load(collection_hash: i32, meta_kind: i32) -> i32 {
-    let Some(suffix) = stasis_meta_suffix_bytes(meta_kind) else {
-        return 0;
-    };
-    let derived = fnv1a_extend_u32(collection_hash as u32, suffix) as i32;
-    if jit_i32_slot_is_registered(derived) {
-        return stasis_jit_global_i32_load(derived);
-    }
-    let table = jit_string_literal_table();
-    let guard = table
-        .lock()
-        .expect("jit string literal table mutex poisoned");
-    let Some(text) = guard.get(&collection_hash) else {
-        return 0;
-    };
-    match meta_kind {
-        1 | 2 => i32::try_from(text.len()).unwrap_or(i32::MAX),
-        3 => i32::try_from(text.chars().count()).unwrap_or(i32::MAX),
-        _ => 0,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_collection_i32_store(
-    collection_hash: i32,
-    meta_kind: i32,
-    value: i32,
-) {
-    let Some(suffix) = stasis_meta_suffix_bytes(meta_kind) else {
-        return;
-    };
-    let derived = fnv1a_extend_u32(collection_hash as u32, suffix) as i32;
-    stasis_jit_global_i32_store(derived, value);
-}
-
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_load(path_hash: i32) -> f32 {
+pub fn stasis_jit_global_f32_load(name: StateName) -> f32 {
     {
         let table = registered_f32_ptrs();
         let guard = table
             .lock()
             .expect("registered f32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             return unsafe { *(ptr as *mut f32) };
         }
     }
     let table = jit_f32_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
-    guard.get(&path_hash).copied().unwrap_or_default()
+    guard.get(&name).copied().unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_store(path_hash: i32, value: f32) {
+pub fn stasis_jit_global_f32_store(name: StateName, value: f32) {
     {
         let table = registered_f32_ptrs();
         let guard = table
             .lock()
             .expect("registered f32 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             unsafe { *(ptr as *mut f32) = value };
             return;
@@ -8286,34 +8643,32 @@ pub extern "C" fn stasis_jit_global_f32_store(path_hash: i32, value: f32) {
     }
     let table = jit_f32_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert(path_hash, value);
+    guard.insert(name, value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_load(path_hash: i32) -> f64 {
+pub fn stasis_jit_global_f64_load(name: StateName) -> f64 {
     {
         let table = registered_f64_ptrs();
         let guard = table
             .lock()
             .expect("registered f64 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             return unsafe { *(ptr as *mut f64) };
         }
     }
     let table = jit_f64_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
-    guard.get(&path_hash).copied().unwrap_or_default()
+    guard.get(&name).copied().unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_store(path_hash: i32, value: f64) {
+pub fn stasis_jit_global_f64_store(name: StateName, value: f64) {
     {
         let table = registered_f64_ptrs();
         let guard = table
             .lock()
             .expect("registered f64 ptr table mutex poisoned");
-        if let Some(ptr) = guard.get(&path_hash).copied() {
+        if let Some(ptr) = guard.get(&name).copied() {
             // Safety: caller owns lifetime; this is a process-global registration.
             unsafe { *(ptr as *mut f64) = value };
             return;
@@ -8321,13 +8676,12 @@ pub extern "C" fn stasis_jit_global_f64_store(path_hash: i32, value: f64) {
     }
     let table = jit_f64_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert(path_hash, value);
+    guard.insert(name, value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_array_load(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_i32_array_load(
+    collection: StateName,
+    field: StateName,
     index: i32,
 ) -> i32 {
     if index < 0 {
@@ -8340,7 +8694,7 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
         let guard = table
             .lock()
             .expect("registered i32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return unsafe { *((ptr as *mut i32).add(idx)) };
@@ -8353,7 +8707,7 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
         let guard = table
             .lock()
             .expect("registered u8 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return i32::from(unsafe { *((ptr as *mut u8).add(idx)) });
@@ -8366,52 +8720,24 @@ pub extern "C" fn stasis_jit_global_i32_array_load(
         let guard = table
             .lock()
             .expect("registered u16 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 return i32::from(unsafe { *((ptr as *mut u16).add(idx)) });
             }
             return 0;
         }
     }
-    let (runtime_value, runtime_array_exists) = {
-        let table = jit_i32_array_global_table();
-        let guard = table.lock().expect("jit global table mutex poisoned");
-        (
-            guard.get(&(collection_hash, field_hash, index)).copied(),
-            guard.keys().any(|(collection, field, _)| {
-                *collection == collection_hash && *field == field_hash
-            }),
-        )
-    };
-    if let Some(value) = runtime_value {
-        return value;
-    }
-    if runtime_array_exists {
-        return 0;
-    }
-
-    // A string literal is represented by its hash while lowering text-view
-    // indexing. Registered/dynamic runtime arrays above must win when they
-    // use the same hash; only an unbound byte view can fall back to the
-    // literal table.
-    if field_hash != 0 {
-        return 0;
-    }
-    let table = jit_string_literal_table();
-    let guard = table
+    jit_i32_array_global_table()
         .lock()
-        .expect("jit string literal table mutex poisoned");
-    guard
-        .get(&collection_hash)
-        .and_then(|text| text.as_bytes().get(idx))
-        .map(|byte| i32::from(*byte))
-        .unwrap_or_default()
+        .expect("jit global table mutex poisoned")
+        .get(&(collection, field, index))
+        .copied()
+        .unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_i32_array_store(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_i32_array_store(
+    collection: StateName,
+    field: StateName,
     index: i32,
     value: i32,
 ) {
@@ -8425,7 +8751,7 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
         let guard = table
             .lock()
             .expect("registered i32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut i32).add(idx)) = value };
@@ -8438,7 +8764,7 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
         let guard = table
             .lock()
             .expect("registered u8 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut u8).add(idx)) = value as u8 };
@@ -8451,7 +8777,7 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
         let guard = table
             .lock()
             .expect("registered u16 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 unsafe { *((ptr as *mut u16).add(idx)) = value as u16 };
             }
@@ -8460,13 +8786,12 @@ pub extern "C" fn stasis_jit_global_i32_array_store(
     }
     let table = jit_i32_array_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert((collection_hash, field_hash, index), value);
+    guard.insert((collection, field, index), value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_array_load(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f32_array_load(
+    collection: StateName,
+    field: StateName,
     index: i32,
 ) -> f32 {
     if index < 0 {
@@ -8479,7 +8804,7 @@ pub extern "C" fn stasis_jit_global_f32_array_load(
         let guard = table
             .lock()
             .expect("registered f32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return unsafe { *((ptr as *mut f32).add(idx)) };
@@ -8490,15 +8815,14 @@ pub extern "C" fn stasis_jit_global_f32_array_load(
     let table = jit_f32_array_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
     guard
-        .get(&(collection_hash, field_hash, index))
+        .get(&(collection, field, index))
         .copied()
         .unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f32_array_store(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f32_array_store(
+    collection: StateName,
+    field: StateName,
     index: i32,
     value: f32,
 ) {
@@ -8512,7 +8836,7 @@ pub extern "C" fn stasis_jit_global_f32_array_store(
         let guard = table
             .lock()
             .expect("registered f32 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut f32).add(idx)) = value };
@@ -8522,13 +8846,12 @@ pub extern "C" fn stasis_jit_global_f32_array_store(
     }
     let table = jit_f32_array_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert((collection_hash, field_hash, index), value);
+    guard.insert((collection, field, index), value);
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_array_load(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f64_array_load(
+    collection: StateName,
+    field: StateName,
     index: i32,
 ) -> f64 {
     if index < 0 {
@@ -8541,7 +8864,7 @@ pub extern "C" fn stasis_jit_global_f64_array_load(
         let guard = table
             .lock()
             .expect("registered f64 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 return unsafe { *((ptr as *mut f64).add(idx)) };
@@ -8552,15 +8875,14 @@ pub extern "C" fn stasis_jit_global_f64_array_load(
     let table = jit_f64_array_global_table();
     let guard = table.lock().expect("jit global table mutex poisoned");
     guard
-        .get(&(collection_hash, field_hash, index))
+        .get(&(collection, field, index))
         .copied()
         .unwrap_or_default()
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_global_f64_array_store(
-    collection_hash: i32,
-    field_hash: i32,
+pub fn stasis_jit_global_f64_array_store(
+    collection: StateName,
+    field: StateName,
     index: i32,
     value: f64,
 ) {
@@ -8574,7 +8896,7 @@ pub extern "C" fn stasis_jit_global_f64_array_store(
         let guard = table
             .lock()
             .expect("registered f64 array table mutex poisoned");
-        if let Some((ptr, len)) = guard.get(&(collection_hash, field_hash)).copied() {
+        if let Some((ptr, len)) = guard.get(&(collection, field)).copied() {
             if idx < len {
                 // Safety: caller owns lifetime; this is a process-global registration.
                 unsafe { *((ptr as *mut f64).add(idx)) = value };
@@ -8584,7 +8906,7 @@ pub extern "C" fn stasis_jit_global_f64_array_store(
     }
     let table = jit_f64_array_global_table();
     let mut guard = table.lock().expect("jit global table mutex poisoned");
-    guard.insert((collection_hash, field_hash, index), value);
+    guard.insert((collection, field, index), value);
 }
 
 pub fn clear_jit_i32_global_table() {
@@ -8665,166 +8987,278 @@ pub fn clear_jit_f64_array_global_table() {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn stasis_jit_sys_memcpy_u8(
-    dst: i32,
+/// Copies `count` elements of `src[src_index..]` to `dst[dst_index..]`. Reads past the source
+/// yield zero and writes past the destination are dropped; the copy is overlap-safe.
+///
+/// # Safety
+/// `src` points at `src_len` readable and `dst` at `dst_len` writable elements of `T`.
+unsafe fn copy_array_elements<T: Copy + Default>(
+    dst_data: *mut u8,
+    dst_len: i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
     src_index: i32,
     count: i32,
 ) {
-    if count <= 0 {
+    if count <= 0 || dst_len <= 0 {
         return;
     }
-    let literal_bytes = if jit_text_buffer_is_registered(src) {
-        None
+    let dst = dst_data.cast::<T>();
+    let src = src_data.cast::<T>();
+    if dst.is_null() || !dst.is_aligned() {
+        return;
+    }
+    let (count, dst_index, src_index) =
+        (i64::from(count), i64::from(dst_index), i64::from(src_index));
+    // Offsets `k` in `0..count` whose destination exists, and of those, whose source exists.
+    let write_low = (-dst_index).max(0);
+    let write_high = count.min(i64::from(dst_len) - dst_index);
+    if write_low >= write_high {
+        return;
+    }
+    let source_ok = src_len > 0 && !src.is_null() && src.is_aligned();
+    let (read_low, read_high) = if source_ok {
+        (
+            write_low.max(-src_index),
+            write_high.min(i64::from(src_len) - src_index),
+        )
     } else {
-        jit_string_literal_table()
-            .lock()
-            .expect("jit string literal table mutex poisoned")
-            .get(&src)
-            .map(|text| text.as_bytes().to_vec())
+        (0, 0)
     };
-    if let Some(bytes) = literal_bytes {
-        for offset in 0..count {
-            let source_index = src_index.saturating_add(offset);
-            let value = usize::try_from(source_index)
-                .ok()
-                .and_then(|index| bytes.get(index))
-                .copied()
-                .unwrap_or_default();
-            let index = dst_index.saturating_add(offset);
-            stasis_jit_global_i32_array_store(dst, 0, index, i32::from(value));
+    // The bounds above keep every index inside its array, so these casts cannot wrap.
+    let at = |base: i64, offset: i64| (base + offset) as usize;
+    if read_low < read_high {
+        // SAFETY: both ranges lie inside the arrays the caller guarantees; `copy` allows overlap.
+        unsafe {
+            std::ptr::copy(
+                src.add(at(src_index, read_low)),
+                dst.add(at(dst_index, read_low)),
+                (read_high - read_low) as usize,
+            );
         }
-        return;
     }
-    let mut values: Vec<i32> = Vec::with_capacity(count as usize);
-    for offset in 0..count {
-        let index = src_index.saturating_add(offset);
-        values.push(stasis_jit_global_i32_array_load(src, 0, index));
-    }
-    for (offset, value) in values.into_iter().enumerate() {
-        let index = dst_index.saturating_add(offset as i32);
-        stasis_jit_global_i32_array_store(dst, 0, index, value);
+    for offset in
+        (write_low..write_high).filter(|offset| *offset < read_low || *offset >= read_high)
+    {
+        // SAFETY: `offset` is inside the destination range computed above.
+        unsafe { dst.add(at(dst_index, offset)).write(T::default()) };
     }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memcpy_i32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memcpy_u8(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    if count <= 0 {
-        return;
-    }
-    let mut values: Vec<i32> = Vec::with_capacity(count as usize);
-    for offset in 0..count {
-        let index = src_index.saturating_add(offset);
-        values.push(stasis_jit_global_i32_array_load(src, 0, index));
-    }
-    for (offset, value) in values.into_iter().enumerate() {
-        let index = dst_index.saturating_add(offset as i32);
-        stasis_jit_global_i32_array_store(dst, 0, index, value);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        copy_array_elements::<u8>(
+            dst_data, dst_len, dst_index, src_data, src_len, src_index, count,
+        )
     }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memcpy_f32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memcpy_i32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    if count <= 0 {
-        return;
-    }
-    let mut values: Vec<f32> = Vec::with_capacity(count as usize);
-    for offset in 0..count {
-        let index = src_index.saturating_add(offset);
-        values.push(stasis_jit_global_f32_array_load(src, 0, index));
-    }
-    for (offset, value) in values.into_iter().enumerate() {
-        let index = dst_index.saturating_add(offset as i32);
-        stasis_jit_global_f32_array_store(dst, 0, index, value);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        copy_array_elements::<i32>(
+            dst_data, dst_len, dst_index, src_data, src_len, src_index, count,
+        )
     }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memmove_u8(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memcpy_f32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    stasis_jit_sys_memcpy_u8(dst, dst_index, src, src_index, count);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        copy_array_elements::<f32>(
+            dst_data, dst_len, dst_index, src_data, src_len, src_index, count,
+        )
+    }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memmove_i32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memmove_u8(
+    dst_data: *mut u8,
+    dst_len: i32,
+    dst_length: *mut i32,
+    dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    src_length: *const i32,
+    src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    stasis_jit_sys_memcpy_i32(dst, dst_index, src, src_index, count);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_sys_memcpy_u8(
+            dst_data,
+            dst_len,
+            dst_length,
+            dst_char_length,
+            dst_index,
+            src_data,
+            src_len,
+            src_length,
+            src_char_length,
+            src_index,
+            count,
+        )
+    }
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_memmove_f32(
-    dst: i32,
+pub unsafe extern "C" fn stasis_jit_sys_memmove_i32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    dst_length: *mut i32,
+    dst_char_length: *mut i32,
     dst_index: i32,
-    src: i32,
+    src_data: *const u8,
+    src_len: i32,
+    src_length: *const i32,
+    src_char_length: *const i32,
     src_index: i32,
     count: i32,
 ) {
-    stasis_jit_sys_memcpy_f32(dst, dst_index, src, src_index, count);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_sys_memcpy_i32(
+            dst_data,
+            dst_len,
+            dst_length,
+            dst_char_length,
+            dst_index,
+            src_data,
+            src_len,
+            src_length,
+            src_char_length,
+            src_index,
+            count,
+        )
+    }
+}
+
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn stasis_jit_sys_memmove_f32(
+    dst_data: *mut u8,
+    dst_len: i32,
+    dst_length: *mut i32,
+    dst_char_length: *mut i32,
+    dst_index: i32,
+    src_data: *const u8,
+    src_len: i32,
+    src_length: *const i32,
+    src_char_length: *const i32,
+    src_index: i32,
+    count: i32,
+) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        stasis_jit_sys_memcpy_f32(
+            dst_data,
+            dst_len,
+            dst_length,
+            dst_char_length,
+            dst_index,
+            src_data,
+            src_len,
+            src_length,
+            src_char_length,
+            src_index,
+            count,
+        )
+    }
 }
 
 // ============================================================
-// Bulk byte operations over global `u8` storage
+// Bulk byte operations over `u8` arrays
 // ============================================================
 
-/// The address of `data[at..at + count]` in the registered global byte array
-/// `handle`, and its length. A range outside the array, or an array that is not
-/// global byte storage, is fatal before any byte is touched.
-fn global_byte_range(handle: i32, at: i32, count: i32) -> (*mut u8, usize) {
-    let registered = registered_u8_arrays()
-        .lock()
-        .expect("registered u8 array table mutex poisoned")
-        .get(&(handle, 0))
-        .copied();
-    let range = registered.and_then(|(ptr, len)| {
+/// The address of `data[at..at + count]` inside a `len`-byte array. A range outside the array
+/// is fatal before any byte is touched.
+fn byte_range(data: *mut u8, len: i32, at: i32, count: i32) -> (*mut u8, usize) {
+    let range = (|| {
         let start = usize::try_from(at).ok()?;
         let count = usize::try_from(count).ok()?;
-        (start.checked_add(count)? <= len).then_some((ptr, start, count))
-    });
-    let Some((ptr, start, count)) = range else {
+        let fits = start.checked_add(count)? <= usize::try_from(len).ok()?;
+        (fits && (count == 0 || !data.is_null())).then_some((start, count))
+    })();
+    let Some((start, count)) = range else {
         eprintln!(
-            "stasis: fatal: bulk byte operation needs a range inside a global byte array (index {at}, count {count})"
+            "stasis: fatal: bulk byte operation needs a range inside a byte array (index {at}, count {count})"
         );
         std::process::abort();
     };
-    // Safety: the registration owns `len` bytes, and `start <= len` was
-    // checked above.
-    (unsafe { (ptr as *mut u8).add(start) }, count)
+    // SAFETY: `start <= len` was checked, so the offset stays inside (or one past) the array.
+    (unsafe { data.add(start) }, count)
 }
 
-fn with_global_byte_range<R>(
-    handle: i32,
+fn with_byte_range<R>(
+    data: *mut u8,
+    len: i32,
     at: i32,
     count: i32,
     operation: impl FnOnce(&mut [u8]) -> R,
 ) -> R {
-    let (start, count) = global_byte_range(handle, at, count);
-    // Safety: the registration owns these bytes for the life of the program and
-    // the range was checked. Guest code is single threaded, so no other
-    // reference to them is live during the call.
+    let (start, count) = byte_range(data, len, at, count);
+    // SAFETY: the range was checked against the array and the caller guarantees the array is
+    // live and unaliased for the call.
     let bytes = unsafe { std::slice::from_raw_parts_mut(start, count) };
     operation(bytes)
 }
@@ -8834,9 +9268,20 @@ fn global_byte_index(at: i32, position: Option<usize>) -> i32 {
     position.map_or(-1, |offset| at + offset as i32)
 }
 
+/// # Safety
+/// The array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_index_of_u8(data: i32, at: i32, count: i32, value: i32) -> i32 {
-    with_global_byte_range(data, at, count, |bytes| {
+pub unsafe extern "C" fn stasis_jit_sys_index_of_u8(
+    data: *mut u8,
+    len: i32,
+    _length: *mut i32,
+    _char_length: *mut i32,
+    at: i32,
+    count: i32,
+    value: i32,
+) -> i32 {
+    with_byte_range(data, len, at, count, |bytes| {
         // A plain `position` stops at the first match one byte at a time, so
         // skip whole blocks that hold no match first.
         let needle = value as u8;
@@ -8850,9 +9295,19 @@ pub extern "C" fn stasis_jit_sys_index_of_u8(data: i32, at: i32, count: i32, val
     })
 }
 
+/// # Safety
+/// The array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(data: i32, at: i32, count: i32) -> i32 {
-    with_global_byte_range(data, at, count, |bytes| {
+pub unsafe extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(
+    data: *mut u8,
+    len: i32,
+    _length: *mut i32,
+    _char_length: *mut i32,
+    at: i32,
+    count: i32,
+) -> i32 {
+    with_byte_range(data, len, at, count, |bytes| {
         let skipped = bytes
             .chunks_exact(32)
             .take_while(|block| block.iter().fold(0, |all, &b| all | b) < 128)
@@ -8863,18 +9318,44 @@ pub extern "C" fn stasis_jit_sys_index_of_non_ascii_u8(data: i32, at: i32, count
     })
 }
 
+/// # Safety
+/// Both arrays must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_copy_u8(dst: i32, at: i32, src: i32, src_at: i32, count: i32) {
+pub unsafe extern "C" fn stasis_jit_sys_copy_u8(
+    dst_data: *mut u8,
+    dst_len: i32,
+    _dst_length: *mut i32,
+    _dst_char_length: *mut i32,
+    at: i32,
+    src_data: *const u8,
+    src_len: i32,
+    _src_length: *const i32,
+    _src_char_length: *const i32,
+    src_at: i32,
+    count: i32,
+) {
     // Both ranges are checked before anything is written.
-    let (to, length) = global_byte_range(dst, at, count);
-    let (from, _) = global_byte_range(src, src_at, count);
-    // Safety: both ranges were checked; `ptr::copy` allows them to overlap.
+    let (to, length) = byte_range(dst_data, dst_len, at, count);
+    let (from, _) = byte_range(src_data.cast_mut(), src_len, src_at, count);
+    // SAFETY: both ranges were checked; `ptr::copy` allows them to overlap.
     unsafe { std::ptr::copy(from, to, length) };
 }
 
+/// # Safety
+/// The array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_sys_fill_u8(data: i32, at: i32, count: i32, value: i32) {
-    with_global_byte_range(data, at, count, |bytes| bytes.fill(value as u8));
+pub unsafe extern "C" fn stasis_jit_sys_fill_u8(
+    data: *mut u8,
+    len: i32,
+    _length: *mut i32,
+    _char_length: *mut i32,
+    at: i32,
+    count: i32,
+    value: i32,
+) {
+    with_byte_range(data, len, at, count, |bytes| bytes.fill(value as u8));
 }
 
 // ============================================================
@@ -8925,11 +9406,11 @@ pub fn install_audio_host_api(api: Option<StasisAudioHostApi>) {
 }
 
 fn invoke_audio_host_path(
-    path_id: i32,
+    path: &[u8],
     callback: Option<extern "C" fn(*const c_char) -> i32>,
 ) -> Option<i32> {
     let callback = callback?;
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return Some(0);
     };
     Some(callback(path.as_ptr()))
@@ -9068,7 +9549,7 @@ pub extern "C" fn stasis_jit_audio_get_underruns() -> i32 {
 }
 
 fn with_jit_audio_f32_interleaved(
-    samples: i32,
+    samples: &[f32],
     frame_count: i32,
     channels: i32,
     push: impl FnOnce(*const f32, i32) -> i32,
@@ -9079,15 +9560,27 @@ fn with_jit_audio_f32_interleaved(
     let Some(sample_count) = frame_count.checked_mul(channels) else {
         return 0;
     };
-    let values = stasis_jit_global_f32_array_ptr(samples, 0, sample_count);
-    if values.is_null() {
+    if samples.len() < sample_count as usize {
         return 0;
     }
-    push(values.cast_const(), frame_count)
+    push(samples.as_ptr(), frame_count)
 }
 
+/// # Safety
+/// The sample array must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_push_f32_interleaved(samples: i32, frame_count: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_audio_push_f32_interleaved(
+    samples_data: *const u8,
+    samples_len: i32,
+    _samples_length: *const i32,
+    _samples_char_length: *const i32,
+    frame_count: i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(samples) = (unsafe { array_arg::<f32>(samples_data, samples_len) }) else {
+        return 0;
+    };
     if let Some(host) = current_audio_host_api() {
         let Some(push) = host.push_f32_interleaved else {
             return 0;
@@ -9114,15 +9607,26 @@ pub extern "C" fn stasis_jit_audio_push_f32_interleaved(samples: i32, frame_coun
     })
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_load_wav(path_id: i32) -> i32 {
-    if let Some(result) = invoke_audio_host_path(
-        path_id,
-        current_audio_host_api().and_then(|api| api.load_wav),
-    ) {
+pub unsafe extern "C" fn stasis_jit_audio_load_wav(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
+    if let Some(result) =
+        invoke_audio_host_path(path, current_audio_host_api().and_then(|api| api.load_wav))
+    {
         return result;
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -9259,15 +9763,27 @@ pub extern "C" fn stasis_jit_audio_voice_set_volume_pan(voice_handle: i32, volum
     callback(voice_handle, volume, pan);
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_load_music(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_audio_load_music(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if let Some(result) = invoke_audio_host_path(
-        path_id,
+        path,
         current_audio_host_api().and_then(|api| api.load_music),
     ) {
         return result;
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -9284,15 +9800,27 @@ pub extern "C" fn stasis_jit_audio_load_music(path_id: i32) -> i32 {
     callback(path.as_ptr())
 }
 
+/// # Safety
+/// The path words must satisfy the host extern array contract
+/// (`docs/host_extern_arrays.md`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn stasis_jit_audio_load_effect(path_id: i32) -> i32 {
+pub unsafe extern "C" fn stasis_jit_audio_load_effect(
+    data: *const u8,
+    len: i32,
+    length: *const i32,
+    _char_length: *const i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let Some(path) = (unsafe { text_arg(data, len, length) }) else {
+        return 0;
+    };
     if let Some(result) = invoke_audio_host_path(
-        path_id,
+        path,
         current_audio_host_api().and_then(|api| api.load_effect),
     ) {
         return result;
     }
-    let Ok(path) = jit_text_arg_to_cstring(path_id) else {
+    let Ok(path) = bytes_to_cstring(path) else {
         return 0;
     };
     let Ok(api) = stasis_graphics_assets_api() else {
@@ -9403,23 +9931,12 @@ pub extern "C" fn stasis_jit_audio_play_effect(asset_handle: i32, volume: f32) -
     callback(asset_handle, volume)
 }
 
-type JitI32GlobalMap = std::collections::HashMap<i32, i32>;
-type JitF32GlobalMap = std::collections::HashMap<i32, f32>;
-type JitF64GlobalMap = std::collections::HashMap<i32, f64>;
-type JitI32ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), i32>;
-type JitF32ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), f32>;
-type JitF64ArrayGlobalMap = std::collections::HashMap<(i32, i32, i32), f64>;
-type JitStringLiteralMap = std::collections::HashMap<i32, String>;
-
-#[derive(Default)]
-struct JitStringLiteralStage {
-    literals: JitStringLiteralMap,
-    collision: Option<String>,
-}
-
-thread_local! {
-    static JIT_STRING_LITERAL_STAGE: RefCell<Option<JitStringLiteralStage>> = const { RefCell::new(None) };
-}
+type JitI32GlobalMap = std::collections::HashMap<StateName, i32>;
+type JitF32GlobalMap = std::collections::HashMap<StateName, f32>;
+type JitF64GlobalMap = std::collections::HashMap<StateName, f64>;
+type JitI32ArrayGlobalMap = std::collections::HashMap<(StateName, StateName, i32), i32>;
+type JitF32ArrayGlobalMap = std::collections::HashMap<(StateName, StateName, i32), f32>;
+type JitF64ArrayGlobalMap = std::collections::HashMap<(StateName, StateName, i32), f64>;
 
 fn jit_i32_global_table() -> &'static Mutex<JitI32GlobalMap> {
     static TABLE: OnceLock<Mutex<JitI32GlobalMap>> = OnceLock::new();
@@ -9451,11 +9968,6 @@ fn jit_f64_array_global_table() -> &'static Mutex<JitF64ArrayGlobalMap> {
     TABLE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn jit_string_literal_table() -> &'static Mutex<JitStringLiteralMap> {
-    static TABLE: OnceLock<Mutex<JitStringLiteralMap>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
 #[cfg(test)]
 mod tests {
     /// Spins past the clock's resolution (100 ns on Windows) so a profiled
@@ -9468,7 +9980,133 @@ mod tests {
     }
 
     use super::*;
+
+    fn test_name(id: i32) -> StateName {
+        StateName::of(&format!("test_{id}"))
+    }
     use std::sync::MutexGuard;
+
+    /// Text as compiled code passes it: the bytes, their capacity, and the `.length` and
+    /// `.char_length` cells.
+    struct TextWords {
+        bytes: Vec<u8>,
+        length: i32,
+        char_length: i32,
+    }
+
+    impl TextWords {
+        fn new(text: &str) -> Self {
+            Self {
+                bytes: text.as_bytes().to_vec(),
+                length: text.len() as i32,
+                char_length: text.chars().count() as i32,
+            }
+        }
+
+        fn empty(capacity: usize) -> Self {
+            Self {
+                bytes: vec![0; capacity],
+                length: 0,
+                char_length: 0,
+            }
+        }
+
+        /// `(data, len, length, char_length)` for one extern argument.
+        fn words(&mut self) -> (*mut u8, i32, *mut i32, *mut i32) {
+            (
+                self.bytes.as_mut_ptr(),
+                self.bytes.len() as i32,
+                &mut self.length,
+                &mut self.char_length,
+            )
+        }
+
+        fn text(&self) -> &[u8] {
+            &self.bytes[..self.length as usize]
+        }
+    }
+
+    /// A numeric array as compiled code passes it: no length cells.
+    fn array_words<T>(values: &mut [T]) -> (*mut u8, i32, *mut i32, *mut i32) {
+        (
+            values.as_mut_ptr().cast(),
+            values.len() as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+
+    #[test]
+    fn text_arg_reads_only_valid_text_words() {
+        let mut path = TextWords::new("hello");
+        path.bytes.extend_from_slice(b"....");
+        let (data, len, length, _) = path.words();
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert_eq!(text_arg(data, len, length), Some(&b"hello"[..]));
+            assert_eq!(bounded_text_arg(data, len, length, 5), Some(&b"hello"[..]));
+            assert_eq!(bounded_text_arg(data, len, length, 4), None);
+            assert_eq!(text_arg(data, len, std::ptr::null()), None);
+        }
+        for bad_length in [-1, 10] {
+            let mut cell = bad_length;
+            // SAFETY: `cell` is a live i32; the data words are the live buffer above.
+            assert_eq!(unsafe { text_arg(data, len, &mut cell) }, None);
+        }
+        let mut zero = 0;
+        // SAFETY: an empty text never reads `data`.
+        assert_eq!(
+            unsafe { text_arg(std::ptr::null(), 0, &mut zero) },
+            Some(&b""[..])
+        );
+        let mut one = 1;
+        // SAFETY: a non-empty text with null data must be rejected without a read.
+        assert_eq!(unsafe { text_arg(std::ptr::null(), 4, &mut one) }, None);
+    }
+
+    #[test]
+    fn utf8_text_arg_accepts_localized_price_and_rejects_malformed_text() {
+        let mut price = TextWords::new("\u{20ac}2.99");
+        let (data, len, length, _) = price.words();
+        // SAFETY: the words describe the live buffer above.
+        assert_eq!(
+            unsafe { utf8_text_arg(data, len, length) },
+            Some("\u{20ac}2.99".as_bytes())
+        );
+        let mut malformed = TextWords::new("ab");
+        malformed.bytes = vec![0xc3, 0x28];
+        let (data, len, length, _) = malformed.words();
+        // SAFETY: the words describe the live buffer above.
+        assert_eq!(unsafe { utf8_text_arg(data, len, length) }, None);
+    }
+
+    #[test]
+    fn write_text_out_sets_length_and_char_length_only_when_it_fits() {
+        let mut out = TextWords::empty(4);
+        let (data, len, length, chars) = out.words();
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert!(write_text_out(
+                data,
+                len,
+                length,
+                chars,
+                "\u{e9}a".as_bytes(),
+                2
+            ));
+            assert!(!write_text_out(data, len, length, chars, b"too long", 8));
+            assert!(!write_text_out(
+                data,
+                len,
+                std::ptr::null_mut(),
+                chars,
+                b"a",
+                1
+            ));
+        }
+        assert_eq!(out.text(), "\u{e9}a".as_bytes());
+        assert_eq!((out.length, out.char_length), (3, 2));
+    }
 
     #[test]
     fn native_ad_bridges_report_unavailable() {
@@ -9867,7 +10505,6 @@ mod tests {
     impl Drop for AudioHostReset {
         fn drop(&mut self) {
             install_audio_host_api(None);
-            clear_jit_string_literal_table();
         }
     }
 
@@ -9884,9 +10521,6 @@ mod tests {
         let _host_reset = AudioHostReset;
         TEST_AUDIO_CALLBACKS.store(0, Ordering::SeqCst);
         TEST_AUDIO_PATH_CALLS.store(0, Ordering::SeqCst);
-        clear_jit_string_literal_table();
-        upsert_jit_string_literal(900, "assets/music.mp3");
-        upsert_jit_string_literal(901, "assets/effect.wav");
 
         install_audio_host_api(Some(StasisAudioHostApi {
             init: None,
@@ -9913,9 +10547,16 @@ mod tests {
             play_effect: Some(test_audio_play_effect),
         }));
 
-        assert_eq!(stasis_jit_audio_load_wav(901), 101);
-        assert_eq!(stasis_jit_audio_load_music(900), 101);
-        assert_eq!(stasis_jit_audio_load_effect(901), 101);
+        let mut music = TextWords::new("assets/music.mp3");
+        let mut effect = TextWords::new("assets/effect.wav");
+        let (md, ml, mn, mc) = music.words();
+        let (ed, el, en, ec) = effect.words();
+        // SAFETY: the words describe the live buffers above.
+        unsafe {
+            assert_eq!(stasis_jit_audio_load_wav(ed, el, en, ec), 101);
+            assert_eq!(stasis_jit_audio_load_music(md, ml, mn, mc), 101);
+            assert_eq!(stasis_jit_audio_load_effect(ed, el, en, ec), 101);
+        }
         stasis_jit_audio_release(101);
         assert_eq!(stasis_jit_audio_play(101, 1, 0.5, -0.25), 202);
         stasis_jit_audio_stop(202);
@@ -9936,29 +10577,37 @@ mod tests {
         assert_eq!(stasis_jit_offline_web_network_supported(), 0);
         assert_eq!(stasis_jit_offline_web_network_connect(), -4);
         assert_eq!(stasis_jit_offline_web_network_status(), -4);
-        assert_eq!(stasis_jit_offline_web_network_poll(123, 0), -4);
-        assert_eq!(stasis_jit_offline_web_network_send(456, 0), -4);
+        let null_out = (
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let poll = |capacity| {
+            stasis_jit_offline_web_network_poll(
+                null_out.0, null_out.1, null_out.2, null_out.3, capacity,
+            )
+        };
+        let send = |length| {
+            stasis_jit_offline_web_network_send(
+                null_out.0, null_out.1, null_out.2, null_out.3, length,
+            )
+        };
+        assert_eq!(poll(0), -4);
+        assert_eq!(send(0), -4);
         assert_eq!(stasis_jit_offline_web_network_resume_seat(), -1);
         assert_eq!(stasis_jit_offline_web_network_last_sequence(), 0);
         assert_eq!(stasis_jit_offline_web_network_checkpoint(-1, 0), -4);
 
+        assert_eq!(poll(-1), -1, "poll rejects negative capacity");
         assert_eq!(
-            stasis_jit_offline_web_network_poll(123, -1),
-            -1,
-            "poll rejects negative capacity"
-        );
-        assert_eq!(
-            stasis_jit_offline_web_network_poll(123, OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
+            poll(OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
             -1,
             "poll rejects oversized capacity"
         );
+        assert_eq!(send(-1), -1, "send rejects negative length");
         assert_eq!(
-            stasis_jit_offline_web_network_send(456, -1),
-            -1,
-            "send rejects negative length"
-        );
-        assert_eq!(
-            stasis_jit_offline_web_network_send(456, OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
+            send(OFFLINE_WEB_NETWORK_MAX_MESSAGE_BYTES + 1),
             -1,
             "send rejects oversized length"
         );
@@ -10008,6 +10657,8 @@ mod tests {
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
+            create_sprite_rgba: |_, _, _| 0,
+            published_generation: || 1,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -10033,16 +10684,17 @@ mod tests {
     }
 
     #[test]
-    fn jit_sprite_same_handle_replacement_releases_prior_acquisition() {
+    fn jit_sprite_load_path_returns_each_acquisition_without_releasing() {
         let _guard = test_lock();
         clear_registered_global_memory();
         clear_jit_i32_global_table();
         clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
         TEST_SPRITE_RELEASES.store(0, Ordering::SeqCst);
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
+            create_sprite_rgba: |_, _, _| 0,
+            published_generation: || 1,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -10054,36 +10706,31 @@ mod tests {
             measure_text_cached_height: test_measure_cached,
             poll_reload: test_poll_reload,
         }));
-        let mut sprite_refs = [0_i32];
-        let mut widths = [0_i32];
-        let mut heights = [0_i32];
-        register_global_i32_array(
-            100,
-            global_path_hash("sprite_ref"),
-            sprite_refs.as_mut_ptr(),
-            1,
-        );
-        register_global_i32_array(100, global_path_hash("width"), widths.as_mut_ptr(), 1);
-        register_global_i32_array(100, global_path_hash("height"), heights.as_mut_ptr(), 1);
-        upsert_jit_string_literal(55, "assets/sprite.svg");
-        assert_eq!(stasis_jit_sprite_load_from(100, 0, 1, 55, 32, 24), 1);
-        assert_eq!(stasis_jit_sprite_load_from(100, 0, 1, 55, 32, 24), 1);
-        assert_eq!(sprite_refs[0], 77);
-        assert_eq!(TEST_SPRITE_RELEASES.load(Ordering::SeqCst), 1);
+        let mut path = TextWords::new("assets/sprite.svg");
+        let (pd, pl, pn, pc) = path.words();
+        // The host hands back each acquisition; the guest stores it and
+        // releases the sprite it replaces.
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert_eq!(stasis_jit_sprite_load_path(pd, pl, pn, pc, 32, 24), 77);
+            assert_eq!(stasis_jit_sprite_load_path(pd, pl, pn, pc, 32, 24), 77);
+            assert_eq!(stasis_jit_sprite_load_path(pd, pl, pn, pc, 0, 24), 0);
+        }
+        assert_eq!(TEST_SPRITE_RELEASES.load(Ordering::SeqCst), 0);
         clear_registered_global_memory();
         clear_jit_i32_global_table();
         clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
     }
 
     #[test]
     fn jit_text_run_replacement_publishes_only_after_host_success() {
         let _guard = test_lock();
         clear_registered_global_memory();
-        clear_jit_string_literal_table();
         let _host_reset = EmbeddedHostReset;
         set_embedded_graphics_host(Some(EmbeddedGraphicsHost {
             load_sprite: test_sprite_load,
+            create_sprite_rgba: |_, _, _| 0,
+            published_generation: || 1,
             release_sprite: test_sprite_release,
             load_font: test_font_load,
             font_status: test_font_status,
@@ -10099,24 +10746,30 @@ mod tests {
         let mut handles = [1_i32];
         let mut widths = [7.0_f32];
         let mut heights = [8.0_f32];
-        register_global_i32_array(200, global_path_hash("font"), fonts.as_mut_ptr(), 1);
-        register_global_i32_array(200, global_path_hash("handle"), handles.as_mut_ptr(), 1);
-        register_global_f32_array(200, global_path_hash("width"), widths.as_mut_ptr(), 1);
-        register_global_f32_array(200, global_path_hash("height"), heights.as_mut_ptr(), 1);
-        upsert_jit_string_literal(88, "score 1");
-        assert_eq!(stasis_jit_text_run_replace_from(200, 0, 1, 1, 88), 1);
+        let cells = (
+            fonts.as_mut_ptr(),
+            handles.as_mut_ptr(),
+            heights.as_mut_ptr(),
+            widths.as_mut_ptr(),
+        );
+        let mut text = TextWords::new("score 1");
+        let (td, tl, tn, tc) = text.words();
+        // SAFETY: the cells and words describe the live buffers above, which
+        // outlive every call.
+        let replace = |font| unsafe {
+            stasis_jit_text_run_replace(cells.0, cells.1, cells.2, cells.3, font, td, tl, tn, tc)
+        };
+        assert_eq!(replace(1), 1);
         assert_eq!(
             (fonts[0], handles[0], widths[0], heights[0]),
             (1, 2, 1.0, 1.0)
         );
-        upsert_jit_string_literal(88, "score 2");
-        assert_eq!(stasis_jit_text_run_replace_from(200, 0, 1, 1, 88), 1);
+        assert_eq!(replace(1), 1);
         assert_eq!(handles[0], 2);
         let before = (fonts[0], handles[0], widths[0], heights[0]);
-        assert_eq!(stasis_jit_text_run_replace_from(200, 0, 1, 0, 88), 0);
+        assert_eq!(replace(0), 0);
         assert_eq!((fonts[0], handles[0], widths[0], heights[0]), before);
         clear_registered_global_memory();
-        clear_jit_string_literal_table();
     }
 
     #[test]
@@ -10164,15 +10817,24 @@ mod tests {
         assert!(portable_storage_save_i32(b"game", b"tier", 4));
         assert_eq!(portable_storage_load_i32(b"game", b"tier", 1), 4);
         assert!(!portable_storage_save_i32(b"../game", b"tier", 5));
-        clear_jit_string_literal_table();
-        upsert_jit_string_literal(700, "game");
-        upsert_jit_string_literal(701, "tier");
-        assert_eq!(stasis_jit_storage_save_i32(700, 701, 6), 1);
-        assert_eq!(stasis_jit_storage_load_i32(700, 701, 1), 6);
+        let mut scope = TextWords::new("game");
+        let mut key = TextWords::new("tier");
+        let (sd, sl, sn, sc) = scope.words();
+        let (kd, kl, kn, kc) = key.words();
+        // SAFETY: the words describe the live buffers above.
+        unsafe {
+            assert_eq!(
+                stasis_jit_storage_save_i32(sd, sl, sn, sc, kd, kl, kn, kc, 6),
+                1
+            );
+            assert_eq!(
+                stasis_jit_storage_load_i32(sd, sl, sn, sc, kd, kl, kn, kc, 1),
+                6
+            );
+        }
         std::fs::write(root.join("game/tier.i32"), "surprise\n").expect("write corrupt value");
         assert_eq!(portable_storage_load_i32(b"game", b"tier", 2), 2);
 
-        clear_jit_string_literal_table();
         set_preference_storage_root(None);
         std::fs::remove_dir_all(root).expect("remove preference fixture");
     }
@@ -10284,25 +10946,25 @@ mod tests {
         clear_registered_global_memory();
         clear_jit_i32_array_global_table();
 
-        let collection_hash = 0x1357_2468i32;
-        let field_hash = 0x2468_1357i32;
-        stasis_jit_global_i32_array_store(collection_hash, field_hash, 0, 11);
-        stasis_jit_global_i32_array_store(collection_hash, field_hash, 1, 22);
-        stasis_jit_global_i32_array_store(collection_hash, field_hash, 2, 33);
+        let collection = 0x1357_2468i32;
+        let field = 0x2468_1357i32;
+        stasis_jit_global_i32_array_store(test_name(collection), test_name(field), 0, 11);
+        stasis_jit_global_i32_array_store(test_name(collection), test_name(field), 1, 22);
+        stasis_jit_global_i32_array_store(test_name(collection), test_name(field), 2, 33);
 
-        let ptr = stasis_jit_global_i32_array_ptr(collection_hash, field_hash, 4);
+        let ptr = stasis_jit_global_i32_array_ptr(test_name(collection), test_name(field), 4);
         assert!(!ptr.is_null());
 
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 0),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 0),
             11
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 1),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 1),
             22
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 2),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 2),
             33
         );
 
@@ -10311,11 +10973,11 @@ mod tests {
             *ptr.add(3) = 44;
         }
         assert_eq!(
-            stasis_jit_global_i32_array_load(collection_hash, field_hash, 3),
+            stasis_jit_global_i32_array_load(test_name(collection), test_name(field), 3),
             44
         );
 
-        let ptr2 = stasis_jit_global_i32_array_ptr(collection_hash, field_hash, 4);
+        let ptr2 = stasis_jit_global_i32_array_ptr(test_name(collection), test_name(field), 4);
         assert_eq!(ptr, ptr2);
     }
 
@@ -10325,49 +10987,72 @@ mod tests {
         clear_registered_global_memory();
         let key = 0x2468_1357i32;
         let mut values = [1, 2, 3, 4, 5, 6];
-        register_global_i32_array(key, 0, values.as_mut_ptr(), values.len());
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            values.as_mut_ptr(),
+            values.len(),
+        );
 
-        fill_registered_global_i32_array(key, 0, 2, 3, 0).expect("fill registered range");
+        fill_registered_global_i32_array(test_name(key), StateName::NONE, 2, 3, 0)
+            .expect("fill registered range");
         assert_eq!(values, [1, 2, 0, 0, 0, 6]);
 
         let before_rejection = values;
-        assert!(fill_registered_global_i32_array(key, 0, 5, 2, 9)
-            .expect_err("reject out-of-bounds fill")
-            .contains("exceeds length"));
+        assert!(
+            fill_registered_global_i32_array(test_name(key), StateName::NONE, 5, 2, 9)
+                .expect_err("reject out-of-bounds fill")
+                .contains("exceeds length")
+        );
         assert_eq!(values, before_rejection);
         clear_registered_global_memory();
     }
 
-    #[test]
-    fn render_trace_rejects_non_contract_lengths_before_allocating() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
+    /// Calls `stasis_jit_render_trace` with the three canonical arrays and the given declared
+    /// lengths.
+    fn render_trace_words(
+        i32s: &mut [i32],
+        i32_len: i32,
+        f32s: &mut [f32],
+        f32_len: i32,
+        u8s: &mut [u8],
+        u8_len: i32,
+    ) -> i32 {
+        let (i32_data, i32_cap, i32_length, i32_chars) = array_words(i32s);
+        let (f32_data, f32_cap, f32_length, f32_chars) = array_words(f32s);
+        let (u8_data, u8_cap, u8_length, u8_chars) = array_words(u8s);
+        // SAFETY: the words describe live arrays owned by the caller.
+        unsafe {
+            stasis_jit_render_trace(
+                i32_data, i32_cap, i32_length, i32_chars, i32_len, f32_data, f32_cap, f32_length,
+                f32_chars, f32_len, u8_data, u8_cap, u8_length, u8_chars, u8_len,
+            )
+        }
+    }
 
-        // Safety: invalid lengths must be rejected before any pointer is resolved.
+    #[test]
+    fn render_trace_rejects_non_contract_lengths_before_reading_any_array() {
+        // SAFETY: invalid lengths must be rejected before any pointer is read, so null is fine.
         let trace = unsafe {
             stasis_jit_render_trace(
-                101,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
                 i32::MAX,
-                102,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
                 STASIS_RENDER_F32_COUNT as i32,
-                103,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
                 STASIS_RENDER_U8_COUNT as i32,
             )
         };
-
         assert_eq!(trace, 0);
-        assert!(registered_i32_arrays()
-            .lock()
-            .expect("registered i32 array table mutex poisoned")
-            .is_empty());
-        assert!(registered_f32_arrays()
-            .lock()
-            .expect("registered f32 array table mutex poisoned")
-            .is_empty());
-        assert!(registered_u8_arrays()
-            .lock()
-            .expect("registered u8 array table mutex poisoned")
-            .is_empty());
     }
 
     #[test]
@@ -10442,9 +11127,6 @@ mod tests {
 
     #[test]
     fn render_trace_rejects_legacy_versions_and_non_current_lengths() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-
         let mut i32s = vec![0i32; STASIS_RENDER_I32_COUNT];
         let mut f32s = vec![0.0f32; STASIS_RENDER_F32_COUNT];
         let mut u8s = vec![0u8; STASIS_RENDER_U8_COUNT];
@@ -10453,71 +11135,44 @@ mod tests {
         i32s[3] = 1;
         f32s[4..12].copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 0.5, 0.6, 0.7, 0.8]);
 
-        let i32_id = global_path_hash("gfx_cmd_i32");
-        let f32_id = global_path_hash("gfx_cmd_f32");
-        let u8_id = global_path_hash("gfx_cmd_u8");
-        register_global_i32_array(i32_id, 0, i32s.as_mut_ptr(), i32s.len());
-        register_global_f32_array(f32_id, 0, f32s.as_mut_ptr(), f32s.len());
-        register_global_u8_array(u8_id, 0, u8s.as_mut_ptr(), u8s.len());
-
         let expected =
             unsafe { stasis_render_trace_native(i32s.as_ptr(), f32s.as_ptr(), u8s.as_ptr()) }
                 as i32;
         assert_ne!(expected, 0);
-        let current = unsafe {
-            stasis_jit_render_trace(
-                i32_id,
-                STASIS_RENDER_I32_COUNT as i32,
-                f32_id,
-                STASIS_RENDER_F32_COUNT as i32,
-                u8_id,
-                STASIS_RENDER_U8_COUNT as i32,
-            )
-        };
+        let (i32_n, f32_n, u8_n) = (
+            STASIS_RENDER_I32_COUNT as i32,
+            STASIS_RENDER_F32_COUNT as i32,
+            STASIS_RENDER_U8_COUNT as i32,
+        );
+        let current = render_trace_words(&mut i32s, i32_n, &mut f32s, f32_n, &mut u8s, u8_n);
         assert_eq!(current, expected);
         for legacy_version in 2..=5 {
             i32s[1] = legacy_version;
-            let rejected = unsafe {
-                stasis_jit_render_trace(
-                    i32_id,
-                    STASIS_RENDER_I32_COUNT as i32,
-                    f32_id,
-                    STASIS_RENDER_F32_COUNT as i32,
-                    u8_id,
-                    STASIS_RENDER_U8_COUNT as i32,
-                )
-            };
+            let rejected = render_trace_words(&mut i32s, i32_n, &mut f32s, f32_n, &mut u8s, u8_n);
             assert_eq!(
                 rejected, 0,
                 "legacy render version {legacy_version} must be rejected"
             );
         }
         i32s[1] = STASIS_RENDER_VERSION;
-        let wrong_i32_length = unsafe {
-            stasis_jit_render_trace(
-                i32_id,
-                (STASIS_RENDER_I32_COUNT - 1) as i32,
-                f32_id,
-                STASIS_RENDER_F32_COUNT as i32,
-                u8_id,
-                STASIS_RENDER_U8_COUNT as i32,
-            )
-        };
+        let wrong_i32_length =
+            render_trace_words(&mut i32s, i32_n - 1, &mut f32s, f32_n, &mut u8s, u8_n);
         assert_eq!(wrong_i32_length, 0);
-        let wrong_f32_length = unsafe {
-            stasis_jit_render_trace(
-                i32_id,
-                STASIS_RENDER_I32_COUNT as i32,
-                f32_id,
-                (STASIS_RENDER_F32_COUNT - 1) as i32,
-                u8_id,
-                STASIS_RENDER_U8_COUNT as i32,
-            )
-        };
+        let wrong_f32_length =
+            render_trace_words(&mut i32s, i32_n, &mut f32s, f32_n - 1, &mut u8s, u8_n);
         assert_eq!(wrong_f32_length, 0);
-
-        clear_registered_global_memory();
+        // A declared length larger than the array's capacity is rejected, never read.
+        let short_capacity = render_trace_words(
+            &mut i32s[..STASIS_RENDER_I32_COUNT - 1],
+            i32_n,
+            &mut f32s,
+            f32_n,
+            &mut u8s,
+            u8_n,
+        );
+        assert_eq!(short_capacity, 0);
     }
+
     #[test]
     fn active_render_copy_preserves_reverse_rectangles() {
         let _lock = test_lock();
@@ -10541,17 +11196,17 @@ mod tests {
             9.0, 10.0, 11.0, 12.0, 0.5, 0.6, 0.7, 0.8, 1.0, 2.0, 3.0, 4.0, 0.2, 0.3, 0.4, 0.5,
         ]);
 
-        let i32_id = global_path_hash("gfx_cmd_i32");
-        register_global_i32_array(i32_id, 0, i32s.as_mut_ptr(), i32s.len());
+        let i32_id = StateName::of("gfx_cmd_i32");
+        register_global_i32_array(i32_id, StateName::NONE, i32s.as_mut_ptr(), i32s.len());
         register_global_f32_array(
-            global_path_hash("gfx_cmd_f32"),
-            0,
+            StateName::of("gfx_cmd_f32"),
+            StateName::NONE,
             f32s.as_mut_ptr(),
             f32s.len(),
         );
         register_global_u8_array(
-            global_path_hash("gfx_cmd_u8"),
-            0,
+            StateName::of("gfx_cmd_u8"),
+            StateName::NONE,
             u8s.as_mut_ptr(),
             u8s.len(),
         );
@@ -10587,20 +11242,20 @@ mod tests {
         i32s[1] = STASIS_RENDER_VERSION;
         i32s[3] = 1;
         register_global_i32_array(
-            global_path_hash("gfx_cmd_i32"),
-            0,
+            StateName::of("gfx_cmd_i32"),
+            StateName::NONE,
             i32s.as_mut_ptr(),
             i32s.len(),
         );
         register_global_f32_array(
-            global_path_hash("gfx_cmd_f32"),
-            0,
+            StateName::of("gfx_cmd_f32"),
+            StateName::NONE,
             f32s.as_mut_ptr(),
             f32s.len(),
         );
         register_global_u8_array(
-            global_path_hash("gfx_cmd_u8"),
-            0,
+            StateName::of("gfx_cmd_u8"),
+            StateName::NONE,
             u8s.as_mut_ptr(),
             u8s.len(),
         );
@@ -10621,28 +11276,24 @@ mod tests {
     }
 
     #[test]
-    fn audio_push_bridge_forwards_registered_interleaved_samples() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
+    fn audio_push_bridge_forwards_interleaved_samples_in_place() {
+        let samples = vec![0.25f32, -0.25, 0.5, -0.5];
+        let expected = samples.clone();
 
-        let samples_id = global_path_hash("audio_samples");
-        let mut samples = vec![0.25f32, -0.25, 0.5, -0.5];
-        register_global_f32_array(samples_id, 0, samples.as_mut_ptr(), samples.len());
-
-        let accepted = with_jit_audio_f32_interleaved(samples_id, 2, 2, |values, frames| {
+        let accepted = with_jit_audio_f32_interleaved(&samples, 2, 2, |values, frames| {
             assert_eq!(frames, 2);
-            assert_eq!(unsafe { std::slice::from_raw_parts(values, 4) }, samples);
+            assert_eq!(unsafe { std::slice::from_raw_parts(values, 4) }, expected);
             frames
         });
         assert_eq!(accepted, 2);
-        assert_eq!(
-            with_jit_audio_f32_interleaved(samples_id, i32::MAX, 2, |_, _| {
-                panic!("overflowing sample count must not reach the runtime")
-            }),
-            0
-        );
-
-        clear_registered_global_memory();
+        for (frames, channels) in [(i32::MAX, 2), (3, 2)] {
+            assert_eq!(
+                with_jit_audio_f32_interleaved(&samples, frames, channels, |_, _| {
+                    panic!("an overflowing or oversized sample count must not reach the runtime")
+                }),
+                0
+            );
+        }
     }
 
     #[test]
@@ -10656,15 +11307,20 @@ mod tests {
         clear_jit_f32_array_global_table();
         clear_jit_f64_array_global_table();
 
-        register_global_i32_ptr(1, std::ptr::null_mut());
-        register_global_u8_array(2, 0, std::ptr::null_mut(), 4);
+        register_global_i32_ptr(test_name(1), std::ptr::null_mut());
+        register_global_u8_array(test_name(2), StateName::NONE, std::ptr::null_mut(), 4);
         let mut scalar = 7i32;
         let mut bytes = vec![1u8, 2, 3, 4];
-        register_global_i32_ptr(10, &mut scalar);
-        register_global_u8_array(20, 0, bytes.as_mut_ptr(), bytes.len());
-        register_global_i32_array(21, 0, 1usize as *mut i32, 4);
-        stasis_jit_global_i32_store(30, 9);
-        stasis_jit_global_f32_array_store(40, 2, 0, 1.5);
+        register_global_i32_ptr(test_name(10), &mut scalar);
+        register_global_u8_array(
+            test_name(20),
+            StateName::NONE,
+            bytes.as_mut_ptr(),
+            bytes.len(),
+        );
+        register_global_i32_array(test_name(21), StateName::NONE, 1usize as *mut i32, 4);
+        stasis_jit_global_i32_store(test_name(30), 9);
+        stasis_jit_global_f32_array_store(test_name(40), test_name(2), 0, 1.5);
         assert!(snapshot_jit_runtime_state_bounded(1)
             .expect_err("snapshot should be bounded")
             .contains("limit"));
@@ -10672,16 +11328,19 @@ mod tests {
 
         scalar = 70;
         bytes.copy_from_slice(&[9, 9, 9, 9]);
-        stasis_jit_global_i32_store(30, 90);
-        stasis_jit_global_i32_store(31, 100);
-        stasis_jit_global_f32_array_store(40, 2, 0, 8.5);
+        stasis_jit_global_i32_store(test_name(30), 90);
+        stasis_jit_global_i32_store(test_name(31), 100);
+        stasis_jit_global_f32_array_store(test_name(40), test_name(2), 0, 8.5);
         restore_jit_runtime_state(&snapshot);
 
         assert_eq!(scalar, 70);
         assert_eq!(bytes, vec![9, 9, 9, 9]);
-        assert_eq!(stasis_jit_global_i32_load(30), 9);
-        assert_eq!(stasis_jit_global_i32_load(31), 0);
-        assert_eq!(stasis_jit_global_f32_array_load(40, 2, 0), 1.5);
+        assert_eq!(stasis_jit_global_i32_load(test_name(30)), 9);
+        assert_eq!(stasis_jit_global_i32_load(test_name(31)), 0);
+        assert_eq!(
+            stasis_jit_global_f32_array_load(test_name(40), test_name(2), 0),
+            1.5
+        );
     }
 
     #[test]
@@ -10689,17 +11348,17 @@ mod tests {
         let _lock = test_lock();
         clear_registered_global_memory();
         let key = 76;
-        ensure_owned_i32_scalar_with_initial(key, 0).expect("provision owned scalar");
-        stasis_jit_global_i32_store(key, 7);
+        ensure_owned_i32_scalar_with_initial(test_name(key), 0).expect("provision owned scalar");
+        stasis_jit_global_i32_store(test_name(key), 7);
 
         let mut borrowed = 11;
-        register_global_i32_ptr(key, &mut borrowed);
+        register_global_i32_ptr(test_name(key), &mut borrowed);
         let snapshot = snapshot_jit_runtime_state();
         borrowed = 13;
         restore_jit_runtime_state(&snapshot);
 
         assert_eq!(borrowed, 13);
-        assert_eq!(stasis_jit_global_i32_load(key), 13);
+        assert_eq!(stasis_jit_global_i32_load(test_name(key)), 13);
         clear_registered_global_memory();
     }
 
@@ -10709,44 +11368,64 @@ mod tests {
         clear_registered_global_memory();
 
         let bool_path = 0x6400_0001;
-        provision_direct_scalar_storage_with_default(JitStorageKind::I32, bool_path, Some(1))
-            .expect("provision bool-backed scalar with true default");
-        assert_eq!(stasis_jit_global_i32_load(bool_path), 1);
-        stasis_jit_global_i32_store(bool_path, 0);
-        provision_direct_scalar_storage_with_default(JitStorageKind::I32, bool_path, Some(1))
-            .expect("reprovision existing bool-backed scalar");
-        assert_eq!(stasis_jit_global_i32_load(bool_path), 0);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::I32,
+            test_name(bool_path),
+            Some(1),
+        )
+        .expect("provision bool-backed scalar with true default");
+        assert_eq!(stasis_jit_global_i32_load(test_name(bool_path)), 1);
+        stasis_jit_global_i32_store(test_name(bool_path), 0);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::I32,
+            test_name(bool_path),
+            Some(1),
+        )
+        .expect("reprovision existing bool-backed scalar");
+        assert_eq!(stasis_jit_global_i32_load(test_name(bool_path)), 0);
 
         let fallback_path = 0x6400_0006;
-        stasis_jit_global_i32_store(fallback_path, 37);
-        provision_direct_scalar_storage_with_default(JitStorageKind::I32, fallback_path, Some(19))
-            .expect("provision scalar with fallback value");
+        stasis_jit_global_i32_store(test_name(fallback_path), 37);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::I32,
+            test_name(fallback_path),
+            Some(19),
+        )
+        .expect("provision scalar with fallback value");
         assert_eq!(
-            stasis_jit_global_i32_load(fallback_path),
+            stasis_jit_global_i32_load(test_name(fallback_path)),
             37,
             "a preexisting fallback value must take precedence over a declaration default"
         );
 
         let byte_path = 0x6400_0002;
-        provision_direct_scalar_storage_with_default(JitStorageKind::U8, byte_path, Some(0xa5))
-            .expect("provision u8 scalar with default");
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U8,
+            test_name(byte_path),
+            Some(0xa5),
+        )
+        .expect("provision u8 scalar with default");
         assert_eq!(
             owned_u8_arrays()
                 .lock()
                 .expect("owned u8 array table")
-                .get(&(byte_path, 0))
+                .get(&(test_name(byte_path), StateName::NONE))
                 .cloned(),
             Some(vec![0xa5])
         );
 
         let short_path = 0x6400_0003;
-        provision_direct_scalar_storage_with_default(JitStorageKind::U16, short_path, Some(0x1234))
-            .expect("provision u16 scalar with default");
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U16,
+            test_name(short_path),
+            Some(0x1234),
+        )
+        .expect("provision u16 scalar with default");
         assert_eq!(
             owned_u16_arrays()
                 .lock()
                 .expect("owned u16 array table")
-                .get(&(short_path, 0))
+                .get(&(test_name(short_path), StateName::NONE))
                 .cloned(),
             Some(vec![0x1234])
         );
@@ -10755,8 +11434,8 @@ mod tests {
         let lane = 0x64;
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            collection,
-            lane,
+            test_name(collection),
+            test_name(lane),
             2,
             Some(0x31),
         )
@@ -10764,13 +11443,13 @@ mod tests {
         owned_u8_arrays()
             .lock()
             .expect("owned u8 array table")
-            .get_mut(&(collection, lane))
+            .get_mut(&(test_name(collection), test_name(lane)))
             .expect("new u8 lane")
             .copy_from_slice(&[0x11, 0x22]);
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            collection,
-            lane,
+            test_name(collection),
+            test_name(lane),
             4,
             Some(0x77),
         )
@@ -10779,7 +11458,7 @@ mod tests {
             owned_u8_arrays()
                 .lock()
                 .expect("owned u8 array table")
-                .get(&(collection, lane))
+                .get(&(test_name(collection), test_name(lane)))
                 .cloned(),
             Some(vec![0x11, 0x22, 0x77, 0x77])
         );
@@ -10788,12 +11467,12 @@ mod tests {
         let float_bits = 0x3dcccccd;
         provision_direct_scalar_storage_with_default(
             JitStorageKind::F32,
-            float_path,
+            test_name(float_path),
             Some(float_bits),
         )
         .expect("provision f32 scalar from exact bits");
         assert_eq!(
-            stasis_jit_global_f32_load(float_path).to_bits(),
+            stasis_jit_global_f32_load(test_name(float_path)).to_bits(),
             float_bits as u32
         );
 
@@ -10806,101 +11485,173 @@ mod tests {
         clear_registered_global_memory();
 
         let byte_path = 0x6500_0001;
-        stasis_jit_global_i32_array_store(byte_path, 0, 0, 0x1a5);
-        provision_direct_scalar_storage_with_default(JitStorageKind::U8, byte_path, Some(0x22))
-            .expect("provision u8 scalar over an existing i32 fallback");
-        assert_eq!(stasis_jit_global_i32_array_load(byte_path, 0, 0), 0xa5);
-        assert_eq!(stasis_jit_global_i32_array_load(byte_path, 0, -1), 0);
+        stasis_jit_global_i32_array_store(test_name(byte_path), StateName::NONE, 0, 0x1a5);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U8,
+            test_name(byte_path),
+            Some(0x22),
+        )
+        .expect("provision u8 scalar over an existing i32 fallback");
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(byte_path), StateName::NONE, 0),
+            0xa5
+        );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(byte_path), StateName::NONE, -1),
+            0
+        );
 
         let short_path = 0x6500_0002;
-        stasis_jit_global_i32_array_store(short_path, 0, 0, 0x1_2345);
-        provision_direct_scalar_storage_with_default(JitStorageKind::U16, short_path, Some(0x22))
-            .expect("provision u16 scalar over an existing i32 fallback");
-        assert_eq!(stasis_jit_global_i32_array_load(short_path, 0, 0), 0x2345);
-        assert_eq!(stasis_jit_global_i32_array_load(short_path, 0, 1), 0);
+        stasis_jit_global_i32_array_store(test_name(short_path), StateName::NONE, 0, 0x1_2345);
+        provision_direct_scalar_storage_with_default(
+            JitStorageKind::U16,
+            test_name(short_path),
+            Some(0x22),
+        )
+        .expect("provision u16 scalar over an existing i32 fallback");
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(short_path), StateName::NONE, 0),
+            0x2345
+        );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(short_path), StateName::NONE, 1),
+            0
+        );
 
         let byte_collection = 0x6500_0003;
         let byte_lane = 0x65;
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, 0, 0x111);
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, 1, 0x222);
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, 3, 0x444);
-        stasis_jit_global_i32_array_store(byte_collection, byte_lane, -1, 0x555);
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            0,
+            0x111,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            1,
+            0x222,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            3,
+            0x444,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(byte_collection),
+            test_name(byte_lane),
+            -1,
+            0x555,
+        );
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            byte_collection,
-            byte_lane,
+            test_name(byte_collection),
+            test_name(byte_lane),
             2,
             Some(0x31),
         )
         .expect("provision u8 lane over existing fallback entries");
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, 0),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), 0),
             0x11
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, 1),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), 1),
             0x22
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, 2),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), 2),
             0,
             "out-of-range loads stay zero before the lane grows"
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(byte_collection, byte_lane, -1),
+            stasis_jit_global_i32_array_load(test_name(byte_collection), test_name(byte_lane), -1),
             0,
             "negative indices stay guarded"
         );
         provision_direct_array_storage_with_default(
             JitStorageKind::U8,
-            byte_collection,
-            byte_lane,
+            test_name(byte_collection),
+            test_name(byte_lane),
             4,
             Some(0x77),
         )
         .expect("grow u8 lane and apply a new default only to the tail");
         assert_eq!(
             (0..4)
-                .map(|index| stasis_jit_global_i32_array_load(byte_collection, byte_lane, index))
+                .map(|index| stasis_jit_global_i32_array_load(
+                    test_name(byte_collection),
+                    test_name(byte_lane),
+                    index
+                ))
                 .collect::<Vec<_>>(),
             vec![0x11, 0x22, 0x77, 0x44]
         );
 
         let short_collection = 0x6500_0004;
         let short_lane = 0x66;
-        stasis_jit_global_i32_array_store(short_collection, short_lane, 0, 0x1_0001);
-        stasis_jit_global_i32_array_store(short_collection, short_lane, 2, 0x2_0003);
-        stasis_jit_global_i32_array_store(short_collection, short_lane, 4, 0x4_0005);
-        stasis_jit_global_i32_array_store(short_collection, short_lane, -1, 0x6_0007);
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            0,
+            0x1_0001,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            2,
+            0x2_0003,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            4,
+            0x4_0005,
+        );
+        stasis_jit_global_i32_array_store(
+            test_name(short_collection),
+            test_name(short_lane),
+            -1,
+            0x6_0007,
+        );
         provision_direct_array_storage_with_default(
             JitStorageKind::U16,
-            short_collection,
-            short_lane,
+            test_name(short_collection),
+            test_name(short_lane),
             3,
             Some(0x51),
         )
         .expect("provision u16 lane over existing fallback entries");
         assert_eq!(
-            stasis_jit_global_i32_array_load(short_collection, short_lane, 3),
+            stasis_jit_global_i32_array_load(test_name(short_collection), test_name(short_lane), 3),
             0,
             "u16 lane out-of-range loads stay zero"
         );
         assert_eq!(
-            stasis_jit_global_i32_array_load(short_collection, short_lane, -1),
+            stasis_jit_global_i32_array_load(
+                test_name(short_collection),
+                test_name(short_lane),
+                -1
+            ),
             0,
             "u16 lane negative indices stay guarded"
         );
         provision_direct_array_storage_with_default(
             JitStorageKind::U16,
-            short_collection,
-            short_lane,
+            test_name(short_collection),
+            test_name(short_lane),
             5,
             Some(0x77),
         )
         .expect("grow u16 lane and migrate newly in-range fallback values");
         assert_eq!(
             (0..5)
-                .map(|index| stasis_jit_global_i32_array_load(short_collection, short_lane, index))
+                .map(|index| stasis_jit_global_i32_array_load(
+                    test_name(short_collection),
+                    test_name(short_lane),
+                    index
+                ))
                 .collect::<Vec<_>>(),
             vec![1, 0x51, 3, 0x77, 5]
         );
@@ -10914,13 +11665,24 @@ mod tests {
         clear_registered_global_memory();
         let key = 77;
         let mut original = [3, 5];
-        register_global_i32_array(key, 0, original.as_mut_ptr(), original.len());
-        let slot_address = direct_array_storage_slot_address(JitStorageKind::I32, key, 0)
-            .expect("reserve direct slot");
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            original.as_mut_ptr(),
+            original.len(),
+        );
+        let slot_address =
+            direct_array_storage_slot_address(JitStorageKind::I32, test_name(key), StateName::NONE)
+                .expect("reserve direct slot");
         let snapshot = snapshot_jit_runtime_state();
 
         let mut replacement = [9, 8, 7, 6];
-        register_global_i32_array(key, 0, replacement.as_mut_ptr(), replacement.len());
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            replacement.as_mut_ptr(),
+            replacement.len(),
+        );
         let slot = unsafe { &*(slot_address as *const JitStorageSlot) };
         assert_eq!(slot.data, replacement.as_ptr() as usize);
         assert_eq!(slot.len, replacement.len());
@@ -10939,16 +11701,22 @@ mod tests {
         clear_registered_global_memory();
         let key = 78;
         let mut values = [3, 5];
-        register_global_i32_array(key, 0, values.as_mut_ptr(), values.len());
-        let slot_address = direct_array_storage_slot_address(JitStorageKind::I32, key, 0)
-            .expect("reserve direct slot");
+        register_global_i32_array(
+            test_name(key),
+            StateName::NONE,
+            values.as_mut_ptr(),
+            values.len(),
+        );
+        let slot_address =
+            direct_array_storage_slot_address(JitStorageKind::I32, test_name(key), StateName::NONE)
+                .expect("reserve direct slot");
 
         {
             let _execution = JitExecutionGuard::enter();
-            let error = ensure_jit_i32_array_capacity(key, 0, 4)
+            let error = ensure_jit_i32_array_capacity(test_name(key), StateName::NONE, 4)
                 .expect_err("growth must not rebind direct storage during guest execution");
             assert!(error.contains("between guest execution windows"));
-            assert!(stasis_jit_global_i32_array_ptr(key, 0, 4).is_null());
+            assert!(stasis_jit_global_i32_array_ptr(test_name(key), StateName::NONE, 4).is_null());
         }
 
         let slot = unsafe { &*(slot_address as *const JitStorageSlot) };
@@ -10959,323 +11727,204 @@ mod tests {
     }
 
     #[test]
-    fn jit_text_arg_bytes_reads_string_literals() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-
-        upsert_jit_string_literal(1234, "hello");
-
-        assert_eq!(jit_text_arg_bytes(1234), Some(b"hello".to_vec()));
-        assert_eq!(stasis_jit_collection_i32_load(1234, 1), 5);
-        assert_eq!(stasis_jit_collection_i32_load(1234, 2), 5);
-        assert_eq!(stasis_jit_collection_i32_load(1234, 3), 5);
-    }
-
-    #[test]
     fn external_url_validates_before_host_dispatch_and_bounds_guest_copy() {
         let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
         // A deterministic embedded host never launches a browser.
         set_external_url_host(Some(|url| {
             assert_eq!(url, b"https://www.maddoxlabs.com/");
             0
         }));
-        upsert_jit_string_literal(1234, "https://www.maddoxlabs.com/");
-        assert_eq!(stasis_jit_open_external_url(1234), 0);
+        let open = |url: &str| {
+            let mut text = TextWords::new(url);
+            let (data, len, length, chars) = text.words();
+            // SAFETY: the words describe the live buffer above.
+            unsafe { stasis_jit_open_external_url(data, len, length, chars) }
+        };
+        assert_eq!(open("https://www.maddoxlabs.com/"), 0);
         for invalid in [
             "javascript:alert(1)",
             "https://example.com/\n",
             "https://",
             "https://user@example.com/",
         ] {
-            upsert_jit_string_literal(1234, invalid);
-            assert_eq!(stasis_jit_open_external_url(1234), -1, "{invalid:?}");
+            assert_eq!(open(invalid), -1, "{invalid:?}");
         }
-        upsert_jit_string_literal(1234, &format!("https://example.com/{}", "a".repeat(2048)));
-        assert!(bounded_jit_text_arg_bytes(1234, 2048).is_none());
-        assert_eq!(stasis_jit_open_external_url(1234), -1);
-        assert_eq!(stasis_jit_open_external_url(1235), -1);
-        stasis_jit_collection_i32_store(1236, 1, i32::MAX);
-        assert!(bounded_jit_text_arg_bytes(1236, 2048).is_none());
-        assert_eq!(stasis_jit_open_external_url(1236), -1);
+        assert_eq!(
+            open(&format!("https://example.com/{}", "a".repeat(2048))),
+            -1
+        );
+        // A length cell beyond the capacity is rejected, never read.
+        let mut text = TextWords::new("https://www.maddoxlabs.com/");
+        text.length = i32::MAX;
+        let (data, len, length, chars) = text.words();
+        // SAFETY: the words describe the live buffer; the oversized length is rejected.
+        assert_eq!(
+            unsafe { stasis_jit_open_external_url(data, len, length, chars) },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                stasis_jit_open_external_url(
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            -1
+        );
         set_external_url_host(None);
     }
 
     #[test]
-    fn jit_global_i32_array_load_reads_string_literal_bytes_with_safe_bounds() {
+    fn jit_global_i32_array_load_prefers_registered_arrays_over_runtime_values() {
         let _lock = test_lock();
         clear_registered_global_memory();
         clear_jit_i32_global_table();
         clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-
-        let literal_id = 0x1357_2468i32;
-        upsert_jit_string_literal(literal_id, "52%");
-
-        assert_eq!(
-            stasis_jit_global_i32_array_load(literal_id, 0, 0),
-            i32::from(b'5')
-        );
-        assert_eq!(
-            stasis_jit_global_i32_array_load(literal_id, 0, 1),
-            i32::from(b'2')
-        );
-        assert_eq!(
-            stasis_jit_global_i32_array_load(literal_id, 0, 2),
-            i32::from(b'%')
-        );
-        assert_eq!(stasis_jit_global_i32_array_load(literal_id, 0, 3), 0);
-        assert_eq!(stasis_jit_global_i32_array_load(literal_id, 0, -1), 0);
-
-        clear_jit_string_literal_table();
-    }
-
-    #[test]
-    fn jit_global_i32_array_load_prefers_runtime_arrays_over_literal_hash_collisions() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
 
         let shared_id = 0x2468_1357i32;
-        upsert_jit_string_literal(shared_id, "literal");
-
-        stasis_jit_global_i32_array_store(shared_id, 0, 0, 81);
+        stasis_jit_global_i32_array_store(test_name(shared_id), StateName::NONE, 0, 81);
         let mut registered = [91i32, 92];
-        register_global_i32_array(shared_id, 0, registered.as_mut_ptr(), registered.len());
-
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 0), 91);
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 1), 92);
-
-        clear_registered_global_memory();
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 0), 81);
-        assert_eq!(stasis_jit_global_i32_array_load(shared_id, 0, 1), 0);
-
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-    }
-
-    #[test]
-    fn jit_memcpy_u8_copies_string_literal_bytes() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-
-        let source = 0x1234_5678i32;
-        let destination = 0x2345_6789i32;
-        let mut bytes = [0u8; 8];
-        upsert_jit_string_literal(source, "field");
-        register_global_u8_array(destination, 0, bytes.as_mut_ptr(), bytes.len());
-
-        stasis_jit_sys_memcpy_u8(destination, 1, source, 1, 3);
-
-        assert_eq!(&bytes, b"\0iel\0\0\0\0");
-        clear_registered_global_memory();
-        clear_jit_string_literal_table();
-    }
-
-    #[test]
-    fn jit_memcpy_u8_preserves_raw_array_copying() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_string_literal_table();
-
-        let source = 0x3456_789ai32;
-        let destination = 0x4567_89abi32;
-        let mut source_bytes = *b"raw-data";
-        let mut destination_bytes = [0u8; 8];
-        register_global_u8_array(source, 0, source_bytes.as_mut_ptr(), source_bytes.len());
-        register_global_u8_array(
-            destination,
-            0,
-            destination_bytes.as_mut_ptr(),
-            destination_bytes.len(),
+        register_global_i32_array(
+            test_name(shared_id),
+            StateName::NONE,
+            registered.as_mut_ptr(),
+            registered.len(),
         );
-
-        stasis_jit_sys_memcpy_u8(destination, 0, source, 0, 8);
-
-        assert_eq!(&destination_bytes, b"raw-data");
-        clear_registered_global_memory();
-    }
-
-    #[test]
-    fn staged_string_literals_do_not_mutate_live_table_before_publish() {
-        let _lock = test_lock();
-        clear_jit_string_literal_table();
-        upsert_jit_string_literal(1, "live");
-
-        begin_jit_string_literal_staging().expect("begin staging");
-        upsert_jit_string_literal(2, "candidate");
-        assert_eq!(jit_string_literal_value(1).as_deref(), Some("live"));
-        assert_eq!(jit_string_literal_value(2), None);
-        let staged = finish_jit_string_literal_staging().expect("finish staging");
-
-        replace_jit_string_literal_table(&staged);
-        assert_eq!(jit_string_literal_value(1), None);
-        assert_eq!(jit_string_literal_value(2).as_deref(), Some("candidate"));
-
-        begin_jit_string_literal_staging().expect("begin collision staging");
-        upsert_jit_string_literal(3, "first");
-        upsert_jit_string_literal(3, "second");
-        assert!(finish_jit_string_literal_staging()
-            .expect_err("hash collision")
-            .contains("collision"));
-        assert_eq!(jit_string_literal_value(3), None);
-    }
-
-    #[test]
-    fn jit_string_value_copies_handles_and_rejects_invalid_utf8_and_lengths() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-        let handle = 0x44556677;
-        upsert_jit_string_literal(handle, "literal");
-        assert_eq!(jit_string_value(handle).unwrap(), "literal");
-        assert!(jit_string_value(handle + 1).is_err());
-        stasis_jit_collection_i32_store(handle, 1, 2);
-        stasis_jit_global_i32_array_store(handle, 0, 0, 195);
-        stasis_jit_global_i32_array_store(handle, 0, 1, 169);
-        assert_eq!(jit_string_value(handle).unwrap(), "é");
-        stasis_jit_global_i32_array_store(handle, 0, 0, 255);
-        assert!(jit_string_value(handle).unwrap_err().contains("UTF-8"));
-        stasis_jit_collection_i32_store(handle, 1, -1);
-        assert!(jit_string_value(handle).is_err());
-        stasis_jit_collection_i32_store(handle, 1, 1_048_577);
-        assert!(jit_string_value(handle).is_err());
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
-    }
-
-    #[test]
-    fn jit_text_arg_bytes_reads_utf8_global_buffers() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let collection_hash = 0x4455_6677i32;
-        stasis_jit_collection_i32_store(collection_hash, 1, 4);
-        stasis_jit_collection_i32_store(collection_hash, 2, 8);
-        stasis_jit_collection_i32_store(collection_hash, 3, 4);
-        stasis_jit_global_i32_array_store(collection_hash, 0, 0, i32::from(b'p'));
-        stasis_jit_global_i32_array_store(collection_hash, 0, 1, i32::from(b'a'));
-        stasis_jit_global_i32_array_store(collection_hash, 0, 2, i32::from(b't'));
-        stasis_jit_global_i32_array_store(collection_hash, 0, 3, i32::from(b'h'));
-
-        assert_eq!(jit_text_arg_bytes(collection_hash), Some(b"path".to_vec()));
-    }
-
-    #[test]
-    fn validated_jit_text_arg_bytes_accepts_localized_price_utf8() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let collection_hash = 0x5566_7788i32;
-        let price = "€2.99".as_bytes();
-        stasis_jit_collection_i32_store(collection_hash, 1, price.len() as i32);
-        stasis_jit_collection_i32_store(collection_hash, 2, 16);
-        stasis_jit_collection_i32_store(collection_hash, 3, 5);
-        for (index, byte) in price.iter().copied().enumerate() {
-            stasis_jit_global_i32_array_store(collection_hash, 0, index as i32, i32::from(byte));
-        }
 
         assert_eq!(
-            validated_jit_text_arg_bytes(collection_hash),
-            Some(price.to_vec())
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 0),
+            91
         );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 1),
+            92
+        );
+
+        clear_registered_global_memory();
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 0),
+            81
+        );
+        assert_eq!(
+            stasis_jit_global_i32_array_load(test_name(shared_id), StateName::NONE, 1),
+            0
+        );
+
+        clear_jit_i32_array_global_table();
     }
 
     #[test]
-    fn validated_jit_text_arg_bytes_rejects_malformed_utf8() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let collection_hash = 0x6677_8899i32;
-        stasis_jit_collection_i32_store(collection_hash, 1, 2);
-        stasis_jit_collection_i32_store(collection_hash, 2, 2);
-        stasis_jit_collection_i32_store(collection_hash, 3, 1);
-        stasis_jit_global_i32_array_store(collection_hash, 0, 0, 0xc3);
-        stasis_jit_global_i32_array_store(collection_hash, 0, 1, 0x28);
-
-        assert_eq!(validated_jit_text_arg_bytes(collection_hash), None);
+    fn jit_memcpy_u8_copies_text_bytes_and_clamps_to_both_arrays() {
+        let mut source = TextWords::new("field");
+        let mut bytes = [0u8; 8];
+        let (sd, sl, sn, sc) = source.words();
+        let (dd, dl, dn, dc) = array_words(&mut bytes);
+        // SAFETY: the words describe the live buffers above.
+        unsafe { stasis_jit_sys_memcpy_u8(dd, dl, dn, dc, 1, sd, sl, sn, sc, 1, 3) };
+        assert_eq!(&bytes, b"\0iel\0\0\0\0");
+        // Reads past the source yield zero; writes past the destination are dropped.
+        // SAFETY: as above.
+        unsafe { stasis_jit_sys_memcpy_u8(dd, dl, dn, dc, 6, sd, sl, sn, sc, 3, 5) };
+        assert_eq!(&bytes, b"\0iel\0\0ld");
     }
 
     #[test]
-    fn jit_text_arg_bytes_prefers_runtime_buffer_over_literal_hash_collision() {
-        let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-        clear_jit_string_literal_table();
+    fn jit_memmove_i32_and_f32_copy_overlapping_ranges() {
+        let mut ints = [1, 2, 3, 4, 5];
+        let (d, l, n, c) = array_words(&mut ints);
+        // SAFETY: the words describe the live array; source and destination are the same array.
+        unsafe { stasis_jit_sys_memmove_i32(d, l, n, c, 1, d, l, n, c, 0, 4) };
+        assert_eq!(ints, [1, 1, 2, 3, 4]);
+        let mut floats = [1.0f32, 2.0, 3.0];
+        let (d, l, n, c) = array_words(&mut floats);
+        // SAFETY: as above.
+        unsafe { stasis_jit_sys_memcpy_f32(d, l, n, c, 0, d, l, n, c, 1, 2) };
+        assert_eq!(floats, [2.0, 3.0, 3.0]);
+    }
 
-        let shared_id = 0x2244_6688i32;
-        upsert_jit_string_literal(shared_id, "literal");
-        stasis_jit_collection_i32_store(shared_id, 1, 6);
-        stasis_jit_collection_i32_store(shared_id, 2, 8);
-        stasis_jit_collection_i32_store(shared_id, 3, 6);
-        stasis_jit_global_i32_array_store(shared_id, 0, 0, i32::from(b'b'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 1, i32::from(b'u'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 2, i32::from(b'f'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 3, i32::from(b'f'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 4, i32::from(b'e'));
-        stasis_jit_global_i32_array_store(shared_id, 0, 5, i32::from(b'r'));
+    #[test]
+    fn byte_operations_use_the_array_in_place() {
+        let mut text = TextWords::new("ab\u{e9}d");
+        let (d, l, n, c) = text.words();
+        // SAFETY: the words describe the live buffer above.
+        unsafe {
+            assert_eq!(
+                stasis_jit_sys_index_of_u8(d, l, n, c, 0, 5, i32::from(b'd')),
+                4
+            );
+            assert_eq!(
+                stasis_jit_sys_index_of_u8(d, l, n, c, 0, 5, i32::from(b'z')),
+                -1
+            );
+            assert_eq!(stasis_jit_sys_index_of_non_ascii_u8(d, l, n, c, 0, 5), 2);
+            assert_eq!(stasis_jit_sys_index_of_non_ascii_u8(d, l, n, c, 0, 2), -1);
+        }
+        let mut bytes = [9u8; 6];
+        let mut source = *b"xyz";
+        let (bd, bl, bn, bc) = array_words(&mut bytes);
+        let (sd, sl, sn, sc) = array_words(&mut source);
+        // SAFETY: the words describe the live arrays above.
+        unsafe {
+            stasis_jit_sys_fill_u8(bd, bl, bn, bc, 1, 2, 0);
+            stasis_jit_sys_copy_u8(bd, bl, bn, bc, 3, sd, sl, sn, sc, 0, 3);
+        }
+        assert_eq!(&bytes, b"\x09\0\0xyz");
+    }
 
-        assert_eq!(jit_text_arg_bytes(shared_id), Some(b"buffer".to_vec()));
-        assert_eq!(stasis_jit_collection_i32_load(shared_id, 1), 6);
-        assert_eq!(stasis_jit_collection_i32_load(shared_id, 2), 8);
-        assert_eq!(stasis_jit_collection_i32_load(shared_id, 3), 6);
+    #[test]
+    fn published_indexed_pixels_expand_through_the_palette() {
+        let indices = [9u8, 0, 1, 2, 1];
+        let palette = [0x0b0a_12ffu32 as i32, 0xf5b0_43ffu32 as i32, 0];
+
+        let rgba = indexed_pixels_to_rgba(&indices, 1, 2, 2, &palette).expect("valid image");
+        assert_eq!(
+            rgba,
+            [0x0b, 0x0a, 0x12, 0xff, 0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0, 0xf5, 0xb0, 0x43, 0xff,]
+        );
+        // Index 9 is outside the palette.
+        assert!(indexed_pixels_to_rgba(&indices, 0, 2, 2, &palette).is_err());
+        // The range runs past the end of the indices, and an empty image is rejected.
+        assert!(indexed_pixels_to_rgba(&indices, 2, 2, 2, &palette).is_err());
+        assert!(indexed_pixels_to_rgba(&indices, 0, 0, 1, &palette).is_err());
+        let packed = packed_pixels_to_rgba(&palette, 1, 2, 1).expect("valid pixels");
+        assert_eq!(packed, [0xf5, 0xb0, 0x43, 0xff, 0, 0, 0, 0]);
+        assert!(packed_pixels_to_rgba(&palette, 2, 2, 1).is_err());
     }
 
     #[test]
     fn platform_service_jit_bridge_reports_unsupported_without_an_adapter() {
         let _lock = test_lock();
-        clear_registered_global_memory();
-        clear_jit_i32_global_table();
-        clear_jit_i32_array_global_table();
-
-        let key_id = 0x1020_3040i32;
-        let fields_id = 0x2030_4050i32;
-        let text_id = 0x3040_5060i32;
-        let mut key = *b"power_up";
+        let mut key = TextWords::new("power_up");
         let mut fields = [0i32; 5];
-        let mut text = [0u8; 32];
-        register_global_u8_array(key_id, 0, key.as_mut_ptr(), key.len());
-        register_global_i32_array(fields_id, 0, fields.as_mut_ptr(), fields.len());
-        register_global_u8_array(text_id, 0, text.as_mut_ptr(), text.len());
-        stasis_jit_collection_i32_store(key_id, 1, key.len() as i32);
-        stasis_jit_collection_i32_store(key_id, 2, key.len() as i32);
-        stasis_jit_collection_i32_store(key_id, 3, key.len() as i32);
+        let mut text = TextWords::empty(32);
+        text.length = 7;
+        text.char_length = 7;
+        let (kd, kl, kn, kc) = key.words();
+        let (fd, fl, fnn, fc) = array_words(&mut fields);
+        let (td, tl, tn, tc) = text.words();
 
-        assert_eq!(stasis_jit_platform_service_submit(1, 2, 77, key_id, 8), 1);
-        assert_eq!(
-            stasis_jit_platform_service_poll(fields_id, 5, text_id, 32),
-            1
-        );
+        // SAFETY: the words describe the live buffers above.
+        unsafe {
+            assert_eq!(
+                stasis_jit_platform_service_submit(1, 2, 77, kd, kl, kn, kc, 8),
+                1
+            );
+            assert_eq!(
+                stasis_jit_platform_service_poll(fd, fl, fnn, fc, 5, td, tl, tn, tc, 32),
+                1
+            );
+        }
         assert_eq!(fields, [1, 2, 77, 4, 0]);
-        assert_eq!(stasis_jit_collection_i32_load(text_id, 1), 0);
-        assert_eq!(stasis_jit_collection_i32_load(text_id, 3), 0);
+        assert_eq!((text.length, text.char_length), (0, 0));
+        let (fd, fl, fnn, fc) = array_words(&mut fields);
+        let (td, tl, tn, tc) = text.words();
+        // SAFETY: as above.
         assert_eq!(
-            stasis_jit_platform_service_poll(fields_id, 5, text_id, 32),
+            unsafe { stasis_jit_platform_service_poll(fd, fl, fnn, fc, 5, td, tl, tn, tc, 32) },
             0
         );
-
-        clear_registered_global_memory();
     }
 
     #[test]
@@ -11694,17 +12343,28 @@ mod tests {
     }
 
     #[cfg(feature = "network")]
-    fn poll_supervised_network_host_message(fields_id: i32, payload_id: i32) -> (i32, Vec<u8>) {
+    fn poll_network_host(fields: &mut [i32; 3], payload: &mut [i32]) -> i32 {
+        let (fd, fl, fnn, fc) = array_words(fields);
+        let (pd, pl, pn, pc) = array_words(payload);
+        let capacity = payload.len() as i32;
+        // SAFETY: the words describe the live arrays above.
+        unsafe { stasis_jit_network_host_poll(fd, fl, fnn, fc, 3, pd, pl, pn, pc, capacity) }
+    }
+
+    #[cfg(feature = "network")]
+    fn poll_supervised_network_host_message(
+        fields: &mut [i32; 3],
+        payload: &mut [i32],
+    ) -> (i32, Vec<u8>) {
         for _ in 0..500 {
-            if stasis_jit_network_host_poll(fields_id, 3, payload_id, 1024) > 0 {
-                let kind = stasis_jit_global_i32_array_load(fields_id, 0, 0);
-                let connection = stasis_jit_global_i32_array_load(fields_id, 0, 1);
-                let length = stasis_jit_global_i32_array_load(fields_id, 0, 2);
+            if poll_network_host(fields, payload) > 0 {
+                let [kind, connection, length] = *fields;
                 if kind == stasis_network::EventKind::Message as i32 {
-                    let payload = (0..length)
-                        .map(|index| stasis_jit_global_i32_array_load(payload_id, 0, index) as u8)
+                    let bytes = payload[..length as usize]
+                        .iter()
+                        .map(|value| *value as u8)
                         .collect();
-                    return (connection, payload);
+                    return (connection, bytes);
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -11744,8 +12404,11 @@ mod tests {
         assert!(port > 0);
         assert_eq!(stasis_jit_network_host_status(), 1);
 
+        let mut busy = TextWords::new("x");
+        let (bd, bl, bn, bc) = busy.words();
         assert_eq!(
-            stasis_jit_network_host_start_bind(123, 1, 0x7f000001),
+            // SAFETY: the words describe the live buffer above.
+            unsafe { stasis_jit_network_host_start_bind(bd, bl, bn, bc, 1, 0x7f000001) },
             -2,
             "guest start is busy while the guard owns the slot"
         );
@@ -11757,17 +12420,16 @@ mod tests {
         let client = stasis_network::client::NetworkClient::new(&join_url)
             .expect("create test peer from the live host invite");
         assert_eq!(client.connect(), 0);
-        let fields_id = 0x6380_0101;
-        let payload_id = 0x6380_0102;
+        let mut fields = [0i32; 3];
+        let mut payload = vec![0i32; 1024];
         let mut joined_connection = None;
         for _ in 0..500 {
             // The host advances only when the JIT poll path is called, which
             // services the peer handshake as well as queued message events.
-            if stasis_jit_network_host_poll(fields_id, 3, payload_id, 1024) > 0
-                && stasis_jit_global_i32_array_load(fields_id, 0, 0)
-                    == stasis_network::EventKind::Connected as i32
+            if poll_network_host(&mut fields, &mut payload) > 0
+                && fields[0] == stasis_network::EventKind::Connected as i32
             {
-                joined_connection = Some(stasis_jit_global_i32_array_load(fields_id, 0, 1));
+                joined_connection = Some(fields[1]);
             }
             if client.status() == stasis_network::client::STATUS_CONNECTED
                 && joined_connection.is_some()
@@ -11780,18 +12442,18 @@ mod tests {
         let joined_connection = joined_connection.expect("preserve the JIT Connected event");
         assert_eq!(client.send(b"jit-to-host"), 0);
 
-        let (connection, received) = poll_supervised_network_host_message(fields_id, payload_id);
+        let (connection, received) =
+            poll_supervised_network_host_message(&mut fields, &mut payload);
         assert!(connection > 0);
         assert_eq!(connection, joined_connection);
         assert_eq!(received.as_slice(), b"jit-to-host");
 
-        let reply_id = 0x6380_0103;
         let reply = b"host-to-jit";
-        for (index, byte) in reply.iter().copied().enumerate() {
-            stasis_jit_global_i32_array_store(reply_id, 0, index as i32, i32::from(byte));
-        }
+        let mut reply_values: Vec<i32> = reply.iter().map(|byte| i32::from(*byte)).collect();
+        let (rd, rl, rn, rc) = array_words(&mut reply_values);
         assert_eq!(
-            stasis_jit_network_host_send(connection, reply_id, reply.len() as i32),
+            // SAFETY: the words describe the live array above.
+            unsafe { stasis_jit_network_host_send(connection, rd, rl, rn, rc, reply.len() as i32) },
             0
         );
         let mut peer_payload = [0; 64];
@@ -11821,17 +12483,14 @@ mod tests {
     fn supervised_network_host_guard_leaves_an_existing_guest_host_running() {
         let _guard = test_lock();
         let bundle = supervised_network_test_bundle();
-        let content_id = 0x6380_0201;
-        clear_registered_global_memory();
         let mut bundle_bytes = bundle.clone();
-        register_global_u8_array(content_id, 0, bundle_bytes.as_mut_ptr(), bundle_bytes.len());
-        stasis_jit_collection_i32_store(content_id, 1, bundle_bytes.len() as i32);
-        let memory_cleanup = NetworkTestRegisteredMemoryCleanup;
+        let (cd, cl, cn, cc) = array_words(&mut bundle_bytes);
         let cleanup = GuestNetworkHostCleanup;
-        let guest_port =
-            stasis_jit_network_host_start_bind(content_id, bundle.len() as i32, 0x7f000001);
+        // SAFETY: the words describe the live array above (a plain `u8[]`: no length cells).
+        let guest_port = unsafe {
+            stasis_jit_network_host_start_bind(cd, cl, cn, cc, bundle.len() as i32, 0x7f000001)
+        };
         assert!(guest_port > 0);
-        clear_registered_global_memory();
 
         assert_eq!(
             SupervisedNetworkHostGuard::start(&bundle)
@@ -11849,7 +12508,6 @@ mod tests {
         stasis_jit_network_host_stop();
         assert_eq!(stasis_jit_network_host_status(), 0);
         drop(cleanup);
-        drop(memory_cleanup);
     }
 
     #[cfg(feature = "network")]
@@ -11859,16 +12517,6 @@ mod tests {
     impl Drop for GuestNetworkHostCleanup {
         fn drop(&mut self) {
             stasis_jit_network_host_stop();
-        }
-    }
-
-    #[cfg(feature = "network")]
-    struct NetworkTestRegisteredMemoryCleanup;
-
-    #[cfg(feature = "network")]
-    impl Drop for NetworkTestRegisteredMemoryCleanup {
-        fn drop(&mut self) {
-            clear_registered_global_memory();
         }
     }
 
@@ -12023,7 +12671,9 @@ mod tests {
                 while running.load(Ordering::Acquire) {
                     let status = stasis_jit_network_host_status();
                     assert!(matches!(status, 0 | 1));
-                    let poll = stasis_jit_network_host_poll(0, 3, 0, 16);
+                    let mut fields = [0i32; 3];
+                    let mut payload = [0i32; 16];
+                    let poll = poll_network_host(&mut fields, &mut payload);
                     assert!(matches!(poll, 0 | -3));
                     stasis_jit_network_host_stop();
                     std::thread::yield_now();

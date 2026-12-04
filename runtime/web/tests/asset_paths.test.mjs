@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { fakeWebGL2 } from "./fake_webgl2.mjs";
-import { installCollectionViewAbi } from "./collection_view_abi.mjs";
+import { COLLECTION_VIEW_ABI_VERSION, installCollectionViewAbi } from "./collection_view_abi.mjs";
+
+// TextRun field addresses in field-name order: font, handle, height, width.
+const TEXT_RUN = [64, 68, 76, 72];
 
 const source = fs.readFileSync(new URL("../game.js", import.meta.url), "utf8");
 
@@ -70,19 +73,31 @@ export async function loadRuntime(game, options = {}) {
       width: 0, height: 0, getContext: kind => kind === "2d" ? context2d : null
     } : {},
   };
+  // Writes game.strings[id] into linear memory (as the compiler lays out a
+  // literal: {length, char_length} then the bytes) and returns the four
+  // argument words (data, len, lengthAddr, charLengthAddr).
+  const words = id => {
+    const text = game.strings?.[id] ?? "";
+    const bytes = new TextEncoder().encode(text);
+    const header = 1024 + id * 256;
+    const view = new DataView(memory.buffer);
+    view.setInt32(header, bytes.length, true);
+    view.setInt32(header + 4, [...text].length, true);
+    new Uint8Array(memory.buffer, header + 8, bytes.length).set(bytes);
+    return [header + 8, bytes.length, header, header + 4];
+  };
   const instance = {
     exports: {
       memory,
       ...options.exports,
-      __stasis_global_get_i32: hash => options.globalGetI32?.(hash) ?? 0,
-      main: () => { options.main?.(env, memory); return 0; },
-      tick: () => { options.tick?.(env, memory); return 0; },
-      render: () => { options.render?.(env, memory); return 0; },
+      main: () => { options.main?.(env, memory, words); return 0; },
+      tick: () => { options.tick?.(env, memory, words); return 0; },
+      render: () => { options.render?.(env, memory, words); return 0; },
     }
   };
   installCollectionViewAbi(game, instance.exports, {
-    packageVersion: options.collectionViewAbiVersion ?? game.collectionViewAbiVersion ?? 2,
-    wasmVersion: options.wasmCollectionViewAbiVersion ?? 2,
+    packageVersion: options.collectionViewAbiVersion ?? game.collectionViewAbiVersion ?? COLLECTION_VIEW_ABI_VERSION,
+    wasmVersion: options.wasmCollectionViewAbiVersion ?? COLLECTION_VIEW_ABI_VERSION,
     includeWasmExport: options.includeWasmCollectionViewAbi !== false,
     omitPackageVersion: options.omitCollectionViewAbiVersion === true,
   });
@@ -145,7 +160,7 @@ export async function loadRuntime(game, options = {}) {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(typeof env?.gfx_load_sprite, "function", errorBox.textContent);
   return {
-    env, memory, imageSources, measurements, animationFrames, addedFonts, fontSources,
+    env, memory, words, imageSources, measurements, animationFrames, addedFonts, fontSources,
     document, errorBox, runtimePromise, contextState,
     runFrame(timestamp = 0) {
       const callback = frameCallbacks.shift();
@@ -164,19 +179,19 @@ test("web asset paths normalize fallback values and preserve explicit overrides"
       "4": "../assets/explicit-empty.png",
     },
   };
-  const { env, imageSources } = await loadRuntime(game);
+  const { env, words, imageSources } = await loadRuntime(game);
 
-  env.gfx_load_sprite(1);
+  env.gfx_load_sprite(...words(1));
   game.assets = {};
   game.asset_urls = { "assets/empty-map.png": "assets/hashed/empty-map.png?hash=empty" };
-  env.gfx_load_sprite(2);
+  env.gfx_load_sprite(...words(2));
   game.assets = {
     "assets/override.png": "assets/packed/override-123.png",
     "assets/explicit-empty.png": "",
   };
   game.asset_urls["assets/override.png"] = "assets/hashed/override.png?hash=asset-url";
-  env.gfx_load_sprite(3);
-  env.gfx_load_sprite(4);
+  env.gfx_load_sprite(...words(3));
+  env.gfx_load_sprite(...words(4));
 
   assert.deepEqual(imageSources, [
     "assets/missing-map.png",
@@ -204,8 +219,8 @@ test("release metadata projection does not affect loading paths or fallback", as
     ...base, asset_metadata: { "assets/sprite.svg": { ...retained, ...auditOnly } }
   });
 
-  projected.env.gfx_load_sprite(1);
-  diagnostic.env.gfx_load_sprite(1);
+  projected.env.gfx_load_sprite(...projected.words(1));
+  diagnostic.env.gfx_load_sprite(...diagnostic.words(1));
   assert.deepEqual(projected.imageSources, diagnostic.imageSources);
   assert.deepEqual(projected.imageSources, ["assets/prepared/sprite.svg"]);
 });
@@ -224,12 +239,12 @@ test("web rooted sprite and font paths use package-relative asset keys", async (
       "assets/rooted.ttf": "assets/packed/rooted-456.ttf",
     },
   };
-  const { env, imageSources, fontSources } = await loadRuntime(game);
+  const { env, words, imageSources, fontSources } = await loadRuntime(game);
 
-  env.gfx_load_sprite(1);
-  env.gfx_load_sprite(2);
-  env.load_font(3, 20);
-  env.gfx_load_sprite(4);
+  env.gfx_load_sprite(...words(1));
+  env.gfx_load_sprite(...words(2));
+  env.load_font(...words(3), 20);
+  env.gfx_load_sprite(...words(4));
 
   assert.deepEqual(imageSources, [
     "assets/rooted-fallback.png",
@@ -244,34 +259,25 @@ test("web measure_text uses the registered Canvas font and string handle", async
     memory: {},
     strings: { "1": "marble" },
   };
-  const { env, measurements } = await loadRuntime(game);
+  const { env, words, measurements } = await loadRuntime(game);
 
-  const font = env.load_font(7, 20);
+  const font = env.load_font(...words(7), 20);
   assert.equal(typeof env.measure_text, "function");
-  assert.equal(env.measure_text(font, 1), 42);
+  assert.equal(env.measure_text(font, ...words(1)), 42);
   assert.deepEqual(measurements, [{ font: "20px stasis-font-1", value: "marble" }]);
 });
 
 test("web cached text matches native pixel-height metrics before the first frame", async () => {
   const game = {
     memory: {
-      "run.font": { offset: 0, length: 1, stride: 4, type_id: 1 },
-      "run.handle": { offset: 4, length: 1, stride: 4, type_id: 1 },
-      "run.width": { offset: 8, length: 1, stride: 4, type_id: 2 },
-      "run.height": { offset: 12, length: 1, stride: 4, type_id: 2 },
-    },
-    views: {
-      "101": {
-        font: "run.font", handle: "run.handle", width: "run.width", height: "run.height",
-      },
     },
     strings: { "1": "assets/font.ttf", "2": "GAMBIT GUARD" },
   };
   let loadedFont = 0;
   const result = await loadRuntime(game, {
-    main: env => {
-      loadedFont = env.load_font(1, 24);
-      assert.equal(env.stasis_jit_text_run_load_from(101, 0, 1, loadedFont, 2), 1);
+    main: (env, _memory, words) => {
+      loadedFont = env.load_font(...words(1), 24);
+      assert.equal(env.stasis_jit_text_run_load(...TEXT_RUN, loadedFont, ...words(2)), 1);
     },
     measureText: metrics => {
       assert.equal(metrics.textBaseline, "alphabetic");
@@ -286,10 +292,10 @@ test("web cached text matches native pixel-height metrics before the first frame
   await result.runtimePromise;
 
   const view = new DataView(result.memory.buffer);
-  assert.equal(view.getInt32(0, true), loadedFont);
-  assert.ok(view.getInt32(4, true) > 0);
-  assert.equal(view.getFloat32(8, true), 139.25);
-  assert.ok(Math.abs(view.getFloat32(12, true) - 18.038856) < 0.0001);
+  assert.equal(view.getInt32(64, true), loadedFont);
+  assert.ok(view.getInt32(68, true) > 0);
+  assert.equal(view.getFloat32(72, true), 139.25);
+  assert.ok(Math.abs(view.getFloat32(76, true) - 18.038856) < 0.0001);
   assert.deepEqual(result.measurements.map(({ font, value }) => ({ font, value })), [
     { font: "1000px stasis-font-1", value: "Mg" },
     { font: "17.595307917888565px stasis-font-1", value: "GAMBIT GUARD" },
@@ -301,7 +307,7 @@ test("web startup fails visibly when a declared font cannot load", async () => {
     memory: {},
     strings: { "7": "assets/missing.ttf" },
   }, {
-    main: env => env.load_font(7, 20),
+    main: (env, _memory, words) => env.load_font(...words(7), 20),
     fontLoad: () => Promise.reject(new Error("font fetch failed")),
   });
   await assert.rejects(result.runtimePromise, /font fetch failed/);
@@ -320,9 +326,9 @@ test("web startup waits for every FontFace load before the fonts-ready signal", 
     memory: {},
     strings: { "7": "assets/first.ttf", "8": "assets/second.ttf" },
   }, {
-    main: env => {
-      env.load_font(7, 20);
-      env.load_font(8, 24);
+    main: (env, _memory, words) => {
+      env.load_font(...words(7), 20);
+      env.load_font(...words(8), 24);
     },
     fontLoad: font => new Promise(resolve => releases.push(() => resolve(font))),
     fontsReady: Promise.resolve().then(() => { fontsReadyResolved = true; }),
@@ -340,7 +346,7 @@ test("web startup waits for every FontFace load before the fonts-ready signal", 
   assert.equal(afterFontsResolve.addedFonts.length, 2);
 });
 
-test("web startup reaches main only when package and Wasm collection-view ABI v2 agree", async () => {
+test("web startup reaches main only when package and Wasm collection-view ABI agree", async () => {
   let mainCalls = 0;
   const result = await loadRuntime({ memory: {}, strings: {} }, {
     main: () => { mainCalls += 1; },
@@ -356,7 +362,7 @@ test("web startup rejects a missing package collection-view ABI before main", as
     main: () => { mainCalls += 1; },
     omitCollectionViewAbiVersion: true,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=2 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=3 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 
@@ -366,7 +372,7 @@ test("web startup rejects a mismatched package collection-view ABI before main",
     main: () => { mainCalls += 1; },
     collectionViewAbiVersion: 1,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=2 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=1 wasm=3 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 
@@ -376,7 +382,7 @@ test("web startup rejects a missing Wasm collection-view ABI export before main"
     main: () => { mainCalls += 1; },
     includeWasmCollectionViewAbi: false,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=2 wasm=0 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=3 wasm=0 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 
@@ -386,7 +392,7 @@ test("web startup rejects a mismatched Wasm collection-view ABI before main", as
     main: () => { mainCalls += 1; },
     wasmCollectionViewAbiVersion: 1,
   });
-  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=2 wasm=1 runtime=2/);
+  await assert.rejects(result.runtimePromise, /collection view ABI mismatch: package=3 wasm=1 runtime=3/);
   assert.equal(mainCalls, 0);
 });
 
@@ -451,9 +457,9 @@ test("web loading progress advances as each startup asset settles and fills only
     strings: { "7": "assets/first.ttf", "8": "assets/second.ttf" },
   }, {
     elements: progress.elements,
-    main: env => {
-      env.load_font(7, 20);
-      env.load_font(8, 24);
+    main: (env, _memory, words) => {
+      env.load_font(...words(7), 20);
+      env.load_font(...words(8), 24);
     },
     fontLoad: font => new Promise(resolve => releases.push(() => resolve(font))),
   });
@@ -491,10 +497,10 @@ test("web loading progress measures one-at-a-time requests against the packaged 
   }, {
     elements: progress.elements,
     imageDecode: () => new Promise((_resolve, reject) => decodes.push(reject)),
-    tick: env => {
+    tick: (env, _memory, words) => {
       ticks += 1;
-      if (ticks === 1) env.stasis_jit_asset_request_sprite(7, 32, 32);
-      if (ticks === 3) env.stasis_jit_asset_request_sprite(8, 32, 32);
+      if (ticks === 1) env.stasis_jit_asset_request_sprite(...words(7), 32, 32);
+      if (ticks === 3) env.stasis_jit_asset_request_sprite(...words(8), 32, 32);
     },
   });
   await runtime.runtimePromise;
@@ -542,10 +548,10 @@ test("web loading shell stays up while assets requested from early ticks are out
   }, {
     elements: progress.elements,
     imageDecode: () => new Promise((_resolve, reject) => decodes.push(reject)),
-    tick: env => {
+    tick: (env, _memory, words) => {
       ticks += 1;
-      if (ticks === 2) task = env.stasis_jit_asset_request_sprite(7, 32, 32);
-      if (ticks === 7) lateTask = env.stasis_jit_asset_request_sprite(8, 32, 32);
+      if (ticks === 2) task = env.stasis_jit_asset_request_sprite(...words(7), 32, 32);
+      if (ticks === 7) lateTask = env.stasis_jit_asset_request_sprite(...words(8), 32, 32);
     },
   });
   await runtime.runtimePromise;

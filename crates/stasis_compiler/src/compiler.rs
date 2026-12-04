@@ -10,7 +10,9 @@ use crate::data_flow::{
 use crate::frontend::body_parser::{find_struct_literal, parse_simple_statements_with_debug};
 use crate::frontend::indexer::{hash_text, index_file_with_diagnostic, IndexedCallDependency};
 use crate::frontend::module_graph::ModuleGraph;
-use crate::frontend::types::{TypeId, TypeTable, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8};
+use crate::frontend::types::{
+    TypeId, TypeTable, TYPE_ID_I64, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8,
+};
 use crate::identity::{overload_discriminator, FnId, SymbolId};
 use crate::ir::hir::{
     AssignTarget, DebugStatement, FunctionHIR, ParsedSimpleStatements, ResolvedCallTarget,
@@ -1167,6 +1169,7 @@ impl Compiler {
                     match parse_simple_statements_with_debug(body, &mut self.types, literals) {
                         Ok(artifacts) => artifacts,
                         Err(message) => {
+                            let message = self.types.with_declared_type_names(&message);
                             let function = function.clone();
                             self.record_function_diagnostic(&function, &message);
                             if let Some(diagnostic) = self.last_source_diagnostic.as_mut() {
@@ -1655,7 +1658,12 @@ impl Compiler {
                 .params
                 .iter()
                 .chain(std::iter::once(&candidate.return_type))
-                .any(|type_id| matches!(*type_id, TYPE_ID_U8 | TYPE_ID_U16 | TYPE_ID_U32));
+                .any(|type_id| {
+                    matches!(
+                        *type_id,
+                        TYPE_ID_U8 | TYPE_ID_U16 | TYPE_ID_U32 | TYPE_ID_I64
+                    )
+                });
             if converts_at_the_call && candidate.requires_contract.is_none() {
                 continue;
             }

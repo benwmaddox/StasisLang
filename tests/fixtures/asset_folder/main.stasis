@@ -22,6 +22,12 @@ function main(): i32 {
     }
     let badge: string = FOLDERS.BADGES.path(1);
     print_path(badge);
+    if (badge != "assets/badges/badge_b.png") {
+        return 1;
+    }
+    if (STICKERS.path(1) != "assets/stickers/cat.png") {
+        return 2;
+    }
     return STICKERS.count() * 40 + FOLDERS.BADGES.count() * 10 + evaluations;
 }
 

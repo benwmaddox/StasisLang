@@ -140,8 +140,8 @@ class AndroidEmulatorSeamContractTests(unittest.TestCase):
         self.assertIn('strcmp(test_id, "ANDROID-GENERICS")', self.android_assets_bridge)
         self.assertIn("index != -1 && index != 2", self.android_assets_bridge)
         self.assertIn('"STASIS_ANDROID_GENERICS_BOUNDS_INDEX"', self.mobile_main)
-        self.assertIn('"generics_collections_digest_value"', self.mobile_main)
-        self.assertIn('"math_oracle_raw_digest_value"', self.mobile_main)
+        self.assertIn("seam_global(generics_collections_digest_value)", self.mobile_main)
+        self.assertIn("seam_global(math_oracle_raw_digest_value)", self.mobile_main)
         self.assertIn("android-generics-collections-evidence", self.workflow)
         self.assertIn("x86_64 emulator", self.generics_readme)
         self.assertIn("ANDROID-GENERICS", self.shell_readme)
@@ -340,13 +340,13 @@ class AndroidEmulatorSeamContractTests(unittest.TestCase):
         )
         self.assertIn("validate_android_numeric_text_acceptance", self.release_runner)
         self.assertIn(
-            'stasis_jit_global_u8_array_ptr(\n        hash_global_path("numeric_text_receipt")',
+            "bytes = stasis_state_array__numeric_text_receipt;",
             self.mobile_main,
         )
-        self.assertIn('seam_i32("numeric_text_receipt.length")', self.mobile_main)
-        self.assertIn('seam_i32("numeric_text_receipt.max_length")', self.mobile_main)
+        self.assertIn("seam_global(numeric_text_receipt__length)", self.mobile_main)
+        self.assertIn("seam_global(numeric_text_receipt__max_length)", self.mobile_main)
         self.assertIn(
-            'seam_i32("numeric_text_negative_zero_verified") != 1',
+            "seam_global(numeric_text_negative_zero_verified) != 1",
             self.mobile_main,
         )
         self.assertIn("1.0 / negative_zero < 0.0", self.numeric_text_sample)
@@ -748,8 +748,8 @@ class AndroidEmulatorSeamContractTests(unittest.TestCase):
         self.assertLess(step, telemetry)
         self.assertLess(telemetry, frame_marker)
         telemetry_block = source[telemetry:frame_marker]
-        self.assertIn('seam_i32("seam_audio_handle") > 0', telemetry_block)
-        self.assertIn('seam_i32("seam_voice_handle") > 0', telemetry_block)
+        self.assertIn("seam_global(seam_audio_handle) > 0", telemetry_block)
+        self.assertIn("seam_global(seam_voice_handle) > 0", telemetry_block)
         self.assertIn("collect_it021_audio_telemetry();", telemetry_block)
         self.assertIn("seam_it021_audio_collected = 1;", telemetry_block)
         self.assertEqual(1, source.count("collect_it021_audio_telemetry();"))

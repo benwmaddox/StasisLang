@@ -51,13 +51,125 @@ pub struct StateMigrationStep {
 #[derive(Debug)]
 struct CapturedMigrationState {
     scalars: Vec<(String, JitScalarValue)>,
-    collections: Vec<(String, String, Vec<JitScalarValue>)>,
+    collections: Vec<(String, String, CapturedLane)>,
 }
 
 #[derive(Debug)]
 struct CapturedRuntimeState {
     scalars: Vec<(String, JitScalarValue)>,
-    collections: Vec<(String, String, Vec<JitScalarValue>)>,
+    collections: Vec<(String, String, CapturedLane)>,
+}
+
+/// One captured array lane, stored at its element width so a snapshot costs
+/// what the state costs (a `u8` element is one byte, not a tagged scalar).
+#[derive(Debug)]
+enum CapturedLane {
+    Bool(Vec<bool>),
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+    /// A lane whose storage type is not a builtin scalar name.
+    Tagged(Vec<JitScalarValue>),
+}
+
+impl CapturedLane {
+    fn for_storage_type(storage_type_name: &str) -> Self {
+        match storage_type_name {
+            "bool" => Self::Bool(Vec::new()),
+            "u8" => Self::U8(Vec::new()),
+            "u16" => Self::U16(Vec::new()),
+            "i32" => Self::I32(Vec::new()),
+            "u32" => Self::U32(Vec::new()),
+            "f32" => Self::F32(Vec::new()),
+            "f64" => Self::F64(Vec::new()),
+            _ => Self::Tagged(Vec::new()),
+        }
+    }
+
+    fn element_bytes(&self) -> usize {
+        match self {
+            Self::Bool(_) | Self::U8(_) => 1,
+            Self::U16(_) => 2,
+            Self::I32(_) | Self::U32(_) | Self::F32(_) => 4,
+            Self::F64(_) => 8,
+            Self::Tagged(_) => std::mem::size_of::<JitScalarValue>(),
+        }
+    }
+
+    fn reserve(&mut self, elements: usize) {
+        match self {
+            Self::Bool(values) => values.reserve_exact(elements),
+            Self::U8(values) => values.reserve_exact(elements),
+            Self::U16(values) => values.reserve_exact(elements),
+            Self::I32(values) => values.reserve_exact(elements),
+            Self::U32(values) => values.reserve_exact(elements),
+            Self::F32(values) => values.reserve_exact(elements),
+            Self::F64(values) => values.reserve_exact(elements),
+            Self::Tagged(values) => values.reserve_exact(elements),
+        }
+    }
+
+    fn push(&mut self, value: JitScalarValue) -> Result<(), String> {
+        match (&mut *self, value) {
+            (Self::Bool(values), JitScalarValue::Bool(value)) => values.push(value),
+            (Self::U8(values), JitScalarValue::U8(value)) => values.push(value),
+            (Self::U16(values), JitScalarValue::U16(value)) => values.push(value),
+            (Self::I32(values), JitScalarValue::I32(value)) => values.push(value),
+            (Self::U32(values), JitScalarValue::U32(value)) => values.push(value),
+            (Self::F32(values), JitScalarValue::F32(value)) => values.push(value),
+            (Self::F64(values), JitScalarValue::F64(value)) => values.push(value),
+            (Self::Tagged(values), value) => values.push(value),
+            (lane, value) => {
+                return Err(format!(
+                    "captured {} value does not match its {}-byte state lane",
+                    value.type_name(),
+                    lane.element_bytes()
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Bool(values) => values.len(),
+            Self::U8(values) => values.len(),
+            Self::U16(values) => values.len(),
+            Self::I32(values) => values.len(),
+            Self::U32(values) => values.len(),
+            Self::F32(values) => values.len(),
+            Self::F64(values) => values.len(),
+            Self::Tagged(values) => values.len(),
+        }
+    }
+
+    fn value(&self, index: usize) -> JitScalarValue {
+        match self {
+            Self::Bool(values) => JitScalarValue::Bool(values[index]),
+            Self::U8(values) => JitScalarValue::U8(values[index]),
+            Self::U16(values) => JitScalarValue::U16(values[index]),
+            Self::I32(values) => JitScalarValue::I32(values[index]),
+            Self::U32(values) => JitScalarValue::U32(values[index]),
+            Self::F32(values) => JitScalarValue::F32(values[index]),
+            Self::F64(values) => JitScalarValue::F64(values[index]),
+            Self::Tagged(values) => values[index],
+        }
+    }
+}
+
+/// Adds `elements` values of `element_bytes` each to a snapshot size.
+fn add_snapshot_bytes(
+    total: usize,
+    elements: usize,
+    element_bytes: usize,
+) -> Result<usize, String> {
+    elements
+        .checked_mul(element_bytes)
+        .and_then(|bytes| total.checked_add(bytes))
+        .ok_or_else(|| "runtime state snapshot size overflow".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -542,24 +654,22 @@ fn capture_runtime_state(
                         collection.path.clone(),
                         field.field.clone(),
                         capacity,
+                        CapturedLane::for_storage_type(field.storage_type_name()),
                     ));
                 }
             }
         }
     }
-    let value_count = collection_sources.iter().try_fold(
-        scalar_sources.len(),
-        |total, (_, path, _, capacity)| {
-            let capacity = usize::try_from(*capacity)
-                .map_err(|_| format!("collection '{path}' has negative capacity {capacity}"))?;
-            total
-                .checked_add(capacity)
-                .ok_or_else(|| "runtime state snapshot value count overflow".to_string())
+    let required_bytes = collection_sources.iter().try_fold(
+        add_snapshot_bytes(
+            0,
+            scalar_sources.len(),
+            std::mem::size_of::<JitScalarValue>(),
+        )?,
+        |total, (_, _, _, capacity, lane)| {
+            add_snapshot_bytes(total, *capacity as usize, lane.element_bytes())
         },
     )?;
-    let required_bytes = value_count
-        .checked_mul(std::mem::size_of::<JitScalarValue>())
-        .ok_or_else(|| "runtime state snapshot size overflow".to_string())?;
     if required_bytes > max_bytes {
         return Err(format!(
             "live runtime snapshot requires {required_bytes} bytes; limit is {max_bytes} bytes"
@@ -571,8 +681,8 @@ fn capture_runtime_state(
         .map(|(source, path)| source.read_global_scalar(&path).map(|value| (path, value)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut collections = Vec::new();
-    for (source, path, field, capacity) in collection_sources {
-        let mut values = Vec::with_capacity(capacity as usize);
+    for (source, path, field, capacity, mut values) in collection_sources {
+        values.reserve(capacity as usize);
         for index in 0..capacity {
             let index = i32::try_from(index).map_err(|_| {
                 format!(
@@ -580,7 +690,7 @@ fn capture_runtime_state(
                     path, field
                 )
             })?;
-            values.push(source.read_global_collection_scalar(&path, &field, index)?);
+            values.push(source.read_global_collection_scalar(&path, &field, index)?)?;
         }
         collections.push((path, field, values));
     }
@@ -608,8 +718,13 @@ fn restore_runtime_state(
         } else {
             candidate
         };
-        for (index, value) in values.iter().copied().enumerate() {
-            target.write_global_collection_scalar(path, field, index as i32, value)?;
+        for index in 0..values.len() {
+            target.write_global_collection_scalar(
+                path,
+                field,
+                index as i32,
+                values.value(index),
+            )?;
         }
     }
     Ok(())
@@ -704,16 +819,17 @@ fn capture_migration_state(
     preview: &StateMigrationPreview,
     max_bytes: usize,
 ) -> Result<CapturedMigrationState, String> {
-    let copied_values = preview
+    let required_bytes = preview
         .migration_steps
         .iter()
         .filter(|step| step.kind == StateMigrationStepKind::Copy)
-        .map(|step| step.elements as usize)
-        .try_fold(0usize, |total, count| total.checked_add(count))
-        .ok_or_else(|| "state migration value count overflow".to_string())?;
-    let required_bytes = copied_values
-        .checked_mul(std::mem::size_of::<JitScalarValue>())
-        .ok_or_else(|| "state migration snapshot size overflow".to_string())?;
+        .try_fold(0usize, |total, step| {
+            let element_bytes = match step.field {
+                Some(_) => CapturedLane::for_storage_type(&step.type_name).element_bytes(),
+                None => std::mem::size_of::<JitScalarValue>(),
+            };
+            add_snapshot_bytes(total, step.elements as usize, element_bytes)
+        })?;
     if required_bytes > max_bytes {
         return Err(format!(
             "state migration requires {required_bytes} bytes, exceeding the {max_bytes}-byte live limit"
@@ -727,13 +843,14 @@ fn capture_migration_state(
             continue;
         }
         if let Some(field) = step.field.as_deref() {
-            let mut values = Vec::with_capacity(step.elements as usize);
+            let mut values = CapturedLane::for_storage_type(&step.type_name);
+            values.reserve(step.elements as usize);
             for index in step.start_index..step.start_index.saturating_add(step.elements) {
                 values.push(active.read_global_collection_scalar(
                     &step.path,
                     field,
                     index as i32,
-                )?);
+                )?)?;
             }
             collections.push((step.path.clone(), field.to_string(), values));
         } else {
@@ -759,7 +876,7 @@ fn apply_migration_state(
     let collections = captured
         .collections
         .iter()
-        .map(|(path, field, values)| ((path.as_str(), field.as_str()), values.as_slice()))
+        .map(|(path, field, values)| ((path.as_str(), field.as_str()), values))
         .collect::<BTreeMap<_, _>>();
 
     for step in &preview.migration_steps {
@@ -794,12 +911,12 @@ fn apply_migration_state(
                         values.len()
                     ));
                 }
-                for (offset, value) in values.iter().copied().enumerate() {
+                for offset in 0..values.len() {
                     incoming.write_global_collection_scalar(
                         &step.path,
                         field,
                         step.start_index as i32 + offset as i32,
-                        value,
+                        values.value(offset),
                     )?;
                 }
             }
@@ -1204,7 +1321,12 @@ mod tests {
 
         // This deliberately non-dereferenceable pointer represents an unrelated host bridge
         // registration. A generation-scoped transaction must never inspect or restore it.
-        stasis_dynload::register_global_i32_array(0x5a17_5a17, 0, 1usize as *mut i32, 2);
+        stasis_dynload::register_global_i32_array(
+            stasis_dynload::StateName::of("unrelated_host_bridge"),
+            stasis_dynload::StateName::NONE,
+            1usize as *mut i32,
+            2,
+        );
         let accepted = activate_candidate_transactionally(
             Some(&active),
             &candidate,
@@ -1242,10 +1364,7 @@ mod tests {
 
         // A preexisting fallback value is preserved by provisioning. The migration
         // Initialize step must still apply the incoming declaration default.
-        stasis_dynload::stasis_jit_global_i32_store(
-            crate::backend::emit::hash_global_path("game.bonus"),
-            3,
-        );
+        stasis_dynload::stasis_jit_global_i32_store(stasis_dynload::StateName::of("game.bonus"), 3);
         let accepted = activate_candidate_transactionally(
             Some(&active),
             &candidate,
@@ -1285,10 +1404,7 @@ mod tests {
             None,
         )
         .expect("plan added field migration");
-        stasis_dynload::stasis_jit_global_i32_store(
-            crate::backend::emit::hash_global_path("game.bonus"),
-            5,
-        );
+        stasis_dynload::stasis_jit_global_i32_store(stasis_dynload::StateName::of("game.bonus"), 5);
 
         let accepted = activate_candidate_transactionally(
             Some(&active),
@@ -1511,6 +1627,103 @@ mod tests {
             Ok(JitScalarValue::I32(0)),
             "the candidate-only lane is restored into the candidate generation"
         );
+    }
+
+    fn required_snapshot_bytes(active: &JitProcess, candidate: &JitProcess) -> usize {
+        let error = capture_runtime_state(active, candidate, 0)
+            .expect_err("a zero-byte limit reports the required size");
+        error
+            .strip_prefix("live runtime snapshot requires ")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("unexpected limit diagnostic: {error}"))
+    }
+
+    #[test]
+    fn runtime_snapshot_costs_each_array_lane_its_element_width() {
+        // Six u8[32768] fields are 196608 bytes of state. Capturing each
+        // element as a tagged scalar charged 16 bytes apiece (3.1 MB).
+        let lanes = |fields: usize, element: &str| {
+            let decl: String = (0..fields)
+                .map(|index| format!("lane{index}: {element}[32768]; "))
+                .collect();
+            let source = format!(
+                "struct World {{ {decl}tick: i32; }}
+global world: World;
+function main(): i32 {{ return world.tick; }}
+"
+            );
+            let mut active = JitProcess::new();
+            active.upsert_file("world.stasis", source);
+            active.compile().expect("compile array lanes");
+            let candidate = active.staged_candidate();
+            required_snapshot_bytes(&active, &candidate)
+        };
+        let base = lanes(0, "u8");
+        for (element, width) in [("u8", 1), ("u16", 2), ("i32", 4), ("f32", 4), ("f64", 8)] {
+            let per_lane = (lanes(6, element) - base) / 6;
+            let overhead = per_lane - 32768 * width;
+            assert!(
+                overhead <= 64,
+                "{element}[32768] lane costs {per_lane} bytes, expected about {}",
+                32768 * width
+            );
+        }
+    }
+
+    #[test]
+    fn large_u8_state_snapshots_and_restores_within_the_live_limit() {
+        // 600000 u8 elements fit the 8 MiB limit many times over, but
+        // exceeded it at 16 bytes per element.
+        let source = "struct World { cells: u8[600000]; tick: i32; }
+global world: World;
+function main(): i32 { return world.tick; }
+";
+        let mut active = JitProcess::new();
+        active.upsert_file("world.stasis", source);
+        active.compile().expect("compile large u8 state");
+        let candidate = active.staged_candidate();
+        let probes = [0, 1, 299_999, 599_999];
+        for index in probes {
+            active
+                .write_global_collection_scalar(
+                    "world.cells",
+                    "",
+                    index,
+                    JitScalarValue::U8((index % 251) as u8 + 1),
+                )
+                .expect("seed u8 lane");
+        }
+
+        let snapshot = capture_runtime_state(&active, &candidate, MAX_STATE_SNAPSHOT_BYTES)
+            .expect("600000 u8 elements fit the live snapshot limit");
+        for index in probes {
+            active
+                .write_global_collection_scalar("world.cells", "", index, JitScalarValue::U8(0))
+                .expect("mutate u8 lane");
+        }
+        restore_runtime_state(&active, &candidate, &snapshot).expect("restore u8 lane");
+        for index in probes {
+            assert_eq!(
+                active.read_global_collection_scalar("world.cells", "", index),
+                Ok(JitScalarValue::U8((index % 251) as u8 + 1))
+            );
+        }
+    }
+
+    #[test]
+    fn state_really_over_the_live_limit_is_still_refused() {
+        let oversized = "struct World { cells: i32[2200000]; }
+global world: World;
+function main(): i32 { return 0; }
+";
+        let mut active = JitProcess::new();
+        active.upsert_file("world.stasis", oversized);
+        active.compile().expect("compile oversized state");
+        let candidate = active.staged_candidate();
+        let error = capture_runtime_state(&active, &candidate, MAX_STATE_SNAPSHOT_BYTES)
+            .expect_err("8.8 MB of i32 state exceeds the live limit");
+        assert!(error.contains("limit is 8388608 bytes"), "{error}");
     }
 
     #[test]

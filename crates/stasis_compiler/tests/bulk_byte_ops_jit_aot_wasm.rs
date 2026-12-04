@@ -206,6 +206,10 @@ function main(): i32 {
     if (holder.label.index_of_byte(0, 40, 66) != 37) {
         return 905000;
     }
+    // A literal is a constant copy that byte operations may read.
+    if (index_of_byte("abc", 0, 3, 99) != 2) {
+        return 906000;
+    }
     return 0;
 }
 
@@ -228,10 +232,6 @@ function @host_export(trap_overflow) trap_overflow(): i32 {
 function @host_export(trap_fill_past_end) trap_fill_past_end(): i32 {
     data.fill_bytes(90, 7, 1);
     return 0;
-}
-
-function @host_export(trap_literal) trap_literal(): i32 {
-    return index_of_byte("abc", 0, 1, 97);
 }
 
 function @host_export(trap_copy_destination) trap_copy_destination(): i32 {
@@ -262,13 +262,12 @@ function @host_export(check_tail) check_tail(): i32 {
 }
 "#;
 
-const TRAPS: [&str; 8] = [
+const TRAPS: [&str; 7] = [
     "trap_negative_at",
     "trap_negative_count",
     "trap_past_end",
     "trap_overflow",
     "trap_fill_past_end",
-    "trap_literal",
     "trap_copy_destination",
     "trap_copy_source",
 ];
@@ -309,8 +308,19 @@ fn bulk_byte_ops_match_scalar_loops_in_node_wasm_without_imports() {
     wasm.upsert_file("memory.stasis", MEMORY_SOURCE);
     wasm.upsert_file("main.stasis", ORACLE_SOURCE);
     wasm.compile().expect("compile bulk byte oracle Wasm");
-    // `wasm-opt` rejects the instructions unless the module declares them.
+    // `wasm-opt` rejects the instructions unless the module declares them, and
+    // a declared section turns off multivalue unless it is listed too.
     assert!(declares_target_features(wasm.module_bytes()));
+    assert!(wasm
+        .module_bytes()
+        .windows(
+            b"+
+multivalue"
+                .len()
+        )
+        .any(|window| window
+            == b"+
+multivalue"));
     let mut plain = WasmProcess::new();
     plain.set_required_emit_roots(&["main".to_string()]);
     plain.upsert_file("main.stasis", "function main(): i32 { return 0; }\n");

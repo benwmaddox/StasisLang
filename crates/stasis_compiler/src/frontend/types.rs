@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub type TypeId = u16;
 pub const TYPE_ID_VOID: TypeId = 0;
@@ -9,6 +9,7 @@ pub const TYPE_ID_F64: TypeId = 4;
 pub const TYPE_ID_U8: TypeId = 5;
 pub const TYPE_ID_U16: TypeId = 6;
 pub const TYPE_ID_U32: TypeId = 7;
+pub const TYPE_ID_I64: TypeId = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GenericArgument {
@@ -26,6 +27,7 @@ enum BuiltinType {
     U8,
     U16,
     U32,
+    I64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -219,6 +221,7 @@ pub struct TypeTable {
     type_keys: Vec<TypeKey>,
     by_key: HashMap<TypeKey, TypeId>,
     source_type_origins: BTreeMap<String, SourceTypeOrigin>,
+    enum_types: BTreeSet<TypeId>,
 }
 
 impl TypeTable {
@@ -228,6 +231,7 @@ impl TypeTable {
             type_keys: Vec::new(),
             by_key: HashMap::new(),
             source_type_origins: BTreeMap::new(),
+            enum_types: BTreeSet::new(),
         };
         table.intern_builtin("void", BuiltinType::Void, 0);
         table.intern_builtin("i32", BuiltinType::I32, 4);
@@ -238,11 +242,21 @@ impl TypeTable {
         table.intern_builtin("u8", BuiltinType::U8, 1);
         table.intern_builtin("u16", BuiltinType::U16, 2);
         table.intern_builtin("u32", BuiltinType::U32, 4);
+        table.intern_builtin("i64", BuiltinType::I64, 8);
         table
     }
 
     pub fn resolve(&self, type_name: &str) -> Option<TypeId> {
         self.resolve_existing(type_name.trim())
+    }
+
+    /// Records that a named type is an enum, whose values are `i32`.
+    pub fn mark_enum(&mut self, type_id: TypeId) {
+        self.enum_types.insert(type_id);
+    }
+
+    pub fn is_enum(&self, type_id: TypeId) -> bool {
+        self.enum_types.contains(&type_id)
     }
 
     pub fn resolve_or_intern(&mut self, type_name: &str) -> Result<TypeId, String> {
@@ -494,6 +508,17 @@ impl TypeTable {
         source_type_origins: BTreeMap<String, SourceTypeOrigin>,
     ) {
         self.source_type_origins = source_type_origins;
+    }
+
+    /// `message` with generated type names replaced by their declared names.
+    pub(crate) fn with_declared_type_names(&self, message: &str) -> String {
+        let mut text = message.to_string();
+        for (generated, origin) in &self.source_type_origins {
+            if generated != &origin.name && text.contains(generated.as_str()) {
+                text = text.replace(generated.as_str(), &origin.name);
+            }
+        }
+        text
     }
 
     pub(crate) fn source_type_origin(&self, type_id: TypeId) -> Option<&SourceTypeOrigin> {
@@ -909,6 +934,7 @@ impl TypeTable {
     pub fn integer_width_bits(&self, type_id: TypeId) -> Option<u8> {
         match self.type_key(type_id)? {
             TypeKey::Builtin(BuiltinType::I32) => Some(32),
+            TypeKey::Builtin(BuiltinType::I64) => Some(64),
             _ => self.unsigned_integer_bits(type_id),
         }
     }
@@ -919,6 +945,10 @@ impl TypeTable {
         let Some(bits) = self.integer_width_bits(type_id) else {
             return false;
         };
+        if type_id == TYPE_ID_I64 {
+            // Every `i64` value is a representable literal.
+            return true;
+        }
         if self.unsigned_integer_bits(type_id).is_some() {
             value >= 0 && value <= (1_i64 << bits) - 1
         } else {
@@ -930,7 +960,11 @@ impl TypeTable {
         matches!(
             self.type_key(type_id),
             Some(TypeKey::Builtin(
-                BuiltinType::I32 | BuiltinType::U8 | BuiltinType::U16 | BuiltinType::U32
+                BuiltinType::I32
+                    | BuiltinType::U8
+                    | BuiltinType::U16
+                    | BuiltinType::U32
+                    | BuiltinType::I64
             ))
         )
     }
@@ -997,7 +1031,27 @@ impl TypeTable {
         {
             return false;
         }
+        // An array or text is an address, never a number, and its elements
+        // must match.
+        if self.is_array_or_text(target_type) || self.is_array_or_text(expression_type) {
+            return self.is_argument_compatible_with_param(expression_type, target_type)
+                || self.is_argument_compatible_with_param(target_type, expression_type);
+        }
         self.is_i32_abi_compatible(target_type) && self.is_i32_abi_compatible(expression_type)
+    }
+
+    pub(crate) fn is_array_or_text(&self, type_id: TypeId) -> bool {
+        self.type_info(type_id).is_some_and(|info| {
+            matches!(
+                info.category,
+                TypeCategory::ArrayFixed
+                    | TypeCategory::ArrayView
+                    | TypeCategory::AsciiFixed
+                    | TypeCategory::AsciiView
+                    | TypeCategory::Utf8Fixed
+                    | TypeCategory::Utf8View
+            )
+        })
     }
 }
 

@@ -134,7 +134,7 @@
     "guest_call_rule": "generated host exports may be invoked only from runtime-thread hooks"
   },
   "wasm_collection_view": {
-    "version": 2,
+    "version": 3,
     "package_field": "collectionViewAbiVersion",
     "wasm_export": "__stasis_collection_view_abi_version"
   },
