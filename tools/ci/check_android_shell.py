@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -374,7 +375,7 @@ def main() -> int:
     assert '"workshop_sample/"' in template_catalog
     assert "activeWorkshopTemplate" in activity
     assert "createWorkshopView" in activity
-    assert "installGameStatusOverlay(root, true)" in activity
+    assert "installGameStatusOverlay(root, !isPresentationBaselineCapture())" in activity
     assert "BuildConfig.STASIS_PUBLISHED_BUILD" not in activity
     assert "toggleBenchmarkHudFromPreview" in activity
     assert "MotionEvent.ACTION_POINTER_DOWN" in activity
@@ -960,6 +961,12 @@ def main() -> int:
     assert "setContentView(status)" not in activity
 
     release_activity = read("mobile/shells/android/app/src/main/java/com/stasislang/game/MainActivity.java")
+    # Games fill the screen: only cutouts and visible bars may shrink the canvas.
+    assert "return new GameSurface(context);" in release_activity
+    cleared_insets = release_activity.split(".setInsets(", 1)[1].split(", Insets.NONE)", 1)[0]
+    assert set(re.findall(r"Type\.(\w+)\(", cleared_insets)) == {
+        "systemGestures", "mandatorySystemGestures", "tappableElement",
+    }
     release_manifest_text = read("mobile/shells/android/app/src/main/AndroidManifest.xml")
     for template_token in (
         "@STASIS_NETWORK_PERMISSION@",

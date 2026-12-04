@@ -3,12 +3,14 @@ package @STASIS_PACKAGE_ID@;
 import android.content.res.AssetManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ComponentName;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.ActivityNotFoundException;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -21,6 +23,7 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -30,6 +33,7 @@ import com.stasislang.shell.StasisLoadingGate;
 import com.stasislang.shell.NetworkJoinPolicy;
 import com.stasislang.shell.StasisReplaySaf;
 import org.libsdl.app.SDLActivity;
+import org.libsdl.app.SDLSurface;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -857,6 +861,35 @@ public final class MainActivity extends SDLActivity {
         @Override
         public InputStream open(String path) throws IOException {
             return assets.open(path);
+        }
+    }
+
+    @Override
+    protected SDLSurface createSDLSurface(Context context) {
+        return new GameSurface(context);
+    }
+
+    /**
+     * Keeps the game clear of cutouts and visible system bars only. SDL also
+     * reserves edge-swipe zones and hidden bars, which cover nothing on screen.
+     */
+    private static final class GameSurface extends SDLSurface {
+        GameSurface(Context context) {
+            super(context);
+        }
+
+        @Override
+        public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+            WindowInsets visible = insets;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                visible = new WindowInsets.Builder(insets)
+                        .setInsets(WindowInsets.Type.systemGestures()
+                                | WindowInsets.Type.mandatorySystemGestures()
+                                | WindowInsets.Type.tappableElement(), Insets.NONE)
+                        .build();
+            }
+            super.onApplyWindowInsets(view, visible);
+            return insets;
         }
     }
 
