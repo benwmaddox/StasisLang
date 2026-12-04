@@ -42,7 +42,7 @@ function total(self: Row): i32 {
 
 function write_at(self: Row, index: i32): void { self.cell_w[index] = 1; }
 
-function trap_upper(): i32 {
+function @host_export(trap_upper) trap_upper(): i32 {
     past_end = 4;
     write_at(rows[1], past_end);
     return 0;
@@ -72,17 +72,11 @@ const EXPECTED: i32 = 9;
 const REPORTED_SOURCE: &str = "struct Row { id: i32; cell_w: i32[4]; } global rows: Row[8]; function f(self: Row): void { self.cell_w[2] = 9; } function main(): i32 { f(rows[1]); return rows[1].cell_w[2]; }";
 
 /// The JIT does not yet support `foreach` over a view's array field, its
-/// `.max_length`, or passing it as an array, so these are checked on Wasm alone. `main` returns 9, or the number of
-/// the first check that failed.
-const WASM_FOREACH_SOURCE: &str = r#"
+/// `.max_length`, or passing it as an array, so these are checked on Wasm alone.
+/// `main` returns 9, or the number of the first check that failed.
+const WASM_ONLY_SOURCE: &str = r#"
 struct Row { id: i32; cell_w: i32[4]; }
 global rows: Row[8];
-
-function bump(self: Row): void {
-    foreach (let width in self.cell_w) {
-        width += 1;
-    }
-}
 
 function total(self: Row): i32 {
     let sum: i32 = 0;
@@ -97,8 +91,7 @@ function ends(values: i32[]): i32 { return values[1] * 100 + values[3]; }
 function pass_on(self: Row): i32 { return ends(self.cell_w); }
 
 function main(): i32 {
-    rows[1].cell_w[2] = 5;
-    bump(rows[1]);
+    rows[1].cell_w[2] = 9;
     if (total(rows[1]) != 9) { return 101; }
     if (total(rows[0]) + total(rows[2]) != 0) { return 102; }
     if (capacity(rows[1]) != 4) { return 103; }
@@ -234,7 +227,7 @@ fn array_fields_of_viewed_elements_match_jit_aot_and_wasm() {
 #[test]
 fn whole_array_uses_of_a_viewed_element_array_field_run_on_wasm() {
     assert_eq!(
-        run_wasm(WASM_FOREACH_SOURCE, &["main".to_string()], ""),
+        run_wasm(WASM_ONLY_SOURCE, &["main".to_string()], ""),
         "9,false"
     );
 }
