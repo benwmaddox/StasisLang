@@ -1187,14 +1187,16 @@ pub(crate) fn required_image_decoders(paths: &[PathBuf]) -> Result<Vec<&'static 
             let entries = std::fs::read_dir(&path)
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
             for entry in entries {
-                let entry = entry
-                    .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+                let entry =
+                    entry.map_err(|error| format!("failed to read {}: {error}", path.display()))?;
                 pending.push(entry.path());
             }
         } else if path.is_file() {
             let mut header = Vec::with_capacity(12);
             std::fs::File::open(&path)
-                .and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 12), &mut header))
+                .and_then(|file| {
+                    std::io::Read::read_to_end(&mut std::io::Read::take(file, 12), &mut header)
+                })
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
             if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
                 needed.insert("jpg");

@@ -703,8 +703,9 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             0x01 | 0xD0..=0xD8 => at += 2,
             0xD9 | 0xDA => return None,
             _ => {
-                let length =
-                    usize::from(u16::from_be_bytes(bytes.get(at + 2..at + 4)?.try_into().ok()?));
+                let length = usize::from(u16::from_be_bytes(
+                    bytes.get(at + 2..at + 4)?.try_into().ok()?,
+                ));
                 if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
                     let size = bytes.get(at + 5..at + 9)?;
                     return Some((
@@ -2717,7 +2718,10 @@ mod header_size_tests {
             bytes
         };
         // Frame tag, start code, then 320 and 200 as 14-bit little endian.
-        let lossy = stream(b"VP8 ", &[0, 0, 0, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xC8, 0x00]);
+        let lossy = stream(
+            b"VP8 ",
+            &[0, 0, 0, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xC8, 0x00],
+        );
         assert_eq!(webp_dimensions(&lossy), Some((320, 200)));
         // Signature, then width - 1 and height - 1 packed as 14 bits each.
         let packed = (319_u32 | (199 << 14)).to_le_bytes();
