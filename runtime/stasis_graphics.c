@@ -616,6 +616,16 @@ STASIS_EXPORT void stasis_gfx_set_next_sprite_atlas_policy_v3(
         max_logical_height);
 }
 
+/* graphics.shrink_unused_sprites. Off keeps every raster at the largest size it
+ * was drawn, which games that prepare their art during loading rely on. */
+static int g_shrink_unused_sprites = 0;
+
+STASIS_EXPORT int stasis_gfx_set_shrink_unused_sprites(int enabled) {
+    if (enabled != 0 && enabled != 1) return 0;
+    g_shrink_unused_sprites = enabled;
+    return 1;
+}
+
 STASIS_EXPORT int stasis_gfx_set_sprite_atlas_page_size(int page_size) {
     if (!stasis_sprite_atlas_page_size_valid(page_size) || g_sprite_atlas_page_count != 0) {
         return 0;
@@ -8012,6 +8022,7 @@ static void stasis_note_sprite_sampling(SpriteEntry* entry, double step) {
 
 /* Gives back unused growth, one sprite per frame because each is a rebuild. */
 static void stasis_lower_unused_sprite_sampling(void) {
+    if (!g_shrink_unused_sprites) return;
     const uint64_t now = g_render_accepted_frames;
     SpriteEntry* stalest = NULL;
     for (int index = 0; index < g_sprite_capacity; index++) {
