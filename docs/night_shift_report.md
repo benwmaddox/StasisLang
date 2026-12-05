@@ -2698,3 +2698,17 @@ Good: zoom behavior is tested through submitted frames with a fixed recording
 surface. Bad: the full validation was rerun several times to discover setup
 needs one at a time. Adjustment: set up the CI-equivalent runtime and MSVC
 environment before the first full validation in a new worktree.
+
+## 2026-12-05: sprite shrinking is opt-in
+
+- Giving unused sprite growth back after 300 frames (#1031) undoes a loading
+  warm-up that draws each sheet at the closest zoom: sheets shrink and the first
+  zoom rebuilds them in play.
+- Shrinking is now off unless the project sets
+  `graphics.shrink_unused_sprites`. The value is carried to `stasis play`, the
+  packaged desktop launch file and shell, and the mobile shell, and each fails
+  if the runtime cannot honor it.
+- Quarter-octave growth steps stay on. For the warm-up in Gerbil Tower they add
+  about 30% to the warmed sheets at 1.2x density (203 MB to 264 MB, computed
+  from sheet sizes, not measured); none passes the 16M-pixel limit there. At
+  higher densities some sheets already passed it with exact sizes.

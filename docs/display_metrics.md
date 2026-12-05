@@ -154,8 +154,10 @@ coordinates, pivot, tint, alpha and order remain unchanged.
 In the native SDL runtime a requirement above 1x is rounded up to a
 quarter-octave step (1, 1.19, 1.41, 1.68, 2, 2.38 and so on; within 1/512 of a
 step counts as that step), so a moving camera zoom rebuilds a sheet a few times
-rather than on every frame. A sheet grows at once. When no draw has needed its
-current step for 300 accepted frames it is prepared again at the largest step
+rather than on every frame. A sheet grows at once and by default stays that
+large, so art drawn at its largest during loading is not rebuilt in play.
+A project that sets `graphics.shrink_unused_sprites` gives growth back: when no
+draw has needed its current step for 300 accepted frames it is prepared again at the largest step
 drawn in the later half of that time, or at 1x, one sheet per frame. A sheet
 that is not drawn at all returns to 1x the same way. A raster that falls to half
 its slot's area or less moves to a fitting slot, and only one empty shared page

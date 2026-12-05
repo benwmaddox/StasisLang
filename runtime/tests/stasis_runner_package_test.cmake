@@ -21,9 +21,32 @@ execute_process(
     OUTPUT_VARIABLE STDOUT
     ERROR_VARIABLE STDERR
 )
-if(NOT "${RESULT}" EQUAL 0 OR NOT "${STDOUT}" MATCHES "PACKAGED_RUNNER_OK")
+if(NOT "${RESULT}" EQUAL 0 OR NOT "${STDOUT}" MATCHES "PACKAGED_RUNNER_OK" OR
+   "${STDOUT}" MATCHES "PACKAGED_RUNNER_SHRINK_ENABLED")
     message(FATAL_ERROR "packaged runner failed (${RESULT})\nstdout=${STDOUT}\nstderr=${STDERR}")
 endif()
+
+function(run_shrink_case VALUE EXPECT_RESULT EXPECT_PATTERN)
+    file(WRITE "${TEST_ROOT}/package/game.launch"
+        "dll=${GAME_NAME}\nentry=main\nfps=60\nshrink_unused_sprites=${VALUE}\n")
+    execute_process(
+        COMMAND "../package/game"
+        WORKING_DIRECTORY "${TEST_ROOT}/caller"
+        TIMEOUT 30
+        RESULT_VARIABLE SHRINK_RESULT
+        OUTPUT_VARIABLE SHRINK_STDOUT
+        ERROR_VARIABLE SHRINK_STDERR
+    )
+    if(NOT "${SHRINK_RESULT}" EQUAL ${EXPECT_RESULT} OR
+       NOT "${SHRINK_STDOUT}${SHRINK_STDERR}" MATCHES "${EXPECT_PATTERN}")
+        message(FATAL_ERROR
+            "packaged runner shrink_unused_sprites=${VALUE} failed (${SHRINK_RESULT})\n"
+            "stdout=${SHRINK_STDOUT}\nstderr=${SHRINK_STDERR}")
+    endif()
+endfunction()
+
+run_shrink_case(1 0 "PACKAGED_RUNNER_SHRINK_ENABLED")
+run_shrink_case(yes 1 "invalid or duplicate shrink_unused_sprites")
 
 file(WRITE "${TEST_ROOT}/package/game.launch"
     "dll=${GAME_NAME}\nentry=main\nfps=60\nsprite_atlas_page_size=300\n")

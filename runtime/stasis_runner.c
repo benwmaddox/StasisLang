@@ -106,6 +106,7 @@ typedef void (*stasis_set_window_size_fn)(int width, int height);
 typedef int (*stasis_graphics_runtime_abi_version_fn)(void);
 typedef int (*stasis_graphics_set_asset_root_fn)(const char *path);
 typedef int (*stasis_graphics_set_sprite_atlas_page_size_fn)(int page_size);
+typedef int (*stasis_graphics_set_shrink_unused_sprites_fn)(int enabled);
 #if defined(STASIS_TEST_PRESENTATION_POISON_RUNNER) && !defined(_WIN32)
 typedef int (*stasis_test_poison_physical_target_fn)(int32_t *out_state, int32_t capacity);
 typedef int (*stasis_test_presentation_poison_target_kind_fn)(void);
@@ -556,7 +557,8 @@ static int stasis_try_load_launch_config(
     char *data_meta_out,
     size_t data_meta_out_cap,
     int *fps_out,
-    int *sprite_atlas_page_size_out)
+    int *sprite_atlas_page_size_out,
+    int *shrink_unused_sprites_out)
 {
     char self_path[2048];
     char launch_path[2080];
@@ -649,6 +651,10 @@ static int stasis_try_load_launch_config(
     if (sprite_atlas_page_size_out)
     {
         *sprite_atlas_page_size_out = 0;
+    }
+    if (shrink_unused_sprites_out)
+    {
+        *shrink_unused_sprites_out = 0;
     }
 
     while (fgets(line, sizeof(line), file))
@@ -761,6 +767,19 @@ static int stasis_try_load_launch_config(
                 *sprite_atlas_page_size_out = (int)page_size;
             }
             saw_sprite_atlas_page_size = 1;
+            continue;
+        }
+        if (strcmp(key, "shrink_unused_sprites") == 0)
+        {
+            /* Written only when the project enables it. */
+            if (strcmp(value, "1") != 0 || !shrink_unused_sprites_out || *shrink_unused_sprites_out)
+            {
+                fprintf(stderr, "error: invalid or duplicate shrink_unused_sprites in %s (expected 1)\n",
+                        launch_path);
+                fclose(file);
+                return 0;
+            }
+            *shrink_unused_sprites_out = 1;
             continue;
         }
     }
@@ -1881,6 +1900,7 @@ int main(int argc, char **argv)
     char launch_render_buf[512];
     int render_construction_lifecycle_version = 0;
     int launch_sprite_atlas_page_size = 0;
+    int launch_shrink_unused_sprites = 0;
     char launch_data_json_buf[2048];
     char launch_data_meta_buf[2048];
     int fps = 60;
@@ -2040,7 +2060,8 @@ int main(int argc, char **argv)
                 launch_data_meta_buf,
                 sizeof(launch_data_meta_buf),
                 &fps,
-                &launch_sprite_atlas_page_size))
+                &launch_sprite_atlas_page_size,
+                &launch_shrink_unused_sprites))
         {
             print_usage();
             return 1;
@@ -2221,6 +2242,18 @@ int main(int argc, char **argv)
             {
                 fprintf(stderr, "error: stasis_graphics.dll rejected sprite atlas page size %d\n",
                         launch_sprite_atlas_page_size);
+                FreeLibrary(lib);
+                return 1;
+            }
+        }
+        if (launch_shrink_unused_sprites)
+        {
+            stasis_graphics_set_shrink_unused_sprites_fn set_shrink =
+                (stasis_graphics_set_shrink_unused_sprites_fn)GetProcAddress(
+                    gfx, "stasis_gfx_set_shrink_unused_sprites");
+            if (!set_shrink || !set_shrink(1))
+            {
+                fprintf(stderr, "error: stasis_graphics.dll cannot shrink unused sprites\n");
                 FreeLibrary(lib);
                 return 1;
             }
@@ -3034,6 +3067,18 @@ int main(int argc, char **argv)
             {
                 fprintf(stderr, "error: packaged graphics runtime rejected sprite atlas page size %d\n",
                         launch_sprite_atlas_page_size);
+                dlclose(gfx_lib);
+                return 1;
+            }
+        }
+        if (launch_shrink_unused_sprites)
+        {
+            stasis_graphics_set_shrink_unused_sprites_fn set_shrink =
+                (stasis_graphics_set_shrink_unused_sprites_fn)dlsym(
+                    gfx_lib, "stasis_gfx_set_shrink_unused_sprites");
+            if (!set_shrink || !set_shrink(1))
+            {
+                fprintf(stderr, "error: packaged graphics runtime cannot shrink unused sprites\n");
                 dlclose(gfx_lib);
                 return 1;
             }

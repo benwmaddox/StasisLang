@@ -53,6 +53,10 @@ int stasis_image_decode_webp(const unsigned char *, size_t, unsigned char *, siz
 
 #define STASIS_SPRITE_ATLAS_PAGE_SIZE @STASIS_SPRITE_ATLAS_PAGE_SIZE@
 int stasis_gfx_set_sprite_atlas_page_size(int page_size);
+#define STASIS_SHRINK_UNUSED_SPRITES @STASIS_SHRINK_UNUSED_SPRITES@
+#if STASIS_SHRINK_UNUSED_SPRITES
+int stasis_gfx_set_shrink_unused_sprites(int enabled);
+#endif
 #if defined(__has_include)
 #if __has_include("published_replay_identity.h")
 #include "published_replay_identity.h"
@@ -960,6 +964,15 @@ int SDL_main(int argc, char **argv) {
         stasis_mobile_network_client_shutdown();
         return STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
     }
+#if STASIS_SHRINK_UNUSED_SPRITES
+    if (!stasis_gfx_set_shrink_unused_sprites(1)) {
+        stasis_host_report_runtime_error("Stasis rejected graphics.shrink_unused_sprites");
+        SDL_Log("Stasis rejected graphics.shrink_unused_sprites");
+        free(replay_bytes);
+        stasis_mobile_network_client_shutdown();
+        return STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
+    }
+#endif
 #if defined(STASIS_ENABLE_SEAM_TESTS)
     const char *seam_test_id = SDL_getenv("STASIS_SEAM_TEST_ID");
     seam_it021_audio = seam_test_id != NULL && strcmp(seam_test_id, "IT-021") == 0;

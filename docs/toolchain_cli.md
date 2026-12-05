@@ -183,6 +183,18 @@ transitions on suitable devices:
 This is a startup setting. It does not change font rasterization/legacy text-page sizing, sprite
 padding, draw order, or the render command ABI.
 
+Manifest-v2 `graphics.shrink_unused_sprites` (`true` or `false`, default `false`) applies to the
+native runtime in `stasis play` and packaged desktop and mobile builds. A sprite drawn above its
+logical size is prepared larger and by default stays that large. When enabled, growth that no draw
+has needed for 300 accepted frames is given back, one sprite per frame; the next draw at that size
+prepares it again on the presenting thread. Enable it where memory matters more than that pause,
+and leave it off for a game that prepares its largest sizes during loading. Web and the Android
+Workshop do not read it.
+
+```json
+"graphics": { "shrink_unused_sprites": true }
+```
+
 `vendor.stasis.hash_version` versions the hash contract independently of `manifest_version` and
 the selected toolchain release. New projects and `stasis vendor update` write version 2. A version 2
 digest includes slash-normalized relative paths in deterministic order. Valid UTF-8 files without

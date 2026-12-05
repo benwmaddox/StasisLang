@@ -623,6 +623,7 @@ static int g_shrink_unused_sprites = 0;
 STASIS_EXPORT int stasis_gfx_set_shrink_unused_sprites(int enabled) {
     if (enabled != 0 && enabled != 1) return 0;
     g_shrink_unused_sprites = enabled;
+    SDL_Log("Stasis unused sprite shrinking: %s", enabled ? "on" : "off");
     return 1;
 }
 

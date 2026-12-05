@@ -1995,6 +1995,7 @@ pub struct StasisGraphicsApi {
     stasis_host_get_latest_performance_metrics_v1: Option<usize>,
     stasis_gfx_submit_u8: usize,
     stasis_gfx_set_sprite_atlas_page_size: Option<usize>,
+    stasis_gfx_set_shrink_unused_sprites: Option<usize>,
     atlas_query_v1: Option<usize>,
     atlas_stage_v1: Option<usize>,
     atlas_commit_v1: Option<usize>,
@@ -2074,6 +2075,9 @@ impl StasisGraphicsApi {
         let stasis_gfx_set_sprite_atlas_page_size = lib
             .symbol_address("stasis_gfx_set_sprite_atlas_page_size")
             .ok();
+        let stasis_gfx_set_shrink_unused_sprites = lib
+            .symbol_address("stasis_gfx_set_shrink_unused_sprites")
+            .ok();
         let atlas_query_v1 = lib.symbol_address("stasis_gfx_sprite_atlas_query_v1").ok();
         let atlas_stage_v1 = lib
             .symbol_address("stasis_gfx_sprite_atlas_stage_plan_v1")
@@ -2130,6 +2134,7 @@ impl StasisGraphicsApi {
             stasis_host_get_latest_performance_metrics_v1,
             stasis_gfx_submit_u8,
             stasis_gfx_set_sprite_atlas_page_size,
+            stasis_gfx_set_shrink_unused_sprites,
             atlas_query_v1,
             atlas_stage_v1,
             atlas_commit_v1,
@@ -2544,6 +2549,23 @@ impl StasisGraphicsApi {
             }
             Ok(())
         }
+    }
+
+    /// Asked for by `graphics.shrink_unused_sprites`; a runtime that cannot do it fails.
+    pub fn enable_shrink_unused_sprites(&self) -> Result<(), String> {
+        let Some(address) = self.stasis_gfx_set_shrink_unused_sprites else {
+            return Err(
+                "graphics runtime does not support graphics.shrink_unused_sprites".to_string(),
+            );
+        };
+        #[cfg(windows)]
+        let callback: extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(address) };
+        #[cfg(not(windows))]
+        let callback: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(address) };
+        if callback(1) == 0 {
+            return Err("graphics runtime rejected graphics.shrink_unused_sprites".to_string());
+        }
+        Ok(())
     }
 
     pub fn host_get_frame(&self, out_i32: &mut [i32], out_f32: &mut [f32]) -> Result<(), String> {
