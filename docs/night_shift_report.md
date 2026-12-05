@@ -2617,6 +2617,23 @@ the rejected copy forms in all three compilers.
 Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1249
 passed) before a final wording edit; the 7 new tests passed after it.
 
+## 2026-12-04: Local aliases of arrays of structs in the JIT and AOT
+
+- `let list: Rig[] = self.spare;` (also from a global array, a global path or
+  another array-of-structs local or parameter) now works in the JIT and AOT.
+  Wasm already did. The local holds the array's address and element count.
+- Assigning to such a local or parameter retargets it. Before, the JIT panicked
+  in Cranelift on a parameter.
+- `foreach` over a `T[]` local or parameter now works in the JIT and AOT, with
+  the loop bound and field addresses taken from the run-time count.
+- Behavior change on the web build: assigning to a name inside a `foreach` over
+  it is now a compile error, as in the JIT.
+- An untyped `let` of an array of structs is a diagnostic asking for the type.
+
+Verification: `struct_array_members_and_copy_jit_aot_wasm` (`alias_array` and
+two bounds traps in JIT, linked Windows AOT and Wasm; rejected forms in all
+three compilers) failed first.
+
 ## 2026-12-04: Optional JPEG and WebP sprite decoders
 
 - Sprites load JPEG and still WebP, recognized by content. A final Windows or

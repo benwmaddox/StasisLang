@@ -58,7 +58,7 @@ pub(crate) struct ForeachBinding {
     /// The collection the loop walks, as declared in source.
     pub(crate) collection_path: String,
     pub(crate) index_var: Variable,
-    pub(crate) len: i32,
+    pub(crate) len: ForeachLen,
     pub(crate) element_type: Option<TypeId>,
     pub(crate) struct_type_id: Option<TypeId>,
     pub(crate) field_types: BTreeMap<String, TypeId>,
@@ -76,6 +76,14 @@ pub(crate) enum ForeachCollectionHandle {
     /// A global collection, reached through its direct storage.
     Global,
     LocalVar(Variable),
+}
+
+/// The length of the walked collection, which places the fields of its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForeachLen {
+    Fixed(i32),
+    /// An array-of-structs parameter or local whose type gives no length.
+    Runtime(Variable),
 }
 
 pub(crate) type ForeachBindingMap = BTreeMap<String, ForeachBinding>;
@@ -3288,6 +3296,66 @@ pub(crate) fn emit_simple_statements(
                     }
                 }
 
+                // A local array of structs aliases its source: a base and a length.
+                if let Some(declared_type) = type_id.filter(|type_id| {
+                    struct_collection_element(*type_id, type_table, named_struct_field_types)
+                        .is_some()
+                }) {
+                    let [base, len] = emit_struct_array_alias_words(
+                        builder,
+                        name,
+                        declared_type,
+                        expression,
+                        values_by_name,
+                        runtime_call_refs,
+                        internal_calls,
+                        call_signatures,
+                        type_table,
+                        global_path_types,
+                        constant_values,
+                        collection_infos,
+                        named_struct_field_types,
+                        foreach_bindings,
+                    )?;
+                    let variable = declare_new_pointer_variable(builder, next_variable, base)?;
+                    let len_var =
+                        declare_new_variable(builder, next_variable, len, TYPE_ID_I32, type_table)?;
+                    values_by_name.insert(
+                        name.clone(),
+                        LocalBinding {
+                            var: variable,
+                            type_id: declared_type,
+                            struct_view: None,
+                            owned_fixed: None,
+                            array_view: None,
+                            struct_array_len: Some(len_var),
+                            proven_index_upper: None,
+                        },
+                    );
+                    continue;
+                }
+                if type_id.is_none()
+                    && try_emit_struct_collection_value(
+                        builder,
+                        expression,
+                        values_by_name,
+                        runtime_call_refs,
+                        internal_calls,
+                        call_signatures,
+                        type_table,
+                        global_path_types,
+                        constant_values,
+                        collection_infos,
+                        named_struct_field_types,
+                        foreach_bindings,
+                    )?
+                    .is_some()
+                {
+                    return Err(format!(
+                        "local '{name}' of an array of structs requires an explicit type"
+                    ));
+                }
+
                 if let Some(struct_view) = try_emit_struct_view_value(
                     builder,
                     expression,
@@ -3450,6 +3518,47 @@ pub(crate) fn emit_simple_statements(
                 op,
                 expression,
             } => {
+                // Assigning to a local or parameter array of structs retargets it.
+                if let AssignTarget::Local(name) = target {
+                    if let Some((local, len_var)) = values_by_name
+                        .get(name)
+                        .and_then(|local| Some((*local, local.struct_array_len?)))
+                    {
+                        if *op != AssignOp::Set {
+                            return Err(format!(
+                                "array of structs '{name}' only supports '=' assignment"
+                            ));
+                        }
+                        // The walk has already placed its fields by the old base and length.
+                        if foreach_bindings
+                            .values()
+                            .any(|walk| walk.collection_path == *name)
+                        {
+                            return Err(format!(
+                                "cannot assign to '{name}' inside a foreach over it"
+                            ));
+                        }
+                        let [base, len] = emit_struct_array_alias_words(
+                            builder,
+                            name,
+                            local.type_id,
+                            expression,
+                            values_by_name,
+                            runtime_call_refs,
+                            internal_calls,
+                            call_signatures,
+                            type_table,
+                            global_path_types,
+                            constant_values,
+                            collection_infos,
+                            named_struct_field_types,
+                            foreach_bindings,
+                        )?;
+                        builder.def_var(local.var, base);
+                        builder.def_var(len_var, len);
+                        continue;
+                    }
+                }
                 if try_emit_indexed_struct_copy_assignment(
                     builder,
                     runtime_call_refs,
@@ -5049,18 +5158,21 @@ pub(crate) fn emit_simple_statements(
                     named_struct_field_types,
                     foreach_bindings,
                 )?;
-                let (collection_info, collection_handle, collection_struct_type_id, owned_fixed) =
-                    if let Some((base, collection_type, _)) = view_member {
+                let (walk_len, lanes, collection_handle, collection_struct_type_id, owned_fixed) =
+                    if let Some((base, collection_type, count)) = view_member {
                         // The member's address is computed once, before the loop.
                         let var = declare_new_pointer_variable(builder, next_variable, base)?;
-                        let info = build_local_foreach_collection_info(
+                        let lanes = local_foreach_lanes(
                             collection_path,
                             collection_type,
                             type_table,
                             named_struct_field_types,
                         )?;
                         (
-                            info,
+                            ForeachLen::Fixed(i32::try_from(count).map_err(|_| {
+                                format!("foreach collection '{collection_path}' is too long")
+                            })?),
+                            lanes,
                             ForeachCollectionHandle::LocalVar(var),
                             type_table.indexed_element_type_id(collection_type),
                             None,
@@ -5068,18 +5180,31 @@ pub(crate) fn emit_simple_statements(
                     } else if let Some(local_collection) =
                         values_by_name.get(collection_path).copied()
                     {
-                        let info = build_local_foreach_collection_info(
+                        let lanes = local_foreach_lanes(
                             collection_path,
                             local_collection.type_id,
                             type_table,
                             named_struct_field_types,
                         )?;
+                        let walk_len = match (
+                            type_table.fixed_collection_len(local_collection.type_id),
+                            local_collection.struct_array_len,
+                        ) {
+                            (Some(len), _) => ForeachLen::Fixed(len),
+                            (None, Some(len)) => ForeachLen::Runtime(len),
+                            (None, None) => {
+                                return Err(format!(
+                                    "local foreach collection '{collection_path}' requires fixed-length array type"
+                                ));
+                            }
+                        };
                         let element_type =
                             type_table.indexed_element_type_id(local_collection.type_id);
                         let struct_type_id = element_type
                             .filter(|type_id| named_struct_field_types.contains_key(type_id));
                         (
-                            info,
+                            walk_len,
+                            lanes,
                             ForeachCollectionHandle::LocalVar(local_collection.var),
                             struct_type_id,
                             local_collection.owned_fixed,
@@ -5104,7 +5229,11 @@ pub(crate) fn emit_simple_statements(
                         let struct_type_id = element_type
                             .filter(|type_id| named_struct_field_types.contains_key(type_id));
                         (
-                            collection_info.clone(),
+                            ForeachLen::Fixed(collection_info.len),
+                            ForeachLanes {
+                                element_type: collection_info.element_type,
+                                field_types: collection_info.field_types.clone(),
+                            },
                             ForeachCollectionHandle::Global,
                             struct_type_id,
                             None,
@@ -5120,10 +5249,10 @@ pub(crate) fn emit_simple_statements(
                 )?;
 
                 // Cache collection field pointers once per foreach loop.
-                let len_value = builder
-                    .ins()
-                    .iconst(types::I32, i64::from(collection_info.len));
-                let mut loop_len_value = len_value;
+                let mut loop_len_value = match walk_len {
+                    ForeachLen::Fixed(len) => builder.ins().iconst(types::I32, i64::from(len)),
+                    ForeachLen::Runtime(len) => builder.use_var(len),
+                };
                 let mut i32_array_base_ptrs: BTreeMap<String, Value> = BTreeMap::new();
                 let mut u8_array_base_ptrs: BTreeMap<String, Value> = BTreeMap::new();
                 let mut u16_array_base_ptrs: BTreeMap<String, Value> = BTreeMap::new();
@@ -5136,7 +5265,7 @@ pub(crate) fn emit_simple_statements(
                 if let Some(view) = local_array_view {
                     loop_len_value = builder.use_var(view.len_var);
                     let data = builder.use_var(view.data_var);
-                    let bases = match collection_info.element_type {
+                    let bases = match lanes.element_type {
                         Some(TYPE_ID_F32) => &mut f32_array_base_ptrs,
                         Some(TYPE_ID_F64) => &mut f64_array_base_ptrs,
                         Some(TYPE_ID_U16) => &mut u16_array_base_ptrs,
@@ -5146,7 +5275,7 @@ pub(crate) fn emit_simple_statements(
                     bases.insert(String::new(), data);
                 }
                 if local_array_view.is_none()
-                    && collection_info.element_type.is_some_and(|type_id| {
+                    && lanes.element_type.is_some_and(|type_id| {
                         is_i32_abi_compatible_type(type_id, type_table)
                             && (owned_fixed.is_some()
                                 || (!is_u8_lane(type_table, type_id) && type_id != TYPE_ID_U16))
@@ -5173,7 +5302,7 @@ pub(crate) fn emit_simple_statements(
                     i32_array_base_ptrs.insert(String::new(), base);
                 }
                 if local_array_view.is_none()
-                    && collection_info
+                    && lanes
                         .element_type
                         .is_some_and(|type_id| is_u8_lane(type_table, type_id))
                 {
@@ -5196,7 +5325,7 @@ pub(crate) fn emit_simple_statements(
                         );
                     }
                 }
-                if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_U16) {
+                if local_array_view.is_none() && lanes.element_type == Some(TYPE_ID_U16) {
                     if let Some(direct) =
                         matches!(collection_handle, ForeachCollectionHandle::Global)
                             .then(|| runtime_call_refs.direct_storage.as_ref())
@@ -5216,7 +5345,7 @@ pub(crate) fn emit_simple_statements(
                         );
                     }
                 }
-                if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_F32) {
+                if local_array_view.is_none() && lanes.element_type == Some(TYPE_ID_F32) {
                     let direct = matches!(collection_handle, ForeachCollectionHandle::Global)
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
@@ -5237,7 +5366,7 @@ pub(crate) fn emit_simple_statements(
                     };
                     f32_array_base_ptrs.insert(String::new(), base);
                 }
-                if local_array_view.is_none() && collection_info.element_type == Some(TYPE_ID_F64) {
+                if local_array_view.is_none() && lanes.element_type == Some(TYPE_ID_F64) {
                     let direct = matches!(collection_handle, ForeachCollectionHandle::Global)
                         .then(|| runtime_call_refs.direct_storage.as_ref())
                         .flatten()
@@ -5258,7 +5387,7 @@ pub(crate) fn emit_simple_statements(
                     };
                     f64_array_base_ptrs.insert(String::new(), base);
                 }
-                for (suffix, type_id) in &collection_info.field_types {
+                for (suffix, type_id) in &lanes.field_types {
                     // A struct-array parameter's lanes are in the block at its base.
                     if let (ForeachCollectionHandle::LocalVar(var), Some(struct_type)) =
                         (collection_handle, collection_struct_type_id)
@@ -5267,10 +5396,20 @@ pub(crate) fn emit_simple_statements(
                             .blocks
                             .place(struct_type, suffix)?;
                         let start = builder.use_var(var);
-                        let count = u64::try_from(collection_info.len).unwrap_or(0);
-                        let base = builder
-                            .ins()
-                            .iadd_imm(start, byte_offset(count * place.scale)?);
+                        let base = match walk_len {
+                            ForeachLen::Fixed(count) => {
+                                let count = u64::try_from(count).unwrap_or(0);
+                                builder
+                                    .ins()
+                                    .iadd_imm(start, byte_offset(count * place.scale)?)
+                            }
+                            ForeachLen::Runtime(len) => {
+                                let len = builder.use_var(len);
+                                let len = builder.ins().uextend(types::I64, len);
+                                let lane = emit_scaled(builder, len, byte_offset(place.scale)?);
+                                builder.ins().iadd(start, lane)
+                            }
+                        };
                         if is_u8_lane(type_table, *type_id) {
                             u8_array_base_ptrs.insert(suffix.clone(), base);
                         } else if *type_id == TYPE_ID_U16 {
@@ -5359,20 +5498,23 @@ pub(crate) fn emit_simple_statements(
                             owned_fixed: None,
                             array_view: None,
                             struct_array_len: None,
-                            proven_index_upper: Some(collection_info.len as usize),
+                            proven_index_upper: match walk_len {
+                                ForeachLen::Fixed(len) => Some(len as usize),
+                                ForeachLen::Runtime(_) => None,
+                            },
                         },
                     );
                 }
                 let cache_fields = if debug_refs.is_none()
                     && runtime_call_refs.profile.is_none()
-                    && collection_info.element_type.is_none()
+                    && lanes.element_type.is_none()
                 {
                     collect_safe_foreach_field_reads(
                         body_statements,
                         item_name,
                         index_name.as_deref(),
                         collection_path,
-                        &collection_info.field_types,
+                        &lanes.field_types,
                         &loop_values,
                         global_path_types,
                         type_table,
@@ -5384,11 +5526,8 @@ pub(crate) fn emit_simple_statements(
                 let mut cached_field_vars = BTreeMap::new();
                 if let Some(cache_fields) = cache_fields {
                     for field in cache_fields {
-                        let field_type = collection_info
-                            .field_types
-                            .get(&field)
-                            .copied()
-                            .ok_or_else(|| {
+                        let field_type =
+                            lanes.field_types.get(&field).copied().ok_or_else(|| {
                                 format!("missing foreach field type for cache field '{field}'")
                             })?;
                         let variable = next_variable_index(next_variable)?;
@@ -5404,10 +5543,10 @@ pub(crate) fn emit_simple_statements(
                         collection_handle,
                         collection_path: collection_path.clone(),
                         index_var,
-                        len: collection_info.len,
-                        element_type: collection_info.element_type,
+                        len: walk_len,
+                        element_type: lanes.element_type,
                         struct_type_id: collection_struct_type_id,
-                        field_types: collection_info.field_types.clone(),
+                        field_types: lanes.field_types.clone(),
                         cached_field_vars,
                         initialized_cached_fields: Rc::new(RefCell::new(BTreeSet::new())),
                         u8_array_base_ptrs,
@@ -6052,6 +6191,59 @@ fn try_emit_view_struct_array(
     Ok(Some((base, collection_type, count)))
 }
 
+/// The base and length of the array of structs that `name`, of `target_type`,
+/// is bound or assigned to.
+#[allow(clippy::too_many_arguments)]
+fn emit_struct_array_alias_words(
+    builder: &mut FunctionBuilder<'_>,
+    name: &str,
+    target_type: TypeId,
+    expression: &SimpleExpr,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    runtime_call_refs: &RuntimeCallRefs,
+    internal_calls: &mut InternalCallMode<'_>,
+    call_signatures: &CallSignatureMap,
+    type_table: &TypeTable,
+    global_path_types: &GlobalPathTypeMap,
+    constant_values: &ConstantValueMap,
+    collection_infos: &CollectionInfoMap,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    foreach_bindings: &ForeachBindingMap,
+) -> Result<[Value; 2], String> {
+    let Some((words, source_type)) = try_emit_struct_collection_value(
+        builder,
+        expression,
+        values_by_name,
+        runtime_call_refs,
+        internal_calls,
+        call_signatures,
+        type_table,
+        global_path_types,
+        constant_values,
+        collection_infos,
+        named_struct_field_types,
+        foreach_bindings,
+    )?
+    else {
+        return Err(format!(
+            "array of structs '{name}' requires an array of structs value"
+        ));
+    };
+    if !type_table.is_argument_compatible_with_param(source_type, target_type) {
+        let type_name = |type_id: TypeId| {
+            type_table
+                .type_info(type_id)
+                .map_or_else(|| type_id.to_string(), |info| info.name.clone())
+        };
+        return Err(format!(
+            "array of structs '{name}' expected {} but found {}",
+            type_name(target_type),
+            type_name(source_type)
+        ));
+    }
+    Ok(words)
+}
+
 /// An array of structs used as a value (a call argument): its base and length.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_emit_struct_collection_value(
@@ -6248,7 +6440,10 @@ pub(crate) fn try_emit_struct_view_value(
                         ForeachCollectionHandle::LocalVar(var) => builder.use_var(var),
                     };
                     let index = builder.use_var(binding.index_var);
-                    let len = builder.ins().iconst(types::I32, i64::from(binding.len));
+                    let len = match binding.len {
+                        ForeachLen::Fixed(len) => builder.ins().iconst(types::I32, i64::from(len)),
+                        ForeachLen::Runtime(len) => builder.use_var(len),
+                    };
                     return Ok(Some(StructViewValue {
                         type_id: struct_type_id,
                         base,
@@ -15392,20 +15587,18 @@ fn collect_safe_foreach_field_reads(
     )
 }
 
-pub(crate) fn build_local_foreach_collection_info(
+/// What a walked array holds: a scalar element, or the fields of a struct one.
+struct ForeachLanes {
+    element_type: Option<TypeId>,
+    field_types: BTreeMap<String, TypeId>,
+}
+
+fn local_foreach_lanes(
     collection_path: &str,
     collection_type: TypeId,
     type_table: &TypeTable,
     named_struct_field_types: &NamedStructFieldTypeMap,
-) -> Result<ForeachCollectionInfo, String> {
-    let len = type_table
-        .fixed_collection_len(collection_type)
-        .ok_or_else(|| {
-            format!(
-                "local foreach collection '{}' requires fixed-length array type",
-                collection_path
-            )
-        })?;
+) -> Result<ForeachLanes, String> {
     let element_type = type_table
         .indexed_element_type_id(collection_type)
         .ok_or_else(|| {
@@ -15414,25 +15607,15 @@ pub(crate) fn build_local_foreach_collection_info(
                 collection_path, collection_type
             )
         })?;
-    if let Some(field_types) = named_struct_field_types.get(&element_type) {
-        return Ok(ForeachCollectionInfo {
-            len,
+    Ok(match named_struct_field_types.get(&element_type) {
+        Some(field_types) => ForeachLanes {
             element_type: None,
             field_types: field_types.clone(),
-            element_shape: type_table
-                .type_info(element_type)
-                .map_or_else(|| format!("type#{element_type}"), |info| info.name.clone()),
-            fully_migratable: true,
-        });
-    }
-    Ok(ForeachCollectionInfo {
-        len,
-        element_type: Some(element_type),
-        field_types: BTreeMap::new(),
-        element_shape: type_table
-            .type_info(element_type)
-            .map_or_else(|| format!("type#{element_type}"), |info| info.name.clone()),
-        fully_migratable: true,
+        },
+        None => ForeachLanes {
+            element_type: Some(element_type),
+            field_types: BTreeMap::new(),
+        },
     })
 }
 
