@@ -472,6 +472,21 @@ if(STASIS_GRAPHICS_BUILD_TESTS AND (TARGET stasis_graphics_static OR TARGET stas
     set_tests_properties(stasis_sprite_atlas_reservation_test PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy")
 
+    add_executable(stasis_sprite_slot_resize_test tests/stasis_sprite_slot_resize_test.c)
+    if(TARGET stasis_graphics_static)
+        target_link_libraries(stasis_sprite_slot_resize_test PRIVATE stasis_graphics_static)
+    else()
+        target_link_libraries(stasis_sprite_slot_resize_test PRIVATE stasis_graphics)
+        set_target_properties(stasis_sprite_slot_resize_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    endif()
+    target_compile_definitions(stasis_sprite_slot_resize_test PRIVATE
+        STASIS_TEST_SPRITE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../samples/sprite_sheet_animation/assets/sprite_sheet_2x2.png")
+    add_test(NAME stasis_sprite_slot_resize_test COMMAND stasis_sprite_slot_resize_test)
+    set_tests_properties(stasis_sprite_slot_resize_test PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
+        TIMEOUT 60)
+
     # Shared runtime: decoders load from the libraries beside it. Static
     # runtime: they are linked and registered the way a final build does it.
     add_executable(stasis_image_formats_test tests/stasis_image_formats_test.c)

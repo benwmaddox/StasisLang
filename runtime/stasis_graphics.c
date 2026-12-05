@@ -6768,6 +6768,20 @@ static int stasis_sprite_atlas_add_free_rect(
     return 1;
 }
 
+/* Whether another shared page like this one is already empty and reusable. */
+static int stasis_sprite_atlas_has_spare_page(const StasisSdlAtlasPage* page) {
+    for (int i = 0; i < g_sprite_atlas_page_count; i++) {
+        const StasisSdlAtlasPage* other = &g_sprite_atlas_pages[i];
+        if (other != page && other->texture && !other->dedicated &&
+            !other->sealed && !other->planner_layout &&
+            other->live_allocations == 0 && other->group_id == page->group_id &&
+            other->width == page->width && other->height == page->height) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void stasis_sprite_atlas_release_allocation(
     int page_index, int x, int y, int w, int h
 ) {
@@ -6800,6 +6814,15 @@ static void stasis_sprite_atlas_release_allocation(
     }
     if (page->live_allocations > 0) page->live_allocations--;
     if (page->live_allocations == 0) {
+        /* One empty page is kept for the next load; more would hold texture
+         * memory at its high-water mark. */
+        if (stasis_sprite_atlas_has_spare_page(page)) {
+            SDL_DestroyTexture(page->texture);
+            memset(page, 0, sizeof(*page));
+            stasis_sprite_atlas_trim_empty_tail();
+            stasis_sprite_atlas_bump_asset_generation();
+            return;
+        }
         page->cursor_x = 1;
         page->cursor_y = 6;
         page->row_h = 0;
@@ -7788,10 +7811,22 @@ static int sprite_publish_pixels_into_entry(
               (g_sprite_atlas_pages[page_index].dedicated ||
                stasis_sprite_atlas_is_cold_page(&g_sprite_atlas_pages[page_index]))));
         int allocated_new = 0;
-        if (!page_compatible || e->alloc_w < w + 2 || e->alloc_h < h + 2) {
+        const int slot_unusable =
+            !page_compatible || e->alloc_w < w + 2 || e->alloc_h < h + 2;
+        /* A raster that shrank (the screen scale fell) must not keep a slot
+         * that is mostly empty for the rest of the run. */
+        const int slot_oversized = !slot_unusable &&
+            (int64_t)(w + 2) * (h + 2) * 2 <= (int64_t)e->alloc_w * e->alloc_h;
+        if (slot_unusable || slot_oversized) {
             page_index = stasis_sprite_atlas_allocate(
                 &e->atlas_policy, max_w, max_h, w, h, &atlas_x, &atlas_y);
             allocated_new = page_index >= 0;
+        }
+        if (slot_oversized && !allocated_new) {
+            /* No room for the smaller slot: the old one still holds it. */
+            page_index = old_page_index;
+            atlas_x = e->atlas_x;
+            atlas_y = e->atlas_y;
         }
         const int uploaded_alloc_w = allocated_new ? w + 2 : old_alloc_w;
         const int uploaded_alloc_h = allocated_new ? h + 2 : old_alloc_h;
