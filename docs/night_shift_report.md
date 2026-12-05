@@ -2655,3 +2655,46 @@ Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1260 passed);
 
 Verification: `cargo test -p stasis_compiler -- --test-threads=1`;
 `cargo test -p stasis --bin stasis dap -- --test-threads=1`; `cargo fmt --all`.
+
+## 2026-12-05: sprite rasters follow what is being drawn
+
+- Native sprite rasters only ever grew. In a game with a camera zoom, one pinch
+  to 2.2x left sheets large for good, and every new zoom value rebuilt them
+  again.
+- Requirements above 1x are now rounded up to quarter-octave steps. A step that
+  no draw has needed for 300 accepted frames is given back, one sheet per frame.
+  Smaller rasters take fitting atlas slots and extra empty shared pages are
+  destroyed.
+- Measured on one game, three scripted one-second pinches 1x -> 2.2x -> 1x with
+  rest between (desktop, engine built at the game's pin, old against new):
+  sprite preparation on the first pinch 17.2 s -> 1.8 s, later pinches 0.3 s
+  and 0 s -> 1.8 s each; worst frame 494 ms -> 546 ms; frames over 16.7 ms over
+  all three 74 -> 30. Texture pages at the end 461 MB -> 168 MB, the same
+  after eight pinches. A fresh start is 84 MB.
+- So memory comes back, the first zoom is far cheaper, and every later zoom now
+  pays again. Growth still happens in the frame that needs it. Open follow-ups:
+  limit growth per frame or rasterize off the presenting thread.
+- Rebuild cost per large sheet on this desktop: 33-62 ms to grow, 8-17 ms to
+  shrink. Phones compile this runtime and rasterize slower; not measured.
+- A sheet shrunk by one step keeps its slot (reuse is only refused at twice the
+  needed area).
+- The atlas lifecycle contract now expects a 3x draw to prepare 68 px, not 60.
+- Not covered: Web and Android Workshop sizing.
+
+Verification (Windows): native renderer tests (`STASIS_GRAPHICS_BUILD_TESTS`)
+10/10; runtime contract tests (`STASIS_MOBILE_RUNTIME_BUILD_TESTS`) 18/18.
+`tools/validate_repo.sh` did not complete in one pass in this worktree: it
+needed a `bin/` junction, installed extension packages, a locally built and
+fingerprinted runtime, the poisoned test runtime and a vcvars environment, each
+found by a run stopping. Its checks before Cargo and the `workspace-core` shard
+passed; the other three shards were then run directly. Tests that failed there
+for lack of `cl.exe` or on a first launch attempt (IT-012, IT-015, the
+format-hook test, Windows game launch) passed on rerun with vcvars, the last two
+also against a runtime built from the base commit. In the last shard 245 tests
+passed with `bitwise_operators_jit_aot_wasm` left out: Authenticode
+verification of that test executable failed twice while signing.
+
+Good: zoom behavior is tested through submitted frames with a fixed recording
+surface. Bad: the full validation was rerun several times to discover setup
+needs one at a time. Adjustment: set up the CI-equivalent runtime and MSVC
+environment before the first full validation in a new worktree.
