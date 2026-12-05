@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 use stasis_assets::WebpEncoder;
@@ -92,7 +93,7 @@ fn build_key() -> String {
     hasher.update(CMAKE_LISTS.as_bytes());
     hasher.update(ENCODER_SOURCE.as_bytes());
     hasher.update(LIBWEBP_VERSION.as_bytes());
-    // 16 hex chars (64 bits) keep the tree under MSBuild's 260-character path limit.
+    // 16 hex chars (64 bits) keep the cache path short.
     hasher
         .finalize()
         .iter()
@@ -123,8 +124,12 @@ fn run_tool(command: &mut Command, what: &str) -> Result<(), String> {
     ))
 }
 
-pub(crate) fn ensure_webp_encoder(cache_root: &Path) -> Result<ProcessWebpEncoder, String> {
-    let dir = cache_root.join("webp-encoder").join(build_key());
+/// The helper under `stasis_cache`, building it on a miss. Only the executable
+/// is kept; the CMake tree is built in a short scratch directory and removed.
+pub(crate) fn ensure_webp_encoder(stasis_cache: &Path) -> Result<ProcessWebpEncoder, String> {
+    static BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
+    let root = stasis_cache.join("webp");
+    let dir = root.join(build_key());
     let executable = dir.join(EXE_NAME);
     let make = |executable: PathBuf| ProcessWebpEncoder {
         executable,
@@ -133,9 +138,29 @@ pub(crate) fn ensure_webp_encoder(cache_root: &Path) -> Result<ProcessWebpEncode
     if executable.is_file() {
         return Ok(make(executable));
     }
-    let src = dir.join("src");
-    let build = dir.join("build");
-    fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+    // Unique per build, so concurrent packages never share a CMake tree.
+    let scratch = root.join(format!(
+        "b{}-{}",
+        std::process::id(),
+        BUILD_COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let installed = build_webp_encoder(&scratch, &dir, &executable);
+    // Removed after a failure too; the error already carries the tool output.
+    let _ = fs::remove_dir_all(&scratch);
+    installed?;
+    Ok(make(executable))
+}
+
+fn build_webp_encoder(scratch: &Path, dir: &Path, executable: &Path) -> Result<(), String> {
+    if scratch.exists() {
+        fs::remove_dir_all(scratch)
+            .map_err(|e| format!("cannot clear {}: {e}", scratch.display()))?;
+    }
+    let src = scratch.join("s");
+    let build = scratch.join("b");
+    for path in [src.as_path(), dir] {
+        fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    }
     for (name, text) in [
         ("CMakeLists.txt", CMAKE_LISTS),
         ("stasis_webp_encode.c", ENCODER_SOURCE),
@@ -170,11 +195,15 @@ pub(crate) fn ensure_webp_encoder(cache_root: &Path) -> Result<ProcessWebpEncode
                 build.display()
             )
         })?;
-    let temp = dir.join(format!("{EXE_NAME}.tmp{}", std::process::id()));
+    let temp = scratch.join(EXE_NAME);
     fs::copy(&built, &temp).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
-    fs::rename(&temp, &executable)
-        .map_err(|e| format!("cannot install {}: {e}", executable.display()))?;
-    Ok(make(executable))
+    if let Err(error) = fs::rename(&temp, executable) {
+        // Another package may have installed the same build first.
+        if !executable.is_file() {
+            return Err(format!("cannot install {}: {error}", executable.display()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -188,6 +217,21 @@ mod tests {
         let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join("stasis-webp-encoder-test-cache");
         ensure_webp_encoder(&root).expect("build webp encoder")
+    }
+
+    #[test]
+    fn only_the_executable_is_kept_in_the_cache() {
+        let executable = encoder().executable;
+        let dir = executable.parent().expect("encoder directory");
+        let kept: Vec<_> = fs::read_dir(dir)
+            .expect("list encoder directory")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(kept, [std::ffi::OsString::from(EXE_NAME)]);
+        assert_eq!(
+            dir.parent().and_then(Path::file_name),
+            Some("webp".as_ref())
+        );
     }
 
     #[test]
