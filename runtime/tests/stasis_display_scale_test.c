@@ -417,6 +417,19 @@ static void test_sprite_preparation_uses_physical_axis_and_instance_transform(vo
     CHECK(stasis_display_sprite_scaled_extent(10, scale, 1.0) == 10);
 }
 
+static void test_sprite_sampling_steps(void) {
+    CHECK(stasis_display_sprite_sampling_step(0.5) == 1.0);
+    CHECK(stasis_display_sprite_sampling_step(1.0) == 1.0);
+    /* Float noise stays at 1x; one part in 500 over it does not. */
+    CHECK(stasis_display_sprite_sampling_step(1.0 + 1.0 / 512.0) == 1.0);
+    CHECK(fabs(stasis_display_sprite_sampling_step(1.003) - pow(2.0, 0.25)) < 1e-12);
+    /* A step covers itself, and anything just past it takes the next one. */
+    CHECK(stasis_display_sprite_sampling_step(2.0) == 2.0);
+    CHECK(fabs(stasis_display_sprite_sampling_step(2.01) - pow(2.0, 1.25)) < 1e-12);
+    CHECK(fabs(stasis_display_sprite_sampling_step(2.2) - pow(2.0, 1.25)) < 1e-12);
+    CHECK(stasis_display_sprite_sampling_step(4.0) == 4.0);
+}
+
 static void test_oversized_sprite_raster_fits_budget(void) {
     int w = 1024;
     int h = 512;
@@ -439,6 +452,7 @@ static void test_oversized_sprite_raster_fits_budget(void) {
 
 int main(void) {
     test_oversized_sprite_raster_fits_budget();
+    test_sprite_sampling_steps();
     test_phone_scale_preserves_logical_canvas();
     test_wide_game_uses_maximal_centered_surface();
     test_mobile_safe_fit_uses_usable_surface_and_pointer_edges();

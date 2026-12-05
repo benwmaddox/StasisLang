@@ -473,6 +473,10 @@ typedef struct SpriteEntry {
     double sampling_multiplier;
     double frame_sampling_multiplier;
     uint64_t frame_sampling_serial;
+    /* Last frame that needed the current sampling step, and the largest step
+     * needed since that frame went stale. */
+    uint64_t sampling_needed_serial;
+    double sampling_lower_multiplier;
     int failed_required_w;
     int failed_required_h;
     uint64_t preparation_count;
@@ -7985,10 +7989,63 @@ static int stasis_raise_sprite_sampling_requirement(
     return 0;
 }
 
+/* A raster larger than its logical size is kept this many accepted frames after
+ * the last draw that needed it (5 s at 60 Hz). */
+#define STASIS_SPRITE_SAMPLING_HOLD_FRAMES 300
+
+/* One use of a sprite: grow its raster at once, and remember how recently the
+ * size it has was needed. `step` is a stasis_display_sprite_sampling_step. */
+static void stasis_note_sprite_sampling(SpriteEntry* entry, double step) {
+    if (!entry || !entry->path) return;
+    (void)stasis_raise_sprite_sampling_requirement(entry, step);
+    const uint64_t now = g_render_accepted_frames;
+    if (step >= entry->sampling_multiplier) {
+        entry->sampling_needed_serial = now;
+        entry->sampling_lower_multiplier = 1.0;
+    } else if (now - entry->sampling_needed_serial > STASIS_SPRITE_SAMPLING_HOLD_FRAMES / 2 &&
+               step > entry->sampling_lower_multiplier) {
+        /* Only the later half of the hold counts, so the sizes passed through
+         * while zooming out do not each become a rebuild. */
+        entry->sampling_lower_multiplier = step;
+    }
+}
+
+/* Gives back unused growth, one sprite per frame because each is a rebuild. */
+static void stasis_lower_unused_sprite_sampling(void) {
+    const uint64_t now = g_render_accepted_frames;
+    SpriteEntry* stalest = NULL;
+    for (int index = 0; index < g_sprite_capacity; index++) {
+        SpriteEntry* entry = &g_sprites[index];
+        if (!entry->used || !entry->path || entry->published ||
+            entry->sampling_multiplier <= 1.0 ||
+            now - entry->sampling_needed_serial < STASIS_SPRITE_SAMPLING_HOLD_FRAMES) continue;
+        if (!stalest || entry->sampling_needed_serial < stalest->sampling_needed_serial) {
+            stalest = entry;
+        }
+    }
+    if (!stalest) return;
+    const double previous_multiplier = stalest->sampling_multiplier;
+    const int previous_needs_reraster = stalest->needs_reraster;
+    stalest->sampling_multiplier = stalest->sampling_lower_multiplier > 1.0
+        ? stalest->sampling_lower_multiplier : 1.0;
+    stalest->needs_reraster = 1;
+    if (!sprite_build_into_entry_sized(
+            stalest, stalest->path, stalest->max_w, stalest->max_h)) {
+        /* Keep the larger raster and try again after another hold. */
+        stalest->sampling_multiplier = previous_multiplier;
+        stalest->needs_reraster = previous_needs_reraster;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+            "Stasis sprite could not be prepared smaller: path=%s logical=%dx%d",
+            stalest->path, stalest->max_w, stalest->max_h);
+    }
+    stalest->sampling_needed_serial = now;
+    stalest->sampling_lower_multiplier = 1.0;
+}
+
 static void stasis_prepare_frame_sprite_requirements(
     const int32_t* cmd_i32, const float* cmd_f32, int sprite_count
 ) {
-    if (!cmd_i32 || !cmd_f32 || sprite_count <= 0) return;
+    if (!cmd_i32 || !cmd_f32) return;
     const int32_t* sprite_i32 = cmd_i32 + STASIS_RENDER_I_SPRITE_BASE;
     const float* sprite_f32 = cmd_f32 + STASIS_RENDER_F_SPRITE_BASE;
     const uint64_t frame_serial = g_render_accepted_frames;
@@ -8013,9 +8070,10 @@ static void stasis_prepare_frame_sprite_requirements(
     for (int index = 0; index < g_sprite_capacity; index++) {
         SpriteEntry* entry = &g_sprites[index];
         if (!entry->used || entry->frame_sampling_serial != frame_serial) continue;
-        (void)stasis_raise_sprite_sampling_requirement(
-            entry, entry->frame_sampling_multiplier);
+        stasis_note_sprite_sampling(entry,
+            stasis_display_sprite_sampling_step(entry->frame_sampling_multiplier));
     }
+    stasis_lower_unused_sprite_sampling();
 }
 
 static void gfx_asset_watch_apply_pending_changes(void) {
@@ -8688,7 +8746,8 @@ static void stasis_gfx_draw_sprite_internal(int handle, float x, float y, float 
     if (e->path) {
         const double sampling_multiplier = stasis_sprite_draw_sampling_multiplier(
             e, w, h, src_w, src_h, scale_x, scale_y);
-        (void)stasis_raise_sprite_sampling_requirement(e, sampling_multiplier);
+        stasis_note_sprite_sampling(e,
+            stasis_display_sprite_sampling_step(sampling_multiplier));
     }
 
     /* Re-rasterize only when explicitly invalidated (resize/reload).

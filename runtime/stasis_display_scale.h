@@ -373,6 +373,16 @@ static StasisDisplayPreparationScale stasis_display_sprite_preparation_scale(
     return scale;
 }
 
+/* A sprite drawn above its logical size is prepared in quarter-octave steps, so
+ * a moving zoom rebuilds it a few times instead of on every frame. The small
+ * tolerance keeps float noise in a draw size from buying a whole step. */
+static double stasis_display_sprite_sampling_step(double instance_scale) {
+    const double tolerance = 1.0 + 1.0 / 512.0;
+    if (!isfinite(instance_scale) || instance_scale <= tolerance) return 1.0;
+    const double step = ceil(log(instance_scale / tolerance) / log(2.0) * 4.0);
+    return pow(2.0, step / 4.0);
+}
+
 static int stasis_display_sprite_scaled_extent(
     int logical_extent,
     StasisDisplayPreparationScale scale,
