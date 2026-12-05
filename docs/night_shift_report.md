@@ -2712,3 +2712,15 @@ environment before the first full validation in a new worktree.
   about 30% to the warmed sheets at 1.2x density (203 MB to 264 MB, computed
   from sheet sizes, not measured); none passes the 16M-pixel limit there. At
   higher densities some sheets already passed it with exact sizes.
+
+Verification (Windows): native renderer tests 10/10. `validate_repo.sh` with a
+`bin/` junction, fingerprinted and poisoned runtimes and vcvars: pre-Cargo
+checks, `workspace-core` and `stasis-integrations` passed. In
+`windows-game-launch` one test failed once on capture size and passed alone.
+The last shard passed 245 tests with `bitwise_operators_jit_aot_wasm` left out
+because Authenticode verification of that executable fails while signing. The
+packaged-runner contract, Unix only, was compiled and passed under WSL.
+
+Theory gained: a policy that frees resources changes what other games rely on;
+a warm-up is a promise that prepared art stays. The same applies to any later
+eviction, such as the planned second sprite size.
