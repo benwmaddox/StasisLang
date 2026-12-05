@@ -1288,6 +1288,9 @@ struct WebProjectManifest {
 struct GraphicsProjectManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sprite_atlas_page_size: Option<Value>,
+    /// Native hosts give back sprite growth that draws no longer need.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shrink_unused_sprites: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1621,6 +1624,10 @@ fn validate_sprite_atlas_page_size(value: Option<&Value>) -> Result<u32, String>
         ));
     };
     Ok(size)
+}
+
+fn configured_shrink_unused_sprites(graphics: Option<&GraphicsProjectManifest>) -> bool {
+    graphics.is_some_and(|graphics| graphics.shrink_unused_sprites)
 }
 
 fn configured_sprite_atlas_page_size(
@@ -3075,6 +3082,7 @@ pub(super) fn load_project_compilation_configuration(
         generated_path: project_settings::GENERATED_SETTINGS_FILE.to_string(),
         generated_source: resolved.generated_source,
         sprite_atlas_page_size: configured_sprite_atlas_page_size(manifest.graphics.as_ref())?,
+        shrink_unused_sprites: configured_shrink_unused_sprites(manifest.graphics.as_ref()),
         desktop_native_adapter: manifest.desktop.map(|desktop| desktop.native_adapter),
     })
 }
@@ -4062,6 +4070,9 @@ fn project_compilation_configuration(
         sprite_atlas_page_size: configured_sprite_atlas_page_size(
             workspace.manifest.graphics.as_ref(),
         )?,
+        shrink_unused_sprites: configured_shrink_unused_sprites(
+            workspace.manifest.graphics.as_ref(),
+        ),
         desktop_native_adapter: workspace
             .manifest
             .desktop
@@ -10176,6 +10187,10 @@ fn assemble_mobile_shell(
         .unwrap_or(workspace.manifest.name.as_str());
     let sprite_atlas_page_size =
         configured_sprite_atlas_page_size(workspace.manifest.graphics.as_ref())?.to_string();
+    let shrink_unused_sprites = u8::from(configured_shrink_unused_sprites(
+        workspace.manifest.graphics.as_ref(),
+    ))
+    .to_string();
     let android_launcher_resources = if target.is_android() {
         stage_android_launcher_resources(
             workspace,
@@ -10238,6 +10253,10 @@ fn assemble_mobile_shell(
         (
             "@STASIS_SPRITE_ATLAS_PAGE_SIZE@",
             sprite_atlas_page_size.as_str(),
+        ),
+        (
+            "@STASIS_SHRINK_UNUSED_SPRITES@",
+            shrink_unused_sprites.as_str(),
         ),
         ("@STASIS_ANDROID_ICON_ATTRIBUTES@", android_icon_attributes),
         ("@STASIS_PACKAGE_ID@", package_id.as_str()),
@@ -17071,6 +17090,7 @@ mod tests {
                 }),
                 graphics: Some(GraphicsProjectManifest {
                     sprite_atlas_page_size: Some(json!(1024)),
+                    shrink_unused_sprites: true,
                 }),
                 ..ProjectManifest::new("mobile_smoke".to_string())
             },
@@ -17141,6 +17161,8 @@ mod tests {
         assert!(mobile_main.contains("stasis_mobile_runtime_last_entry_result"));
         assert!(mobile_main.contains("stasis_mobile_runtime_last_entry"));
         assert!(mobile_main.contains("#define STASIS_SPRITE_ATLAS_PAGE_SIZE 1024"));
+        assert!(mobile_main.contains("#define STASIS_SHRINK_UNUSED_SPRITES 1"));
+        assert!(mobile_main.contains("stasis_gfx_set_shrink_unused_sprites(1)"));
         assert!(mobile_main
             .contains("stasis_gfx_set_sprite_atlas_page_size(STASIS_SPRITE_ATLAS_PAGE_SIZE)"));
         assert!(mobile_main.contains("entry_failure"));
@@ -18229,6 +18251,7 @@ mod tests {
         let mut manifest = ProjectManifest::new("atlas_budget".to_string());
         manifest.graphics = Some(GraphicsProjectManifest {
             sprite_atlas_page_size: Some(json!(1024)),
+            ..Default::default()
         });
         manifest.web = Some(WebProjectManifest {
             entry: String::new(),
@@ -18269,6 +18292,30 @@ mod tests {
     }
 
     #[test]
+    fn manifest_reads_graphics_shrink_unused_sprites_and_keeps_it_off_by_default() {
+        assert!(!configured_shrink_unused_sprites(None));
+        for (json, expected) in [
+            (r#"{}"#, false),
+            (r#"{"shrink_unused_sprites":false}"#, false),
+            (r#"{"shrink_unused_sprites":true}"#, true),
+        ] {
+            let graphics: GraphicsProjectManifest =
+                serde_json::from_str(json).expect("graphics manifest");
+            assert_eq!(configured_shrink_unused_sprites(Some(&graphics)), expected);
+        }
+        for json in [
+            r#"{"shrink_unused_sprites":1}"#,
+            r#"{"shrink_unused_sprites":"true"}"#,
+            r#"{"shrink_unused_sprites":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<GraphicsProjectManifest>(json).is_err(),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
     fn manifest_validates_graphics_sprite_atlas_page_size() {
         let mut manifest = ProjectManifest::new("atlas_pages".to_string());
         assert!(manifest.validate().is_ok());
@@ -18277,6 +18324,7 @@ mod tests {
         for size in [256, 512, 1024, 2048, 4096] {
             manifest.graphics = Some(GraphicsProjectManifest {
                 sprite_atlas_page_size: Some(json!(size)),
+                ..Default::default()
             });
             assert!(manifest.validate().is_ok(), "rejected page size {size}");
             assert_eq!(
@@ -18300,6 +18348,7 @@ mod tests {
             .contains("must fit one configured 2048x2048 sprite atlas page"));
         manifest.graphics = Some(GraphicsProjectManifest {
             sprite_atlas_page_size: Some(json!(1024)),
+            ..Default::default()
         });
         assert!(manifest.validate().is_ok());
 
@@ -18315,6 +18364,7 @@ mod tests {
         ] {
             manifest.graphics = Some(GraphicsProjectManifest {
                 sprite_atlas_page_size: Some(value),
+                ..Default::default()
             });
             assert_eq!(
                 manifest.validate().unwrap_err(),

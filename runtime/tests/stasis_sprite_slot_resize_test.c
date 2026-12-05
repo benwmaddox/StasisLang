@@ -13,6 +13,7 @@ int stasis_init_window(int width, int height, const char* title);
 void stasis_set_window_size(int width, int height);
 void stasis_shutdown(void);
 int stasis_gfx_set_sprite_atlas_page_size(int page_size);
+int stasis_gfx_set_shrink_unused_sprites(int enabled);
 int stasis_gfx_load_sprite(const char* path, int max_w, int max_h);
 void stasis_gfx_release_sprite(int handle);
 void stasis_gfx_draw_sprite(int handle, float x, float y, float w, float h, int rot_degrees, int a);
@@ -160,6 +161,7 @@ static int raster_of(int handle) {
 }
 
 static int start_zoom(void) {
+    CHECK(stasis_gfx_set_shrink_unused_sprites(1) == 1);
     CHECK(stasis_init_window(600, 400, "Sprite zoom") == 1);
     CHECK(stasis_gfx_set_sprite_atlas_page_size(512) == 1);
     const int handle = stasis_gfx_load_sprite(STASIS_TEST_SPRITE_PATH, 100, 100);
@@ -177,6 +179,34 @@ static void growth_is_stepped(void) {
     frames(handle, 237.0f, 1);
     frames(handle, 205.0f, 1);
     CHECK(raster_of(handle) == 238);
+    stasis_shutdown();
+}
+
+/* Without asking for it, a grown raster stays, so a loading warm-up holds.
+ * Runs before anything turns shrinking on. */
+static void growth_is_kept_by_default(void) {
+    CHECK(stasis_init_window(600, 400, "Sprite zoom default") == 1);
+    CHECK(stasis_gfx_set_sprite_atlas_page_size(512) == 1);
+    const int handle = stasis_gfx_load_sprite(STASIS_TEST_SPRITE_PATH, 100, 100);
+    CHECK(handle > 0);
+    frames(handle, 220.0f, 1);
+    frames(handle, 100.0f, 2 * HOLD);
+    CHECK(raster_of(handle) == 238);
+    for (int i = 0; i < 2 * HOLD; i++) frame(NULL, NULL, 0);
+    CHECK(raster_of(handle) == 238);
+    stasis_shutdown();
+}
+
+/* Turning it off again stops further shrinking. */
+static void shrinking_can_be_turned_off(void) {
+    const int handle = start_zoom();
+    CHECK(stasis_gfx_set_shrink_unused_sprites(0) == 1);
+    frames(handle, 220.0f, 1);
+    frames(handle, 100.0f, 2 * HOLD);
+    CHECK(raster_of(handle) == 238);
+    CHECK(stasis_gfx_set_shrink_unused_sprites(1) == 1);
+    frames(handle, 100.0f, 1);
+    CHECK(raster_of(handle) == 100);
     stasis_shutdown();
 }
 
@@ -268,7 +298,9 @@ int main(void) {
     shrunk_raster_gets_a_fitting_slot();
     shrunk_dedicated_sprite_gives_its_page_back();
     only_one_empty_shared_page_is_kept();
+    growth_is_kept_by_default();
     growth_is_stepped();
+    shrinking_can_be_turned_off();
     unused_growth_is_given_back();
     recurring_use_keeps_the_large_raster();
     shrinking_stops_at_what_is_still_drawn();
