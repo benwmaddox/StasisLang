@@ -3749,6 +3749,9 @@ fn run_play_in_process_inner(
         if configuration.shrink_unused_sprites {
             gfx.enable_shrink_unused_sprites()?;
         }
+        if configuration.async_sprite_growth {
+            gfx.enable_async_sprite_growth()?;
+        }
     }
     if let Some(capture) = capture.as_ref() {
         gfx.set_recording_config(capture.width, capture.height, capture.fps)?;
@@ -8186,13 +8189,29 @@ function render(): void {{ {draws} return; }}
             .expect("sprite atlas page upload helper boundary")
             + upload_start;
         let upload_source = &STASIS_GRAPHICS_SOURCE[upload_start..upload_end];
+        let pad_start = STASIS_GRAPHICS_SOURCE
+            .find("static unsigned char* stasis_pad_edges_rgba(")
+            .expect("edge padding helper");
+        let pad_end = STASIS_GRAPHICS_SOURCE[pad_start..]
+            .find("static void stasis_asset_task_clear(")
+            .expect("edge padding helper boundary")
+            + pad_start;
+        let pad_source = &STASIS_GRAPHICS_SOURCE[pad_start..pad_end];
         for required in [
-            "const int padded_w = alloc_w;",
-            "const int padded_h = alloc_h;",
-            "if (padded_w < w + 2 || padded_h < h + 2 ||",
+            "padded_w < w + 2 || padded_h < h + 2 ||",
             "(size_t)padded_w > SIZE_MAX / (size_t)padded_h / 4u",
             "int sy = py - 1;",
             "int sx = px - 1;",
+        ] {
+            assert!(
+                pad_source.contains(required),
+                "atlas padding should edge-extrude one pixel: {required}"
+            );
+        }
+        for required in [
+            "const int padded_w = alloc_w;",
+            "const int padded_h = alloc_h;",
+            "stasis_pad_edges_rgba(pixels, w, h, padded_w, padded_h)",
             "SDL_Rect rect = {x - 1, y - 1, padded_w, padded_h};",
             "SDL_UpdateTexture(page->texture, &rect, padded, padded_w * 4)",
         ] {
@@ -8262,7 +8281,7 @@ function render(): void {{ {draws} return; }}
             .find("static int sprite_publish_pixels_into_entry(")
             .expect("sprite publication helper");
         let publish_end = STASIS_GRAPHICS_SOURCE[publish_start..]
-            .find("static int sprite_build_into_entry_sized(")
+            .find("/* ---- Background sprite growth ---- */")
             .expect("sprite publication helper boundary")
             + publish_start;
         let publish_source = &STASIS_GRAPHICS_SOURCE[publish_start..publish_end];
@@ -8278,7 +8297,7 @@ function render(): void {{ {draws} return; }}
             .expect("atlas failure return")
             + failure;
         let publication = publish_source
-            .find("e->page_index = page_index;")
+            .find("sprite_commit_raster(")
             .expect("atlas page publication");
         assert!(
             failure < failure_return && failure_return < publication,
@@ -8341,7 +8360,7 @@ function render(): void {{ {draws} return; }}
             .find("static int sprite_publish_pixels_into_entry(")
             .expect("sprite publication helper");
         let publish_end = STASIS_GRAPHICS_SOURCE[publish_start..]
-            .find("static int sprite_build_into_entry_sized(")
+            .find("/* ---- Background sprite growth ---- */")
             .expect("sprite publication helper boundary")
             + publish_start;
         let publish_source = &STASIS_GRAPHICS_SOURCE[publish_start..publish_end];
@@ -8356,18 +8375,31 @@ function render(): void {{ {draws} return; }}
             .expect("failed upload return")
             + upload;
         let page_publication = publish_source
+            .find("sprite_commit_raster(")
+            .expect("atlas page publication");
+        assert!(
+            allocation < upload && upload < failure_return && failure_return < page_publication,
+            "sprite reload must allocate and upload successfully before publishing entry fields and the page texture"
+        );
+        let commit_start = STASIS_GRAPHICS_SOURCE
+            .find("static void sprite_commit_raster(")
+            .expect("sprite commit helper");
+        let commit_end = STASIS_GRAPHICS_SOURCE[commit_start..]
+            .find("static int sprite_publish_pixels_into_entry(")
+            .expect("sprite commit helper boundary")
+            + commit_start;
+        let commit_source = &STASIS_GRAPHICS_SOURCE[commit_start..commit_end];
+        let commit_page = commit_source
             .find("e->page_index = page_index;")
             .expect("atlas page publication");
-        let texture_publication = publish_source
+        let commit_texture = commit_source
             .find("e->sdl_tex = page->texture;")
             .expect("atlas texture publication");
         assert!(
-            allocation < upload
-                && upload < failure_return
-                && failure_return < page_publication
-                && page_publication < texture_publication,
-            "sprite reload must allocate and upload successfully before publishing entry fields and the page texture"
+            commit_page < commit_texture,
+            "the page is published before the texture"
         );
+        assert!(!publish_source[..failure_return].contains("sprite_commit_raster("));
         assert!(!publish_source[..failure_return].contains("e->sdl_tex = page->texture;"));
     }
 

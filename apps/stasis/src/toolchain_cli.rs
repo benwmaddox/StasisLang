@@ -1291,6 +1291,10 @@ struct GraphicsProjectManifest {
     /// Native hosts give back sprite growth that draws no longer need.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shrink_unused_sprites: bool,
+    /// Native hosts make larger sprite rasters in the background and keep drawing
+    /// the smaller one until they are ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    async_sprite_growth: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1628,6 +1632,10 @@ fn validate_sprite_atlas_page_size(value: Option<&Value>) -> Result<u32, String>
 
 fn configured_shrink_unused_sprites(graphics: Option<&GraphicsProjectManifest>) -> bool {
     graphics.is_some_and(|graphics| graphics.shrink_unused_sprites)
+}
+
+fn configured_async_sprite_growth(graphics: Option<&GraphicsProjectManifest>) -> bool {
+    graphics.is_some_and(|graphics| graphics.async_sprite_growth)
 }
 
 fn configured_sprite_atlas_page_size(
@@ -3083,6 +3091,7 @@ pub(super) fn load_project_compilation_configuration(
         generated_source: resolved.generated_source,
         sprite_atlas_page_size: configured_sprite_atlas_page_size(manifest.graphics.as_ref())?,
         shrink_unused_sprites: configured_shrink_unused_sprites(manifest.graphics.as_ref()),
+        async_sprite_growth: configured_async_sprite_growth(manifest.graphics.as_ref()),
         desktop_native_adapter: manifest.desktop.map(|desktop| desktop.native_adapter),
     })
 }
@@ -4073,6 +4082,7 @@ fn project_compilation_configuration(
         shrink_unused_sprites: configured_shrink_unused_sprites(
             workspace.manifest.graphics.as_ref(),
         ),
+        async_sprite_growth: configured_async_sprite_growth(workspace.manifest.graphics.as_ref()),
         desktop_native_adapter: workspace
             .manifest
             .desktop
@@ -10191,6 +10201,10 @@ fn assemble_mobile_shell(
         workspace.manifest.graphics.as_ref(),
     ))
     .to_string();
+    let async_sprite_growth = u8::from(configured_async_sprite_growth(
+        workspace.manifest.graphics.as_ref(),
+    ))
+    .to_string();
     let android_launcher_resources = if target.is_android() {
         stage_android_launcher_resources(
             workspace,
@@ -10258,6 +10272,7 @@ fn assemble_mobile_shell(
             "@STASIS_SHRINK_UNUSED_SPRITES@",
             shrink_unused_sprites.as_str(),
         ),
+        ("@STASIS_ASYNC_SPRITE_GROWTH@", async_sprite_growth.as_str()),
         ("@STASIS_ANDROID_ICON_ATTRIBUTES@", android_icon_attributes),
         ("@STASIS_PACKAGE_ID@", package_id.as_str()),
         ("@STASIS_JNI_PACKAGE@", jni_package.as_str()),
@@ -17091,6 +17106,7 @@ mod tests {
                 graphics: Some(GraphicsProjectManifest {
                     sprite_atlas_page_size: Some(json!(1024)),
                     shrink_unused_sprites: true,
+                    async_sprite_growth: true,
                 }),
                 ..ProjectManifest::new("mobile_smoke".to_string())
             },
@@ -17163,6 +17179,8 @@ mod tests {
         assert!(mobile_main.contains("#define STASIS_SPRITE_ATLAS_PAGE_SIZE 1024"));
         assert!(mobile_main.contains("#define STASIS_SHRINK_UNUSED_SPRITES 1"));
         assert!(mobile_main.contains("stasis_gfx_set_shrink_unused_sprites(1)"));
+        assert!(mobile_main.contains("#define STASIS_ASYNC_SPRITE_GROWTH 1"));
+        assert!(mobile_main.contains("stasis_gfx_set_async_sprite_growth(1)"));
         assert!(mobile_main
             .contains("stasis_gfx_set_sprite_atlas_page_size(STASIS_SPRITE_ATLAS_PAGE_SIZE)"));
         assert!(mobile_main.contains("entry_failure"));
@@ -18287,6 +18305,30 @@ mod tests {
             assert_eq!(
                 manifest.validate().unwrap_err(),
                 "web.atlas_budget_bytes must be a positive JavaScript safe integer"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_reads_graphics_async_sprite_growth_and_keeps_it_off_by_default() {
+        assert!(!configured_async_sprite_growth(None));
+        for (json, expected) in [
+            (r#"{}"#, false),
+            (r#"{"async_sprite_growth":false}"#, false),
+            (r#"{"async_sprite_growth":true}"#, true),
+        ] {
+            let graphics: GraphicsProjectManifest =
+                serde_json::from_str(json).expect("graphics manifest");
+            assert_eq!(configured_async_sprite_growth(Some(&graphics)), expected);
+        }
+        for json in [
+            r#"{"async_sprite_growth":1}"#,
+            r#"{"async_sprite_growth":"true"}"#,
+            r#"{"async_sprite_growth":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<GraphicsProjectManifest>(json).is_err(),
+                "{json}"
             );
         }
     }

@@ -524,6 +524,7 @@ pub struct ProjectCompilationConfiguration {
     pub generated_source: String,
     pub sprite_atlas_page_size: u32,
     pub shrink_unused_sprites: bool,
+    pub async_sprite_growth: bool,
     pub desktop_native_adapter: Option<DesktopNativeAdapterConfig>,
 }
 
@@ -4886,6 +4887,31 @@ fn read_project_shrink_unused_sprites(project_dir: &Path) -> Result<bool, String
     }
 }
 
+fn read_project_async_sprite_growth(project_dir: &Path) -> Result<bool, String> {
+    let path = project_dir.join("stasis.json");
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "failed to read project manifest {}: {error}",
+            path.display()
+        )
+    })?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "failed to parse project manifest {}: {error}",
+            path.display()
+        )
+    })?;
+    match manifest
+        .get("graphics")
+        .and_then(|graphics| graphics.get("async_sprite_growth"))
+    {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "graphics.async_sprite_growth must be true or false".to_string()),
+    }
+}
+
 fn freeze_desktop_native_adapter_source(
     project_dir: &Path,
     aot_root: &Path,
@@ -5209,6 +5235,10 @@ fn package_engine_bundle_monolithic_desktop(
         .replace(
             "@STASIS_SHRINK_UNUSED_SPRITES@",
             &u8::from(read_project_shrink_unused_sprites(project_dir)?).to_string(),
+        )
+        .replace(
+            "@STASIS_ASYNC_SPRITE_GROWTH@",
+            &u8::from(read_project_async_sprite_growth(project_dir)?).to_string(),
         );
     let shell_source_path = aot_root.join("stasis_desktop_main.c");
     std::fs::write(&shell_source_path, shell_source)
@@ -5715,6 +5745,9 @@ fn package_engine_bundle_release(
     if read_project_shrink_unused_sprites(project_dir)? {
         launch_lines.push("shrink_unused_sprites=1".to_string());
     }
+    if read_project_async_sprite_growth(project_dir)? {
+        launch_lines.push("async_sprite_growth=1".to_string());
+    }
     if tick_symbol.is_some() {
         launch_lines.push("tick=tick".to_string());
     }
@@ -5977,6 +6010,29 @@ mod tests {
             .iter()
             .any(|argument| argument.starts_with("-DSTASIS_MONOLITH_PREBUILT_RUNTIME_DIR=")));
         std::fs::remove_dir_all(&root).expect("clean test directory");
+    }
+
+    #[test]
+    fn packaged_async_sprite_growth_is_off_unless_the_manifest_enables_it() {
+        let root =
+            std::env::temp_dir().join(format!("stasis_async_sprite_growth_{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let write = |graphics: &str| {
+            std::fs::write(
+                root.join("stasis.json"),
+                format!(r#"{{"manifest_version":2,"name":"fixture"{graphics}}}"#),
+            )
+            .expect("write manifest");
+        };
+        write("");
+        assert_eq!(read_project_async_sprite_growth(&root), Ok(false));
+        write(r#","graphics":{"async_sprite_growth":true}"#);
+        assert_eq!(read_project_async_sprite_growth(&root), Ok(true));
+        write(r#","graphics":{"async_sprite_growth":"yes"}"#);
+        assert!(read_project_async_sprite_growth(&root)
+            .unwrap_err()
+            .contains("graphics.async_sprite_growth"));
+        std::fs::remove_dir_all(&root).expect("remove fixture");
     }
 
     #[test]

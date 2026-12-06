@@ -410,6 +410,9 @@ static int stasis_mobile_composite_presentation(void);
 static void stasis_mobile_release_presentation(int discard_gpu_handles);
 static void stasis_asset_tasks_shutdown(void);
 static void stasis_sprite_atlas_reset(int destroy_textures);
+static void stasis_growth_abort_upload(int release_slot);
+static uint64_t stasis_sprite_atlas_pixel_hash(
+    const unsigned char* pixels, int width, int height);
 static void stasis_sprite_atlas_discard_staged(void);
 static void stasis_sprite_atlas_observe_accepted_frame(
     const int32_t* cmd_i32, int sprite_count, int sprite_run_count, int order_count);
@@ -506,6 +509,11 @@ typedef struct SpriteEntry {
      * and a renderer restore cannot rebuild it. The guest publishes it again
      * when stasis_gfx_published_generation changes. */
     int published;
+    /* Background growth (graphics.async_sprite_growth): the largest sampling
+     * multiplier a draw has asked for that the raster does not have yet, and the
+     * job making it (0 = none). */
+    double growth_wanted;
+    int growth_task_id;
 } SpriteEntry;
 
 static SpriteEntry* g_sprites = NULL;
@@ -646,6 +654,8 @@ STASIS_EXPORT int stasis_gfx_set_sprite_atlas_page_size(int page_size) {
 #define STASIS_ASSET_TASK_PUBLISHING 7
 #define STASIS_ASSET_KIND_SPRITE 1
 #define STASIS_ASSET_KIND_AUDIO 2
+/* A larger raster for a live sprite, made in the background; never the guest's. */
+#define STASIS_ASSET_KIND_SPRITE_GROWTH 3
 
 typedef struct {
     int id;
@@ -665,6 +675,14 @@ typedef struct {
     int pixel_h;
     StasisSpriteSourceInfo source_info;
     StasisDecodedAudio audio;
+    /* Growth jobs only. `pixels` is then the raster as straight alpha with a
+     * one-pixel border, ready to upload. */
+    int owner_handle;
+    double growth_multiplier;
+    int growth_density;
+    uint32_t growth_renderer_generation;
+    uint64_t growth_mtime;
+    uint64_t raster_hash;
 } StasisAssetTask;
 
 static StasisAssetTask g_asset_tasks[STASIS_ASSET_TASK_CAPACITY];
@@ -673,6 +691,54 @@ static SDL_Condition* g_asset_task_condition;
 static SDL_Thread* g_asset_task_thread;
 static int g_asset_task_stop;
 static int g_asset_task_next_id = 1;
+
+/* graphics.async_sprite_growth: a sprite drawn larger than its raster keeps the
+ * raster it has while a worker makes the larger one, which is then uploaded to
+ * the atlas in bands over later frames. Off, the draw rebuilds it at once. */
+static int g_async_sprite_growth = 0;
+/* -1: finish growth inside the requesting frame when recording, otherwise not. */
+static int g_growth_drain = -1;
+static int g_growth_band_pixels = 1 << 19;
+
+typedef struct {
+    int active;
+    int handle;
+    int task_id;
+    uint32_t renderer_generation;
+    int density_generation;
+    int page_index;
+    int atlas_x;
+    int atlas_y;
+    int w;
+    int h;
+    int required_w;
+    int required_h;
+    int max_w;
+    int max_h;
+    int rows_done;
+    double multiplier;
+    uint64_t raster_hash;
+    StasisSpriteSourceInfo source_info;
+    unsigned char* padded;
+    char path[1024];
+} StasisGrowthUpload;
+
+static StasisGrowthUpload g_growth_upload;
+
+STASIS_EXPORT int stasis_gfx_set_async_sprite_growth(int enabled) {
+    if (enabled != 0 && enabled != 1) return 0;
+    g_async_sprite_growth = enabled;
+    SDL_Log("Stasis background sprite growth: %s", enabled ? "on" : "off");
+    return 1;
+}
+
+STASIS_EXPORT void stasis_gfx_test_set_growth_drain(int enabled) {
+    g_growth_drain = enabled ? 1 : 0;
+}
+
+STASIS_EXPORT void stasis_gfx_test_set_growth_band_pixels(int pixels) {
+    g_growth_band_pixels = pixels > 0 ? pixels : (1 << 19);
+}
 
 /* Font rendering with stb_truetype. */
 #define MAX_FONTS 32
@@ -3298,6 +3364,51 @@ static int bake_image_to_rgba_sized(const char* path, int max_w, int max_h,
         path, max_w, max_h, out_pixels, out_w, out_h, source_info);
 }
 
+/* SDL blends straight-alpha pixels; the bakers return premultiplied ones. */
+static void stasis_unpremultiply_rgba(unsigned char* pixels, int w, int h) {
+    for (int i = 0; i < w * h; i++) {
+        unsigned char* p = pixels + i * 4;
+        const unsigned char a = p[3];
+        if (a == 0) {
+            p[0] = 0;
+            p[1] = 0;
+            p[2] = 0;
+            continue;
+        }
+        const int r = p[0];
+        const int g = p[1];
+        const int b = p[2];
+        p[0] = (unsigned char)((r * 255 + (a / 2)) / a);
+        p[1] = (unsigned char)((g * 255 + (a / 2)) / a);
+        p[2] = (unsigned char)((b * 255 + (a / 2)) / a);
+    }
+}
+
+/* The raster inside a border that repeats its edge pixels, so linear filtering
+ * never reads a neighbor's art. The result is padded_w x padded_h. */
+static unsigned char* stasis_pad_edges_rgba(
+    const unsigned char* pixels, int w, int h, int padded_w, int padded_h
+) {
+    if (!pixels || w <= 0 || h <= 0 || padded_w < w + 2 || padded_h < h + 2 ||
+        (size_t)padded_w > SIZE_MAX / (size_t)padded_h / 4u ||
+        (size_t)padded_w > (size_t)INT_MAX / 4u) return NULL;
+    unsigned char* padded = (unsigned char*)malloc((size_t)padded_w * (size_t)padded_h * 4u);
+    if (!padded) return NULL;
+    for (int py = 0; py < padded_h; py++) {
+        int sy = py - 1;
+        if (sy < 0) sy = 0;
+        if (sy >= h) sy = h - 1;
+        for (int px = 0; px < padded_w; px++) {
+            int sx = px - 1;
+            if (sx < 0) sx = 0;
+            if (sx >= w) sx = w - 1;
+            memcpy(padded + ((size_t)py * padded_w + px) * 4u,
+                pixels + ((size_t)sy * w + sx) * 4u, 4u);
+        }
+    }
+    return padded;
+}
+
 static void stasis_asset_task_clear(StasisAssetTask* task) {
     if (!task) return;
     free(task->pixels);
@@ -3324,14 +3435,31 @@ static int stasis_asset_task_worker(void* unused) {
         int slot = -1;
         while (!g_asset_task_stop && slot < 0) {
             size_t decoded_backlog = 0;
+            int growth_waiting = 0;
             for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
-                if (g_asset_tasks[i].state == STASIS_ASSET_TASK_DECODED) {
+                if (g_asset_tasks[i].state != STASIS_ASSET_TASK_DECODED) continue;
+                if (g_asset_tasks[i].kind == STASIS_ASSET_KIND_SPRITE_GROWTH) {
+                    growth_waiting = 1;
+                } else {
                     decoded_backlog += stasis_asset_task_decoded_bytes(&g_asset_tasks[i]);
                 }
             }
             if (decoded_backlog < STASIS_ASSET_DECODED_BACKLOG_BYTES) {
                 for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
-                    if (g_asset_tasks[i].state == STASIS_ASSET_TASK_PENDING) {
+                    if (g_asset_tasks[i].state == STASIS_ASSET_TASK_PENDING &&
+                        g_asset_tasks[i].kind != STASIS_ASSET_KIND_SPRITE_GROWTH) {
+                        slot = i;
+                        g_asset_tasks[i].state = STASIS_ASSET_TASK_LOADING;
+                        break;
+                    }
+                }
+            }
+            /* A larger raster for a sprite already on screen waits for the guest's
+             * loads, and only one finished raster is held for the drawing thread. */
+            if (slot < 0 && !growth_waiting) {
+                for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+                    if (g_asset_tasks[i].state == STASIS_ASSET_TASK_PENDING &&
+                        g_asset_tasks[i].kind == STASIS_ASSET_KIND_SPRITE_GROWTH) {
                         slot = i;
                         g_asset_tasks[i].state = STASIS_ASSET_TASK_LOADING;
                         break;
@@ -3361,10 +3489,21 @@ static int stasis_asset_task_worker(void* unused) {
         memset(&source_info, 0, sizeof(source_info));
         StasisDecodedAudio audio;
         memset(&audio, 0, sizeof(audio));
-        int ok = kind == STASIS_ASSET_KIND_SPRITE
+        int ok = kind == STASIS_ASSET_KIND_SPRITE || kind == STASIS_ASSET_KIND_SPRITE_GROWTH
             ? bake_image_to_rgba_sized(
                 path, raster_w, raster_h, &pixels, &pixel_w, &pixel_h, &source_info)
             : stasis_audio_decode(path, &audio);
+        uint64_t growth_hash = 0;
+        if (ok && kind == STASIS_ASSET_KIND_SPRITE_GROWTH) {
+            /* Everything the drawing thread would otherwise do before an upload. */
+            growth_hash = stasis_sprite_atlas_pixel_hash(pixels, pixel_w, pixel_h);
+            stasis_unpremultiply_rgba(pixels, pixel_w, pixel_h);
+            unsigned char* padded = stasis_pad_edges_rgba(
+                pixels, pixel_w, pixel_h, pixel_w + 2, pixel_h + 2);
+            free(pixels);
+            pixels = padded;
+            ok = padded != NULL;
+        }
 
         SDL_LockMutex(g_asset_task_mutex);
         task = &g_asset_tasks[slot];
@@ -3380,6 +3519,7 @@ static int stasis_asset_task_worker(void* unused) {
             task->pixel_w = pixel_w;
             task->pixel_h = pixel_h;
             task->source_info = source_info;
+            task->raster_hash = growth_hash;
             task->audio = audio;
             task->state = STASIS_ASSET_TASK_DECODED;
         }
@@ -3427,6 +3567,7 @@ static void stasis_loading_refresh_tasks(void) {
     SDL_LockMutex(g_asset_task_mutex);
     for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
         const int state = g_asset_tasks[i].state;
+        if (g_asset_tasks[i].kind == STASIS_ASSET_KIND_SPRITE_GROWTH) continue;
         if (state == STASIS_ASSET_TASK_PENDING || state == STASIS_ASSET_TASK_LOADING ||
             state == STASIS_ASSET_TASK_DECODED || state == STASIS_ASSET_TASK_PUBLISHING) {
             outstanding += 1;
@@ -5942,6 +6083,21 @@ STASIS_EXPORT int stasis_test_get_render_submission_state(int32_t* out_i32, int3
     return 1;
 }
 
+STASIS_EXPORT int stasis_test_get_growth_state(int32_t handle, int32_t* out_i32, int32_t capacity) {
+    const char* enabled = SDL_getenv("STASIS_ENABLE_TEST_INPUT");
+    if (!out_i32 || capacity < 5 || !enabled || enabled[0] != '1' || enabled[1] != '\0') {
+        return 0;
+    }
+    SpriteEntry* entry = sprite_get(handle);
+    const int uploading = entry != NULL && g_growth_upload.active && g_growth_upload.handle == handle;
+    out_i32[0] = entry != NULL ? (int32_t)(entry->growth_wanted * 1000.0) : 0;
+    out_i32[1] = entry != NULL && entry->growth_task_id != 0 && !uploading ? 1 : 0;
+    out_i32[2] = uploading ? 1 : 0;
+    out_i32[3] = uploading ? g_growth_upload.rows_done : 0;
+    out_i32[4] = uploading ? g_growth_upload.h + 2 : 0;
+    return 1;
+}
+
 STASIS_EXPORT int stasis_test_get_sprite_state(int32_t handle, int32_t* out_i32, int32_t capacity) {
     const char* enabled = SDL_getenv("STASIS_ENABLE_TEST_INPUT");
     if (!out_i32 || capacity < 4 || !enabled || enabled[0] != '1' || enabled[1] != '\0') {
@@ -6645,6 +6801,8 @@ static void stasis_sprite_atlas_discard_staged(void) {
 #endif
 }
 static void stasis_sprite_atlas_reset(int destroy_textures) {
+    /* The pages go, and with them the slot an upload was filling. */
+    stasis_growth_abort_upload(0);
     stasis_sprite_atlas_discard_staged();
     for (int i = 0; i < g_sprite_atlas_page_count; i++) {
         if (destroy_textures && g_sprite_atlas_pages[i].texture) {
@@ -6656,6 +6814,12 @@ static void stasis_sprite_atlas_reset(int destroy_textures) {
     g_sprite_atlas_asset_generation++;
     if (g_sprite_atlas_asset_generation == 0) g_sprite_atlas_asset_generation = 1;
 }
+/* A page made for background growth skips the clear: the clear writes the whole
+ * page, which on a large page takes longer than a frame. Every sprite uploads its
+ * own padded rectangle and samples only inside it, so what is left unwritten is
+ * never read. */
+static int g_atlas_page_skip_clear = 0;
+
 static int stasis_sprite_atlas_initialize_page(
     StasisSdlAtlasPage* page, int width, int height, uint64_t group_id, int dedicated
 ) {
@@ -6664,12 +6828,12 @@ static int stasis_sprite_atlas_initialize_page(
     const size_t pixel_count = (size_t)width * (size_t)height;
     if (pixel_count > SIZE_MAX / 4u || (size_t)width > (size_t)INT_MAX / 4u) return 0;
     const size_t bytes = pixel_count * 4u;
-    unsigned char* initial = (unsigned char*)calloc(bytes, 1u);
-    if (!initial) return 0;
+    unsigned char* initial = g_atlas_page_skip_clear ? NULL : (unsigned char*)calloc(bytes, 1u);
+    if (!initial && !g_atlas_page_skip_clear) return 0;
     memset(page, 0, sizeof(*page));
     page->texture = SDL_CreateTexture(
         g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, width, height);
-    if (!page->texture || !SDL_UpdateTexture(page->texture, NULL, initial, width * 4)) {
+    if (!page->texture || (initial && !SDL_UpdateTexture(page->texture, NULL, initial, width * 4))) {
         if (page->texture) SDL_DestroyTexture(page->texture);
         free(initial);
         memset(page, 0, sizeof(*page));
@@ -7003,23 +7167,8 @@ static int stasis_sprite_atlas_upload_page(
     if (!page || !page->texture || !pixels || w <= 0 || h <= 0) return 0;
     const int padded_w = alloc_w;
     const int padded_h = alloc_h;
-    if (padded_w < w + 2 || padded_h < h + 2 ||
-        (size_t)padded_w > SIZE_MAX / (size_t)padded_h / 4u ||
-        (size_t)padded_w > (size_t)INT_MAX / 4u) return 0;
-    unsigned char* padded = (unsigned char*)malloc((size_t)padded_w * (size_t)padded_h * 4u);
+    unsigned char* padded = stasis_pad_edges_rgba(pixels, w, h, padded_w, padded_h);
     if (!padded) return 0;
-    for (int py = 0; py < padded_h; py++) {
-        int sy = py - 1;
-        if (sy < 0) sy = 0;
-        if (sy >= h) sy = h - 1;
-        for (int px = 0; px < padded_w; px++) {
-            int sx = px - 1;
-            if (sx < 0) sx = 0;
-            if (sx >= w) sx = w - 1;
-            memcpy(padded + ((size_t)py * padded_w + px) * 4u,
-                pixels + ((size_t)sy * w + sx) * 4u, 4u);
-        }
-    }
     SDL_Rect rect = {x - 1, y - 1, padded_w, padded_h};
     const int ok = SDL_UpdateTexture(page->texture, &rect, padded, padded_w * 4);
     free(padded);
@@ -7769,6 +7918,66 @@ STASIS_EXPORT int stasis_gfx_sprite_atlas_commit_plan_v1(uint64_t snapshot_token
     return 1;
 }
 #endif
+/* Points the sprite at a raster that is already in the atlas, and gives back
+ * the slot it had. */
+static void sprite_commit_raster(
+    SpriteEntry* e, const char* path, int max_w, int max_h, int w, int h,
+    int required_w, int required_h, const StasisSpriteSourceInfo* source_info,
+    int page_index, int atlas_x, int atlas_y, int allocated_new,
+    int uploaded_alloc_w, int uploaded_alloc_h,
+    int old_page_index, int old_alloc_x, int old_alloc_y, int old_alloc_w, int old_alloc_h,
+    int old_allocation_live, int replaces_existing, uint64_t raster_hash
+) {
+        if (allocated_new && old_allocation_live && old_page_index >= 0) {
+            stasis_sprite_atlas_release_allocation(
+                old_page_index, old_alloc_x, old_alloc_y, old_alloc_w, old_alloc_h);
+        }
+        StasisSdlAtlasPage* page = &g_sprite_atlas_pages[page_index];
+        e->w = w;
+        e->h = h;
+        e->max_w = max_w;
+        e->max_h = max_h;
+        e->required_w = required_w;
+        e->required_h = required_h;
+        e->source_w = source_info ? source_info->source_w : 0;
+        e->source_h = source_info ? source_info->source_h : 0;
+        e->source_underprovisioned =
+            source_info ? source_info->source_underprovisioned : 0;
+        e->decoded_bytes = source_info ? source_info->decoded_bytes : 0;
+        e->prepared_bytes = (uint64_t)w * (uint64_t)h * 4u;
+        e->failed_required_w = 0;
+        e->failed_required_h = 0;
+        e->preparation_count++;
+        e->page_index = page_index;
+        e->atlas_x = atlas_x;
+        e->atlas_y = atlas_y;
+        e->alloc_x = allocated_new ? atlas_x - 1 : old_alloc_x;
+        e->alloc_y = allocated_new ? atlas_y - 1 : old_alloc_y;
+        e->alloc_w = uploaded_alloc_w;
+        e->alloc_h = uploaded_alloc_h;
+        e->u0 = (float)atlas_x / (float)page->width;
+        e->v0 = (float)atlas_y / (float)page->height;
+        e->u1 = (float)(atlas_x + w) / (float)page->width;
+        e->v1 = (float)(atlas_y + h) / (float)page->height;
+        e->sdl_tex = page->texture;
+        e->mtime = path ? get_file_mtime(path) : 0;
+        e->raster_hash = raster_hash;
+        e->needs_reraster = 0;
+        e->surface_generation = g_resource_lifecycle.surface_generation;
+        e->renderer_generation = g_resource_lifecycle.renderer_generation;
+        if (e->source_underprovisioned) {
+            SDL_LogWarn(
+                SDL_LOG_CATEGORY_APPLICATION,
+                "Stasis sprite source underprovisioned: status=source-underprovisioned path=%s logical=%dx%d required=%dx%d prepared=%dx%d source=%dx%d decoded_bytes=%llu prepared_bytes=%llu",
+                path ? path : "<unknown>", max_w, max_h,
+                required_w, required_h, w, h, e->source_w, e->source_h,
+                (unsigned long long)e->decoded_bytes,
+                (unsigned long long)e->prepared_bytes);
+        }
+        stasis_log_sprite_preparation(e, path, replaces_existing);
+        stasis_sprite_atlas_bump_asset_generation();
+}
+
 /*
  * Build sprite at specified max size. Used for sized loading and re-rasterization.
  */
@@ -7792,21 +8001,7 @@ static int sprite_publish_pixels_into_entry(
         return 0;
     }
 
-        /* SDL expects straight alpha; convert from premultiplied. */
-        for (int i = 0; premultiplied && i < w * h; i++) {
-            unsigned char* p = pixels + i * 4;
-            unsigned char a = p[3];
-            if (a == 0) {
-                p[0] = 0; p[1] = 0; p[2] = 0;
-                continue;
-            }
-            int r = p[0];
-            int g = p[1];
-            int b = p[2];
-            p[0] = (unsigned char)((r * 255 + (a / 2)) / a);
-            p[1] = (unsigned char)((g * 255 + (a / 2)) / a);
-            p[2] = (unsigned char)((b * 255 + (a / 2)) / a);
-        }
+        if (premultiplied) stasis_unpremultiply_rgba(pixels, w, h);
 
         const int old_page_index = e->page_index;
         const int old_alloc_x = e->alloc_x;
@@ -7859,55 +8054,322 @@ static int sprite_publish_pixels_into_entry(
         }
 
         free(pixels);
-        if (allocated_new && old_allocation_live && old_page_index >= 0) {
-            stasis_sprite_atlas_release_allocation(
-                old_page_index, old_alloc_x, old_alloc_y, old_alloc_w, old_alloc_h);
-        }
-        StasisSdlAtlasPage* page = &g_sprite_atlas_pages[page_index];
-        e->w = w;
-        e->h = h;
-        e->max_w = max_w;
-        e->max_h = max_h;
-        e->required_w = required_w;
-        e->required_h = required_h;
-        e->source_w = source_info ? source_info->source_w : 0;
-        e->source_h = source_info ? source_info->source_h : 0;
-        e->source_underprovisioned =
-            source_info ? source_info->source_underprovisioned : 0;
-        e->decoded_bytes = source_info ? source_info->decoded_bytes : 0;
-        e->prepared_bytes = (uint64_t)w * (uint64_t)h * 4u;
-        e->failed_required_w = 0;
-        e->failed_required_h = 0;
-        e->preparation_count++;
-        e->page_index = page_index;
-        e->atlas_x = atlas_x;
-        e->atlas_y = atlas_y;
-        e->alloc_x = allocated_new ? atlas_x - 1 : old_alloc_x;
-        e->alloc_y = allocated_new ? atlas_y - 1 : old_alloc_y;
-        e->alloc_w = uploaded_alloc_w;
-        e->alloc_h = uploaded_alloc_h;
-        e->u0 = (float)atlas_x / (float)page->width;
-        e->v0 = (float)atlas_y / (float)page->height;
-        e->u1 = (float)(atlas_x + w) / (float)page->width;
-        e->v1 = (float)(atlas_y + h) / (float)page->height;
-        e->sdl_tex = page->texture;
-        e->mtime = path ? get_file_mtime(path) : 0;
-        e->raster_hash = raster_hash;
-        e->needs_reraster = 0;
-        e->surface_generation = g_resource_lifecycle.surface_generation;
-        e->renderer_generation = g_resource_lifecycle.renderer_generation;
-        if (e->source_underprovisioned) {
-            SDL_LogWarn(
-                SDL_LOG_CATEGORY_APPLICATION,
-                "Stasis sprite source underprovisioned: status=source-underprovisioned path=%s logical=%dx%d required=%dx%d prepared=%dx%d source=%dx%d decoded_bytes=%llu prepared_bytes=%llu",
-                path ? path : "<unknown>", max_w, max_h,
-                required_w, required_h, w, h, e->source_w, e->source_h,
-                (unsigned long long)e->decoded_bytes,
-                (unsigned long long)e->prepared_bytes);
-        }
-        stasis_log_sprite_preparation(e, path, replaces_existing);
-        stasis_sprite_atlas_bump_asset_generation();
+        sprite_commit_raster(
+            e, path, max_w, max_h, w, h, required_w, required_h, source_info,
+            page_index, atlas_x, atlas_y, allocated_new, uploaded_alloc_w, uploaded_alloc_h,
+            old_page_index, old_alloc_x, old_alloc_y, old_alloc_w, old_alloc_h,
+            old_allocation_live, replaces_existing, raster_hash);
         return 1;
+}
+
+/* ---- Background sprite growth ---- */
+#define STASIS_GROWTH_MAX_JOBS 2
+#define STASIS_GROWTH_DRAIN_TIMEOUT_MS 10000u
+
+static int stasis_growth_drain_wanted(void) {
+    if (g_growth_drain >= 0) return g_growth_drain;
+    return g_recording_presentation ? 1 : 0;
+}
+
+/* Gives up the upload in progress. After a renderer reset the pages are gone,
+ * so there is no slot to give back. */
+static void stasis_growth_abort_upload(int release_slot) {
+    if (!g_growth_upload.active) return;
+    if (release_slot &&
+        g_growth_upload.renderer_generation == g_resource_lifecycle.renderer_generation) {
+        stasis_sprite_atlas_release_allocation(
+            g_growth_upload.page_index, g_growth_upload.atlas_x - 1,
+            g_growth_upload.atlas_y - 1, g_growth_upload.w + 2, g_growth_upload.h + 2);
+    }
+    free(g_growth_upload.padded);
+    SpriteEntry* entry = sprite_get(g_growth_upload.handle);
+    if (entry && entry->growth_task_id == g_growth_upload.task_id) entry->growth_task_id = 0;
+    memset(&g_growth_upload, 0, sizeof(g_growth_upload));
+}
+
+/* The sprite a job was made for, if it is still the one the job is about. */
+static SpriteEntry* stasis_growth_entry(
+    int handle, int task_id, const char* path, int max_w, int max_h
+) {
+    SpriteEntry* entry = sprite_get(handle);
+    if (!entry || !entry->used || !entry->path || entry->published ||
+        entry->growth_task_id != task_id || entry->reload_pending ||
+        entry->max_w != max_w || entry->max_h != max_h ||
+        strcmp(entry->path, path) != 0) return NULL;
+    return entry;
+}
+
+/* Called as a sprite is released: its job and any upload in progress end. */
+static void stasis_growth_cancel_entry(SpriteEntry* entry, int handle) {
+    if (g_growth_upload.active && g_growth_upload.handle == handle) {
+        stasis_growth_abort_upload(1);
+    }
+    if (entry->growth_task_id != 0 && g_asset_task_mutex) {
+        SDL_LockMutex(g_asset_task_mutex);
+        StasisAssetTask* task = stasis_asset_task_find_locked(entry->growth_task_id);
+        if (task && task->kind == STASIS_ASSET_KIND_SPRITE_GROWTH) {
+            if (task->state == STASIS_ASSET_TASK_LOADING) {
+                task->release_requested = 1;
+                task->state = STASIS_ASSET_TASK_CANCELLED;
+            } else {
+                stasis_asset_task_clear(task);
+            }
+        }
+        SDL_UnlockMutex(g_asset_task_mutex);
+    }
+    entry->growth_task_id = 0;
+    entry->growth_wanted = 0.0;
+}
+
+static int stasis_growth_busy(void) {
+    if (g_growth_upload.active) return 1;
+    for (int i = 0; i < g_sprite_capacity; i++) {
+        const SpriteEntry* entry = &g_sprites[i];
+        if (entry->used && entry->growth_wanted > entry->sampling_multiplier) return 1;
+    }
+    if (!g_asset_task_mutex) return 0;
+    int busy = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        if (g_asset_tasks[i].kind == STASIS_ASSET_KIND_SPRITE_GROWTH &&
+            g_asset_tasks[i].state != STASIS_ASSET_TASK_NONE) {
+            busy = 1;
+            break;
+        }
+    }
+    SDL_UnlockMutex(g_asset_task_mutex);
+    return busy;
+}
+
+/* Starts the worker on the larger raster. The size is worked out here, on the
+ * drawing thread, because the preparation scale can change while it runs. */
+static int stasis_growth_schedule(SpriteEntry* entry, int slot) {
+    int raster_w = 0;
+    int raster_h = 0;
+    (void)stasis_sprite_prepared_extent(
+        entry->max_w, entry->max_h, entry->growth_wanted, &raster_w, &raster_h);
+    if (raster_w <= entry->w && raster_h <= entry->h) {
+        /* Already as large as the budget allows. */
+        entry->sampling_multiplier = entry->growth_wanted;
+        entry->growth_wanted = 0.0;
+        return 0;
+    }
+    if ((entry->failed_required_w == raster_w && entry->failed_required_h == raster_h) ||
+        !sprite_source_within_limits(entry->path, raster_w, raster_h)) {
+        entry->failed_required_w = raster_w;
+        entry->failed_required_h = raster_h;
+        entry->growth_wanted = 0.0;
+        return 0;
+    }
+    if (!stasis_asset_tasks_ensure_started()) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+            "Stasis background sprite growth cannot start its worker: path=%s", entry->path);
+        entry->growth_wanted = 0.0;
+        return 0;
+    }
+    SDL_LockMutex(g_asset_task_mutex);
+    int jobs = 0;
+    int free_slot = -1;
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        if (g_asset_tasks[i].kind == STASIS_ASSET_KIND_SPRITE_GROWTH &&
+            g_asset_tasks[i].state != STASIS_ASSET_TASK_NONE) jobs++;
+        if (free_slot < 0 && g_asset_tasks[i].state == STASIS_ASSET_TASK_NONE) free_slot = i;
+    }
+    if (jobs >= STASIS_GROWTH_MAX_JOBS || free_slot < 0 ||
+        strlen(entry->path) >= sizeof(g_asset_tasks[0].path)) {
+        SDL_UnlockMutex(g_asset_task_mutex);
+        return 0;
+    }
+    StasisAssetTask* task = &g_asset_tasks[free_slot];
+    memset(task, 0, sizeof(*task));
+    task->id = g_asset_task_next_id++;
+    if (g_asset_task_next_id <= 0) g_asset_task_next_id = 1;
+    task->kind = STASIS_ASSET_KIND_SPRITE_GROWTH;
+    task->state = STASIS_ASSET_TASK_PENDING;
+    task->max_w = entry->max_w;
+    task->max_h = entry->max_h;
+    task->raster_w = raster_w;
+    task->raster_h = raster_h;
+    task->owner_handle = sprite_handle_for_slot(slot);
+    task->growth_multiplier = entry->growth_wanted;
+    task->growth_density = g_density_generation;
+    task->growth_renderer_generation = g_resource_lifecycle.renderer_generation;
+    task->growth_mtime = entry->mtime;
+    memcpy(task->path, entry->path, strlen(entry->path) + 1);
+    entry->growth_task_id = task->id;
+    SDL_SignalCondition(g_asset_task_condition);
+    SDL_UnlockMutex(g_asset_task_mutex);
+    return 1;
+}
+
+/* Takes a finished raster from the worker and reserves its place in the atlas.
+ * Nothing is drawn from the new slot until every band is in. */
+static int stasis_growth_begin(void) {
+    if (!g_asset_task_mutex) return 0;
+    StasisAssetTask taken;
+    memset(&taken, 0, sizeof(taken));
+    int found = 0;
+    SDL_LockMutex(g_asset_task_mutex);
+    for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
+        StasisAssetTask* task = &g_asset_tasks[i];
+        if (task->kind == STASIS_ASSET_KIND_SPRITE_GROWTH &&
+            task->state == STASIS_ASSET_TASK_DECODED) {
+            taken = *task;
+            task->pixels = NULL;
+            stasis_asset_task_clear(task);
+            found = 1;
+            break;
+        }
+    }
+    if (found) SDL_SignalCondition(g_asset_task_condition);
+    SDL_UnlockMutex(g_asset_task_mutex);
+    if (!found) return 0;
+
+    SpriteEntry* entry = stasis_growth_entry(
+        taken.owner_handle, taken.id, taken.path, taken.max_w, taken.max_h);
+    const int current = entry && g_renderer &&
+        taken.growth_renderer_generation == g_resource_lifecycle.renderer_generation &&
+        entry->renderer_generation == g_resource_lifecycle.renderer_generation &&
+        taken.growth_density == g_density_generation &&
+        taken.growth_mtime == entry->mtime &&
+        taken.growth_multiplier > entry->sampling_multiplier;
+    int page_index = -1;
+    int atlas_x = 0;
+    int atlas_y = 0;
+    if (current) {
+        g_atlas_page_skip_clear = 1;
+        page_index = stasis_sprite_atlas_allocate(
+            &entry->atlas_policy, entry->max_w, entry->max_h,
+            taken.pixel_w, taken.pixel_h, &atlas_x, &atlas_y);
+        g_atlas_page_skip_clear = 0;
+    }
+    if (page_index < 0) {
+        if (current) {
+            SDL_Log("Stasis background sprite growth found no atlas room: path=%s raster=%dx%d",
+                taken.path, taken.pixel_w, taken.pixel_h);
+            entry->failed_required_w = taken.raster_w;
+            entry->failed_required_h = taken.raster_h;
+            entry->growth_wanted = 0.0;
+        }
+        free(taken.pixels);
+        if (entry && entry->growth_task_id == taken.id) entry->growth_task_id = 0;
+        return 1;
+    }
+    memset(&g_growth_upload, 0, sizeof(g_growth_upload));
+    g_growth_upload.active = 1;
+    g_growth_upload.handle = taken.owner_handle;
+    g_growth_upload.task_id = taken.id;
+    g_growth_upload.renderer_generation = g_resource_lifecycle.renderer_generation;
+    g_growth_upload.density_generation = taken.growth_density;
+    g_growth_upload.page_index = page_index;
+    g_growth_upload.atlas_x = atlas_x;
+    g_growth_upload.atlas_y = atlas_y;
+    g_growth_upload.w = taken.pixel_w;
+    g_growth_upload.h = taken.pixel_h;
+    g_growth_upload.required_w = taken.raster_w;
+    g_growth_upload.required_h = taken.raster_h;
+    g_growth_upload.max_w = taken.max_w;
+    g_growth_upload.max_h = taken.max_h;
+    g_growth_upload.multiplier = taken.growth_multiplier;
+    g_growth_upload.raster_hash = taken.raster_hash;
+    g_growth_upload.source_info = taken.source_info;
+    g_growth_upload.padded = taken.pixels;
+    memcpy(g_growth_upload.path, taken.path, sizeof(g_growth_upload.path));
+    return 1;
+}
+
+/* Uploads the next band of rows, or all of them when `full`; the sprite points
+ * at the new slot only after the last band. */
+static int stasis_growth_upload_step(int full) {
+    StasisGrowthUpload* upload = &g_growth_upload;
+    const int generation_ok =
+        upload->renderer_generation == g_resource_lifecycle.renderer_generation;
+    SpriteEntry* entry = stasis_growth_entry(
+        upload->handle, upload->task_id, upload->path, upload->max_w, upload->max_h);
+    if (!generation_ok || !entry || upload->density_generation != g_density_generation ||
+        upload->page_index >= g_sprite_atlas_page_count ||
+        !g_sprite_atlas_pages[upload->page_index].texture) {
+        stasis_growth_abort_upload(generation_ok);
+        return 1;
+    }
+    const int padded_w = upload->w + 2;
+    const int total_rows = upload->h + 2;
+    int band_rows = g_growth_band_pixels / padded_w;
+    if (band_rows < 1) band_rows = 1;
+    StasisSdlAtlasPage* page = &g_sprite_atlas_pages[upload->page_index];
+    while (upload->rows_done < total_rows) {
+        int rows = total_rows - upload->rows_done;
+        if (rows > band_rows) rows = band_rows;
+        SDL_Rect rect = {
+            upload->atlas_x - 1, upload->atlas_y - 1 + upload->rows_done, padded_w, rows};
+        if (!SDL_UpdateTexture(page->texture, &rect,
+                upload->padded + (size_t)upload->rows_done * (size_t)padded_w * 4u,
+                padded_w * 4)) {
+            SDL_Log("Stasis background sprite growth upload failed: %s", SDL_GetError());
+            entry->failed_required_w = upload->required_w;
+            entry->failed_required_h = upload->required_h;
+            entry->growth_wanted = 0.0;
+            stasis_growth_abort_upload(1);
+            return 1;
+        }
+        upload->rows_done += rows;
+        if (!full) break;
+    }
+    if (upload->rows_done < total_rows) return 1;
+
+    const int replaces_existing = entry->w > 0 && entry->h > 0;
+    const int old_page_index = entry->page_index;
+    const int old_alloc_x = entry->alloc_x;
+    const int old_alloc_y = entry->alloc_y;
+    const int old_alloc_w = entry->alloc_w;
+    const int old_alloc_h = entry->alloc_h;
+    const int old_allocation_live = entry->sdl_tex != NULL;
+    free(upload->padded);
+    upload->padded = NULL;
+    sprite_commit_raster(
+        entry, entry->path, upload->max_w, upload->max_h, upload->w, upload->h,
+        upload->required_w, upload->required_h, &upload->source_info,
+        upload->page_index, upload->atlas_x, upload->atlas_y, 1, upload->w + 2, upload->h + 2,
+        old_page_index, old_alloc_x, old_alloc_y, old_alloc_w, old_alloc_h,
+        old_allocation_live, replaces_existing, upload->raster_hash);
+    entry->sampling_multiplier = upload->multiplier;
+    entry->growth_task_id = 0;
+    if (entry->growth_wanted <= entry->sampling_multiplier) entry->growth_wanted = 0.0;
+    memset(upload, 0, sizeof(*upload));
+    return 1;
+}
+
+/* Once per accepted frame: one band uploaded or one finished raster taken in,
+ * and new requests started. Recording finishes everything now so captured frames
+ * do not depend on timing. */
+static void stasis_sprite_growth_pump(void) {
+    if (!g_async_sprite_growth) return;
+    const int drain = stasis_growth_drain_wanted();
+    const uint64_t deadline = SDL_GetTicks() + STASIS_GROWTH_DRAIN_TIMEOUT_MS;
+    for (;;) {
+        int progressed = 0;
+        if (g_growth_upload.active) {
+            progressed |= stasis_growth_upload_step(drain);
+        } else {
+            progressed |= stasis_growth_begin();
+        }
+        for (int slot = 0; slot < g_sprite_capacity; slot++) {
+            SpriteEntry* entry = &g_sprites[slot];
+            if (!entry->used || !entry->path || entry->published ||
+                entry->growth_task_id != 0 ||
+                entry->growth_wanted <= entry->sampling_multiplier) continue;
+            progressed |= stasis_growth_schedule(entry, slot);
+        }
+        if (!drain || !stasis_growth_busy()) return;
+        if (!progressed) {
+            if (SDL_GetTicks() > deadline) {
+                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                    "Stasis background sprite growth did not finish in time");
+                return;
+            }
+            SDL_Delay(1);
+        }
+    }
 }
 
 static int sprite_build_into_entry_sized(SpriteEntry* e, const char* path, int max_w, int max_h) {
@@ -7971,6 +8433,11 @@ static int stasis_raise_sprite_sampling_requirement(
 ) {
     if (!entry || !entry->path || !isfinite(sampling_multiplier) ||
         sampling_multiplier <= entry->sampling_multiplier) return 1;
+    if (g_async_sprite_growth && !entry->published) {
+        /* Keep drawing the raster it has; the pump makes the larger one. */
+        if (sampling_multiplier > entry->growth_wanted) entry->growth_wanted = sampling_multiplier;
+        return 1;
+    }
     int required_w = 0;
     int required_h = 0;
     (void)stasis_sprite_prepared_extent(entry->max_w, entry->max_h,
@@ -8086,6 +8553,7 @@ static void stasis_prepare_frame_sprite_requirements(
             stasis_display_sprite_sampling_step(entry->frame_sampling_multiplier));
     }
     stasis_lower_unused_sprite_sampling();
+    stasis_sprite_growth_pump();
 }
 
 static void gfx_asset_watch_apply_pending_changes(void) {
@@ -8525,6 +8993,7 @@ static void stasis_asset_tasks_publish_decoded(void) {
     for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
         const StasisAssetTask* task = &g_asset_tasks[i];
         if (task->state != STASIS_ASSET_TASK_DECODED) continue;
+        if (task->kind == STASIS_ASSET_KIND_SPRITE_GROWTH) continue;
         if (task->kind == STASIS_ASSET_KIND_SPRITE && !g_resource_frame_ready) continue;
         decoded_ids[decoded_count++] = task->id;
     }
@@ -8540,7 +9009,8 @@ STASIS_EXPORT int stasis_test_count_decoded_asset_tasks(void) {
     int count = 0;
     SDL_LockMutex(g_asset_task_mutex);
     for (int i = 0; i < STASIS_ASSET_TASK_CAPACITY; i++) {
-        if (g_asset_tasks[i].state == STASIS_ASSET_TASK_DECODED) count += 1;
+        if (g_asset_tasks[i].state == STASIS_ASSET_TASK_DECODED &&
+            g_asset_tasks[i].kind != STASIS_ASSET_KIND_SPRITE_GROWTH) count += 1;
     }
     SDL_UnlockMutex(g_asset_task_mutex);
     return count;
@@ -8711,6 +9181,7 @@ STASIS_EXPORT void stasis_gfx_release_sprite(int handle) {
         e->ref_count--;
         return;
     }
+    stasis_growth_cancel_entry(e, handle);
 
     if (e->sdl_tex && e->page_index >= 0 &&
         e->page_index < g_sprite_atlas_page_count &&

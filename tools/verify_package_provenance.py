@@ -790,6 +790,9 @@ def verify_mobile_shells(
     shrink_unused_sprites = graphics.get("shrink_unused_sprites", False)
     if type(shrink_unused_sprites) is not bool:
         parser.error("mobile package shrink_unused_sprites setting is invalid")
+    async_sprite_growth = graphics.get("async_sprite_growth", False)
+    if type(async_sprite_growth) is not bool:
+        parser.error("mobile package async_sprite_growth setting is invalid")
     platform = target.split("-", 1)[0]
     package_id = receipt.get("package_id") or mobile_package_id(receipt["name"])
     network_enabled = receipt.get("network") is True
@@ -827,6 +830,7 @@ def verify_mobile_shells(
         "@STASIS_APP_NAME@": receipt.get("app_name") or receipt["name"],
         "@STASIS_SPRITE_ATLAS_PAGE_SIZE@": str(atlas_page_size),
         "@STASIS_SHRINK_UNUSED_SPRITES@": "1" if shrink_unused_sprites else "0",
+        "@STASIS_ASYNC_SPRITE_GROWTH@": "1" if async_sprite_growth else "0",
         "@STASIS_ANDROID_ICON_ATTRIBUTES@": (
             '        android:icon="@mipmap/ic_launcher"\n'
             '        android:roundIcon="@mipmap/ic_launcher"'
