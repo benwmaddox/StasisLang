@@ -2027,6 +2027,41 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
                     },
                 )
 
+    def test_region_oracle_follows_the_viewport_the_game_reports_when_a_cutout_shifts_it(self):
+        # Nightly 2026-12-05: the emulator's left cutout puts a 16:9 game at
+        # x=308 of 2400, not centered at 240. Scaled down tenfold here.
+        marker = {
+            "schema": seam.SCHEMA,
+            "test_id": "IT-017",
+            "event": "stable",
+            "input_presentation": {"native_viewport": [30.8, 0.0, 192.0, 108.0]},
+        }
+        markers = seam.parse_markers(f"Stasis seam: {json.dumps(marker)}", "IT-017")
+        expectations = {
+            "logical_size": [640, 360],
+            "regions": [
+                {"name": "center_yellow", "center": [320, 180], "rgb": [242, 230, 77], "tolerance": 30}
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "capture.png"
+            rows = [[(10, 17, 30)] * 240 for _ in range(108)]
+            for y in range(47, 61):
+                for x in range(120, 134):
+                    rows[y][x] = (242, 230, 77)
+            write_rgb_png(path, 240, 108, rows)
+
+            with self.assertRaisesRegex(seam.SeamError, "center_yellow color mismatch"):
+                seam.validate_regions(path, expectations)
+            followed = seam.expectations_with_stable_viewport(expectations, markers)
+            self.assertEqual((30.8, 0.0, 192.0, 108.0), followed["fitted_viewport"])
+            self.assertEqual([127, 54], seam.validate_regions(path, followed)[0]["pixel"])
+
+        no_receipt = [{"event": "stable"}, {"event": "frame"}]
+        self.assertIs(expectations, seam.expectations_with_stable_viewport(expectations, no_receipt))
+        pinned = {**expectations, "fitted_viewport": (1.0, 2.0, 3.0, 4.0)}
+        self.assertIs(pinned, seam.expectations_with_stable_viewport(pinned, markers))
+
     def test_generics_teal_oracle_uses_stable_native_viewport(self):
         marker = {
             "schema": seam.SCHEMA,
