@@ -408,16 +408,17 @@ int main(void) {
     memset(physical_state, 0, sizeof(physical_state));
     CHECK(stasis_test_get_sprite_state(second_reuse, physical_state, 31) == 1);
     CHECK(physical_state[18] == 2 && physical_state[19] == 2);
-    CHECK(physical_state[20] == 48 && physical_state[21] == 48);
-    CHECK(physical_state[7] == 48 && physical_state[8] == 48);
+    /* A 3x draw is prepared at the covering quarter-octave step, 2^(7/4): 54 px. */
+    CHECK(physical_state[20] == 54 && physical_state[21] == 54);
+    CHECK(physical_state[7] == 54 && physical_state[8] == 54);
     CHECK(physical_state[22] == 1);
     CHECK(physical_state[23] == 16 && physical_state[24] == 0);
-    CHECK(physical_state[25] == 9216 && physical_state[26] == 0);
+    CHECK(physical_state[25] == 11664 && physical_state[26] == 0);
     CHECK(physical_state[29] == 2 && physical_state[30] == 0);
     stasis_gfx_submit(frame_i32, frame_f32);
     memset(physical_state, 0, sizeof(physical_state));
     CHECK(stasis_test_get_sprite_state(second_reuse, physical_state, 31) == 1);
-    CHECK(physical_state[20] == 48 && physical_state[21] == 48);
+    CHECK(physical_state[20] == 54 && physical_state[21] == 54);
     CHECK(physical_state[29] == 2 && physical_state[30] == 0);
 
     stasis_gfx_set_next_sprite_atlas_policy_v3(1, reuse_group, 4, 1024, 16, 16);
@@ -433,7 +434,7 @@ int main(void) {
     memset(physical_state, 0, sizeof(physical_state));
     CHECK(stasis_test_get_sprite_state(second_reuse, physical_state, 31) == 1);
     CHECK(physical_state[1] == 2);
-    CHECK(physical_state[20] == 72 && physical_state[21] == 72);
+    CHECK(physical_state[20] == 81 && physical_state[21] == 81);
     CHECK(physical_state[29] == 3 && physical_state[30] == 0);
 
     stasis_gfx_test_reset_renderer_resources();
@@ -441,7 +442,7 @@ int main(void) {
     memset(physical_state, 0, sizeof(physical_state));
     CHECK(stasis_test_get_sprite_state(second_reuse, physical_state, 31) == 1);
     CHECK(physical_state[1] == 2);
-    CHECK(physical_state[20] == 72 && physical_state[21] == 72);
+    CHECK(physical_state[20] == 81 && physical_state[21] == 81);
     CHECK(physical_state[29] == 4 && physical_state[30] == 0);
 
     /* Render all four logical sheet cells after returning to 1x. Adjacent
