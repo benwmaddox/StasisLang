@@ -821,9 +821,22 @@ class ReleaseProvenanceTests(unittest.TestCase):
                 atlas_destination.parent.mkdir(parents=True, exist_ok=True)
                 atlas_size = 1024 if mode == "network" else 2048
                 atlas_destination.write_bytes(f"page_size={atlas_size}\n".encode())
+                shrink_source = release / "mobile/shells/common/shrink.c"
+                shrink_source.write_bytes(b"shrink=@STASIS_SHRINK_UNUSED_SPRITES@\n")
+                shrink_destination = package / "common/shrink.c"
+                shrink_destination.write_bytes(
+                    b"shrink=1\n" if mode == "network" else b"shrink=0\n"
+                )
                 if mode == "network":
                     (package / "stasis.json").write_text(
-                        json.dumps({"graphics": {"sprite_atlas_page_size": atlas_size}}),
+                        json.dumps(
+                            {
+                                "graphics": {
+                                    "sprite_atlas_page_size": atlas_size,
+                                    "shrink_unused_sprites": True,
+                                }
+                            }
+                        ),
                         encoding="utf-8",
                     )
                 launcher = package / "android/app/src/main/res/mipmap-mdpi/ic_launcher.png"
@@ -846,7 +859,13 @@ class ReleaseProvenanceTests(unittest.TestCase):
                         path.relative_to(release).as_posix(): hashlib.sha256(
                             path.read_bytes()
                         ).hexdigest()
-                        for path in (source, activity_source, runtime_source, atlas_source)
+                        for path in (
+                            source,
+                            activity_source,
+                            runtime_source,
+                            atlas_source,
+                            shrink_source,
+                        )
                     },
                 }
                 project_configuration = self.project_configuration(
@@ -863,6 +882,12 @@ class ReleaseProvenanceTests(unittest.TestCase):
                             Parser(), release, package, manifest, project_configuration
                         )
                     atlas_destination.write_bytes(b"page_size=1024\n")
+                    shrink_destination.write_bytes(b"shrink=0\n")
+                    with self.assertRaisesRegex(ValueError, "does not match release transform"):
+                        verify_mobile_shells(
+                            Parser(), release, package, manifest, project_configuration
+                        )
+                    shrink_destination.write_bytes(b"shrink=1\n")
                 mismatched_configuration = self.project_configuration("web")
                 receipt["project_configuration"] = mismatched_configuration
                 (package / "stasis_mobile_package.json").write_text(
