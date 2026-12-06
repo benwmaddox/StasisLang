@@ -1900,6 +1900,24 @@ def expectations_with_fitted_viewport(
     return {**expectations, "fitted_viewport": viewport}
 
 
+def expectations_with_stable_viewport(expectations: dict, markers: list[dict]) -> dict:
+    """Place color regions by the viewport the game reports, when it reports one.
+
+    A display cutout can move a letterboxed game off the screen's center, so a
+    centered fit would sample the wrong pixels."""
+    if "fitted_viewport" in expectations:
+        return expectations
+    stable = next(
+        (item for item in reversed(markers) if item.get("event") == "stable"), None
+    )
+    presentation = stable.get("input_presentation") if stable else None
+    if not isinstance(presentation, dict) or "native_viewport" not in presentation:
+        return expectations
+    return expectations_with_fitted_viewport(
+        expectations, native_input_viewport(markers, (1 << 20, 1 << 20))
+    )
+
+
 def native_input_viewport(
     markers: list[dict], native_size: tuple[int, int]
 ) -> tuple[float, float, float, float]:
@@ -3344,7 +3362,7 @@ def main() -> int:
                 args.adb,
                 args.serial,
                 capture_path,
-                region_expectations,
+                expectations_with_stable_viewport(region_expectations, markers),
                 min(deadline, time.monotonic() + 10),
                 package_id,
                 component,
