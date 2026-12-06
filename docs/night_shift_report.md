@@ -2656,6 +2656,75 @@ Verification: `cargo test -p stasis_compiler -- --test-threads=1` (1260 passed);
 Verification: `cargo test -p stasis_compiler -- --test-threads=1`;
 `cargo test -p stasis --bin stasis dap -- --test-threads=1`; `cargo fmt --all`.
 
+## 2026-12-05: sprite rasters follow what is being drawn
+
+- Native sprite rasters only ever grew. In a game with a camera zoom, one pinch
+  to 2.2x left sheets large for good, and every new zoom value rebuilt them
+  again.
+- Requirements above 1x are now rounded up to quarter-octave steps. A step that
+  no draw has needed for 300 accepted frames is given back, one sheet per frame.
+  Smaller rasters take fitting atlas slots and extra empty shared pages are
+  destroyed.
+- Measured on one game, three scripted one-second pinches 1x -> 2.2x -> 1x with
+  rest between (desktop, engine built at the game's pin, old against new):
+  sprite preparation on the first pinch 17.2 s -> 1.8 s, later pinches 0.3 s
+  and 0 s -> 1.8 s each; worst frame 494 ms -> 546 ms; frames over 16.7 ms over
+  all three 74 -> 30. Texture pages at the end 461 MB -> 168 MB, the same
+  after eight pinches. A fresh start is 84 MB.
+- So memory comes back, the first zoom is far cheaper, and every later zoom now
+  pays again. Growth still happens in the frame that needs it. Open follow-ups:
+  limit growth per frame or rasterize off the presenting thread.
+- Rebuild cost per large sheet on this desktop: 33-62 ms to grow, 8-17 ms to
+  shrink. Phones compile this runtime and rasterize slower; not measured.
+- A sheet shrunk by one step keeps its slot (reuse is only refused at twice the
+  needed area).
+- The atlas lifecycle contract now expects a 3x draw to prepare 68 px, not 60.
+- Not covered: Web and Android Workshop sizing.
+
+Verification (Windows): native renderer tests (`STASIS_GRAPHICS_BUILD_TESTS`)
+10/10; runtime contract tests (`STASIS_MOBILE_RUNTIME_BUILD_TESTS`) 18/18.
+`tools/validate_repo.sh` did not complete in one pass in this worktree: it
+needed a `bin/` junction, installed extension packages, a locally built and
+fingerprinted runtime, the poisoned test runtime and a vcvars environment, each
+found by a run stopping. Its checks before Cargo and the `workspace-core` shard
+passed; the other three shards were then run directly. Tests that failed there
+for lack of `cl.exe` or on a first launch attempt (IT-012, IT-015, the
+format-hook test, Windows game launch) passed on rerun with vcvars, the last two
+also against a runtime built from the base commit. In the last shard 245 tests
+passed with `bitwise_operators_jit_aot_wasm` left out: Authenticode
+verification of that test executable failed twice while signing.
+
+Good: zoom behavior is tested through submitted frames with a fixed recording
+surface. Bad: the full validation was rerun several times to discover setup
+needs one at a time. Adjustment: set up the CI-equivalent runtime and MSVC
+environment before the first full validation in a new worktree.
+
+## 2026-12-05: sprite shrinking is opt-in
+
+- Giving unused sprite growth back after 300 frames (#1031) undoes a loading
+  warm-up that draws each sheet at the closest zoom: sheets shrink and the first
+  zoom rebuilds them in play.
+- Shrinking is now off unless the project sets
+  `graphics.shrink_unused_sprites`. The value is carried to `stasis play`, the
+  packaged desktop launch file and shell, and the mobile shell, and each fails
+  if the runtime cannot honor it.
+- Quarter-octave growth steps stay on. For the warm-up in Gerbil Tower they add
+  about 30% to the warmed sheets at 1.2x density (203 MB to 264 MB, computed
+  from sheet sizes, not measured); none passes the 16M-pixel limit there. At
+  higher densities some sheets already passed it with exact sizes.
+
+Verification (Windows): native renderer tests 10/10. `validate_repo.sh` with a
+`bin/` junction, fingerprinted and poisoned runtimes and vcvars: pre-Cargo
+checks, `workspace-core` and `stasis-integrations` passed. In
+`windows-game-launch` one test failed once on capture size and passed alone.
+The last shard passed 245 tests with `bitwise_operators_jit_aot_wasm` left out
+because Authenticode verification of that executable fails while signing. The
+packaged-runner contract, Unix only, was compiled and passed under WSL.
+
+Theory gained: a policy that frees resources changes what other games rely on;
+a warm-up is a promise that prepared art stays. The same applies to any later
+eviction, such as the planned second sprite size.
+
 ## 2026-12-04: web packages with text or array returns failed in wasm-opt
 
 - `stasis package --target web` failed with "Tuples are not allowed unless

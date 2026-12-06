@@ -3746,6 +3746,9 @@ fn run_play_in_process_inner(
     let gfx = stasis_dynload::StasisGraphicsApi::load_default()?;
     if let Some(configuration) = project_configuration.as_ref() {
         gfx.set_sprite_atlas_page_size(configuration.sprite_atlas_page_size)?;
+        if configuration.shrink_unused_sprites {
+            gfx.enable_shrink_unused_sprites()?;
+        }
     }
     if let Some(capture) = capture.as_ref() {
         gfx.set_recording_config(capture.width, capture.height, capture.fps)?;

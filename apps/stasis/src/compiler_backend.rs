@@ -523,6 +523,7 @@ pub struct ProjectCompilationConfiguration {
     pub generated_path: String,
     pub generated_source: String,
     pub sprite_atlas_page_size: u32,
+    pub shrink_unused_sprites: bool,
     pub desktop_native_adapter: Option<DesktopNativeAdapterConfig>,
 }
 
@@ -4860,6 +4861,31 @@ fn read_project_sprite_atlas_page_size(project_dir: &Path) -> Result<u32, String
     Ok(page_size)
 }
 
+fn read_project_shrink_unused_sprites(project_dir: &Path) -> Result<bool, String> {
+    let path = project_dir.join("stasis.json");
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "failed to read project manifest {}: {error}",
+            path.display()
+        )
+    })?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "failed to parse project manifest {}: {error}",
+            path.display()
+        )
+    })?;
+    match manifest
+        .get("graphics")
+        .and_then(|graphics| graphics.get("shrink_unused_sprites"))
+    {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "graphics.shrink_unused_sprites must be true or false".to_string()),
+    }
+}
+
 fn freeze_desktop_native_adapter_source(
     project_dir: &Path,
     aot_root: &Path,
@@ -5179,6 +5205,10 @@ fn package_engine_bundle_monolithic_desktop(
         .replace(
             "@STASIS_SPRITE_ATLAS_PAGE_SIZE@",
             &read_project_sprite_atlas_page_size(project_dir)?.to_string(),
+        )
+        .replace(
+            "@STASIS_SHRINK_UNUSED_SPRITES@",
+            &u8::from(read_project_shrink_unused_sprites(project_dir)?).to_string(),
         );
     let shell_source_path = aot_root.join("stasis_desktop_main.c");
     std::fs::write(&shell_source_path, shell_source)
@@ -5682,6 +5712,9 @@ fn package_engine_bundle_release(
             read_project_sprite_atlas_page_size(project_dir)?
         ),
     ];
+    if read_project_shrink_unused_sprites(project_dir)? {
+        launch_lines.push("shrink_unused_sprites=1".to_string());
+    }
     if tick_symbol.is_some() {
         launch_lines.push("tick=tick".to_string());
     }
@@ -5944,6 +5977,31 @@ mod tests {
             .iter()
             .any(|argument| argument.starts_with("-DSTASIS_MONOLITH_PREBUILT_RUNTIME_DIR=")));
         std::fs::remove_dir_all(&root).expect("clean test directory");
+    }
+
+    #[test]
+    fn packaged_shrink_unused_sprites_is_off_unless_the_manifest_enables_it() {
+        let root = std::env::temp_dir().join(format!(
+            "stasis_shrink_unused_sprites_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let write = |graphics: &str| {
+            std::fs::write(
+                root.join("stasis.json"),
+                format!(r#"{{"manifest_version":2,"name":"fixture"{graphics}}}"#),
+            )
+            .expect("write manifest");
+        };
+        write("");
+        assert_eq!(read_project_shrink_unused_sprites(&root), Ok(false));
+        write(r#","graphics":{"shrink_unused_sprites":true}"#);
+        assert_eq!(read_project_shrink_unused_sprites(&root), Ok(true));
+        write(r#","graphics":{"shrink_unused_sprites":"yes"}"#);
+        assert!(read_project_shrink_unused_sprites(&root)
+            .unwrap_err()
+            .contains("graphics.shrink_unused_sprites"));
+        std::fs::remove_dir_all(&root).expect("remove fixture");
     }
 
     #[test]

@@ -301,8 +301,9 @@ int main(void) {
     render_one(first, 60.0f, 60.0f, 20.0f, 20.0f);
     query_native();
     first_resident = resident_for(first);
+    /* A 3x draw is prepared at the covering quarter-octave step, 2^(7/4). */
     CHECK(first_resident && first_resident->page_index != sealed_page &&
-          first_resident->width == 60 && first_resident->height == 60);
+          first_resident->width == 68 && first_resident->height == 68);
     StasisSpriteAtlasPageV1* migrated_page = page_for(first_resident->page_index);
     CHECK(migrated_page &&
           (migrated_page->flags & STASIS_SPRITE_ATLAS_PAGE_FLAG_SEALED) == 0);
