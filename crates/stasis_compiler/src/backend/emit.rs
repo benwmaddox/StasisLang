@@ -24,7 +24,7 @@ use crate::ir::hir::{
 use crate::ir::inline::{
     walk_hir, HirNode, InlineBodies, INLINE_AUTO_DEPTH, INLINE_AUTO_FUNCTION_BUDGET,
 };
-use crate::ir::ranges::RangeFacts;
+use crate::ir::ranges::{struct_field_capacity, RangeFacts};
 use cranelift_codegen::ir::{
     condcodes::{FloatCC, IntCC},
     immediates::{Ieee32, Ieee64},
@@ -1475,6 +1475,9 @@ fn try_emit_inlined_call(
                 .map(String::as_str)
                 .zip(body.params.iter().copied()),
             &|name| range_named_value(name, collection_infos, constant_values),
+            &|struct_type, field| {
+                struct_field_capacity(type_table, named_struct_field_types, struct_type, field)
+            },
         ));
     }
 
@@ -1715,6 +1718,9 @@ where
                     .map(String::as_str)
                     .zip(meta.params.iter().copied()),
                 &|name| range_named_value(name, collection_infos, constant_values),
+                &|struct_type, field| {
+                    struct_field_capacity(type_table, named_struct_field_types, struct_type, field)
+                },
             ),
             inline: inline_bodies.map(|bodies| InlineState {
                 bodies,

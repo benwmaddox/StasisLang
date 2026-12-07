@@ -20,8 +20,10 @@ const TRAPS: &[&str] = &[
     "trap_either_negative",
     "trap_param_upper",
     "trap_param_negative",
+    "trap_param_reuse_upper",
 ];
-const EXPECTED: i32 = 1150;
+// guarded 396 + either 36 + life_of 360 + life_twice 720 + total_life 360 - 2.
+const EXPECTED: i32 = 1870;
 const TRAP_CHILD: &str = "STASIS_RANGE_SHORT_CIRCUIT_TRAP_CHILD";
 #[cfg(windows)]
 const WINDOWS_ILLEGAL_INSTRUCTION: i32 = 0xC000001D_u32 as i32;
@@ -98,7 +100,7 @@ fn unproven_short_circuit_and_struct_parameter_indexes_trap_in_jit_aot_and_wasm(
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        format!("{EXPECTED},true,true,true,true")
+        format!("{EXPECTED},true,true,true,true,true")
     );
 }
 

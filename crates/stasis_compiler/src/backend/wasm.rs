@@ -38,7 +38,7 @@ use crate::ir::inline::{
     hir_weight, InlineBodies, InlineBody, INLINE_AUTO_BODY_WEIGHT, INLINE_AUTO_DEPTH,
     INLINE_AUTO_FUNCTION_BUDGET,
 };
-use crate::ir::ranges::RangeFacts;
+use crate::ir::ranges::{struct_field_capacity, RangeFacts};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2675,6 +2675,7 @@ fn encode_function(
             .map(String::as_str)
             .zip(function.params.iter().copied()),
         &|name| web_range_named_value(name, constants, memory, struct_collections),
+        &|struct_type, field| struct_field_capacity(types, named_structs, struct_type, field),
     );
     let mut code = Vec::new();
     let mut context = EncodeContext {
@@ -4333,6 +4334,21 @@ fn receiver_array_binding<'a>(
     }))
 }
 
+/// The range pass narrows an index that passed this check to the field type's
+/// declared capacity, so the checked layout length must be exactly that.
+fn require_declared_receiver_len(
+    binding: &ReceiverArrayBinding<'_>,
+    len: u64,
+) -> Result<(), String> {
+    if u64::try_from(binding.len).ok() != Some(len) {
+        return Err(format!(
+            "web receiver field '{}' holds {len} elements but its type has capacity {}",
+            binding.field_name, binding.len
+        ));
+    }
+    Ok(())
+}
+
 fn encode_receiver_array_address(
     binding: &ReceiverArrayBinding<'_>,
     index: &SimpleExpr,
@@ -4363,6 +4379,7 @@ fn encode_receiver_array_address(
                 binding.field_name
             )
         })?;
+        require_declared_receiver_len(binding, len)?;
         emit_index_bounds_check(context.scratch_index, len as i32, out);
         emit_view_field_address(binding.receiver.index, view.len, &[view.index], place, out);
         out.push(0x20);
@@ -4382,6 +4399,7 @@ fn encode_receiver_array_address(
             )
         })?;
     let place = context.struct_blocks.place(element, &binding.suffix)?;
+    require_declared_receiver_len(binding, len)?;
     emit_index_bounds_check(context.scratch_index, len as i32, out);
     emit_struct_array_member_base(binding.receiver.index, view, start, len, size, out);
     // The member is a block of `len` structs: element `j` of it is at
@@ -7633,6 +7651,9 @@ fn encode_inlined_call(
                 context.memory,
                 context.struct_collections,
             )
+        },
+        &|struct_type, field| {
+            struct_field_capacity(context.types, context.named_structs, struct_type, field)
         },
     );
     let mut inner = context.clone();

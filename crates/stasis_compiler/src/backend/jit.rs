@@ -11573,7 +11573,7 @@ function main(): i32 { return read(0); }
     fn jit_struct_parameter_field_arrays_use_range_facts() {
         fn traps(name: &str, probe: &str, expected: i32) -> usize {
             let source = format!(
-                "const MAX: i32 = 4;\nconst SECOND: i32 = 1;\nstruct Mine {{ life: i32; }}\nstruct Run {{ mines: Mine[4]; scores: i32[4]; }}\nglobal run: Run;\n{probe}\nfunction main(): i32 {{\n    for (let k: i32 = 0; k < 4; k += 1) {{ run.mines[k].life = k + 1; run.scores[k] = 10 * (k + 1); }}\n    return probe(run, 2);\n}}\n"
+                "const MAX: i32 = 4;\nconst SECOND: i32 = 1;\nstruct Mine {{ life: i32; }}\nstruct Run {{ mines: Mine[4]; scores: i32[4]; pair: i32[2]; }}\nglobal run: Run;\n{probe}\nfunction main(): i32 {{\n    for (let k: i32 = 0; k < 4; k += 1) {{ run.mines[k].life = k + 1; run.scores[k] = 10 * (k + 1); }}\n    return probe(run, 2);\n}}\n"
             );
             let mut process = JitProcess::new();
             process.upsert_file("struct_param.stasis", source);
@@ -11599,6 +11599,11 @@ function main(): i32 { return read(0); }
             ("counted loop over scalar field array", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; for (let m: i32 = 0; m < MAX; m += 1) { total += r.scores[m]; } return total; }", 100, 0),
             ("parameter index is checked once", "function probe(r: Run, k: i32): i32 { return r.mines[k].life; }", 3, 1),
             ("bound past capacity keeps its check", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; if (k > 100) { for (let m: i32 = 0; m < 5; m += 1) { total += r.mines[m].life; } } return total; }", 0, 1),
+            ("reused parameter index is checked once", "function probe(r: Run, k: i32): i32 { let a: i32 = r.mines[k].life; return a + r.mines[k].life + r.scores[k]; }", 36, 1),
+            ("reused index across a store", "function probe(r: Run, k: i32): i32 { r.mines[k].life += 5; return r.mines[k].life; }", 8, 1),
+            ("smaller field proves larger", "function probe(r: Run, k: i32): i32 { if (r.scores[0] > 100) { let a: i32 = r.pair[k]; return a + r.scores[k]; } return 0; }", 0, 1),
+            ("larger field does not prove smaller", "function probe(r: Run, k: i32): i32 { let a: i32 = r.scores[k]; if (k > 100) { a += r.pair[k]; } return a; }", 30, 2),
+            ("index written between", "function probe(r: Run, k: i32): i32 { let j: i32 = k; let a: i32 = r.mines[j].life; j += 1; return a + r.mines[j].life; }", 7, 2),
         ];
         for (name, probe, expected, expected_traps) in cases {
             assert_eq!(
@@ -13599,10 +13604,11 @@ function main(): i32 {
         let update_clif = process
             .clif_for_function_name("update")
             .expect("receiver array update CLIF");
+        // The first store checks `index`; the second reuses it unchanged.
         assert_eq!(
             update_clif.matches("trapz").count(),
-            2,
-            "each unproven receiver array index must retain a bounds trap:\n{update_clif}"
+            1,
+            "the first receiver array store must keep its trap and prove the second:\n{update_clif}"
         );
         let read_clif = process
             .clif_for_function_name("read")

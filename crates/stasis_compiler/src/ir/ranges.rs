@@ -12,7 +12,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::frontend::types::{TypeId, TYPE_ID_I32, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8};
+use crate::frontend::types::{
+    TypeId, TypeTable, TYPE_ID_I32, TYPE_ID_U16, TYPE_ID_U32, TYPE_ID_U8,
+};
 use crate::ir::hir::{
     eval_const_i64, AssignOp, AssignTarget, ComparisonOp, ExprBinaryOp, ResolvedConstantValue,
     SimpleCondition, SimpleExpr, SimpleStmt,
@@ -89,14 +91,19 @@ impl RangeFacts {
     /// `named_value` resolves compile-time names that are not locals: integer
     /// constants and `<collection>.max_length` of statically named collections.
     /// It must never resolve a value that can change while the function runs.
+    /// `field_capacity` gives the fixed capacity of an array field of a struct
+    /// type, the same length every backend checks a `local.field[i]` access
+    /// against.
     pub(crate) fn analyze<'p>(
         statements: &[SimpleStmt],
         parameters: impl IntoIterator<Item = (&'p str, TypeId)>,
         named_value: &dyn Fn(&str) -> Option<i64>,
+        field_capacity: &dyn Fn(TypeId, &str) -> Option<i64>,
     ) -> Self {
         let mut pass = Pass {
             facts: Self::default(),
             named_value,
+            field_capacity,
         };
         let mut env = Env::new();
         for (name, type_id) in parameters {
@@ -146,6 +153,7 @@ impl RangeFacts {
 struct Pass<'n> {
     facts: RangeFacts,
     named_value: &'n dyn Fn(&str) -> Option<i64>,
+    field_capacity: &'n dyn Fn(TypeId, &str) -> Option<i64>,
 }
 
 /// A counted loop's index and the range it holds inside the body.
@@ -194,11 +202,7 @@ impl Pass<'_> {
     /// Narrows each `(local, collection)` index to the collection's capacity.
     fn narrow_checked(&self, checked: &[(&str, &str)], env: &mut Env) {
         for (name, collection) in checked {
-            let root = collection.split('.').next().unwrap_or(collection);
-            if env.contains_key(root) {
-                continue;
-            }
-            let Some(capacity) = (self.named_value)(&format!("{collection}.max_length")) else {
+            let Some(capacity) = self.capacity(collection, env) else {
                 continue;
             };
             let Some(local) = env.get_mut(*name) else {
@@ -210,6 +214,19 @@ impl Pass<'_> {
             if let Some(narrowed) = Interval::new(current.lo.max(0), current.hi.min(capacity - 1)) {
                 local.range = Some(narrowed);
             }
+        }
+    }
+
+    /// The capacity a completed access to `collection` was checked against: a
+    /// named collection's `max_length`, or the field capacity of a struct local
+    /// such as a parameter (`run.mines`).
+    fn capacity(&self, collection: &str, env: &Env) -> Option<i64> {
+        match collection.split_once('.') {
+            Some((root, field)) if env.contains_key(root) => {
+                (self.field_capacity)(env.get(root)?.type_id?, field)
+            }
+            None if env.contains_key(collection) => None,
+            _ => (self.named_value)(&format!("{collection}.max_length")),
         }
     }
 
@@ -911,6 +928,18 @@ fn indexed_when<'e>(
         SimpleCondition::Not(inner) => indexed_when(inner, !holds, out),
         _ => always_indexed_condition(condition, out),
     }
+}
+
+/// The fixed capacity of `field` on struct type `struct_type`, for
+/// `RangeFacts::analyze`. Only direct fields: a dotted path has none.
+pub(crate) fn struct_field_capacity(
+    types: &TypeTable,
+    field_types: &BTreeMap<TypeId, BTreeMap<String, TypeId>>,
+    struct_type: TypeId,
+    field: &str,
+) -> Option<i64> {
+    let field_type = field_types.get(&struct_type)?.get(field)?;
+    types.fixed_collection_len(*field_type).map(i64::from)
 }
 
 /// Every local assigned or converted anywhere in `statements`, nested blocks included.
