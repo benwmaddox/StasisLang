@@ -274,8 +274,8 @@ impl Pass<'_> {
                 let mut checked = Vec::new();
                 always_indexed_condition(condition, &mut checked);
                 self.narrow_checked(&checked, &mut env);
-                let then_env = self.refined(condition, true, &env);
-                let else_env = self.refined(condition, false, &env);
+                let then_env = self.branch_env(condition, true, &env);
+                let else_env = self.branch_env(condition, false, &env);
                 let then_end = self.block(then_statements, then_env);
                 let else_end = match else_statements {
                     Some(statements) => self.block(statements, else_env),
@@ -503,6 +503,16 @@ impl Pass<'_> {
         }
     }
 
+    /// The environment after `condition` evaluated to `holds`: refined by the
+    /// comparison and narrowed by the accesses that ran and passed their checks.
+    fn branch_env(&self, condition: &SimpleCondition, holds: bool, env: &Env) -> Env {
+        let mut branch = self.refined(condition, holds, env);
+        let mut checked = Vec::new();
+        indexed_when(condition, holds, &mut checked);
+        self.narrow_checked(&checked, &mut branch);
+        branch
+    }
+
     fn refined(&self, condition: &SimpleCondition, holds: bool, env: &Env) -> Env {
         let mut refined = env.clone();
         self.refine(condition, holds, &mut refined);
@@ -646,9 +656,12 @@ impl Pass<'_> {
                 self.record_expr(rhs, env);
             }
             SimpleCondition::Expr(expression) => self.record_expr(expression, env),
+            // `&&` and `||` short-circuit: the right side only runs when the
+            // left side was true (`&&`) or false (`||`).
             SimpleCondition::And(left, right) | SimpleCondition::Or(left, right) => {
                 self.record_condition(left, env);
-                self.record_condition(right, env);
+                let holds = matches!(condition, SimpleCondition::And(..));
+                self.record_condition(right, &self.branch_env(left, holds, env));
             }
             SimpleCondition::Not(inner) => self.record_condition(inner, env),
         }
@@ -839,6 +852,7 @@ fn always_indexed<'e>(expression: &'e SimpleExpr, out: &mut Vec<(&'e str, &'e st
             always_indexed(lhs, out);
             always_indexed(rhs, out);
         }
+        SimpleExpr::Condition(condition) => always_indexed_condition(condition, out),
         _ => {}
     }
 }
@@ -874,6 +888,28 @@ fn always_indexed_condition<'e>(condition: &'e SimpleCondition, out: &mut Vec<(&
             always_indexed_condition(left, out);
         }
         SimpleCondition::Not(inner) => always_indexed_condition(inner, out),
+    }
+}
+
+/// Accesses that have run whenever `condition` evaluates to `holds`. A true
+/// `&&` and a false `||` evaluated both sides; otherwise only the left side is
+/// certain to have run.
+fn indexed_when<'e>(
+    condition: &'e SimpleCondition,
+    holds: bool,
+    out: &mut Vec<(&'e str, &'e str)>,
+) {
+    match condition {
+        SimpleCondition::And(left, right) if holds => {
+            indexed_when(left, true, out);
+            indexed_when(right, true, out);
+        }
+        SimpleCondition::Or(left, right) if !holds => {
+            indexed_when(left, false, out);
+            indexed_when(right, false, out);
+        }
+        SimpleCondition::Not(inner) => indexed_when(inner, !holds, out),
+        _ => always_indexed_condition(condition, out),
     }
 }
 

@@ -11548,6 +11548,57 @@ function main(): i32 { return read(0); }
             ("access inside a branch", "function probe(seed: i32): i32 { let a: i32 = 0; if (seed > 100) { a = values[seed]; } return a + values[seed]; }", 4, 2),
             ("index written between", "function probe(seed: i32): i32 { let k: i32 = seed; let a: i32 = values[k]; k += 1; return a + values[k]; }", 9, 2),
             ("index assigned from its own access", "function probe(seed: i32): i32 { let k: i32 = seed; k = values[k]; return values[k]; }", 5, 2),
+            ("comparison stored in a bool", "function probe(seed: i32): i32 { let ok: bool = values[seed] > 0; if (ok) { return values[seed]; } return 0; }", 4, 1),
+            ("bool && right side may not run", "function probe(seed: i32): i32 { let ok: bool = seed > 100 && values[seed] > 0; if (ok) { return 1; } return values[seed]; }", 4, 2),
+            ("&& right side after left access", "function probe(seed: i32): i32 { if (values[seed] > 0 && values[seed] < 100) { return 1; } return 0; }", 1, 1),
+            ("left-grouped && chain", "function probe(seed: i32): i32 { if ((seed < 100 && values[seed] > 0) && values[seed] < 100) { return values[seed]; } return 0; }", 4, 1),
+            ("right-grouped && chain", "function probe(seed: i32): i32 { if (seed < 100 && (values[seed] > 0 && values[seed] < 100)) { return values[seed]; } return 0; }", 4, 1),
+            ("|| right side after left access", "function probe(seed: i32): i32 { if (values[seed] < 0 || values[seed] > 100) { return 1; } return 0; }", 0, 1),
+            ("true || leaves right side unknown", "function probe(seed: i32): i32 { if (seed < 100 || values[seed] > 0) { return values[seed]; } return 0; }", 4, 2),
+            ("false || ran both sides", "function probe(seed: i32): i32 { if (seed > 100 || values[seed] < 0) { return 0; } return values[seed]; }", 4, 1),
+            ("not of false ||", "function probe(seed: i32): i32 { if (!(seed > 100 || values[seed] < 0)) { return values[seed]; } return 0; }", 4, 1),
+            ("false && leaves right side unknown", "function probe(seed: i32): i32 { if (seed > 100 && values[seed] > 0) { return 0; } return values[seed]; }", 4, 2),
+        ];
+        for (name, probe, expected, expected_traps) in cases {
+            assert_eq!(
+                traps(name, probe, expected),
+                expected_traps,
+                "{name}: bounds trap count"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_struct_parameter_field_arrays_use_range_facts() {
+        fn traps(name: &str, probe: &str, expected: i32) -> usize {
+            let source = format!(
+                "const MAX: i32 = 4;\nconst SECOND: i32 = 1;\nstruct Mine {{ life: i32; }}\nstruct Run {{ mines: Mine[4]; scores: i32[4]; }}\nglobal run: Run;\n{probe}\nfunction main(): i32 {{\n    for (let k: i32 = 0; k < 4; k += 1) {{ run.mines[k].life = k + 1; run.scores[k] = 10 * (k + 1); }}\n    return probe(run, 2);\n}}\n"
+            );
+            let mut process = JitProcess::new();
+            process.upsert_file("struct_param.stasis", source);
+            process
+                .compile()
+                .unwrap_or_else(|error| panic!("{name}: compile failed: {error:?}"));
+            assert_eq!(
+                process.execute_i32_noarg_by_name("main"),
+                Ok(expected),
+                "{name}: wrong result"
+            );
+            process
+                .clif_for_function_name("probe")
+                .unwrap_or_else(|| panic!("{name}: probe CLIF"))
+                .matches("trapz")
+                .count()
+        }
+        // life == k + 1 and scores == 10 * (k + 1).
+        let cases = [
+            ("counted loop over struct elements", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; for (let m: i32 = 0; m < MAX; m += 1) { total += r.mines[m].life; } return total; }", 10, 0),
+            ("store in counted loop", "function probe(r: Run, k: i32): i32 { for (let m: i32 = 0; m < MAX; m += 1) { r.mines[m].life += 1; } return r.mines[3].life; }", 5, 0),
+            ("constant index", "function probe(r: Run, k: i32): i32 { r.mines[SECOND].life = 7; return r.mines[SECOND].life; }", 7, 0),
+            ("counted loop over scalar field array", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; for (let m: i32 = 0; m < MAX; m += 1) { total += r.scores[m]; } return total; }", 100, 0),
+            ("parameter index is checked once", "function probe(r: Run, k: i32): i32 { return r.mines[k].life; }", 3, 1),
+            ("bound past capacity keeps its check", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; if (k > 100) { for (let m: i32 = 0; m < 5; m += 1) { total += r.mines[m].life; } } return total; }", 0, 1),
         ];
         for (name, probe, expected, expected_traps) in cases {
             assert_eq!(
@@ -11573,6 +11624,57 @@ function main(): i32 { return read(0); }
         assert_eq!(clif.matches("icmp").count(), 1, "{clif}");
         assert!(clif.contains("icmp ult"), "{clif}");
         assert!(!clif.contains("band"), "{clif}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_struct_parameter_edits_restore_bounds_traps_they_proved_away() {
+        fn source(max: i32, capacity: i32) -> String {
+            format!(
+                "const MAX: i32 = {max};\nstruct Mine {{ life: i32; }}\nstruct Run {{ mines: Mine[{capacity}]; }}\nglobal run: Run;\nfunction probe(r: Run): i32 {{ let total: i32 = 0; if (r.mines[0].life == 0) {{ return 0; }} for (let m: i32 = 0; m < MAX; m += 1) {{ total += r.mines[m].life; }} return total; }}\nfunction main(): i32 {{ return probe(run); }}\n"
+            )
+        }
+        // The first access is a constant index, so only the loop can add a trap.
+        fn loop_traps(process: &JitProcess) -> usize {
+            process
+                .clif_for_function_name("probe")
+                .expect("probe CLIF")
+                .matches("trapz")
+                .count()
+        }
+        let mut process = JitProcess::new();
+        process.upsert_file("struct_param_swap.stasis", source(4, 4));
+        process.compile().expect("baseline compiles");
+        assert_eq!(loop_traps(&process), 0, "MAX 4 over capacity 4 is provable");
+
+        process.upsert_file("struct_param_swap.stasis", source(5, 4));
+        process.compile().expect("constant edit compiles");
+        assert_eq!(
+            loop_traps(&process),
+            1,
+            "raising MAX past the field capacity must recompile probe with its trap"
+        );
+
+        process.upsert_file("struct_param_swap.stasis", source(4, 4));
+        process.compile().expect("restored baseline compiles");
+        assert_eq!(
+            loop_traps(&process),
+            0,
+            "restored baseline is provable again"
+        );
+
+        process.upsert_file("struct_param_swap.stasis", source(4, 3));
+        match process.compile() {
+            Ok(_) => assert_eq!(
+                loop_traps(&process),
+                1,
+                "shrinking the field below MAX must recompile probe with its trap"
+            ),
+            Err(error) => assert!(
+                format!("{error:?}").contains("layout"),
+                "a rejected capacity edit must be a layout rejection: {error:?}"
+            ),
+        }
     }
 
     #[cfg(windows)]

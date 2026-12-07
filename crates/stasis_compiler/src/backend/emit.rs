@@ -4070,10 +4070,13 @@ pub(crate) fn emit_simple_statements(
                                             normalize_index_binding(index_binding, type_table)?;
                                         emit_fixed_collection_bounds_trap(
                                             builder,
+                                            index,
                                             index_binding.value,
                                             collection_type,
                                             collection_path,
                                             type_table,
+                                            values_by_name,
+                                            internal_calls.range_facts(),
                                         )?;
                                         let Some(struct_view) = local.struct_view else {
                                             return Err(format!(
@@ -6105,7 +6108,8 @@ pub(crate) fn try_emit_struct_collection_value(
 }
 
 /// Address of `collection[index].suffix` for the array of `len` structs at
-/// `base`, with the index checked.
+/// `base`. The index is checked unless `index_checked` says the caller already
+/// checked it against this same `len`.
 #[allow(clippy::too_many_arguments)]
 fn emit_struct_collection_element_address(
     builder: &mut FunctionBuilder<'_>,
@@ -6115,6 +6119,7 @@ fn emit_struct_collection_element_address(
     base: Value,
     len: Value,
     index: Value,
+    index_checked: bool,
     suffix: &str,
 ) -> Result<(Value, TypeId), String> {
     if suffix.is_empty() {
@@ -6133,7 +6138,9 @@ fn emit_struct_collection_element_address(
     if place.array_len.is_some() {
         return Err(format!("field '{suffix}' is an array, not a value"));
     }
-    emit_array_bounds_trap(builder, index, len, true);
+    if !index_checked {
+        emit_array_bounds_trap(builder, index, len, true);
+    }
     let address = emit_block_address(builder, base, Some((index, len)), place.scale, place.row)?;
     Ok((address, field_type))
 }
@@ -13220,10 +13227,13 @@ pub(crate) fn emit_simple_expression(
                             let index_binding = normalize_index_binding(index_binding, type_table)?;
                             emit_fixed_collection_bounds_trap(
                                 builder,
+                                index,
                                 index_binding.value,
                                 collection_type,
                                 collection_path,
                                 type_table,
+                                values_by_name,
+                                internal_calls.range_facts(),
                             )?;
                             let Some(struct_view) = local.struct_view else {
                                 return Err(format!(
@@ -15819,7 +15829,7 @@ fn emit_view_field_address(
 }
 
 /// Address of `field[position]` (or `field[position].suffix`) in the viewed
-/// element, for a fixed-array field. The caller has checked `position`.
+/// element, for a fixed-array field. The caller has checked or proven `position`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_view_field_array_address(
     builder: &mut FunctionBuilder<'_>,
@@ -15839,6 +15849,14 @@ pub(crate) fn emit_view_field_array_address(
         let (start, count, element_type, size) = blocks
             .struct_array_member(view_type, field)?
             .ok_or_else(|| format!("field '{field}' is not an array of structs in a block"))?;
+        // The caller checked `position` against the field type's capacity; that
+        // check covers this element only while the layout agrees with it.
+        let capacity = type_table.fixed_collection_len(collection_type);
+        if capacity.and_then(|capacity| u64::try_from(capacity).ok()) != Some(count) {
+            return Err(format!(
+                "field '{field}' holds {count} structs but its type has capacity {capacity:?}"
+            ));
+        }
         let element = emit_view_element(builder, binding);
         let member = emit_block_address(builder, base, element, start, count * size)?;
         let len = builder.ins().iconst(types::I32, byte_offset(count)?);
@@ -15850,6 +15868,7 @@ pub(crate) fn emit_view_field_array_address(
             member,
             len,
             position,
+            true,
             suffix,
         );
     }
@@ -16166,6 +16185,7 @@ pub(crate) fn emit_local_indexed_collection_load(
             base,
             len,
             index_binding.value,
+            false,
             suffix,
         )?;
         return Ok(ValueBinding {
@@ -16251,6 +16271,7 @@ pub(crate) fn emit_local_indexed_collection_assignment(
             base,
             len,
             index_binding.value,
+            false,
             suffix,
         )?;
         let described = format!("{collection_name}[...].{suffix}");
@@ -16789,12 +16810,18 @@ fn emit_typed_zero_capacity_count_trap(
     Ok(())
 }
 
+/// Checks `index` against the fixed capacity of a struct local's array field,
+/// unless the range pass proved it in bounds.
+#[allow(clippy::too_many_arguments)]
 fn emit_fixed_collection_bounds_trap(
     builder: &mut FunctionBuilder<'_>,
+    index_expression: &SimpleExpr,
     index: Value,
     collection_type: TypeId,
     collection_path: &str,
     type_table: &TypeTable,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    range_facts: &RangeFacts,
 ) -> Result<(), String> {
     let collection_len = type_table
         .fixed_collection_len(collection_type)
@@ -16804,7 +16831,13 @@ fn emit_fixed_collection_bounds_trap(
                 collection_path
             )
         })?;
-    let collection_len = builder.ins().iconst(types::I32, collection_len as i64);
+    let proven = usize::try_from(collection_len).is_ok_and(|len| {
+        static_index_bounds_proven(index_expression, len, values_by_name, range_facts)
+    });
+    if proven {
+        return Ok(());
+    }
+    let collection_len = builder.ins().iconst(types::I32, i64::from(collection_len));
     emit_array_bounds_trap(builder, index, collection_len, true);
     Ok(())
 }
