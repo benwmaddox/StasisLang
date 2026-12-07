@@ -11628,6 +11628,57 @@ function main(): i32 { return read(0); }
 
     #[cfg(windows)]
     #[test]
+    fn jit_struct_parameter_edits_restore_bounds_traps_they_proved_away() {
+        fn source(max: i32, capacity: i32) -> String {
+            format!(
+                "const MAX: i32 = {max};\nstruct Mine {{ life: i32; }}\nstruct Run {{ mines: Mine[{capacity}]; }}\nglobal run: Run;\nfunction probe(r: Run): i32 {{ let total: i32 = 0; if (r.mines[0].life == 0) {{ return 0; }} for (let m: i32 = 0; m < MAX; m += 1) {{ total += r.mines[m].life; }} return total; }}\nfunction main(): i32 {{ return probe(run); }}\n"
+            )
+        }
+        // The first access is a constant index, so only the loop can add a trap.
+        fn loop_traps(process: &JitProcess) -> usize {
+            process
+                .clif_for_function_name("probe")
+                .expect("probe CLIF")
+                .matches("trapz")
+                .count()
+        }
+        let mut process = JitProcess::new();
+        process.upsert_file("struct_param_swap.stasis", source(4, 4));
+        process.compile().expect("baseline compiles");
+        assert_eq!(loop_traps(&process), 0, "MAX 4 over capacity 4 is provable");
+
+        process.upsert_file("struct_param_swap.stasis", source(5, 4));
+        process.compile().expect("constant edit compiles");
+        assert_eq!(
+            loop_traps(&process),
+            1,
+            "raising MAX past the field capacity must recompile probe with its trap"
+        );
+
+        process.upsert_file("struct_param_swap.stasis", source(4, 4));
+        process.compile().expect("restored baseline compiles");
+        assert_eq!(
+            loop_traps(&process),
+            0,
+            "restored baseline is provable again"
+        );
+
+        process.upsert_file("struct_param_swap.stasis", source(4, 3));
+        match process.compile() {
+            Ok(_) => assert_eq!(
+                loop_traps(&process),
+                1,
+                "shrinking the field below MAX must recompile probe with its trap"
+            ),
+            Err(error) => assert!(
+                format!("{error:?}").contains("layout"),
+                "a rejected capacity edit must be a layout rejection: {error:?}"
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn jit_constant_edit_restores_bounds_trap_it_proved_away() {
         fn source(limit: i32) -> String {
             format!(
