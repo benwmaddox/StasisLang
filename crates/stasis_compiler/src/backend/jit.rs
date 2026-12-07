@@ -13604,10 +13604,11 @@ function main(): i32 {
         let update_clif = process
             .clif_for_function_name("update")
             .expect("receiver array update CLIF");
+        // The first store checks `index`; the second reuses it unchanged.
         assert_eq!(
             update_clif.matches("trapz").count(),
-            2,
-            "each unproven receiver array index must retain a bounds trap:\n{update_clif}"
+            1,
+            "the first receiver array store must keep its trap and prove the second:\n{update_clif}"
         );
         let read_clif = process
             .clif_for_function_name("read")
