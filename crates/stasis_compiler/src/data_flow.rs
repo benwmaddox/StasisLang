@@ -22,7 +22,7 @@ use crate::ir::hir::{
     CompileTimeValueOwner, ConversionKind, ExprBinaryOp, ExprUnaryOp, ResolvedCallTarget,
     ResolvedConstantValue, SimpleCondition, SimpleExpr, SimpleStmt,
 };
-use crate::ir::ranges::RangeFacts;
+use crate::ir::ranges::{struct_field_capacity, RangeFacts};
 
 mod effect_contracts;
 
@@ -5210,6 +5210,9 @@ fn analyze_function_effects(
                 context.constants.get(name).copied()
             }
             None => None,
+        },
+        &|struct_type, field| {
+            struct_field_capacity(context.types, &context.field_types, struct_type, field)
         },
     );
     analyze_statements(

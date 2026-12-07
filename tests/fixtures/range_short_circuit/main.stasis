@@ -32,6 +32,13 @@ function life_of(self: Run, index: i32): i32 {
     return self.mines[index].life;
 }
 
+// After the first access passes, `index` is below the field's capacity, so
+// the second access is proven; the first must still trap.
+function life_twice(self: Run, index: i32): i32 {
+    let first: i32 = self.mines[index].life;
+    return first + self.mines[index].life;
+}
+
 function total_life(self: Run): i32 {
     let total: i32 = 0;
     for (let m: i32 = 0; m < CAPACITY; m += 1) {
@@ -47,7 +54,7 @@ function main(): i32 {
     }
     let total: i32 = 0;
     for (let k: i32 = 0; k < CAPACITY; k += 1) {
-        total += guarded(k) + either(k) + run.life_of(k);
+        total += guarded(k) + either(k) + run.life_of(k) + run.life_twice(k);
     }
     return total + run.total_life() + guarded(-1) + either(200);
 }
@@ -68,6 +75,10 @@ function trap_param_negative(): i32 {
     return run.life_of(-1);
 }
 
+function trap_param_reuse_upper(): i32 {
+    return run.life_twice(8);
+}
+
 // Wasm exports only `main`, `tick` and `render`, so it reaches each trap case
 // through this selector.
 function render(selector: i32): i32 {
@@ -80,5 +91,8 @@ function render(selector: i32): i32 {
     if (selector == 2) {
         return trap_param_upper();
     }
-    return trap_param_negative();
+    if (selector == 3) {
+        return trap_param_negative();
+    }
+    return trap_param_reuse_upper();
 }
