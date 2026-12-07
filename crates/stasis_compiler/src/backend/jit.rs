@@ -11548,6 +11548,16 @@ function main(): i32 { return read(0); }
             ("access inside a branch", "function probe(seed: i32): i32 { let a: i32 = 0; if (seed > 100) { a = values[seed]; } return a + values[seed]; }", 4, 2),
             ("index written between", "function probe(seed: i32): i32 { let k: i32 = seed; let a: i32 = values[k]; k += 1; return a + values[k]; }", 9, 2),
             ("index assigned from its own access", "function probe(seed: i32): i32 { let k: i32 = seed; k = values[k]; return values[k]; }", 5, 2),
+            ("comparison stored in a bool", "function probe(seed: i32): i32 { let ok: bool = values[seed] > 0; if (ok) { return values[seed]; } return 0; }", 4, 1),
+            ("bool && right side may not run", "function probe(seed: i32): i32 { let ok: bool = seed > 100 && values[seed] > 0; if (ok) { return 1; } return values[seed]; }", 4, 2),
+            ("&& right side after left access", "function probe(seed: i32): i32 { if (values[seed] > 0 && values[seed] < 100) { return 1; } return 0; }", 1, 1),
+            ("left-grouped && chain", "function probe(seed: i32): i32 { if ((seed < 100 && values[seed] > 0) && values[seed] < 100) { return values[seed]; } return 0; }", 4, 1),
+            ("right-grouped && chain", "function probe(seed: i32): i32 { if (seed < 100 && (values[seed] > 0 && values[seed] < 100)) { return values[seed]; } return 0; }", 4, 1),
+            ("|| right side after left access", "function probe(seed: i32): i32 { if (values[seed] < 0 || values[seed] > 100) { return 1; } return 0; }", 0, 1),
+            ("true || leaves right side unknown", "function probe(seed: i32): i32 { if (seed < 100 || values[seed] > 0) { return values[seed]; } return 0; }", 4, 2),
+            ("false || ran both sides", "function probe(seed: i32): i32 { if (seed > 100 || values[seed] < 0) { return 0; } return values[seed]; }", 4, 1),
+            ("not of false ||", "function probe(seed: i32): i32 { if (!(seed > 100 || values[seed] < 0)) { return values[seed]; } return 0; }", 4, 1),
+            ("false && leaves right side unknown", "function probe(seed: i32): i32 { if (seed > 100 && values[seed] > 0) { return 0; } return values[seed]; }", 4, 2),
         ];
         for (name, probe, expected, expected_traps) in cases {
             assert_eq!(

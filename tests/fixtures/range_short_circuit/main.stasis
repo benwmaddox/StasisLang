@@ -1,0 +1,84 @@
+const CAPACITY: i32 = 8;
+
+struct Mine {
+    life: i32;
+}
+
+struct Run {
+    mines: Mine[8];
+}
+
+global values: i32[8];
+global run: Run;
+
+// The right side of `&&` only runs after the left side's access passed its
+// check, so the later accesses of `index` are proven but the first is not.
+function guarded(index: i32): i32 {
+    if (index >= 0 && values[index] >= 0 && values[index] < 1000) {
+        return values[index] + run.mines[index].life;
+    }
+    return -1;
+}
+
+// The right side of `||` runs whenever the left side is false.
+function either(index: i32): i32 {
+    if (index > 100 || values[index] < 0) {
+        return -1;
+    }
+    return values[index];
+}
+
+function life_of(self: Run, index: i32): i32 {
+    return self.mines[index].life;
+}
+
+function total_life(self: Run): i32 {
+    let total: i32 = 0;
+    for (let m: i32 = 0; m < CAPACITY; m += 1) {
+        total += self.mines[m].life;
+    }
+    return total;
+}
+
+function main(): i32 {
+    for (let k: i32 = 0; k < CAPACITY; k += 1) {
+        values[k] = k + 1;
+        run.mines[k].life = 10 *(k + 1);
+    }
+    let total: i32 = 0;
+    for (let k: i32 = 0; k < CAPACITY; k += 1) {
+        total += guarded(k) + either(k) + run.life_of(k);
+    }
+    return total + run.total_life() + guarded(-1) + either(200);
+}
+
+function trap_guarded_upper(): i32 {
+    return guarded(8);
+}
+
+function trap_either_negative(): i32 {
+    return either(-1);
+}
+
+function trap_param_upper(): i32 {
+    return run.life_of(8);
+}
+
+function trap_param_negative(): i32 {
+    return run.life_of(-1);
+}
+
+// Wasm exports only `main`, `tick` and `render`, so it reaches each trap case
+// through this selector.
+function render(selector: i32): i32 {
+    if (selector == 0) {
+        return trap_guarded_upper();
+    }
+    if (selector == 1) {
+        return trap_either_negative();
+    }
+    if (selector == 2) {
+        return trap_param_upper();
+    }
+    return trap_param_negative();
+}
