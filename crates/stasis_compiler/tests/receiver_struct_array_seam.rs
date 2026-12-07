@@ -187,9 +187,10 @@ fn dynamic_receiver_struct_array_bounds_trap_in_native_jit() {
     let clif = process
         .clif_for_function_name("receiver_parent")
         .expect("receiver parent CLIF");
-    assert!(
-        clif.contains("trapz"),
-        "dynamic receiver index omitted bounds trap:\n{clif}"
+    assert_eq!(
+        clif.matches("trapz").count(),
+        1,
+        "dynamic receiver index needs exactly one bounds trap:\n{clif}"
     );
 
     for root in [DYNAMIC_ROOT, DYNAMIC_SET_ROOT] {

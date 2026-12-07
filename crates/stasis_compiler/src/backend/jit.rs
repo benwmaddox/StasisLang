@@ -11560,6 +11560,47 @@ function main(): i32 { return read(0); }
 
     #[cfg(windows)]
     #[test]
+    fn jit_struct_parameter_field_arrays_use_range_facts() {
+        fn traps(name: &str, probe: &str, expected: i32) -> usize {
+            let source = format!(
+                "const MAX: i32 = 4;\nconst SECOND: i32 = 1;\nstruct Mine {{ life: i32; }}\nstruct Run {{ mines: Mine[4]; scores: i32[4]; }}\nglobal run: Run;\n{probe}\nfunction main(): i32 {{\n    for (let k: i32 = 0; k < 4; k += 1) {{ run.mines[k].life = k + 1; run.scores[k] = 10 * (k + 1); }}\n    return probe(run, 2);\n}}\n"
+            );
+            let mut process = JitProcess::new();
+            process.upsert_file("struct_param.stasis", source);
+            process
+                .compile()
+                .unwrap_or_else(|error| panic!("{name}: compile failed: {error:?}"));
+            assert_eq!(
+                process.execute_i32_noarg_by_name("main"),
+                Ok(expected),
+                "{name}: wrong result"
+            );
+            process
+                .clif_for_function_name("probe")
+                .unwrap_or_else(|| panic!("{name}: probe CLIF"))
+                .matches("trapz")
+                .count()
+        }
+        // life == k + 1 and scores == 10 * (k + 1).
+        let cases = [
+            ("counted loop over struct elements", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; for (let m: i32 = 0; m < MAX; m += 1) { total += r.mines[m].life; } return total; }", 10, 0),
+            ("store in counted loop", "function probe(r: Run, k: i32): i32 { for (let m: i32 = 0; m < MAX; m += 1) { r.mines[m].life += 1; } return r.mines[3].life; }", 5, 0),
+            ("constant index", "function probe(r: Run, k: i32): i32 { r.mines[SECOND].life = 7; return r.mines[SECOND].life; }", 7, 0),
+            ("counted loop over scalar field array", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; for (let m: i32 = 0; m < MAX; m += 1) { total += r.scores[m]; } return total; }", 100, 0),
+            ("parameter index is checked once", "function probe(r: Run, k: i32): i32 { return r.mines[k].life; }", 3, 1),
+            ("bound past capacity keeps its check", "function probe(r: Run, k: i32): i32 { let total: i32 = 0; if (k > 100) { for (let m: i32 = 0; m < 5; m += 1) { total += r.mines[m].life; } } return total; }", 0, 1),
+        ];
+        for (name, probe, expected, expected_traps) in cases {
+            assert_eq!(
+                traps(name, probe, expected),
+                expected_traps,
+                "{name}: bounds trap count"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn jit_direct_array_check_is_one_unsigned_comparison() {
         let mut process = JitProcess::new();
         process.upsert_file(
