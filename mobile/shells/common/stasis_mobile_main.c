@@ -57,6 +57,10 @@ int stasis_gfx_set_sprite_atlas_page_size(int page_size);
 #if STASIS_SHRINK_UNUSED_SPRITES
 int stasis_gfx_set_shrink_unused_sprites(int enabled);
 #endif
+#define STASIS_ASYNC_SPRITE_GROWTH @STASIS_ASYNC_SPRITE_GROWTH@
+#if STASIS_ASYNC_SPRITE_GROWTH
+int stasis_gfx_set_async_sprite_growth(int enabled);
+#endif
 #if defined(__has_include)
 #if __has_include("published_replay_identity.h")
 #include "published_replay_identity.h"
@@ -968,6 +972,15 @@ int SDL_main(int argc, char **argv) {
     if (!stasis_gfx_set_shrink_unused_sprites(1)) {
         stasis_host_report_runtime_error("Stasis rejected graphics.shrink_unused_sprites");
         SDL_Log("Stasis rejected graphics.shrink_unused_sprites");
+        free(replay_bytes);
+        stasis_mobile_network_client_shutdown();
+        return STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
+    }
+#endif
+#if STASIS_ASYNC_SPRITE_GROWTH
+    if (!stasis_gfx_set_async_sprite_growth(1)) {
+        stasis_host_report_runtime_error("Stasis rejected graphics.async_sprite_growth");
+        SDL_Log("Stasis rejected graphics.async_sprite_growth");
         free(replay_bytes);
         stasis_mobile_network_client_shutdown();
         return STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;

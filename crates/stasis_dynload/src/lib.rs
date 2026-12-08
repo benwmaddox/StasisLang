@@ -1996,6 +1996,7 @@ pub struct StasisGraphicsApi {
     stasis_gfx_submit_u8: usize,
     stasis_gfx_set_sprite_atlas_page_size: Option<usize>,
     stasis_gfx_set_shrink_unused_sprites: Option<usize>,
+    stasis_gfx_set_async_sprite_growth: Option<usize>,
     atlas_query_v1: Option<usize>,
     atlas_stage_v1: Option<usize>,
     atlas_commit_v1: Option<usize>,
@@ -2078,6 +2079,9 @@ impl StasisGraphicsApi {
         let stasis_gfx_set_shrink_unused_sprites = lib
             .symbol_address("stasis_gfx_set_shrink_unused_sprites")
             .ok();
+        let stasis_gfx_set_async_sprite_growth = lib
+            .symbol_address("stasis_gfx_set_async_sprite_growth")
+            .ok();
         let atlas_query_v1 = lib.symbol_address("stasis_gfx_sprite_atlas_query_v1").ok();
         let atlas_stage_v1 = lib
             .symbol_address("stasis_gfx_sprite_atlas_stage_plan_v1")
@@ -2135,6 +2139,7 @@ impl StasisGraphicsApi {
             stasis_gfx_submit_u8,
             stasis_gfx_set_sprite_atlas_page_size,
             stasis_gfx_set_shrink_unused_sprites,
+            stasis_gfx_set_async_sprite_growth,
             atlas_query_v1,
             atlas_stage_v1,
             atlas_commit_v1,
@@ -2564,6 +2569,23 @@ impl StasisGraphicsApi {
         let callback: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(address) };
         if callback(1) == 0 {
             return Err("graphics runtime rejected graphics.shrink_unused_sprites".to_string());
+        }
+        Ok(())
+    }
+
+    /// Asked for by `graphics.async_sprite_growth`; a runtime that cannot do it fails.
+    pub fn enable_async_sprite_growth(&self) -> Result<(), String> {
+        let Some(address) = self.stasis_gfx_set_async_sprite_growth else {
+            return Err(
+                "graphics runtime does not support graphics.async_sprite_growth".to_string(),
+            );
+        };
+        #[cfg(windows)]
+        let callback: extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(address) };
+        #[cfg(not(windows))]
+        let callback: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(address) };
+        if callback(1) == 0 {
+            return Err("graphics runtime rejected graphics.async_sprite_growth".to_string());
         }
         Ok(())
     }

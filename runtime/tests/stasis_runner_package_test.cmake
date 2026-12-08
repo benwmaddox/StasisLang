@@ -22,7 +22,8 @@ execute_process(
     ERROR_VARIABLE STDERR
 )
 if(NOT "${RESULT}" EQUAL 0 OR NOT "${STDOUT}" MATCHES "PACKAGED_RUNNER_OK" OR
-   "${STDOUT}" MATCHES "PACKAGED_RUNNER_SHRINK_ENABLED")
+   "${STDOUT}" MATCHES "PACKAGED_RUNNER_SHRINK_ENABLED" OR
+   "${STDOUT}" MATCHES "PACKAGED_RUNNER_ASYNC_GROWTH_ENABLED")
     message(FATAL_ERROR "packaged runner failed (${RESULT})\nstdout=${STDOUT}\nstderr=${STDERR}")
 endif()
 
@@ -47,6 +48,28 @@ endfunction()
 
 run_shrink_case(1 0 "PACKAGED_RUNNER_SHRINK_ENABLED")
 run_shrink_case(yes 1 "invalid or duplicate shrink_unused_sprites")
+
+function(run_async_case VALUE EXPECT_RESULT EXPECT_PATTERN)
+    file(WRITE "${TEST_ROOT}/package/game.launch"
+        "dll=${GAME_NAME}\nentry=main\nfps=60\nasync_sprite_growth=${VALUE}\n")
+    execute_process(
+        COMMAND "../package/game"
+        WORKING_DIRECTORY "${TEST_ROOT}/caller"
+        TIMEOUT 30
+        RESULT_VARIABLE ASYNC_RESULT
+        OUTPUT_VARIABLE ASYNC_STDOUT
+        ERROR_VARIABLE ASYNC_STDERR
+    )
+    if(NOT "${ASYNC_RESULT}" EQUAL ${EXPECT_RESULT} OR
+       NOT "${ASYNC_STDOUT}${ASYNC_STDERR}" MATCHES "${EXPECT_PATTERN}")
+        message(FATAL_ERROR
+            "packaged runner async_sprite_growth=${VALUE} failed (${ASYNC_RESULT})\n"
+            "stdout=${ASYNC_STDOUT}\nstderr=${ASYNC_STDERR}")
+    endif()
+endfunction()
+
+run_async_case(1 0 "PACKAGED_RUNNER_ASYNC_GROWTH_ENABLED")
+run_async_case(yes 1 "invalid or duplicate async_sprite_growth")
 
 file(WRITE "${TEST_ROOT}/package/game.launch"
     "dll=${GAME_NAME}\nentry=main\nfps=60\nsprite_atlas_page_size=300\n")

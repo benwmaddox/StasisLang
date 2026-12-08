@@ -96,6 +96,10 @@ EXPORTS
     stasis_gfx_set_next_sprite_atlas_policy_v3
     stasis_gfx_set_sprite_atlas_page_size
     stasis_gfx_set_shrink_unused_sprites
+    stasis_gfx_set_async_sprite_growth
+    stasis_gfx_test_set_growth_drain
+    stasis_gfx_test_set_growth_band_pixels
+    stasis_test_get_growth_state
     stasis_gfx_sprite_atlas_query_v1
     stasis_gfx_sprite_atlas_stage_plan_v1
     stasis_gfx_sprite_atlas_commit_plan_v1
