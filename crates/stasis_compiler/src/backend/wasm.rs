@@ -89,6 +89,9 @@ pub struct WasmProcess {
     project_configuration: Option<ProjectConfiguration>,
     state_data: Vec<StateDataBinding>,
     replay_state_snapshot_supported: bool,
+    /// Leave the replay snapshot exports out of the module. They are on by
+    /// default because live edit, record/replay and tests use them.
+    omit_replay_state_snapshot: bool,
 }
 
 impl WasmProcess {
@@ -111,6 +114,13 @@ impl WasmProcess {
 
     pub fn set_debug_symbols(&mut self, enabled: bool) {
         self.debug_symbols = enabled;
+    }
+
+    /// Whether to emit the `stasis_replay_state_snapshot_*` exports. Exports
+    /// stay in the module after wasm-opt, so packages that never snapshot
+    /// state can turn them off.
+    pub fn set_replay_state_snapshot(&mut self, enabled: bool) {
+        self.omit_replay_state_snapshot = !enabled;
     }
 
     pub fn upsert_file(&mut self, path: impl Into<String>, content: impl Into<String>) {
@@ -267,6 +277,7 @@ impl WasmProcess {
             &self.string_literals,
             self.debug_symbols,
             self.reachability_policy,
+            !self.omit_replay_state_snapshot,
         )
         .map_err(CompileError::Backend)?;
         let function_hirs = self
@@ -1483,6 +1494,7 @@ fn encode_module(
     string_literals: &BTreeMap<i32, String>,
     debug_symbols: bool,
     reachability_policy: ReachabilityPolicy,
+    replay_state_snapshot: bool,
 ) -> Result<
     (
         Vec<u8>,
@@ -1629,9 +1641,16 @@ fn encode_module(
     // ordinary packages buildable and omit this optional ABI only for an
     // explicitly unsupported shape; layout and binding inconsistencies remain
     // compiler errors instead of being silently swallowed.
-    let replay_state_plan =
-        build_replay_state_write_plan(analysis, types, &memory_bindings, &globals)?;
+    let replay_state_plan = if replay_state_snapshot {
+        build_replay_state_write_plan(analysis, types, &memory_bindings, &globals)?
+    } else {
+        None
+    };
     let replay_state_snapshot_supported = replay_state_plan.is_some();
+    // Raw ranges share one copy helper placed after the three replay exports.
+    let replay_copies = replay_state_plan
+        .as_ref()
+        .is_some_and(replay_state_has_copies);
     let has_memory = memory_bytes > 0
         || !string_literal_memory.is_empty()
         || replay_state_plan
@@ -1675,9 +1694,21 @@ fn encode_module(
             &mut wasm_signatures,
         );
         let restore = write;
-        (size, write, restore)
+        let copy = replay_copies.then(|| {
+            intern_wasm_signature(
+                WasmSignature {
+                    params: vec![I32, I32, I32],
+                    results: Vec::new(),
+                },
+                &mut wasm_signature_indices,
+                &mut wasm_signatures,
+            )
+        });
+        (size, write, restore, copy)
     });
-    let replay_state_function_count = u32::from(replay_state_type_indices.is_some()) * 3;
+    let replay_state_function_count =
+        u32::from(replay_state_type_indices.is_some()) * 3 + u32::from(replay_copies);
+    let replay_copy_function = (imports.len() + functions.len()) as u32 + 3;
     // Bulk byte operations the program calls, in a stable order, placed after
     // every other function.
     let byte_ops = called
@@ -1792,10 +1823,13 @@ fn encode_module(
             &mut function_section,
         );
     }
-    if let Some((size, write, restore)) = replay_state_type_indices.as_ref() {
+    if let Some((size, write, restore, copy)) = replay_state_type_indices.as_ref() {
         uleb(*size, &mut function_section);
         uleb(*write, &mut function_section);
         uleb(*restore, &mut function_section);
+        if let Some(copy) = copy {
+            uleb(*copy, &mut function_section);
+        }
     }
     for type_index in byte_op_type_indices {
         uleb(type_index, &mut function_section);
@@ -1852,7 +1886,7 @@ fn encode_module(
             + exported_globals.len() as u32
             + u32::from(has_memory)
             + 1
-            + replay_state_function_count,
+            + u32::from(replay_state_type_indices.is_some()) * 3,
         &mut export_section,
     );
     for (index, (function, _)) in functions.iter().enumerate() {
@@ -1965,12 +1999,17 @@ fn encode_module(
         };
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
-        let body = encode_replay_state_writer(&replay_state_plan)?;
+        let body = encode_replay_state_writer(&replay_state_plan, replay_copy_function)?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
-        let body = encode_replay_state_restore(&replay_state_plan)?;
+        let body = encode_replay_state_restore(&replay_state_plan, replay_copy_function)?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
+        if replay_copies {
+            let body = encode_replay_copy_function();
+            uleb(body.len() as u32, &mut code_section);
+            code_section.extend(body);
+        }
     }
     for op in &byte_ops {
         let body = encode_byte_op(*op, has_memory);
@@ -2240,7 +2279,134 @@ fn encode_replay_state_store(storage_type: &str, out: &mut Vec<u8>) -> Result<()
     encode_memory_store(type_id, out)
 }
 
-fn encode_replay_state_writer(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, String> {
+/// One unit of snapshot code: a byte range whose state memory already holds the
+/// canonical little-endian stream, or a write that needs a load/store per value.
+enum ReplayStep<'a> {
+    Copy {
+        buffer_offset: u32,
+        state_offset: u32,
+        bytes: u32,
+    },
+    Each(&'a ReplayStateWrite),
+}
+
+/// Bytes a write covers when its state memory is laid out exactly like the
+/// snapshot stream: packed elements whose load and store widths both equal the
+/// canonical width. Bools are excluded because snapshots normalize them to 0/1.
+fn replay_raw_bytes(write: &ReplayStateWrite) -> Option<u32> {
+    let ReplayStateSource::Memory(binding) = &write.source else {
+        return None;
+    };
+    if write.storage_type == "bool" {
+        return None;
+    }
+    let width = replay_storage_width(&write.storage_type)?;
+    let access = match write.type_id {
+        TYPE_ID_BOOL | TYPE_ID_U8 => 1,
+        TYPE_ID_U16 => 2,
+        TYPE_ID_F32 => 4,
+        TYPE_ID_F64 => 8,
+        // Mirrors `encode_memory_load`: other i32-valued types use 32-bit access.
+        _ if wasm_value_type(write.type_id).ok()? == I32 => 4,
+        _ => return None,
+    };
+    if access != width || (write.element_count > 1 && binding.stride != width) {
+        return None;
+    }
+    width.checked_mul(write.element_count)
+}
+
+/// Group the plan so neighboring raw ranges that are adjacent in both the
+/// stream and state memory become one call to the copy helper. Generated code then grows
+/// with the number of discontinuities, not with the number of fields.
+fn replay_state_steps(plan: &ReplayStateWritePlan) -> Vec<ReplayStep<'_>> {
+    let mut steps = Vec::new();
+    for write in &plan.writes {
+        let (Some(bytes), ReplayStateSource::Memory(binding)) =
+            (replay_raw_bytes(write), &write.source)
+        else {
+            steps.push(ReplayStep::Each(write));
+            continue;
+        };
+        if let Some(ReplayStep::Copy {
+            buffer_offset,
+            state_offset,
+            bytes: run,
+        }) = steps.last_mut()
+        {
+            if *buffer_offset + *run == write.offset && *state_offset + *run == binding.offset {
+                *run += bytes;
+                continue;
+            }
+        }
+        steps.push(ReplayStep::Copy {
+            buffer_offset: write.offset,
+            state_offset: binding.offset,
+            bytes,
+        });
+    }
+    steps
+}
+
+fn replay_state_has_copies(plan: &ReplayStateWritePlan) -> bool {
+    replay_state_steps(plan)
+        .iter()
+        .any(|step| matches!(step, ReplayStep::Copy { .. }))
+}
+
+/// `copy(dst, src, len)`: 8-byte unaligned loads and stores, then single bytes.
+/// Like the standard library byte copy, it needs no newer Wasm feature, so a
+/// snapshot does not raise the browser requirement the way `memory.copy` would.
+fn encode_replay_copy_function() -> Vec<u8> {
+    let mut body = vec![0];
+    for (width, load, store) in [(8u8, 0x29u8, 0x37u8), (1, 0x2d, 0x3a)] {
+        body.extend([0x02, 0x40, 0x03, 0x40]); // block; loop
+        body.extend([0x20, 2, 0x41, width, 0x49, 0x0d, 1]); // br_if len <u width
+        body.extend([0x20, 0, 0x20, 1, load, 0, 0, store, 0, 0]);
+        for (local, op) in [(0u8, 0x6au8), (1, 0x6a), (2, 0x6b)] {
+            body.extend([0x20, local, 0x41, width, op, 0x21, local]);
+        }
+        body.extend([0x0c, 0, 0x0b, 0x0b]); // br loop; end; end
+    }
+    body.push(0x0b);
+    body
+}
+
+/// Call the copy helper between the host buffer (local 0) and state memory.
+fn encode_replay_copy(
+    buffer_offset: u32,
+    state_offset: u32,
+    bytes: u32,
+    to_buffer: bool,
+    copy_function: u32,
+    out: &mut Vec<u8>,
+) {
+    let buffer = |out: &mut Vec<u8>| {
+        out.extend([0x20, 0, 0x41]);
+        sleb(buffer_offset as i32, out);
+        out.push(0x6a);
+    };
+    let state = |out: &mut Vec<u8>| {
+        out.push(0x41);
+        sleb(state_offset as i32, out);
+    };
+    if to_buffer {
+        buffer(out);
+        state(out);
+    } else {
+        state(out);
+        buffer(out);
+    }
+    out.push(0x41);
+    sleb(bytes as i32, out);
+    out.push(0x10);
+    uleb(copy_function, out);
+}
+
+fn encode_replay_state_writer(
+    plan: &ReplayStateWritePlan,
+    copy_function: u32,
+) -> Result<Vec<u8>, String> {
     if plan.required_bytes == 0 {
         return Ok(vec![0, 0x41, 0, 0x0b]);
     }
@@ -2281,7 +2447,25 @@ fn encode_replay_state_writer(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, St
     sleb(failure, &mut body);
     body.extend([0x0f, 0x0b]);
 
-    for write in &plan.writes {
+    for step in replay_state_steps(plan) {
+        let write = match step {
+            ReplayStep::Copy {
+                buffer_offset,
+                state_offset,
+                bytes,
+            } => {
+                encode_replay_copy(
+                    buffer_offset,
+                    state_offset,
+                    bytes,
+                    true,
+                    copy_function,
+                    &mut body,
+                );
+                continue;
+            }
+            ReplayStep::Each(write) => write,
+        };
         encode_replay_elements(write, &mut body, |body| {
             encode_replay_buffer_address(write, body)?;
             encode_replay_state_source_value(write, body)?;
@@ -2328,25 +2512,6 @@ fn encode_replay_state_restore_preflight(required: i32, failure: i32, body: &mut
     body.extend([0x0f, 0x0b]);
 }
 
-fn encode_replay_state_zero_target(
-    write: &ReplayStateWrite,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    match &write.source {
-        ReplayStateSource::Global(index) => {
-            encode_zero(write.type_id, out)?;
-            out.push(0x24);
-            uleb(*index, out);
-        }
-        ReplayStateSource::Memory(binding) => {
-            encode_replay_state_address(write, binding, out)?;
-            encode_zero(write.type_id, out)?;
-            encode_memory_store(write.type_id, out)?;
-        }
-    }
-    Ok(())
-}
-
 fn encode_replay_state_input_value(
     write: &ReplayStateWrite,
     out: &mut Vec<u8>,
@@ -2359,7 +2524,10 @@ fn encode_replay_state_input_value(
     Ok(())
 }
 
-fn encode_replay_state_restore(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, String> {
+fn encode_replay_state_restore(
+    plan: &ReplayStateWritePlan,
+    copy_function: u32,
+) -> Result<Vec<u8>, String> {
     // There is no memory section for a zero-byte state.  Preserve the exact
     // byte-count contract without inspecting an otherwise irrelevant pointer.
     if plan.required_bytes == 0 {
@@ -2374,17 +2542,29 @@ fn encode_replay_state_restore(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, S
     let mut body = vec![1, 1, I32];
     encode_replay_state_restore_preflight(required, failure, &mut body);
 
-    // Clear every represented simulation lane before decoding.
-    for write in &plan.writes {
-        encode_replay_elements(write, &mut body, |body| {
-            encode_replay_state_zero_target(write, body)
-        })?;
-    }
-
     // Decode the canonical fixed little-endian stream into the original
-    // global or memory lane.  The load/store pair preserves f32/f64 bit
-    // patterns; only bool is normalized to its canonical 0/1 representation.
-    for write in &plan.writes {
+    // global or memory lane. Every represented value is overwritten, so no
+    // clearing pass is needed. Raw ranges copy bytes, which preserves f32/f64
+    // bit patterns; only bool is normalized to its canonical 0/1 representation.
+    for step in replay_state_steps(plan) {
+        let write = match step {
+            ReplayStep::Copy {
+                buffer_offset,
+                state_offset,
+                bytes,
+            } => {
+                encode_replay_copy(
+                    buffer_offset,
+                    state_offset,
+                    bytes,
+                    false,
+                    copy_function,
+                    &mut body,
+                );
+                continue;
+            }
+            ReplayStep::Each(write) => write,
+        };
         encode_replay_elements(write, &mut body, |body| {
             match &write.source {
                 ReplayStateSource::Global(index) => {
@@ -9214,6 +9394,110 @@ same(write(scratch), patterned, 'patterned round trip');
     #[test]
     fn replay_snapshot_round_trips_large_lanes_in_a_loadable_module() {
         assert_large_lane_snapshot_round_trip(524_288);
+    }
+
+    fn replay_memory_write(
+        offset: u32,
+        state_offset: u32,
+        storage_type: &str,
+        type_id: TypeId,
+        element_count: u32,
+        stride: u32,
+    ) -> ReplayStateWrite {
+        ReplayStateWrite {
+            offset,
+            element_count,
+            storage_type: storage_type.to_string(),
+            type_id,
+            source: ReplayStateSource::Memory(MemoryBinding {
+                offset: state_offset,
+                type_id,
+                len: element_count as i32,
+                width: stride,
+                stride,
+                scalar: element_count == 1,
+            }),
+        }
+    }
+
+    #[test]
+    fn replay_snapshot_copies_adjacent_raw_state_as_one_range() {
+        let plan = ReplayStateWritePlan {
+            required_bytes: 31,
+            writes: vec![
+                ReplayStateWrite {
+                    offset: 0,
+                    element_count: 1,
+                    storage_type: "i32".into(),
+                    type_id: TYPE_ID_I32,
+                    source: ReplayStateSource::Global(0),
+                },
+                // Three packed values adjacent in stream and memory: one copy.
+                replay_memory_write(4, 100, "i32", TYPE_ID_I32, 1, 4),
+                replay_memory_write(8, 104, "f32", TYPE_ID_F32, 1, 4),
+                replay_memory_write(12, 108, "u16", TYPE_ID_U16, 4, 2),
+                // Bools are normalized one by one.
+                replay_memory_write(20, 116, "bool", TYPE_ID_BOOL, 3, 1),
+                // A gap in state memory starts a new copy.
+                replay_memory_write(23, 200, "f64", TYPE_ID_F64, 1, 8),
+            ],
+        };
+        let steps = replay_state_steps(&plan)
+            .into_iter()
+            .map(|step| match step {
+                ReplayStep::Copy {
+                    buffer_offset,
+                    state_offset,
+                    bytes,
+                } => format!("copy {buffer_offset} {state_offset} {bytes}"),
+                ReplayStep::Each(write) => format!("each {}", write.offset),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            steps,
+            ["each 0", "copy 4 100 16", "each 20", "copy 23 200 8"]
+        );
+
+        // A strided lane or a narrower store cannot be copied byte for byte.
+        let strided = replay_memory_write(0, 100, "i32", TYPE_ID_I32, 4, 8);
+        let narrowed = replay_memory_write(0, 100, "u8", TYPE_ID_I32, 1, 4);
+        assert_eq!(replay_raw_bytes(&strided), None);
+        assert_eq!(replay_raw_bytes(&narrowed), None);
+    }
+
+    #[test]
+    fn replay_snapshot_code_does_not_grow_with_packed_struct_fields() {
+        let compile = |fields: usize| {
+            let declarations = (0..fields)
+                .map(|index| format!("field_{index:03}: i32;"))
+                .collect::<String>();
+            let mut process = WasmProcess::new();
+            process.set_required_emit_roots(&["main".into()]);
+            process.upsert_file(
+                "packed_replay.stasis",
+                &format!(
+                    "struct Packed {{ {declarations} }}\nglobal packed: Packed;\nfunction main(): i32 {{ packed.field_000 = 1; return 0; }}"
+                ),
+            );
+            process.compile().expect("compile packed replay fixture");
+            assert!(process.replay_state_snapshot_supported());
+            process.module_bytes().to_vec()
+        };
+        let small = compile(4);
+        let large = compile(128);
+        // Snapshots must not raise the browser requirement.
+        assert!(
+            !large
+                .windows(b"target_features".len())
+                .any(|window| window == b"target_features"),
+            "replay snapshot code must not declare Wasm features"
+        );
+        assert!(
+            large.len().abs_diff(small.len()) < 256,
+            "module grew from {} to {} bytes",
+            small.len(),
+            large.len()
+        );
     }
 
     #[test]

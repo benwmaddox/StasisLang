@@ -7627,6 +7627,16 @@ fn package_web_workspace_with_portal(
             ReachabilityPolicy::Release
         });
         process.set_debug_symbols(development_build);
+        // Release packages snapshot state only through the replay controller,
+        // which `web.replay` opts into; the exports cannot be removed later.
+        process.set_replay_state_snapshot(
+            development_build
+                || workspace
+                    .manifest
+                    .web
+                    .as_ref()
+                    .is_some_and(|web| web.replay),
+        );
         process.set_project_root(display_path(&workspace.root))?;
         process.set_required_emit_roots(&[
             "main".to_string(),
@@ -14212,6 +14222,54 @@ mod tests {
         ));
         assert!(!html.contains("__STASIS_"));
         remove_temp(&root);
+    }
+
+    #[test]
+    fn release_web_package_emits_replay_snapshot_only_when_replay_is_enabled() {
+        let package = |name: &str, replay: bool, development_build: bool| {
+            let root = temp_dir(name);
+            fs::create_dir_all(root.join("src")).expect("source directory");
+            fs::write(
+                root.join("src/main.stasis"),
+                concat!(
+                    "global score: i32;\n",
+                    "struct Board { cells: i32[4]; }\n",
+                    "global board: Board;\n",
+                    "function main(): i32 { return 0; }\n",
+                    "function tick(): i32 { score += 1; board.cells[1] = score; return 0; }\n",
+                    "function render(): i32 { return score + board.cells[1]; }\n"
+                ),
+            )
+            .expect("entry source");
+            let mut manifest = ProjectManifest::new(name.to_string());
+            manifest.web = Some(WebProjectManifest {
+                entry: String::new(),
+                replay,
+                loading_font: None,
+                viewport: None,
+                atlas_budget_bytes: None,
+                portal: None,
+            });
+            write_manifest(&root.join(MANIFEST_NAME), &manifest).expect("write project manifest");
+            let workspace = Workspace {
+                root: root.clone(),
+                manifest,
+                resolved_settings: Some(
+                    project_settings::resolve(None, CanonicalTarget::Web, true)
+                        .expect("resolve test project settings"),
+                ),
+            };
+            let output = root.join("dist/web");
+            package_web_workspace(&workspace, &output, development_build)
+                .expect("package web workspace");
+            let wasm = fs::read(output.join("game.wasm")).expect("packaged game.wasm");
+            remove_temp(&root);
+            let name = b"stasis_replay_state_snapshot_write";
+            wasm.windows(name.len()).any(|window| window == name)
+        };
+        assert!(!package("replay_snapshot_release_off", false, false));
+        assert!(package("replay_snapshot_release_on", true, false));
+        assert!(package("replay_snapshot_development", false, true));
     }
 
     #[test]
