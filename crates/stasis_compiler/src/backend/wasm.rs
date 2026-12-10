@@ -1647,9 +1647,10 @@ fn encode_module(
         None
     };
     let replay_state_snapshot_supported = replay_state_plan.is_some();
-    let replay_bulk_memory = replay_state_plan
+    // Raw ranges share one copy helper placed after the three replay exports.
+    let replay_copies = replay_state_plan
         .as_ref()
-        .is_some_and(replay_state_uses_bulk_memory);
+        .is_some_and(replay_state_has_copies);
     let has_memory = memory_bytes > 0
         || !string_literal_memory.is_empty()
         || replay_state_plan
@@ -1693,9 +1694,21 @@ fn encode_module(
             &mut wasm_signatures,
         );
         let restore = write;
-        (size, write, restore)
+        let copy = replay_copies.then(|| {
+            intern_wasm_signature(
+                WasmSignature {
+                    params: vec![I32, I32, I32],
+                    results: Vec::new(),
+                },
+                &mut wasm_signature_indices,
+                &mut wasm_signatures,
+            )
+        });
+        (size, write, restore, copy)
     });
-    let replay_state_function_count = u32::from(replay_state_type_indices.is_some()) * 3;
+    let replay_state_function_count =
+        u32::from(replay_state_type_indices.is_some()) * 3 + u32::from(replay_copies);
+    let replay_copy_function = (imports.len() + functions.len()) as u32 + 3;
     // Bulk byte operations the program calls, in a stable order, placed after
     // every other function.
     let byte_ops = called
@@ -1810,10 +1823,13 @@ fn encode_module(
             &mut function_section,
         );
     }
-    if let Some((size, write, restore)) = replay_state_type_indices.as_ref() {
+    if let Some((size, write, restore, copy)) = replay_state_type_indices.as_ref() {
         uleb(*size, &mut function_section);
         uleb(*write, &mut function_section);
         uleb(*restore, &mut function_section);
+        if let Some(copy) = copy {
+            uleb(*copy, &mut function_section);
+        }
     }
     for type_index in byte_op_type_indices {
         uleb(type_index, &mut function_section);
@@ -1870,7 +1886,7 @@ fn encode_module(
             + exported_globals.len() as u32
             + u32::from(has_memory)
             + 1
-            + replay_state_function_count,
+            + u32::from(replay_state_type_indices.is_some()) * 3,
         &mut export_section,
     );
     for (index, (function, _)) in functions.iter().enumerate() {
@@ -1983,12 +1999,17 @@ fn encode_module(
         };
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
-        let body = encode_replay_state_writer(&replay_state_plan)?;
+        let body = encode_replay_state_writer(&replay_state_plan, replay_copy_function)?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
-        let body = encode_replay_state_restore(&replay_state_plan)?;
+        let body = encode_replay_state_restore(&replay_state_plan, replay_copy_function)?;
         uleb(body.len() as u32, &mut code_section);
         code_section.extend(body);
+        if replay_copies {
+            let body = encode_replay_copy_function();
+            uleb(body.len() as u32, &mut code_section);
+            code_section.extend(body);
+        }
     }
     for op in &byte_ops {
         let body = encode_byte_op(*op, has_memory);
@@ -2131,12 +2152,7 @@ fn encode_module(
     let multivalue = wasm_signatures
         .iter()
         .any(|signature| signature.results.len() > 1);
-    append_target_features_section(
-        byte_ops.iter().copied(),
-        multivalue,
-        replay_bulk_memory,
-        &mut module,
-    );
+    append_target_features_section(byte_ops.iter().copied(), multivalue, &mut module);
     let imported_symbols = imports.into_iter().map(|(_, symbol, _)| symbol).collect();
     Ok((
         module,
@@ -2301,7 +2317,7 @@ fn replay_raw_bytes(write: &ReplayStateWrite) -> Option<u32> {
 }
 
 /// Group the plan so neighboring raw ranges that are adjacent in both the
-/// stream and state memory become one `memory.copy`. Generated code then grows
+/// stream and state memory become one call to the copy helper. Generated code then grows
 /// with the number of discontinuities, not with the number of fields.
 fn replay_state_steps(plan: &ReplayStateWritePlan) -> Vec<ReplayStep<'_>> {
     let mut steps = Vec::new();
@@ -2332,18 +2348,37 @@ fn replay_state_steps(plan: &ReplayStateWritePlan) -> Vec<ReplayStep<'_>> {
     steps
 }
 
-fn replay_state_uses_bulk_memory(plan: &ReplayStateWritePlan) -> bool {
+fn replay_state_has_copies(plan: &ReplayStateWritePlan) -> bool {
     replay_state_steps(plan)
         .iter()
         .any(|step| matches!(step, ReplayStep::Copy { .. }))
 }
 
-/// `memory.copy` between the host buffer (local 0) and state memory.
+/// `copy(dst, src, len)`: 8-byte unaligned loads and stores, then single bytes.
+/// Like the standard library byte copy, it needs no newer Wasm feature, so a
+/// snapshot does not raise the browser requirement the way `memory.copy` would.
+fn encode_replay_copy_function() -> Vec<u8> {
+    let mut body = vec![0];
+    for (width, load, store) in [(8u8, 0x29u8, 0x37u8), (1, 0x2d, 0x3a)] {
+        body.extend([0x02, 0x40, 0x03, 0x40]); // block; loop
+        body.extend([0x20, 2, 0x41, width, 0x49, 0x0d, 1]); // br_if len <u width
+        body.extend([0x20, 0, 0x20, 1, load, 0, 0, store, 0, 0]);
+        for (local, op) in [(0u8, 0x6au8), (1, 0x6a), (2, 0x6b)] {
+            body.extend([0x20, local, 0x41, width, op, 0x21, local]);
+        }
+        body.extend([0x0c, 0, 0x0b, 0x0b]); // br loop; end; end
+    }
+    body.push(0x0b);
+    body
+}
+
+/// Call the copy helper between the host buffer (local 0) and state memory.
 fn encode_replay_copy(
     buffer_offset: u32,
     state_offset: u32,
     bytes: u32,
     to_buffer: bool,
+    copy_function: u32,
     out: &mut Vec<u8>,
 ) {
     let buffer = |out: &mut Vec<u8>| {
@@ -2364,10 +2399,14 @@ fn encode_replay_copy(
     }
     out.push(0x41);
     sleb(bytes as i32, out);
-    out.extend([0xfc, 0x0a, 0, 0]);
+    out.push(0x10);
+    uleb(copy_function, out);
 }
 
-fn encode_replay_state_writer(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, String> {
+fn encode_replay_state_writer(
+    plan: &ReplayStateWritePlan,
+    copy_function: u32,
+) -> Result<Vec<u8>, String> {
     if plan.required_bytes == 0 {
         return Ok(vec![0, 0x41, 0, 0x0b]);
     }
@@ -2415,7 +2454,14 @@ fn encode_replay_state_writer(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, St
                 state_offset,
                 bytes,
             } => {
-                encode_replay_copy(buffer_offset, state_offset, bytes, true, &mut body);
+                encode_replay_copy(
+                    buffer_offset,
+                    state_offset,
+                    bytes,
+                    true,
+                    copy_function,
+                    &mut body,
+                );
                 continue;
             }
             ReplayStep::Each(write) => write,
@@ -2478,7 +2524,10 @@ fn encode_replay_state_input_value(
     Ok(())
 }
 
-fn encode_replay_state_restore(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, String> {
+fn encode_replay_state_restore(
+    plan: &ReplayStateWritePlan,
+    copy_function: u32,
+) -> Result<Vec<u8>, String> {
     // There is no memory section for a zero-byte state.  Preserve the exact
     // byte-count contract without inspecting an otherwise irrelevant pointer.
     if plan.required_bytes == 0 {
@@ -2504,7 +2553,14 @@ fn encode_replay_state_restore(plan: &ReplayStateWritePlan) -> Result<Vec<u8>, S
                 state_offset,
                 bytes,
             } => {
-                encode_replay_copy(buffer_offset, state_offset, bytes, false, &mut body);
+                encode_replay_copy(
+                    buffer_offset,
+                    state_offset,
+                    bytes,
+                    false,
+                    copy_function,
+                    &mut body,
+                );
                 continue;
             }
             ReplayStep::Each(write) => write,
@@ -9429,11 +9485,12 @@ same(write(scratch), patterned, 'patterned round trip');
         };
         let small = compile(4);
         let large = compile(128);
+        // Snapshots must not raise the browser requirement.
         assert!(
-            large
-                .windows(b"+\x0bbulk-memory".len())
-                .any(|window| window == b"+\x0bbulk-memory"),
-            "replay memory.copy must declare bulk-memory"
+            !large
+                .windows(b"target_features".len())
+                .any(|window| window == b"target_features"),
+            "replay snapshot code must not declare Wasm features"
         );
         assert!(
             large.len().abs_diff(small.len()) < 256,

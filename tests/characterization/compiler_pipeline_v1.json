@@ -1187,10 +1187,11 @@
             "name": "stasis_replay_state_snapshot_restore"
           }
         ],
-        "function_count": 8,
+        "function_count": 9,
         "imports": [],
         "memory_count": 1,
         "opcode_families": [
+          "call",
           "constant",
           "control",
           "memory",
