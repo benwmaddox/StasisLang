@@ -15300,6 +15300,45 @@ mod tests {
         remove_temp(&root);
     }
 
+    /// A function returning text has several Wasm results. Nightly 468 emitted
+    /// no `target_features` section for such a module, so a release package ran
+    /// `wasm-opt -Oz` without multivalue and failed validation.
+    #[test]
+    fn configured_wasm_opt_validates_a_release_package_with_multi_value_returns() {
+        if env::var_os("STASIS_WASM_OPT").is_none() {
+            return;
+        }
+        let root = temp_dir("release_web_multi_value");
+        fs::create_dir_all(root.join("src")).expect("source directory");
+        let root = canonical_workspace_root(&root).expect("canonical workspace root");
+        fs::write(
+            root.join("src/main.stasis"),
+            concat!(
+                "function word(): string { return \"hi\"; }\n",
+                "function main(): i32 { let w: string = word(); return 0; }\n",
+                "function tick(): i32 { return 0; }\n",
+                "function render(): i32 { return 0; }\n"
+            ),
+        )
+        .expect("entry source");
+        let manifest = ProjectManifest::new("multi_value".to_string());
+        write_manifest(&root.join(MANIFEST_NAME), &manifest).expect("write project manifest");
+        let workspace = Workspace {
+            root: root.clone(),
+            manifest,
+            resolved_settings: Some(
+                project_settings::resolve(None, CanonicalTarget::Web, true)
+                    .expect("resolve test project settings"),
+            ),
+        };
+
+        let result = package_web_workspace(&workspace, &root.join("dist"), false)
+            .expect("wasm-opt validates the release module");
+
+        assert_eq!(result.data["wasm_optimized"], json!(true));
+        remove_temp(&root);
+    }
+
     #[test]
     fn fresh_runtime_validation_boots_ticks_renders_and_checks_state() {
         let root = temp_dir("fresh_validation");
