@@ -499,11 +499,12 @@ pub(super) fn encode_byte_op(op: ByteOp, has_memory: bool) -> Vec<u8> {
 pub(super) fn append_target_features_section(
     ops: impl IntoIterator<Item = ByteOp>,
     multivalue: bool,
+    bulk_memory: bool,
     module: &mut Vec<u8>,
 ) {
     let ops = ops.into_iter().collect::<Vec<_>>();
     let mut features = Vec::new();
-    if ops.iter().any(|op| op.uses_bulk_memory()) {
+    if bulk_memory || ops.iter().any(|op| op.uses_bulk_memory()) {
         features.extend(["bulk-memory", "bulk-memory-opt"]);
     }
     if ops.iter().any(|op| op.uses_simd()) {
