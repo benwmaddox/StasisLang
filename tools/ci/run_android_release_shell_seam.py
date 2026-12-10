@@ -1573,9 +1573,10 @@ def validate_touch_markers(markers: list[dict], expectations: dict) -> list[dict
     return observed
 
 
+# The release shell clears gesture and tappable insets before SDL sees them
+# (MainActivity.GameSurface), so only visible bars and cutouts shrink the game.
 ANDROID_SAFE_INSET_TYPES = {
-    "statusBars", "navigationBars", "captionBar", "systemGestures",
-    "mandatorySystemGestures", "tappableElement", "displayCutout",
+    "statusBars", "navigationBars", "captionBar", "displayCutout",
     "systemOverlays",
 }
 

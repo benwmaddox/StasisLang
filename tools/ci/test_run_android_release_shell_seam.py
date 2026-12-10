@@ -2255,19 +2255,22 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
             )
 
     def test_android_insets_union_ignores_hidden_and_unrequested_sources(self):
+        # The release shell clears gesture and tappable insets before SDL
+        # sees them (#1018), so only visible bars and cutouts shrink the game.
         dump = """WindowInsetsStateController
   InsetsState
     mDisplayFrame=Rect(0, 0 - 1441, 2561)
     InsetsSource id=1 type=statusBars frame=[0,0][1441,136] visible=true flags= sideHint=TOP
     InsetsSource id=2 type=systemGestures frame=[0,0][78,2561] visible=true flags= sideHint=LEFT
     InsetsSource id=3 type=mandatorySystemGestures frame=[0,0][1441,168] visible=true flags= sideHint=TOP
+    InsetsSource id=7 type=tappableElement frame=[0,0][1441,150] visible=true flags= sideHint=TOP
     InsetsSource id=4 type=navigationBars frame=[0,2477][1441,2561] visible=true flags= sideHint=BOTTOM
     InsetsSource id=5 type=ime frame=[0,1000][1441,2561] visible=true flags= sideHint=BOTTOM
     InsetsSource id=6 type=displayCutout frame=[0,0][1441,200] visible=false flags= sideHint=TOP
   Control map:
 """
         self.assertEqual(
-            (78, 168, 1363, 2309),
+            (0, 136, 1441, 2341),
             seam.parse_android_safe_surface(dump, (1441, 2561)),
         )
         with self.assertRaisesRegex(seam.SeamError, "differs from capture"):
