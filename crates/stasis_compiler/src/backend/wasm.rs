@@ -89,6 +89,9 @@ pub struct WasmProcess {
     project_configuration: Option<ProjectConfiguration>,
     state_data: Vec<StateDataBinding>,
     replay_state_snapshot_supported: bool,
+    /// Leave the replay snapshot exports out of the module. They are on by
+    /// default because live edit, record/replay and tests use them.
+    omit_replay_state_snapshot: bool,
 }
 
 impl WasmProcess {
@@ -111,6 +114,13 @@ impl WasmProcess {
 
     pub fn set_debug_symbols(&mut self, enabled: bool) {
         self.debug_symbols = enabled;
+    }
+
+    /// Whether to emit the `stasis_replay_state_snapshot_*` exports. Exports
+    /// stay in the module after wasm-opt, so packages that never snapshot
+    /// state can turn them off.
+    pub fn set_replay_state_snapshot(&mut self, enabled: bool) {
+        self.omit_replay_state_snapshot = !enabled;
     }
 
     pub fn upsert_file(&mut self, path: impl Into<String>, content: impl Into<String>) {
@@ -267,6 +277,7 @@ impl WasmProcess {
             &self.string_literals,
             self.debug_symbols,
             self.reachability_policy,
+            !self.omit_replay_state_snapshot,
         )
         .map_err(CompileError::Backend)?;
         let function_hirs = self
@@ -1483,6 +1494,7 @@ fn encode_module(
     string_literals: &BTreeMap<i32, String>,
     debug_symbols: bool,
     reachability_policy: ReachabilityPolicy,
+    replay_state_snapshot: bool,
 ) -> Result<
     (
         Vec<u8>,
@@ -1629,8 +1641,11 @@ fn encode_module(
     // ordinary packages buildable and omit this optional ABI only for an
     // explicitly unsupported shape; layout and binding inconsistencies remain
     // compiler errors instead of being silently swallowed.
-    let replay_state_plan =
-        build_replay_state_write_plan(analysis, types, &memory_bindings, &globals)?;
+    let replay_state_plan = if replay_state_snapshot {
+        build_replay_state_write_plan(analysis, types, &memory_bindings, &globals)?
+    } else {
+        None
+    };
     let replay_state_snapshot_supported = replay_state_plan.is_some();
     let replay_bulk_memory = replay_state_plan
         .as_ref()

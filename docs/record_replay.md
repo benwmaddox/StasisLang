@@ -91,7 +91,9 @@ adapters alongside the AOT objects. The
 common native shell accepts `--replay PATH` (and the Android SAF startup URI bridge) before guest
 initialization, restores the sparse post-`main()` state, projects recorded HostFrame input, runs
 the ordinary tick/verify/render sequence, and reports bounded completion or divergence receipts.
-Generated Web packages with `web.replay: true` include the same compact controller. Open
+Generated Web packages with `web.replay: true` include the same compact controller. Only those packages (and
+development builds) export the `stasis_replay_state_snapshot_*` functions from `game.wasm`;
+other release Web packages leave them out to keep the module small. Open
 `index.html?stasis-replay=<same-origin replay URL>` to load a recording before `main()`, restore
 the sparse initial state, and play through ordinary ticks with checkpoint and final-hash
 verification. Completion or failure is published on the page as `data-replay-state`,
