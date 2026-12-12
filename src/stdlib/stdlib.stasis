@@ -597,12 +597,12 @@ function write_f64_short(dst: ascii[], value: f64, decimals: i32, base: i32): i3
         work_decimals = 0;
     }
     if (scientific) {
-        for (index = 0; index < 400; index = index + 1) {
+        // Scientific magnitudes are positive and finite. Stop once the first digit is in place.
+        for (index = 0; index < 400 &&(work_value >= 10.0 || work_value < 1.0); index = index + 1) {
             if (work_value >= 10.0) {
                 work_value = work_value / 10.0;
                 exponent = exponent + 1;
-            }
-            if (work_value > 0.0 && work_value < 1.0) {
+            } else {
                 work_value = work_value * 10.0;
                 exponent = exponent - 1;
             }

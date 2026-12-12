@@ -113,6 +113,27 @@ function main(): i32 {
     if (math_floor(large) != large) { return 56; }
     let wide_floor_nan: f64 = math_ceil(wide_nan);
     if (wide_floor_nan == wide_floor_nan) { return 57; }
+
+    // The two scaling loops in ln should stop at their respective boundaries.
+    let scale: f64 = 18446744073709551616.0;
+    let huge: f64 = scale * scale * wide_two;
+    let ln_two: f64 = 0.6931471805599453;
+    let tolerance: f64 = 0.000000000001;
+    if (math_ln(wide_one) != wide_zero) { return 60; }
+    if (!(math_abs(math_ln(scale) - 64.0 * ln_two) < tolerance)) { return 61; }
+    if (!(math_abs(math_ln(wide_one / scale) + 64.0 * ln_two) < tolerance)) { return 62; }
+    if (!(math_abs(math_ln(huge) - 129.0 * ln_two) < tolerance)) { return 63; }
+    if (!(math_abs(math_ln(wide_one / huge) + 129.0 * ln_two) < tolerance)) { return 64; }
+    let smallest: f64 = wide_one;
+    let index: i32 = 0;
+    for (index = 0; index < 1074; index = index + 1) {
+        smallest = smallest / wide_two;
+    }
+    if (!(math_abs(math_ln(smallest) + 744.4400719213812) < tolerance)) { return 65; }
+    if (math_ln(wide_negative_zero) != wide_zero - wide_infinity) { return 66; }
+    if (math_ln(wide_infinity) != wide_infinity) { return 67; }
+    let invalid_ln: f64 = math_ln(wide_minus_one);
+    if (invalid_ln == invalid_ln) { return 68; }
     return 0;
 }
 "#;

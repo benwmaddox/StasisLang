@@ -127,7 +127,7 @@ impl ByteOp {
         matches!(self, Self::IndexOf | Self::IndexOfNonAscii)
     }
 
-    fn uses_bulk_memory(self) -> bool {
+    pub(super) fn uses_bulk_memory(self) -> bool {
         matches!(self, Self::Fill | Self::CopyBytes)
     }
 }

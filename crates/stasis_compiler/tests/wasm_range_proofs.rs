@@ -190,3 +190,15 @@ fn out_of_range_indexes_still_trap() {
         assert_eq!(run(&compile(body)), expected, "main: {body}");
     }
 }
+
+#[test]
+fn checked_addresses_use_the_static_memory_offset() {
+    let wasm = compile("cursor = 3; values[cursor] = 91; return values[cursor];");
+    let body = exported_body(wasm.module_bytes(), "main");
+    let offset = wasm.memory_layout()["values"].offset;
+    assert!((1..128).contains(&offset), "fixture offset {offset}");
+    for op in [0x28, 0x36] {
+        assert!(body.windows(3).any(|w| w == [op, 2, offset as u8]));
+    }
+    assert_eq!(run(&wasm), "91");
+}

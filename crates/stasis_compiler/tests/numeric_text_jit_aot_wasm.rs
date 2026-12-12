@@ -15,6 +15,15 @@ use std::fs;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+// JIT instances rebind process-wide runtime state. Keep it stable for
+// each test until its last call returns.
+fn jit_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 const STDLIB: &str = include_str!("../../../src/stdlib/stdlib.stasis");
 const MEMORY: &str = include_str!("../../../src/stdlib/memory.stasis");
@@ -204,9 +213,31 @@ function numeric_is_negative_zero(value: f32): bool {
 
 function main(): i32 {
     let status: i32 = 0;
+    let subnormal: f64 = 1.0;
+    for (let i: i32 = 0; i < 1074; i += 1) {
+        subnormal = subnormal / 2.0;
+    }
 "#,
     );
     let mut failure = 1;
+    // Check both notation thresholds, rounding into the next exponent,
+    // and the longest normalization path, the smallest positive f64.
+    for (value, expected) in [
+        ("0.01", "0.01"),
+        ("-0.001", "-1.00e-3"),
+        ("1000000.0", "1.00e6"),
+        ("9999000.0", "1.00e7"),
+        ("subnormal", "4.94e-324"),
+    ] {
+        append_text_assertion(
+            &mut source,
+            "numeric_backend_out",
+            &format!("from_f64_short(numeric_backend_out, {value}, 2)"),
+            expected,
+            &mut failure,
+            false,
+        );
+    }
     source.push_str(&format!(
         "    if (numeric_is_negative_zero(numeric_make_f32(0, -149, true)) == false) {{ return {failure}; }}\n"
     ));
@@ -620,6 +651,7 @@ fn seed_utf8(process: &JitProcess, path: &str, capacity: i32, text: &[u8], fill:
 
 #[test]
 fn utf8_integer_receiver_overloads_write_directly_and_preserve_rejections() {
+    let _guard = jit_test_lock();
     let process = process();
     for (value, expected) in [
         (i32::MIN, "-2147483648"),
@@ -720,6 +752,7 @@ fn utf8_integer_receiver_overloads_write_directly_and_preserve_rejections() {
 
 #[test]
 fn conversion_receiver_overload_selects_user_defined_function() {
+    let _guard = jit_test_lock();
     let mut process = JitProcess::new();
     process.set_required_emit_roots(&["main".to_string()]);
     process.upsert_file(
@@ -743,6 +776,7 @@ fn conversion_receiver_overload_selects_user_defined_function() {
 
 #[test]
 fn ascii_utf8_buffer_arguments_require_explicit_conversion_across_backends() {
+    let _guard = jit_test_lock();
     let source = concat!(
         "global text: utf8[16];\n",
         "function take_ascii(value: ascii[]): i32 { return value.length; }\n",
@@ -813,6 +847,7 @@ fn ascii_utf8_buffer_arguments_require_explicit_conversion_across_backends() {
 
 #[test]
 fn ascii_string_literals_are_contextual_but_non_ascii_literals_are_rejected() {
+    let _guard = jit_test_lock();
     let source = concat!(
         "global utf8_anchor: utf8[16];\n",
         "function take_utf8(value: utf8[]): i32 { return value.length; }\n",
@@ -954,6 +989,7 @@ fn seed_ascii(process: &JitProcess, path: &str, capacity: i32, text: &[u8], fill
 
 #[test]
 fn numeric_text_formats_i32_and_classified_f32_values_in_jit() {
+    let _guard = jit_test_lock();
     let process = process();
     for (value, expected) in [
         (i32::MIN, "-2147483648"),
@@ -1012,6 +1048,7 @@ fn numeric_text_formats_i32_and_classified_f32_values_in_jit() {
 
 #[test]
 fn numeric_text_matches_independent_biguint_corpus_in_jit() {
+    let _guard = jit_test_lock();
     let process = process();
     let mut bits = std::collections::BTreeSet::new();
     for value in [
@@ -1089,6 +1126,7 @@ fn numeric_text_matches_independent_biguint_corpus_in_jit() {
 
 #[test]
 fn numeric_text_capacity_append_padding_and_rejections_are_transactional() {
+    let _guard = jit_test_lock();
     let process = process();
     process
         .write_global_scalar("numeric_i32", JitScalarValue::I32(i32::MIN))
@@ -1208,6 +1246,7 @@ fn numeric_text_biguint_oracle_covers_rounding_and_full_finite_boundaries() {
 
 #[test]
 fn numeric_text_matches_linked_native_aot_and_executable_wasm() {
+    let _guard = jit_test_lock();
     let (jit, mut aot, wasm) = compile_backend_selfcheck();
     assert_eq!(
         jit.execute_i32_noarg_by_name("main"),

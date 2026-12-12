@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod binary;
 mod bytes;
+mod fixed_copy;
 
 use bytes::{append_target_features_section, encode_byte_op, ByteOp};
 
@@ -3577,6 +3578,9 @@ fn encode_statements(
             } => {
                 let mut loop_context = context.clone();
                 encode_statements(std::slice::from_ref(init), &mut loop_context, out)?;
+                if fixed_copy::emit(statement, &loop_context, out)? {
+                    continue;
+                }
                 out.extend([0x02, 0x40, 0x03, 0x40]);
                 encode_condition(condition, &loop_context, out)?;
                 out.extend([0x45, 0x0d, 0x01]);
@@ -3972,7 +3976,7 @@ fn encode_target_get(
                 let binding = memory_binding(context, collection_path, suffix)?;
                 let (outer_len, inner_len) =
                     nested_array_dimensions(context, collection_path, suffix)?;
-                encode_nested_memory_address(
+                let offset = encode_nested_memory_address(
                     binding,
                     index,
                     nested_index,
@@ -3981,7 +3985,7 @@ fn encode_target_get(
                     context,
                     out,
                 )?;
-                encode_memory_load(binding.type_id, out)?;
+                encode_memory_load_at(binding.type_id, offset, out)?;
                 return Ok(binding.type_id);
             }
             if let Some(binding) = local_named_struct_array_binding(context, collection_path)? {
@@ -4016,8 +4020,8 @@ fn encode_target_get(
                 return Ok(binding.element_type);
             }
             let binding = memory_binding(context, collection_path, suffix)?;
-            encode_memory_address(binding, index, context, out)?;
-            encode_memory_load(binding.type_id, out)?;
+            let offset = encode_memory_address(binding, index, context, out)?;
+            encode_memory_load_at(binding.type_id, offset, out)?;
             Ok(binding.type_id)
         }
     }
@@ -4096,7 +4100,7 @@ fn encode_target_set(
                 uleb(value_local, out);
                 let (outer_len, inner_len) =
                     nested_array_dimensions(context, collection_path, suffix)?;
-                encode_nested_memory_address(
+                let offset = encode_nested_memory_address(
                     binding,
                     index,
                     nested_index,
@@ -4107,7 +4111,7 @@ fn encode_target_set(
                 )?;
                 out.push(0x20);
                 uleb(value_local, out);
-                encode_memory_store(binding.type_id, out)?;
+                encode_memory_store_at(binding.type_id, offset, out)?;
                 return Ok(());
             }
             if let Some(binding) = local_named_struct_array_binding(context, collection_path)? {
@@ -4170,10 +4174,10 @@ fn encode_target_set(
             let temp_index = scratch_local(context, binding.type_id)?;
             out.push(0x21);
             uleb(temp_index, out);
-            encode_memory_address(binding, index, context, out)?;
+            let offset = encode_memory_address(binding, index, context, out)?;
             out.push(0x20);
             uleb(temp_index, out);
-            encode_memory_store(binding.type_id, out)
+            encode_memory_store_at(binding.type_id, offset, out)
         }
     }
 }
@@ -5722,13 +5726,13 @@ fn encode_foreach_load(
         return Ok(receiver.element_type);
     }
     let memory = memory_binding(context, &binding.collection_path, suffix)?;
-    encode_memory_address(
+    let offset = encode_memory_address(
         memory,
         &SimpleExpr::Identifier(binding.index_name.clone()),
         context,
         out,
     )?;
-    encode_memory_load(memory.type_id, out)?;
+    encode_memory_load_at(memory.type_id, offset, out)?;
     Ok(memory.type_id)
 }
 
@@ -5810,7 +5814,7 @@ fn encode_foreach_store(
     let temp_index = scratch_local(context, memory.type_id)?;
     out.push(0x21);
     uleb(temp_index, out);
-    encode_memory_address(
+    let offset = encode_memory_address(
         memory,
         &SimpleExpr::Identifier(binding.index_name.clone()),
         context,
@@ -5818,7 +5822,36 @@ fn encode_foreach_store(
     )?;
     out.push(0x20);
     uleb(temp_index, out);
-    encode_memory_store(memory.type_id, out)
+    encode_memory_store_at(memory.type_id, offset, out)
+}
+
+// A Wasm memarg adds its offset without wrapping. Keep an explicit
+// wrapping add unless the entire checked index range fits in wasm32.
+fn encode_scaled_index(
+    binding: &MemoryBinding,
+    len: Option<i32>,
+    index: u32,
+    out: &mut Vec<u8>,
+) -> u32 {
+    out.push(0x20);
+    uleb(index, out);
+    if binding.width != 1 {
+        out.push(0x41);
+        sleb(binding.width as i32, out);
+        out.push(0x6c);
+    }
+    if len
+        .filter(|&n| n > 0 && n == binding.len)
+        .and_then(|n| (n as u32 - 1).checked_mul(binding.width))
+        .and_then(|last| last.checked_add(binding.offset))
+        .is_some()
+    {
+        return binding.offset;
+    }
+    out.push(0x41);
+    sleb(binding.offset as i32, out);
+    out.push(0x6a);
+    0
 }
 
 fn encode_memory_address(
@@ -5826,7 +5859,7 @@ fn encode_memory_address(
     index: &SimpleExpr,
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let index_type = encode_expr(index, context, out)?;
     if !is_web_index_type(index_type, context) {
         return Err(format!(
@@ -5839,15 +5872,12 @@ fn encode_memory_address(
     if !index_proven_within(context, index, binding.len) {
         emit_index_bounds_check(context.scratch_index, binding.len, out);
     }
-    out.push(0x41);
-    sleb(binding.offset as i32, out);
-    out.push(0x20);
-    uleb(context.scratch_index, out);
-    out.push(0x41);
-    sleb(binding.width as i32, out);
-    out.push(0x6c);
-    out.push(0x6a);
-    Ok(())
+    Ok(encode_scaled_index(
+        binding,
+        Some(binding.len),
+        context.scratch_index,
+        out,
+    ))
 }
 
 fn nested_array_dimensions(
@@ -5904,7 +5934,7 @@ fn encode_nested_memory_address(
     inner_len: i32,
     context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let outer_type = encode_expr_as(outer_index, Some(TYPE_ID_I32), context, out)?;
     if !is_web_index_type(outer_type, context) {
         return Err(format!(
@@ -5942,15 +5972,12 @@ fn encode_nested_memory_address(
     out.push(0x21);
     uleb(context.scratch_index, out);
 
-    out.push(0x41);
-    sleb(binding.offset as i32, out);
-    out.push(0x20);
-    uleb(context.scratch_index, out);
-    out.push(0x41);
-    sleb(binding.width as i32, out);
-    out.push(0x6c);
-    out.push(0x6a);
-    Ok(())
+    Ok(encode_scaled_index(
+        binding,
+        outer_len.checked_mul(inner_len),
+        context.scratch_index,
+        out,
+    ))
 }
 
 fn nested_assignment_value_local(
@@ -6119,6 +6146,10 @@ fn encode_owned_fixed_array_load_for_index(
 }
 
 fn encode_memory_load(type_id: TypeId, out: &mut Vec<u8>) -> Result<(), String> {
+    encode_memory_load_at(type_id, 0, out)
+}
+
+fn encode_memory_load_at(type_id: TypeId, offset: u32, out: &mut Vec<u8>) -> Result<(), String> {
     let (opcode, align) = match type_id {
         TYPE_ID_BOOL | TYPE_ID_U8 => (0x2d, 0),
         TYPE_ID_U16 => (0x2f, 1),
@@ -6130,11 +6161,15 @@ fn encode_memory_load(type_id: TypeId, out: &mut Vec<u8>) -> Result<(), String> 
     };
     out.push(opcode);
     uleb(align, out);
-    uleb(0, out);
+    uleb(offset, out);
     Ok(())
 }
 
 fn encode_memory_store(type_id: TypeId, out: &mut Vec<u8>) -> Result<(), String> {
+    encode_memory_store_at(type_id, 0, out)
+}
+
+fn encode_memory_store_at(type_id: TypeId, offset: u32, out: &mut Vec<u8>) -> Result<(), String> {
     let (opcode, align) = match type_id {
         TYPE_ID_BOOL | TYPE_ID_U8 => (0x3a, 0),
         TYPE_ID_U16 => (0x3b, 1),
@@ -6146,7 +6181,7 @@ fn encode_memory_store(type_id: TypeId, out: &mut Vec<u8>) -> Result<(), String>
     };
     out.push(opcode);
     uleb(align, out);
-    uleb(0, out);
+    uleb(offset, out);
     Ok(())
 }
 
@@ -7678,7 +7713,7 @@ fn encode_expr_as(
                 let binding = memory_binding(context, collection_path, suffix)?;
                 let (outer_len, inner_len) =
                     nested_array_dimensions(context, collection_path, suffix)?;
-                encode_nested_memory_address(
+                let offset = encode_nested_memory_address(
                     binding,
                     index,
                     nested_index,
@@ -7687,7 +7722,7 @@ fn encode_expr_as(
                     context,
                     out,
                 )?;
-                encode_memory_load(binding.type_id, out)?;
+                encode_memory_load_at(binding.type_id, offset, out)?;
                 return Ok(binding.type_id);
             }
             if suffix.is_empty()
@@ -7722,8 +7757,8 @@ fn encode_expr_as(
                 return Ok(binding.element_type);
             }
             let binding = memory_binding(context, collection_path, suffix)?;
-            encode_memory_address(binding, index, context, out)?;
-            encode_memory_load(binding.type_id, out)?;
+            let offset = encode_memory_address(binding, index, context, out)?;
+            encode_memory_load_at(binding.type_id, offset, out)?;
             Ok(binding.type_id)
         }
     }
