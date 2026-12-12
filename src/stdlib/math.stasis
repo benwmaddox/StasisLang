@@ -254,22 +254,20 @@ function math_ln(value: f64): f64 {
     let two_to_64: f64 = 18446744073709551616.0;
     let one_over_two_to_64: f64 = 0.00000000000000000005421010862427522;
     if (value < 0.75 || value > 1.5) {
-        for (index = 0; index < 20; index = index + 1) {
+        for (index = 0; index < 20 &&(normalized >= two_to_64 || normalized < one_over_two_to_64); index = index + 1) {
             if (normalized >= two_to_64) {
                 normalized = normalized / two_to_64;
                 exponent = exponent + 64;
-            }
-            if (normalized < one_over_two_to_64) {
+            } else {
                 normalized = normalized * two_to_64;
                 exponent = exponent - 64;
             }
         }
-        for (index = 0; index < 80; index = index + 1) {
+        for (index = 0; index < 80 &&(normalized >= 2.0 || normalized < 1.0); index = index + 1) {
             if (normalized >= 2.0) {
                 normalized = normalized / 2.0;
                 exponent = exponent + 1;
-            }
-            if (normalized < 1.0) {
+            } else {
                 normalized = normalized * 2.0;
                 exponent = exponent - 1;
             }
