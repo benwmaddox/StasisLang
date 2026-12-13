@@ -3954,6 +3954,16 @@ fn run_play_in_process_inner(
         .map(|(server, config)| LiveWorkspace::new(server, config, &jit))
         .transpose()?;
 
+    let get_input_usage = |jit: &JitProcess| {
+        jit.program_snapshot().map(|snapshot| {
+            let usage = snapshot.host_frame_input_usage();
+            (
+                usage.keyboard_scancodes().collect::<Vec<_>>(),
+                usage.pointer_field_masks(),
+            )
+        })
+    };
+    let mut input_usage = get_input_usage(&jit);
     let mut ticks_executed: u64 = 0;
     let mut frame_pacer = FramePacer::from_micros(tick_sleep_micros, Instant::now())?;
     if let Some(live) = live
@@ -3991,7 +4001,24 @@ fn run_play_in_process_inner(
         if capture.is_some() {
             stasis_dynload::set_recording_clock_frame(ticks_executed);
         }
-        gfx.host_get_frame(&mut host_i32, &mut host_f32)?;
+        let completed_watch =
+            watch_patch_job
+                .as_ref()
+                .and_then(|job| match job.receiver.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(format!(
+                        "watch compile worker {} disconnected",
+                        job.revision
+                    ))),
+                });
+        // A swap hook may read input that the currently running game never reads.
+        match &input_usage {
+            Some((scancodes, pointers)) if live.is_none() && completed_watch.is_none() => {
+                gfx.host_get_frame_for_input(&mut host_i32, &mut host_f32, scancodes, pointers)?;
+            }
+            _ => gfx.host_get_frame(&mut host_i32, &mut host_f32)?,
+        }
         if let Some(live) = live.as_mut() {
             live.update_supervised_input_viewport(
                 host_f32[HOST_F_LOGICAL_W],
@@ -4007,17 +4034,6 @@ fn run_play_in_process_inner(
                 break;
             }
         }
-        let completed_watch =
-            watch_patch_job
-                .as_ref()
-                .and_then(|job| match job.receiver.try_recv() {
-                    Ok(result) => Some(result),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(format!(
-                        "watch compile worker {} disconnected",
-                        job.revision
-                    ))),
-                });
         if let Some(result) = completed_watch {
             let job = watch_patch_job.take().expect("completed watch job exists");
             let _ = job.worker.join();
@@ -4071,6 +4087,7 @@ fn run_play_in_process_inner(
                             }
                             Ok(entrypoints) => {
                                 debug_assert!(entrypoints.swap_receipt.is_some());
+                                input_usage = get_input_usage(&jit);
                                 tick_code_ptr = entrypoints.tick_code_ptr;
                                 render_code_ptr = entrypoints.render_code_ptr;
                                 if profiler_guard.is_some() {

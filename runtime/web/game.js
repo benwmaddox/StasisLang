@@ -88,6 +88,7 @@
     setLoading("", "ready");
   };
   const keys = new Set();
+  const heldScancodes = new Map();
   const pointer = { id: 0, x: 0, y: 0, dx: 0, dy: 0, hover: false, down: false, wentDown: false, wentUp: false };
   let externalActionGeneration = 0;
   let pendingExternalActionGeneration = 0;
@@ -96,6 +97,12 @@
   const playgroundEnabled = Boolean(playgroundBoot);
   let playgroundMetadata = playgroundBoot?.metadata || null;
   let game = playgroundMetadata?.config || window.STASIS_GAME || { strings: {}, memory: {}, assets: {} };
+  const hostKeyBase = 32;
+  const hostKeyEnd = hostKeyBase + 512;
+  const hostPointerI32End = hostKeyEnd + 8 * 4;
+  const hostPointerF32End = 8 * 6;
+  let inputSlots = observedInputSlots(game);
+  let cachedHostFrameViews = null;
   const PLAYGROUND_PURE_IMPORTS = new Set([
     "sin_fast", "cos_fast", "stasis_jit_sin_fast", "stasis_jit_cos_fast",
   ]);
@@ -183,6 +190,7 @@
   let currentAdGesture = null;
   const clearAdGameplayInput = () => {
     keys.clear();
+    heldScancodes.clear();
     pointer.hover = false;
     pointer.down = false;
     pointer.wentDown = false;
@@ -3134,6 +3142,8 @@
   }
   function applyPlaygroundConfig(config, metadata) {
     game = config;
+    inputSlots = observedInputSlots(game);
+    cachedHostFrameViews = null;
     playgroundMetadata = metadata;
     stringLiteralTableVersion = game.stringLiteralTableVersion ?? 1;
   }
@@ -4735,18 +4745,90 @@
     return values[code];
   }
 
+  function observedInputSlots(config) {
+    const usage = config.replayCompatibility;
+    const supported = usage?.schema === "stasis.replay_compatibility.v1" && usage.host_frame_schema_version === 4;
+    const integers = observedSlots(supported ? usage.observed_i32 : null, 768);
+    const floats = observedSlots(supported ? usage.observed_f32 : null, 64);
+    const keys = integers?.filter(index => index >= hostKeyBase && index < hostKeyEnd) ?? null;
+    const bulkPointerI32 = integers?.filter(index => index >= hostKeyEnd && index < hostPointerI32End).length
+      === hostPointerI32End - hostKeyEnd;
+    const bulkPointerF32 = floats?.filter(index => index < hostPointerF32End).length === hostPointerF32End;
+    let primaryPointerFields = (integers === null ? 0x0f : 0) | (floats === null ? 0x3f0 : 0);
+    for (const index of integers ?? []) {
+      if (index >= hostKeyEnd && index < hostKeyEnd + 4) primaryPointerFields |= 1 << (index - hostKeyEnd);
+    }
+    for (const index of floats ?? []) {
+      if (index < 6) primaryPointerFields |= 1 << (4 + index);
+    }
+    // Plan the observed slots that need an explicit zero, including reserved lanes and absent pointers.
+    return {
+      keys: keys?.length === hostKeyEnd - hostKeyBase ? null : keys,
+      zeroI32: integers?.filter(index => (index >= 1 && index < 7)
+        || index >= (bulkPointerI32 ? hostPointerI32End : hostKeyEnd)) ?? null,
+      zeroF32: floats?.filter(index => index >= 61 || (!bulkPointerF32 && index < hostPointerF32End)) ?? null,
+      bulkPointerI32, bulkPointerF32,
+      primaryPointerFields
+    };
+  }
+
+  function observedSlots(fields, length) {
+    if (!Array.isArray(fields)) return null;
+    const slots = new Set();
+    for (const field of fields) {
+      const index = field?.index;
+      if (!Number.isInteger(index) || index < 0 || index >= length) return null;
+      slots.add(index);
+    }
+    return slots.size === length ? null : Array.from(slots);
+  }
+
+  function updateHeldScancode(code, change) {
+    const scancode = sdlScancode(code);
+    if (!Number.isInteger(scancode) || scancode < 0 || scancode >= hostKeyEnd - hostKeyBase) return;
+    const slot = hostKeyBase + scancode;
+    const count = (heldScancodes.get(slot) ?? 0) + change;
+    if (count === 0) heldScancodes.delete(slot);
+    else heldScancodes.set(slot, count);
+  }
+
+  function getHostFrameViews() {
+    const buffer = instance?.exports.memory?.buffer;
+    if (!buffer) return null;
+    if (cachedHostFrameViews?.buffer !== buffer) {
+      const iLayout = game.memory.host_i32;
+      const fLayout = game.memory.host_f32;
+      if (!iLayout || !fLayout) return null;
+      cachedHostFrameViews = {
+        buffer,
+        i32: new Int32Array(buffer, iLayout.offset, iLayout.length),
+        f32: new Float32Array(buffer, fLayout.offset, fLayout.length)
+      };
+    }
+    return cachedHostFrameViews;
+  }
+
   function writeHostFrame(timestamp) {
     syncDisplayState();
-    const iLayout = game.memory.host_i32;
-    const fLayout = game.memory.host_f32;
-    if (!iLayout || !fLayout || !instance.exports.memory) {
+    const views = getHostFrameViews();
+    if (!views) {
       resizeGenerationPending = false;
       return;
     }
-    const i32 = new Int32Array(instance.exports.memory.buffer, iLayout.offset, iLayout.length);
-    const f32 = new Float32Array(instance.exports.memory.buffer, fLayout.offset, fLayout.length);
-    i32.fill(0);
-    f32.fill(0);
+    const { i32, f32 } = views;
+    const { keys: boundKeys, zeroI32, zeroF32, primaryPointerFields: fields } = inputSlots;
+    if (zeroI32 === null) {
+      i32.fill(0);
+    } else {
+      if (inputSlots.bulkPointerI32) i32.fill(0, hostKeyEnd, hostPointerI32End);
+      for (let i = 0; i < zeroI32.length; i++) i32[zeroI32[i]] = 0;
+    }
+    if (zeroF32 === null) {
+      f32.fill(0);
+    } else {
+      if (inputSlots.bulkPointerF32) f32.fill(0, 0, hostPointerF32End);
+      for (let i = 0; i < zeroF32.length; i++) f32[zeroF32[i]] = 0;
+    }
     const gameplayBlocked = isAdGameplayBlocked();
     if (gameplayBlocked) clearAdGameplayInput();
     const elapsedMs = timestamp - startedAt;
@@ -4778,23 +4860,26 @@
     i32[29] = Math.round(display.logicalHeight);
     i32[30] = display.displayGeneration;
     i32[31] = display.densityGeneration;
-    if (!gameplayBlocked) {
-      for (const code of keys) {
-        const scancode = sdlScancode(code);
-        if (scancode !== undefined && scancode < 512) i32[32 + scancode] = 1;
+    if (boundKeys === null) {
+      if (zeroI32 !== null) i32.fill(0, hostKeyBase, hostKeyEnd);
+      if (!gameplayBlocked) for (const slot of heldScancodes.keys()) i32[slot] = 1;
+    } else {
+      for (let i = 0; i < boundKeys.length; i++) {
+        const slot = boundKeys[i];
+        i32[slot] = !gameplayBlocked && heldScancodes.has(slot) ? 1 : 0;
       }
     }
-    if (pointerCount) {
-      i32[544] = pointer.id;
-      i32[545] = pointer.down ? 1 : 0;
-      i32[546] = pointer.wentDown ? 1 : 0;
-      i32[547] = pointer.wentUp ? 1 : 0;
-      f32[0] = pointer.x;
-      f32[1] = pointer.y;
-      f32[2] = pointer.dx;
-      f32[3] = pointer.dy;
-      f32[4] = display.logicalWidth ? pointer.x / display.logicalWidth : 0;
-      f32[5] = display.logicalHeight ? pointer.y / display.logicalHeight : 0;
+    if (pointerCount && fields) {
+      if (fields & (1 << 0)) i32[544] = pointer.id;
+      if (fields & (1 << 1)) i32[545] = pointer.down ? 1 : 0;
+      if (fields & (1 << 2)) i32[546] = pointer.wentDown ? 1 : 0;
+      if (fields & (1 << 3)) i32[547] = pointer.wentUp ? 1 : 0;
+      if (fields & (1 << 4)) f32[0] = pointer.x;
+      if (fields & (1 << 5)) f32[1] = pointer.y;
+      if (fields & (1 << 6)) f32[2] = pointer.dx;
+      if (fields & (1 << 7)) f32[3] = pointer.dy;
+      if (fields & (1 << 8)) f32[4] = display.logicalWidth ? pointer.x / display.logicalWidth : 0;
+      if (fields & (1 << 9)) f32[5] = display.logicalHeight ? pointer.y / display.logicalHeight : 0;
     }
     f32[48] = display.contentScale;
     f32[49] = display.rasterScale;
@@ -4817,15 +4902,9 @@
   }
 
   function hostFrameViews() {
-    const iLayout = game.memory.host_i32;
-    const fLayout = game.memory.host_f32;
-    if (!iLayout || !fLayout || !instance?.exports?.memory) {
-      throw new Error("replay requires canonical HostFrame memory metadata");
-    }
-    return {
-      i32: new Int32Array(instance.exports.memory.buffer, iLayout.offset, iLayout.length),
-      f32: new Float32Array(instance.exports.memory.buffer, fLayout.offset, fLayout.length),
-    };
+    const views = getHostFrameViews();
+    if (!views) throw new Error("replay requires canonical HostFrame memory metadata");
+    return views;
   }
 
   function finishHostFrame() {
@@ -5122,8 +5201,10 @@
       (event.clientY - bounds.top) * display.logicalHeight / height)));
     const inside = event.clientX >= bounds.left && event.clientX <= right
       && event.clientY >= bounds.top && event.clientY <= bottom;
-    pointer.dx += x - pointer.x;
-    pointer.dy += y - pointer.y;
+    const fields = inputSlots.primaryPointerFields;
+    // Playground candidates may begin reading deltas at the next boundary.
+    if (playgroundEnabled || (fields & (1 << 6))) pointer.dx += x - pointer.x;
+    if (playgroundEnabled || (fields & (1 << 7))) pointer.dy += y - pointer.y;
     pointer.x = x;
     pointer.y = y;
     pointer.id = event.pointerId | 0;
@@ -5142,6 +5223,7 @@
       return;
     }
     if (event.repeat && !keys.has(event.code)) return;
+    if (!keys.has(event.code)) updateHeldScancode(event.code, 1);
     keys.add(event.code);
     // @stasis-feature audio begin
     void enableWebAudio(true);
@@ -5150,7 +5232,7 @@
     if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(event.code)) event.preventDefault();
   });
   addEventListener("keyup", event => {
-    keys.delete(event.code);
+    if (keys.delete(event.code)) updateHeldScancode(event.code, -1);
     if (isAdGameplayBlocked()) clearAdGameplayInput();
     void applyFullscreenGesture();
   });

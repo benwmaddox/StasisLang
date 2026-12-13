@@ -61,6 +61,31 @@ int stasis_gfx_set_shrink_unused_sprites(int enabled);
 #if __has_include("published_replay_identity.h")
 #include "published_replay_identity.h"
 #define STASIS_HAS_PUBLISHED_REPLAY_IDENTITY 1
+void stasis_host_set_input_usage_v1(
+    const uint16_t *scancodes, int count, const uint16_t *pointer_fields);
+
+static void configure_game_input(void) {
+    const StasisReplayCompatibility *usage = stasis_published_replay_compatibility();
+    if (!usage || usage->host_schema_version != 4 || usage->host_i32_count != 768) return;
+
+    uint16_t scancodes[512];
+    uint16_t pointer_fields[8] = {0};
+    int count = 0;
+    for (size_t i = 0; i < usage->observed_i32_count; ++i) {
+        const uint32_t index = usage->observed_i32[i].index;
+        if (index >= 32 && index < 544 && count < 512) {
+            scancodes[count++] = (uint16_t)(index - 32);
+        } else if (index >= 544 && index < 576) {
+            const uint32_t offset = index - 544;
+            pointer_fields[offset / 4] |= (uint16_t)(1u << (offset % 4));
+        }
+    }
+    for (size_t i = 0; i < usage->observed_f32_count; ++i) {
+        const uint32_t index = usage->observed_f32[i].index;
+        if (index < 48) pointer_fields[index / 6] |= (uint16_t)(1u << (4 + index % 6));
+    }
+    stasis_host_set_input_usage_v1(scancodes, count, pointer_fields);
+}
 #endif
 #endif
 
@@ -957,6 +982,9 @@ int SDL_main(int argc, char **argv) {
         {0},
 #endif
     };
+#if defined(STASIS_HAS_PUBLISHED_REPLAY_IDENTITY)
+    configure_game_input();
+#endif
     if (!stasis_gfx_set_sprite_atlas_page_size(STASIS_SPRITE_ATLAS_PAGE_SIZE)) {
         stasis_host_report_runtime_error("Stasis rejected graphics.sprite_atlas_page_size");
         SDL_Log("Stasis rejected graphics.sprite_atlas_page_size");

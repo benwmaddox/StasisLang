@@ -89,15 +89,15 @@ function update_player(): void {
     // Pointer position is continuously available for mouse hover and touch.
     // A press is not required; keyboard movement remains the fallback when no
     // pointer has entered the game canvas yet.
-    if (pointer_controls_paddle(pointer_pong_host_frame.pointer_count)) {
-        state.left_y = paddle_from_pointer(pointer_pong_host_frame.pointers[0].y_logical);
+    if (pointer_controls_paddle(host_pointer_count())) {
+        state.left_y = paddle_from_pointer(host_pointer_y_logical(0));
         return;
     }
 
-    if (pointer_pong_host_frame.keys[SCANCODE.UP] != 0) {
+    if (host_key_is_down(SCANCODE.UP)) {
         state.left_y = state.left_y - 5.0;
     }
-    if (pointer_pong_host_frame.keys[SCANCODE.DOWN] != 0) {
+    if (host_key_is_down(SCANCODE.DOWN)) {
         state.left_y = state.left_y + 5.0;
     }
     state.left_y = clamp_paddle(state.left_y);
@@ -159,7 +159,7 @@ function main(): i32 {
 }
 
 function tick(): i32 {
-    pointer_pong_host_frame.refresh();
+    pointer_pong_host_frame.refresh_without_input();
     if (pointer_pong_host_frame.quit_requested) {
         return 1;
     }

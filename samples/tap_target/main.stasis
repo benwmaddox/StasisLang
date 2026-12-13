@@ -39,12 +39,12 @@ function main(): i32 {
 }
 
 function tick(): i32 {
-    tap_target_host_frame.refresh();
+    tap_target_host_frame.refresh_without_input();
     if (tap_target_host_frame.quit_requested) {
         return 1;
     }
-    if (tap_target_host_frame.pointer_count > 0 && tap_target_host_frame.pointers[0].went_down) {
-        if (target_contains(tap_target_host_frame.pointers[0].x_logical, tap_target_host_frame.pointers[0].y_logical)) {
+    if (host_pointer_count() > 0 && host_pointer_went_down(0)) {
+        if (target_contains(host_pointer_x_logical(0), host_pointer_y_logical(0))) {
             state.taps = state.taps + 1;
             move_target();
         }

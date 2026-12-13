@@ -1,21 +1,22 @@
 # SDL scancodes
 
 `src/stdlib/sdl_scancodes.stasis` exposes SDL's named physical-key slots as the
-typed `SCANCODE` constant group. Import it and use a qualified member when
-indexing `HostFrame.keys`:
+typed `SCANCODE` constant group. Use `host_key_is_down` to query a physical
+key from the current host tick:
 
 ```stasis
 import "/vendor/stasis/stdlib/host_frame.stasis";
 import "/vendor/stasis/stdlib/sdl_scancodes.stasis";
 
-global frame: HostFrame;
-
 function should_move_left(): bool {
-    // Refresh once per game tick, then read all keys from that snapshot.
-    frame.refresh();
-    return frame.keys[sdl_scancodes.SCANCODE.A] != 0 || frame.keys[sdl_scancodes.SCANCODE.LEFT] != 0;
+    return host_key_is_down(sdl_scancodes.SCANCODE.A)
+        || host_key_is_down(sdl_scancodes.SCANCODE.LEFT);
 }
 ```
+
+Use `frame.refresh_without_keyboard()` for timing, display, and pointer input.
+Use `frame.refresh()` when you need an independent snapshot of all 512 keys in
+`frame.keys`.
 
 Scancodes identify physical keyboard positions. They are not text characters
 or locale-independent key labels; use text input for typed text. A host may

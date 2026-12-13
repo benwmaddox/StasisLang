@@ -18,6 +18,15 @@ async function runSequence(first, second, options = {}) {
     host_i32: { offset: 0, length: 768 },
     host_f32: { offset: 768 * 4, length: 64 }
   }, strings: {}, assets: {} };
+  if (options.keyboardSlots || options.pointerSlots) {
+    game.replayCompatibility = {
+      schema: "stasis.replay_compatibility.v1",
+      host_frame_schema_version: 4,
+      observed_i32: [...(options.keyboardSlots ?? []), ...(options.pointerSlots?.i32 ?? [])]
+        .map(index => ({ index })),
+      observed_f32: options.pointerSlots?.f32.map(index => ({ index }))
+    };
+  }
   const requestGlobals = options.backingRequest ? {
     host_req_seq: { value: 0 },
     host_req_flags: { value: 0 },
@@ -113,9 +122,63 @@ async function runSequence(first, second, options = {}) {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(raf.length, 1, `runtime schedules its first RAF: ${errorBox.textContent}`);
   const frame = () => { now += 16; raf.shift()(now); };
+  const dispatch = (type, event = {}) => canvas.listeners.get(type)?.(event);
+  if (options.growMemory) {
+    frame();
+    const before = new Int32Array(memory.buffer, 0, 768)[10];
+    memory.grow(1);
+    const i32 = new Int32Array(memory.buffer, 0, 768);
+    const f32 = new Float32Array(memory.buffer, 768 * 4, 64);
+    i32[10] = -1;
+    f32[50] = -1;
+    frame();
+    return [before, i32[10], f32[50]];
+  }
+  if (options.pointerSlots) {
+    const i32 = new Int32Array(memory.buffer, 0, 768);
+    const f32 = new Float32Array(memory.buffer, 768 * 4, 64);
+    i32.fill(99, 544, 576);
+    f32.fill(99, 0, 48);
+    i32[1] = i32[2] = i32[700] = 99;
+    f32[63] = 99;
+    const values = () => [i32[544], i32[546], i32[547], i32[548], f32[0], f32[1], f32[6]];
+    const states = [];
+    frame();
+    assert.deepEqual([i32[1], i32[2], i32[700], f32[63]], [0, 99, 0, 0]);
+    states.push(values());
+    const touch = { pointerId: 7, pointerType: "touch", clientX: 20, clientY: 40 };
+    dispatch("pointerdown", touch);
+    frame();
+    states.push(values());
+    dispatch("pointerup", touch);
+    frame();
+    states.push(values());
+    frame();
+    states.push(values());
+    return states;
+  }
+  if (options.keyboard) {
+    const i32 = new Int32Array(memory.buffer, 0, 768);
+    const slots = [32 + 4, 32 + 7]; // A and D
+    i32[slots[0]] = 99;
+    i32[slots[1]] = 99;
+    const keys = () => slots.map(slot => i32[slot]);
+    const dispatchKey = (type, code) => events.get(`window:${type}`)({ code });
+    const states = [];
+    frame();
+    states.push(keys());
+    dispatchKey("keydown", "KeyA");
+    dispatchKey("keydown", "KeyD");
+    frame();
+    states.push(keys());
+    dispatchKey("keyup", "KeyA");
+    dispatchKey("keyup", "KeyD");
+    frame();
+    states.push(keys());
+    return states;
+  }
   frame();
   if (options.desktopOnly) return ticks;
-  const dispatch = (type, event = {}) => canvas.listeners.get(type)?.(event);
   dispatch("pointerdown", { pointerId: 7, clientX: first[0] - 1, clientY: first[1] - 1 });
   assert.deepEqual(capturedPointers, [7], "pointerdown retains pointer capture");
   assert.equal(focusCalls, 0, "pointerdown does not force canvas focus");
@@ -180,6 +243,48 @@ async function runSequence(first, second, options = {}) {
   assert.equal(quiet.actionCount, 1, "quiet frames do not repeat the action");
   return ticks;
 }
+
+test("web HostFrame publishes the requested keyboard scancodes", async () => {
+  const runKeyboard = keyboardSlots =>
+    runSequence([360, 640], [640, 360], { keyboard: true, keyboardSlots });
+  assert.deepEqual(await runKeyboard([]), [[99, 99], [99, 99], [99, 99]]);
+  assert.deepEqual(await runKeyboard([36]), [[0, 99], [1, 99], [0, 99]]);
+  assert.deepEqual(await runKeyboard(), [[0, 0], [1, 1], [0, 0]]);
+});
+
+test("web HostFrame publishes the requested touch fields and zeros unavailable slots", async () => {
+  assert.deepEqual(
+    await runSequence([360, 640], [640, 360], {
+      pointerSlots: { i32: [1, 546, 547, 548, 700], f32: [1, 6, 63] }
+    }),
+    [
+      [99, 0, 0, 0, 99, 0, 0],
+      [99, 1, 0, 0, 99, 40, 0],
+      [99, 0, 1, 0, 99, 40, 0],
+      [99, 0, 0, 0, 99, 0, 0]
+    ]
+  );
+});
+
+test("web HostFrame rebuilds cached views after Wasm memory grows", async () => {
+  const [before, after, width] = await runSequence([360, 640], [360, 640], { growMemory: true });
+  assert.equal(after, before + 1);
+  assert.equal(width, 360);
+});
+
+test("web HostFrame clears dense pointer ranges and publishes the primary touch", async () => {
+  const i32 = [1, 700, ...Array.from({ length: 32 }, (_, index) => 544 + index)];
+  const f32 = [63, ...Array.from({ length: 48 }, (_, index) => index)];
+  assert.deepEqual(
+    await runSequence([360, 640], [640, 360], { pointerSlots: { i32, f32 } }),
+    [
+      [0, 0, 0, 0, 0, 0, 0],
+      [7, 1, 0, 0, 20, 40, 0],
+      [7, 0, 1, 0, 20, 40, 0],
+      [0, 0, 0, 0, 0, 0, 0]
+    ]
+  );
+});
 
 test("web HostFrame portrait to landscape preserves actionable release", async () => {
   await runSequence([360, 720], [720, 360]);

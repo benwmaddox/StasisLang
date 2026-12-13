@@ -45,6 +45,35 @@ typedef void (*stasis_aot_bind_runtime_globals_fn)(void);
 typedef void (*stasis_host_get_frame_fn)(int32_t *out_i32, float *out_f32);
 typedef void (*stasis_gfx_submit_u8_fn)(int32_t *cmd_i32, const float *cmd_f32, const uint8_t *cmd_u8);
 typedef int (*stasis_atlas_optimize_fn)(uintptr_t query, uintptr_t stage, uintptr_t commit);
+typedef void (*stasis_host_set_input_usage_fn)(
+    const uint16_t *scancodes, int count, const uint16_t *pointer_fields);
+
+static void stasis_apply_game_input_usage(
+    stasis_host_set_input_usage_fn set_input_usage,
+    const uint16_t *profile)
+{
+    if (!set_input_usage) return;
+    /* The key count precedes eight pointer masks and the selected scancodes. */
+    if (profile) set_input_usage(profile + 9, profile[0], profile + 1);
+    else set_input_usage(NULL, -1, NULL);
+}
+
+#ifdef _WIN32
+static void stasis_bind_game_input_usage(HMODULE graphics, HMODULE game)
+{
+    if (!graphics) return;
+    stasis_apply_game_input_usage(
+        (stasis_host_set_input_usage_fn)GetProcAddress(graphics, "stasis_host_set_input_usage_v1"),
+        (const uint16_t *)GetProcAddress(game, "stasis_game_input_usage_v1"));
+}
+#else
+static void stasis_bind_game_input_usage(void *graphics, void *game)
+{
+    stasis_apply_game_input_usage(
+        (stasis_host_set_input_usage_fn)dlsym(graphics, "stasis_host_set_input_usage_v1"),
+        (const uint16_t *)dlsym(game, "stasis_game_input_usage_v1"));
+}
+#endif
 
 /* Optional Rust policy hook: legacy graphics/dynload libraries keep their
  * conventional atlas path. The hook itself bounds planning to one stable
@@ -2469,6 +2498,7 @@ int main(int argc, char **argv)
         HMODULE gfx = GetModuleHandleA("stasis_graphics.dll");
         if (gfx)
         {
+            stasis_bind_game_input_usage(gfx, lib);
             host_get_frame = (stasis_host_get_frame_fn)GetProcAddress(gfx, "stasis_host_get_frame");
             host_set_performance_metrics = (stasis_host_set_performance_metrics_fn)GetProcAddress(
                 gfx,
@@ -2737,6 +2767,7 @@ int main(int argc, char **argv)
 
                             FreeLibrary(lib);
                             lib = new_lib;
+                            stasis_bind_game_input_usage(GetModuleHandleA("stasis_graphics.dll"), lib);
                             {
                                 FARPROC bind_globals_sym = GetProcAddress(lib, "stasis_aot_bind_runtime_globals");
                                 if (bind_globals_sym)
@@ -3270,6 +3301,7 @@ int main(int argc, char **argv)
         host_bulk_apply_requests = (stasis_host_bulk_apply_requests_fn)dlsym(gfx_lib, "stasis_host_bulk_apply_requests");
         host_bulk_step = (stasis_host_bulk_step_fn)dlsym(gfx_lib, "stasis_host_bulk_step");
         host_get_frame = (stasis_host_get_frame_fn)dlsym(gfx_lib, "stasis_host_get_frame");
+        stasis_bind_game_input_usage(gfx_lib, lib);
         gfx_submit_u8 = (stasis_gfx_submit_u8_fn)dlsym(gfx_lib, "stasis_gfx_submit_u8");
 
         int32_t *host_req_seq = NULL;
@@ -3512,6 +3544,7 @@ int main(int argc, char **argv)
 
                     dlclose(lib);
                     lib = new_lib;
+                    stasis_bind_game_input_usage(gfx_lib, lib);
                     {
                         void *bind_globals_sym = dlsym(lib, "stasis_aot_bind_runtime_globals");
                         if (bind_globals_sym)

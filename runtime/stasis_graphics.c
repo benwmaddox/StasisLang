@@ -213,7 +213,6 @@ static int g_mobile_safe_target_h = 0;
 static StasisDisplayViewport g_mobile_safe_drawable;
 #endif
 static bool g_should_quit = false;
-static const bool* g_keyboard_state = NULL;
 static int g_window_width = 800;
 static int g_window_height = 600;
 static int g_native_window_width = 800;
@@ -337,8 +336,6 @@ typedef struct {
     int went_up;
     float x_px;
     float y_px;
-    float dx_px;
-    float dy_px;
     float x_n;
     float y_n;
 } StasisPointer;
@@ -356,6 +353,12 @@ typedef struct {
 static StasisInputFrame g_input_frame;
 static int g_events_pumped_this_frame = 0;
 static int8_t g_keyboard_event_state[SDL_SCANCODE_COUNT];
+static uint16_t g_keyboard_event_scancodes[SDL_SCANCODE_COUNT];
+static int g_keyboard_event_scancode_count;
+static uint16_t g_host_keyboard_scancodes[512];
+static int g_host_keyboard_scancode_count = -1;
+static uint16_t g_host_pointer_fields[STASIS_MAX_POINTERS];
+static bool g_host_has_pointer_fields = false;
 static float g_prev_x_px[STASIS_MAX_POINTERS];
 static float g_prev_y_px[STASIS_MAX_POINTERS];
 static SDL_FingerID g_finger_ids[STASIS_MAX_POINTERS - 1];
@@ -1497,6 +1500,14 @@ static int stasis_ios_active_finger_count(void) {
 }
 #endif
 
+static void stasis_track_key_event(int scancode, int8_t value) {
+    if (scancode < 0 || scancode >= SDL_SCANCODE_COUNT) return;
+    if (g_keyboard_event_state[scancode] < 0) {
+        g_keyboard_event_scancodes[g_keyboard_event_scancode_count++] = (uint16_t)scancode;
+    }
+    g_keyboard_event_state[scancode] = value;
+}
+
 static void stasis_pump_events(void) {
     int external_url_input_edge = 0;
     if (!g_window) return;
@@ -1506,15 +1517,16 @@ static void stasis_pump_events(void) {
     for (int i = 0; i < STASIS_MAX_POINTERS; i++) {
         g_prev_x_px[i] = g_input_frame.pointers[i].x_px;
         g_prev_y_px[i] = g_input_frame.pointers[i].y_px;
-        g_input_frame.pointers[i].dx_px = 0.0f;
-        g_input_frame.pointers[i].dy_px = 0.0f;
         g_input_frame.pointers[i].went_down = 0;
         g_input_frame.pointers[i].went_up = 0;
         g_input_frame.pointers[i].id = i; /* stable slot id */
     }
 
     g_input_frame.dropped_pointers = 0;
-    memset(g_keyboard_event_state, -1, sizeof(g_keyboard_event_state));
+    for (int i = 0; i < g_keyboard_event_scancode_count; i++) {
+        g_keyboard_event_state[g_keyboard_event_scancodes[i]] = -1;
+    }
+    g_keyboard_event_scancode_count = 0;
     g_input_frame.viewport_x_px = 0;
     g_input_frame.viewport_y_px = 0;
     g_input_frame.viewport_w_px = g_window_width;
@@ -1529,9 +1541,7 @@ static void stasis_pump_events(void) {
                 g_should_quit = true;
                 break;
             case SDL_EVENT_KEY_DOWN:
-                if (event.key.scancode >= 0 && event.key.scancode < SDL_SCANCODE_COUNT) {
-                    g_keyboard_event_state[event.key.scancode] = 1;
-                }
+                stasis_track_key_event(event.key.scancode, 1);
                 if (!event.key.repeat) external_url_input_edge = 1;
                 if (event.key.key == SDLK_ESCAPE) {
                     SDL_Log("Stasis quit requested: Escape key");
@@ -1546,9 +1556,7 @@ static void stasis_pump_events(void) {
                 }
                 break;
             case SDL_EVENT_KEY_UP:
-                if (event.key.scancode >= 0 && event.key.scancode < SDL_SCANCODE_COUNT) {
-                    g_keyboard_event_state[event.key.scancode] = 0;
-                }
+                stasis_track_key_event(event.key.scancode, 0);
                 break;
             case SDL_EVENT_WINDOW_RESIZED:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -1703,12 +1711,6 @@ static void stasis_pump_events(void) {
     g_input_frame.pointers[0].is_down =
         (buttons & SDL_BUTTON_MASK(SDL_BUTTON_LEFT)) ? 1 : 0;
 
-    /* Compute deltas from previous tick positions. */
-    for (int i = 0; i < STASIS_MAX_POINTERS; i++) {
-        g_input_frame.pointers[i].dx_px = g_input_frame.pointers[i].x_px - g_prev_x_px[i];
-        g_input_frame.pointers[i].dy_px = g_input_frame.pointers[i].y_px - g_prev_y_px[i];
-    }
-
     /* Report up to the highest slot that is active or had a transition this frame. */
     int max_idx = 0; /* mouse slot */
     for (int i = 0; i < STASIS_MAX_POINTERS - 1; i++) {
@@ -1761,12 +1763,12 @@ STASIS_EXPORT float stasis_input_pointer_y_logical(int idx) {
 
 STASIS_EXPORT float stasis_input_pointer_dx_logical(int idx) {
     if (!g_window || !stasis_input_valid_index(idx)) return 0.0f;
-    return g_input_frame.pointers[idx].dx_px;
+    return g_input_frame.pointers[idx].x_px - g_prev_x_px[idx];
 }
 
 STASIS_EXPORT float stasis_input_pointer_dy_logical(int idx) {
     if (!g_window || !stasis_input_valid_index(idx)) return 0.0f;
-    return g_input_frame.pointers[idx].dy_px;
+    return g_input_frame.pointers[idx].y_px - g_prev_y_px[idx];
 }
 
 STASIS_EXPORT float stasis_input_pointer_x_n(int idx) {
@@ -2058,7 +2060,10 @@ STASIS_EXPORT int stasis_host_bulk_step(
  * Layout is defined in src/stdlib/internal/host_frame_raw.stasis. This is intentionally a simple
  * "copy out" ABI for native now, and a good fit for WASM later (one import to get a snapshot).
  */
-STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32) {
+STASIS_EXPORT void stasis_host_get_frame_for_input(
+    int32_t* out_i32, float* out_f32, const uint16_t* scancodes, int scancode_count,
+    const uint16_t* pointer_fields)
+{
     if (!out_i32 || !out_f32) return;
 
     static int32_t g_host_tick_index = 0;
@@ -2114,13 +2119,18 @@ STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32) {
     out_i32[30] = g_display_generation;
     out_i32[31] = g_density_generation;
 
-    /* Keyboard state: one i32 per scancode (0/1). */
-    int num_keys = 0;
-    const bool* keys = SDL_GetKeyboardState(&num_keys);
-    for (int i = 0; i < i32_key_count; i++) {
-        out_i32[i32_key_base + i] = g_keyboard_event_state[i] >= 0
-            ? g_keyboard_event_state[i]
-            : ((keys && i < num_keys && keys[i]) ? 1 : 0);
+    /* A negative count selects the full snapshot for legacy callers. */
+    if (scancode_count != 0) {
+        const int count = scancode_count < 0 ? i32_key_count : scancode_count;
+        int num_keys = 0;
+        const bool* keys = SDL_GetKeyboardState(&num_keys);
+        for (int slot = 0; slot < count; slot++) {
+            const int i = scancode_count < 0 ? slot : scancodes[slot];
+            if (i >= i32_key_count) continue;
+            out_i32[i32_key_base + i] = g_keyboard_event_state[i] >= 0
+                ? g_keyboard_event_state[i]
+                : ((keys && i < num_keys && keys[i]) ? 1 : 0);
+        }
     }
 
     const int i32_base = i32_key_base + i32_key_count;
@@ -2128,18 +2138,21 @@ STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32) {
     const int f32_base = 0;
     const int f32_stride = 6;
     for (int i = 0; i < STASIS_MAX_POINTERS; i++) {
+        const uint16_t fields = pointer_fields ? pointer_fields[i] : 0x3ff;
+        if (!fields) continue;
         const StasisPointer* p = &g_input_frame.pointers[i];
-        out_i32[i32_base + i * i32_stride + 0] = p->id;
-        out_i32[i32_base + i * i32_stride + 1] = p->is_down;
-        out_i32[i32_base + i * i32_stride + 2] = p->went_down;
-        out_i32[i32_base + i * i32_stride + 3] = p->went_up;
-
-        out_f32[f32_base + i * f32_stride + 0] = p->x_px;
-        out_f32[f32_base + i * f32_stride + 1] = p->y_px;
-        out_f32[f32_base + i * f32_stride + 2] = p->dx_px;
-        out_f32[f32_base + i * f32_stride + 3] = p->dy_px;
-        out_f32[f32_base + i * f32_stride + 4] = p->x_n;
-        out_f32[f32_base + i * f32_stride + 5] = p->y_n;
+        int32_t* integers = out_i32 + i32_base + i * i32_stride;
+        float* floats = out_f32 + f32_base + i * f32_stride;
+        if (fields & (1u << 0)) integers[0] = p->id;
+        if (fields & (1u << 1)) integers[1] = p->is_down;
+        if (fields & (1u << 2)) integers[2] = p->went_down;
+        if (fields & (1u << 3)) integers[3] = p->went_up;
+        if (fields & (1u << 4)) floats[0] = p->x_px;
+        if (fields & (1u << 5)) floats[1] = p->y_px;
+        if (fields & (1u << 6)) floats[2] = p->x_px - g_prev_x_px[i];
+        if (fields & (1u << 7)) floats[3] = p->y_px - g_prev_y_px[i];
+        if (fields & (1u << 8)) floats[4] = p->x_n;
+        if (fields & (1u << 9)) floats[5] = p->y_n;
     }
 
     for (int i = i32_base + STASIS_MAX_POINTERS * i32_stride; i < 768; i++) out_i32[i] = 0;
@@ -2154,6 +2167,29 @@ STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32) {
     out_f32[55] = g_display_metrics.safe_logical_viewport.h;
     out_f32[56] = (float)g_available_width;
     out_f32[57] = (float)g_available_height;
+}
+
+STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32) {
+    stasis_host_get_frame_for_input(
+        out_i32, out_f32, g_host_keyboard_scancodes, g_host_keyboard_scancode_count,
+        g_host_has_pointer_fields ? g_host_pointer_fields : NULL);
+}
+
+STASIS_EXPORT void stasis_host_set_input_usage_v1(
+    const uint16_t* scancodes, int count, const uint16_t* pointer_fields)
+{
+    g_host_has_pointer_fields = pointer_fields != NULL;
+    if (pointer_fields) {
+        memcpy(g_host_pointer_fields, pointer_fields, sizeof(g_host_pointer_fields));
+    }
+    if (count < 0 || count >= 512 || (count > 0 && !scancodes)) {
+        g_host_keyboard_scancode_count = -1;
+        return;
+    }
+    if (count > 0) {
+        memcpy(g_host_keyboard_scancodes, scancodes, (size_t)count * sizeof(*scancodes));
+    }
+    g_host_keyboard_scancode_count = count;
 }
 
 /* ============================================================
@@ -4227,12 +4263,12 @@ STASIS_EXPORT int stasis_init_window(int width, int height, const char* title) {
         g_native_window_width, g_native_window_height,
         g_drawable_width, g_drawable_height, g_pixel_scale,
         stasis_x11_window_scale(), g_display_generation, g_density_generation);
-    g_keyboard_state = SDL_GetKeyboardState(NULL);
     g_should_quit = false;
     g_line_count = 0;
     g_events_pumped_this_frame = 0;
     memset(&g_input_frame, 0, sizeof(g_input_frame));
     memset(g_keyboard_event_state, -1, sizeof(g_keyboard_event_state));
+    g_keyboard_event_scancode_count = 0;
     memset(g_finger_active, 0, sizeof(g_finger_active));
     memset(g_finger_ids, 0, sizeof(g_finger_ids));
     for (int i = 0; i < STASIS_MAX_POINTERS; i++) {
@@ -8863,10 +8899,10 @@ STASIS_EXPORT void stasis_gfx_draw_sprites(const int32_t* cmd_i32, const float* 
 STASIS_EXPORT int stasis_is_key_down(int scancode) {
     /* Pump events to ensure keyboard state is current */
     SDL_PumpEvents();
-    g_keyboard_state = SDL_GetKeyboardState(NULL);
-    if (!g_keyboard_state) return 0;
+    const bool* keyboard_state = SDL_GetKeyboardState(NULL);
+    if (!keyboard_state) return 0;
     if (scancode < 0 || scancode >= SDL_SCANCODE_COUNT) return 0;
-    return g_keyboard_state[scancode] ? 1 : 0;
+    return keyboard_state[scancode] ? 1 : 0;
 }
 
 /*
