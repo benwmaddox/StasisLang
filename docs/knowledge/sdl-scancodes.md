@@ -9,8 +9,7 @@ import "/vendor/stasis/stdlib/host_frame.stasis";
 import "/vendor/stasis/stdlib/sdl_scancodes.stasis";
 
 function should_move_left(): bool {
-    return host_key_is_down(sdl_scancodes.SCANCODE.A)
-        || host_key_is_down(sdl_scancodes.SCANCODE.LEFT);
+    return host_key_is_down(sdl_scancodes.SCANCODE.A) || host_key_is_down(sdl_scancodes.SCANCODE.LEFT);
 }
 ```
 
