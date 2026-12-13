@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::backend::compile_analysis::ConstantValue;
 use crate::compiler::{FunctionId, FunctionMeta};
 use crate::ir::hir::{
-    AssignOp, AssignTarget, ComparisonOp, ExprBinaryOp, FunctionHIR, SimpleCondition, SimpleExpr,
-    SimpleStmt,
+    eval_const_i64, AssignOp, AssignTarget, ComparisonOp, ExprBinaryOp, FunctionHIR,
+    ResolvedCallTarget, SimpleCondition, SimpleExpr, SimpleStmt,
 };
 use sha2::{Digest, Sha256};
 
@@ -21,7 +21,7 @@ pub const HOST_F32_COUNT: usize = 64;
 pub const HOST_FRAME_SCHEMA_VERSION: u32 = 4;
 
 const HOST_I_KEY_BASE: usize = 32;
-const HOST_I_KEY_COUNT: usize = 512;
+pub const HOST_I_KEY_COUNT: usize = 512;
 const HOST_I_POINTER_BASE: usize = 544;
 const HOST_I_POINTER_STRIDE: usize = 4;
 const HOST_I_POINTER_COUNT: usize = 8;
@@ -103,6 +103,33 @@ impl HostFrameInputUsage {
 
     pub fn f32_fields(&self) -> &[HostFrameInputField] {
         &self.f32_fields
+    }
+
+    pub fn keyboard_scancodes(&self) -> impl Iterator<Item = u16> + '_ {
+        self.i32_fields.iter().filter_map(|field| {
+            (HOST_I_KEY_BASE..HOST_I_KEY_BASE + HOST_I_KEY_COUNT)
+                .contains(&field.index)
+                .then(|| (field.index - HOST_I_KEY_BASE) as u16)
+        })
+    }
+
+    /// Per pointer slot, bits 0–3 select the i32 fields and bits 4–9 the f32 fields.
+    pub fn pointer_field_masks(&self) -> [u16; HOST_I_POINTER_COUNT] {
+        let mut masks = [0; HOST_I_POINTER_COUNT];
+        for field in &self.i32_fields {
+            if let Some(offset) = field.index.checked_sub(HOST_I_POINTER_BASE) {
+                if let Some(mask) = masks.get_mut(offset / HOST_I_POINTER_STRIDE) {
+                    *mask |= 1 << (offset % HOST_I_POINTER_STRIDE);
+                }
+            }
+        }
+        for field in &self.f32_fields {
+            let offset = field.index - HOST_F_POINTER_BASE;
+            if let Some(mask) = masks.get_mut(offset / HOST_F_POINTER_STRIDE) {
+                *mask |= 1 << (HOST_I_POINTER_STRIDE + offset % HOST_F_POINTER_STRIDE);
+            }
+        }
+        masks
     }
 
     pub fn is_empty(&self) -> bool {
@@ -441,11 +468,12 @@ impl LocalInputEnvironment {
                     .collections
                     .insert(parameter.clone(), origins.clone());
             }
-            if let Some(values) = state.integer_values.get(parameter) {
-                environment
-                    .integer_values
-                    .insert(parameter.clone(), values.clone());
-            }
+            let values = state.integer_values.get(parameter).cloned().flatten();
+            environment.integer_intervals.insert(
+                parameter.clone(),
+                values.as_ref().and_then(IntegerInterval::from_values),
+            );
+            environment.integer_values.insert(parameter.clone(), values);
         }
         environment
     }
@@ -535,6 +563,7 @@ fn visit_statements_with_environment(
                 visit_condition_with_environment(condition, constants, environment, usage, calls);
                 let before = environment.clone();
                 let mut then_environment = before.clone();
+                refine_true_integer_bounds(condition, constants, &mut then_environment);
                 visit_statements_with_environment(
                     then_statements,
                     constants,
@@ -751,6 +780,54 @@ fn visit_condition_with_environment(
     }
 }
 
+fn refine_true_integer_bounds(
+    condition: &SimpleCondition,
+    constants: &BTreeMap<String, ConstantValue>,
+    environment: &mut LocalInputEnvironment,
+) {
+    if let SimpleCondition::And(lhs, rhs) = condition {
+        refine_true_integer_bounds(lhs, constants, environment);
+        refine_true_integer_bounds(rhs, constants, environment);
+        return;
+    }
+    let SimpleCondition::Comparison { lhs, op, rhs } = condition else {
+        return;
+    };
+    let SimpleExpr::Identifier(name) = lhs else {
+        return;
+    };
+    if !environment.integer_intervals.contains_key(name) {
+        return;
+    }
+    let Some(values) = integer_values(rhs, constants, environment) else {
+        return;
+    };
+    let Some(&bound) = values.first().filter(|_| values.len() == 1) else {
+        return;
+    };
+    let mut interval = environment
+        .integer_intervals
+        .get(name)
+        .copied()
+        .flatten()
+        .unwrap_or(IntegerInterval {
+            min: i64::MIN,
+            max: i64::MAX,
+        });
+    match op {
+        ComparisonOp::Ge => interval.min = interval.min.max(bound),
+        ComparisonOp::Gt => interval.min = interval.min.max(bound.saturating_add(1)),
+        ComparisonOp::Le => interval.max = interval.max.min(bound),
+        ComparisonOp::Lt => interval.max = interval.max.min(bound.saturating_sub(1)),
+        _ => return,
+    }
+    if interval.min <= interval.max {
+        environment
+            .integer_intervals
+            .insert(name.clone(), Some(interval));
+    }
+}
+
 fn visit_expr_with_environment(
     expression: &SimpleExpr,
     constants: &BTreeMap<String, ConstantValue>,
@@ -779,20 +856,37 @@ fn visit_expr_with_environment(
                 );
             }
         }
-        SimpleExpr::Call { target, args, .. } => {
+        SimpleExpr::Call {
+            target,
+            args,
+            resolved_target,
+            ..
+        } => {
             for arg in args {
                 visit_expr_with_environment(arg, constants, environment, usage, calls);
             }
-            observe_bulk_memory_source(target, args, constants, environment, usage);
+            let args_input = args
+                .iter()
+                .map(|arg| CallArgumentInput {
+                    collections: collection_origins(arg, environment),
+                    integer_values: integer_values(arg, constants, environment),
+                })
+                .collect::<Vec<_>>();
+            let bulk_copy = observe_bulk_memory_source(target, args, constants, environment, usage);
+            // An opaque host extern can read any slot through the array view.
+            if !bulk_copy && matches!(resolved_target, Some(ResolvedCallTarget::Extern(_))) {
+                for arg in &args_input {
+                    if arg.collections.contains(&CollectionOrigin::HostI32) {
+                        add_i32_family(usage, HostFrameInputFamily::RawI32);
+                    }
+                    if arg.collections.contains(&CollectionOrigin::HostF32) {
+                        add_f32_family(usage, HostFrameInputFamily::RawF32);
+                    }
+                }
+            }
             calls.push(PendingCall {
                 target: target.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| CallArgumentInput {
-                        collections: collection_origins(arg, environment),
-                        integer_values: integer_values(arg, constants, environment),
-                    })
-                    .collect(),
+                args: args_input,
             });
         }
         SimpleExpr::Unary { operand, .. } => {
@@ -885,18 +979,18 @@ fn observe_bulk_memory_source(
     constants: &BTreeMap<String, ConstantValue>,
     environment: &LocalInputEnvironment,
     usage: &mut HostFrameInputUsage,
-) {
+) -> bool {
     let operation = target.rsplit('.').next().unwrap_or(target);
     let expected_origin = match operation {
         "sys_memcpy_i32" | "sys_memmove_i32" => CollectionOrigin::HostI32,
         "sys_memcpy_f32" | "sys_memmove_f32" => CollectionOrigin::HostF32,
-        _ => return,
+        _ => return false,
     };
     let [_, _, source, source_index, count] = args else {
-        return;
+        return false;
     };
     if !collection_origins(source, environment).contains(&expected_origin) {
-        return;
+        return true;
     }
     let exact = integer_values(source_index, constants, environment)
         .filter(|values| values.len() == 1)
@@ -929,6 +1023,7 @@ fn observe_bulk_memory_source(
             usage.add_f32_range(0, HOST_F32_COUNT, HostFrameInputFamily::RawF32)
         }
     }
+    true
 }
 
 fn bind_local(
@@ -1187,10 +1282,26 @@ fn integer_values(
     environment: &LocalInputEnvironment,
 ) -> Option<BTreeSet<i64>> {
     match expression {
-        SimpleExpr::Int(value) => Some([*value].into_iter().collect()),
+        SimpleExpr::Int(_) | SimpleExpr::ResolvedConstant { .. } => {
+            Some([eval_const_i64(expression)?].into_iter().collect())
+        }
         SimpleExpr::Identifier(name) => {
-            if let Some(values) = environment.integer_values.get(name) {
-                return values.clone();
+            if let Some(values) = environment
+                .integer_values
+                .get(name)
+                .and_then(Option::as_ref)
+            {
+                return Some(values.clone());
+            }
+            if let Some(Some(interval)) = environment.integer_intervals.get(name) {
+                if interval.max.checked_sub(interval.min)? < MAX_EXACT_INTEGER_VALUES as i64 {
+                    return Some((interval.min..=interval.max).collect());
+                }
+            }
+            if environment.integer_values.contains_key(name)
+                || environment.integer_intervals.contains_key(name)
+            {
+                return None;
             }
             match constants.get(name) {
                 Some(ConstantValue::I32 { value, .. }) => {
@@ -1426,6 +1537,17 @@ mod tests {
             [32]
         );
         assert!(usage.f32_fields().is_empty());
+    }
+
+    #[test]
+    fn opaque_extern_with_host_array_can_observe_any_key() {
+        let usage = usage_for(
+            "global host_i32: i32[768];\n\
+             extern function inspect(values: i32[]): void;\n\
+             function forward(values: i32[]): void { inspect(values); }\n\
+             function tick(): void { forward(host_i32); }\n",
+        );
+        assert_eq!(usage.keyboard_scancodes().count(), HOST_I_KEY_COUNT);
     }
 
     #[test]

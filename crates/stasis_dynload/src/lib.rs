@@ -1987,6 +1987,7 @@ pub struct StasisGraphicsApi {
     stasis_init_window: usize,
     stasis_set_asset_root: usize,
     stasis_host_get_frame: usize,
+    stasis_host_get_frame_for_input: Option<usize>,
     stasis_host_bulk_init: usize,
     stasis_host_bulk_apply_requests: usize,
     stasis_host_performance_metrics_enabled: usize,
@@ -2058,6 +2059,8 @@ impl StasisGraphicsApi {
         let stasis_init_window = lib.symbol_address("stasis_init_window")?;
         let stasis_set_asset_root = lib.symbol_address("stasis_set_asset_root")?;
         let stasis_host_get_frame = lib.symbol_address("stasis_host_get_frame")?;
+        let stasis_host_get_frame_for_input =
+            lib.symbol_address("stasis_host_get_frame_for_input").ok();
         let stasis_host_bulk_init = lib.symbol_address("stasis_host_bulk_init")?;
         let stasis_host_bulk_apply_requests =
             lib.symbol_address("stasis_host_bulk_apply_requests")?;
@@ -2126,6 +2129,7 @@ impl StasisGraphicsApi {
             stasis_init_window,
             stasis_set_asset_root,
             stasis_host_get_frame,
+            stasis_host_get_frame_for_input,
             stasis_host_bulk_init,
             stasis_host_bulk_apply_requests,
             stasis_host_performance_metrics_enabled,
@@ -2583,6 +2587,33 @@ impl StasisGraphicsApi {
             callback(out_i32.as_mut_ptr(), out_f32.as_mut_ptr());
             Ok(())
         }
+    }
+
+    pub fn host_get_frame_for_input(
+        &self,
+        out_i32: &mut [i32],
+        out_f32: &mut [f32],
+        scancodes: &[u16],
+        pointer_fields: &[u16; 8],
+    ) -> Result<(), String> {
+        let Some(address) = self.stasis_host_get_frame_for_input else {
+            return self.host_get_frame(out_i32, out_f32);
+        };
+        let count = i32::try_from(scancodes.len()).map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let callback: extern "system" fn(*mut i32, *mut f32, *const u16, i32, *const u16) =
+            unsafe { std::mem::transmute(address) };
+        #[cfg(not(windows))]
+        let callback: extern "C" fn(*mut i32, *mut f32, *const u16, i32, *const u16) =
+            unsafe { std::mem::transmute(address) };
+        callback(
+            out_i32.as_mut_ptr(),
+            out_f32.as_mut_ptr(),
+            scancodes.as_ptr(),
+            count,
+            pointer_fields.as_ptr(),
+        );
+        Ok(())
     }
 
     pub fn host_bulk_init(&self, host_req_seq: &i32) -> Result<(), String> {

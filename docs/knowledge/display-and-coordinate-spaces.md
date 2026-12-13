@@ -85,6 +85,13 @@ pointer with `primary_pointer_index()`: the first newly pressed slot wins,
 then the first held or just released slot, then slot 0 when the host reported
 any slots; an empty frame returns -1. Check for -1 before indexing.
 
+For input bindings that need a few fields, use direct queries such as
+`host_pointer_went_down(0)` and `host_pointer_x_logical(0)`. Pair these with
+`frame.refresh_without_input()` when you also need display or timing data.
+The compiler tracks the scancodes, pointer slots, and fields those queries can
+read. A loop over touch slots can request a single field for each slot.
+Use `frame.refresh_without_keyboard()` for a complete pointer snapshot.
+
 ## Pointer slots and touch gestures
 
 On native SDL hosts, slot 0 carries mouse input and touch events use slots 1

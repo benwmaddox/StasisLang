@@ -3859,6 +3859,19 @@ fn emit_engine_bundle_runtime_bridge_object(
     if let Some(exports) = host_exports {
         source.push_str(&exports.c_wrappers()?);
     }
+    if let Some(snapshot) = &backend.last_program_snapshot {
+        let usage = snapshot.host_frame_input_usage();
+        let scancodes = usage.keyboard_scancodes().collect::<Vec<_>>();
+        let profile = std::iter::once(scancodes.len() as u16)
+            .chain(usage.pointer_field_masks())
+            .chain(scancodes)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        source.push_str(&format!(
+            "\nSTASIS_EXPORT const uint16_t stasis_game_input_usage_v1[] = {{{profile}}};\n"
+        ));
+    }
     std::fs::write(&source_path, source).map_err(|error| {
         format!(
             "failed to write engine bundle runtime bridge source {}: {error}",
@@ -5573,6 +5586,7 @@ fn package_engine_bundle_release(
     export_symbols.insert(entry_symbol.clone());
     export_symbols.insert("main".to_string());
     export_symbols.insert("stasis_aot_bind_runtime_globals".to_string());
+    export_symbols.insert("stasis_game_input_usage_v1,DATA".to_string());
     if replay_state_snapshot_supported {
         export_symbols.insert("stasis_replay_state_snapshot_size".to_string());
         export_symbols.insert("stasis_replay_state_snapshot_write".to_string());
@@ -9806,13 +9820,15 @@ function render(): i32 {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let temp_root = std::env::temp_dir().join(format!("stasis_aot_direct_storage_{stamp}"));
+        let temp_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build")
+            .join(format!("stasis_aot_direct_storage_{stamp}"));
         let project_dir = temp_root.join("project");
         fs::create_dir_all(&project_dir).expect("create project root");
         let source = project_dir.join("main.stasis");
         fs::write(
             &source,
-            "struct Enemy { hp: i32; speed: f32; precise: f64; }\nglobal count: i32;\nglobal ratio: f32;\nglobal precise: f64;\nglobal values: i32[2];\nglobal float_values: f32[2];\nglobal double_values: f64[2];\nglobal bytes: u8[3];\nglobal enemies: Enemy[1];\nglobal label: ascii[4];\nfunction main(): i32 { count = 7; ratio = 1.5; precise = 2.5; values[1] = 11; float_values[0] = 3.5; double_values[1] = 4.5; bytes[2] = 250; foreach (let byte in bytes) { byte += 1; } enemies[0].hp = 13; enemies[0].speed = 6.5; enemies[0].precise = 7.5; label[0] = 65; if (ratio < 1.4 || precise < 2.4 || float_values[0] < 3.4 || double_values[1] < 4.4 || enemies[0].speed < 6.4 || enemies[0].precise < 7.4) { return -1; } return count + values[1] + bytes[2] + enemies[0].hp + label[0] + label.max_length; }\nfunction tick(): i32 { return 0; }\nfunction render(): i32 { return 0; }\n",
+            "struct Enemy { hp: i32; speed: f32; precise: f64; }\nglobal count: i32;\nglobal ratio: f32;\nglobal precise: f64;\nglobal values: i32[2];\nglobal float_values: f32[2];\nglobal double_values: f64[2];\nglobal bytes: u8[3];\nglobal enemies: Enemy[1];\nglobal label: ascii[4];\nfunction main(): i32 { count = 7; ratio = 1.5; precise = 2.5; values[1] = 11; float_values[0] = 3.5; double_values[1] = 4.5; bytes[2] = 250; foreach (let byte in bytes) { byte += 1; } enemies[0].hp = 13; enemies[0].speed = 6.5; enemies[0].precise = 7.5; label[0] = 65; if (ratio < 1.4 || precise < 2.4 || float_values[0] < 3.4 || double_values[1] < 4.4 || enemies[0].speed < 6.4 || enemies[0].precise < 7.4) { return -1; } return count + values[1] + bytes[2] + enemies[0].hp + label[0] + label.max_length; }\nglobal host_i32: i32[768];\nglobal host_f32: f32[64];\nfunction tick(): i32 { if (host_f32[19] > 0.0) { return host_i32[112]; } return 0; }\nfunction render(): i32 { return 0; }\n",
         )
         .expect("write source");
 
@@ -9879,6 +9895,7 @@ function render(): i32 {
             &[
                 "main".to_string(),
                 "stasis_aot_bind_runtime_globals".to_string(),
+                "stasis_game_input_usage_v1,DATA".to_string(),
             ],
             &AotLinkConfig {
                 linker_path: Some(linker_path),
@@ -9894,6 +9911,12 @@ function render(): i32 {
             .symbol_address("stasis_aot_bind_runtime_globals")
             .expect("resolve runtime binding");
         stasis_dynload::invoke_noarg_void(bind).expect("bind runtime globals");
+        assert_eq!(
+            library
+                .read_exported::<u16>("stasis_game_input_usage_v1", 10)
+                .expect("read packaged input usage"),
+            [1, 0, 0, 0, 1 << 5, 0, 0, 0, 0, 80]
+        );
         let main = library.symbol_address("main").expect("resolve main");
         assert_eq!(
             stasis_dynload::invoke_noarg_i32(main).expect("execute AOT main"),

@@ -62,7 +62,102 @@ function @internal copy_keys(self: HostFrame): void {
     }
 }
 
-function refresh(self: HostFrame): void {
+// Read a physical key from the current host tick without copying the keyboard.
+function host_key_is_down(scancode: i32): bool {
+    if (scancode >= 0 && scancode < HOST_I_KEY_COUNT) {
+        return host_i32[HOST_I_KEY_BASE + scancode] != 0;
+    }
+    return false;
+}
+
+// Direct input queries read the current host tick without copying pointer records.
+function host_pointer_count(): i32 {
+    let count: i32 = host_i32[HOST_I_POINTER_COUNT];
+    if (count < 0) {
+        return 0;
+    }
+    if (count > HOST_MAX_POINTERS) {
+        return HOST_MAX_POINTERS;
+    }
+    return count;
+}
+
+function host_dropped_pointer_count(): i32 {
+    return host_i32[HOST_I_DROPPED_POINTERS];
+}
+
+function host_pointer_id(slot: i32): i32 {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_i32[HOST_I_POINTER_BASE + slot * HOST_I_POINTER_STRIDE + 0];
+    }
+    return 0;
+}
+
+function host_pointer_is_down(slot: i32): bool {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_i32[HOST_I_POINTER_BASE + slot * HOST_I_POINTER_STRIDE + 1] != 0;
+    }
+    return false;
+}
+
+function host_pointer_went_down(slot: i32): bool {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_i32[HOST_I_POINTER_BASE + slot * HOST_I_POINTER_STRIDE + 2] != 0;
+    }
+    return false;
+}
+
+function host_pointer_went_up(slot: i32): bool {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_i32[HOST_I_POINTER_BASE + slot * HOST_I_POINTER_STRIDE + 3] != 0;
+    }
+    return false;
+}
+
+function host_pointer_x_logical(slot: i32): f32 {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_f32[HOST_F_POINTER_BASE + slot * HOST_F_POINTER_STRIDE + 0];
+    }
+    return 0.0;
+}
+
+function host_pointer_y_logical(slot: i32): f32 {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_f32[HOST_F_POINTER_BASE + slot * HOST_F_POINTER_STRIDE + 1];
+    }
+    return 0.0;
+}
+
+function host_pointer_dx_logical(slot: i32): f32 {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_f32[HOST_F_POINTER_BASE + slot * HOST_F_POINTER_STRIDE + 2];
+    }
+    return 0.0;
+}
+
+function host_pointer_dy_logical(slot: i32): f32 {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_f32[HOST_F_POINTER_BASE + slot * HOST_F_POINTER_STRIDE + 3];
+    }
+    return 0.0;
+}
+
+function host_pointer_x_normalized(slot: i32): f32 {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_f32[HOST_F_POINTER_BASE + slot * HOST_F_POINTER_STRIDE + 4];
+    }
+    return 0.0;
+}
+
+function host_pointer_y_normalized(slot: i32): f32 {
+    if (slot >= 0 && slot < HOST_MAX_POINTERS) {
+        return host_f32[HOST_F_POINTER_BASE + slot * HOST_F_POINTER_STRIDE + 5];
+    }
+    return 0.0;
+}
+
+// Refresh timing and display from the current host tick.
+function refresh_without_input(self: HostFrame): void {
     self.time_ms = host_i32[HOST_I_TIME_MS];
     self.time_us = host_i32[HOST_I_TIME_US];
     self.tick_index = host_i32[HOST_I_TICK_INDEX];
@@ -72,15 +167,6 @@ function refresh(self: HostFrame): void {
     self.window_focused = host_i32[HOST_I_WINDOW_FOCUSED] != 0;
     self.window_minimized = host_i32[HOST_I_WINDOW_MINIMIZED] != 0;
     self.quit_requested = host_i32[HOST_I_QUIT_REQUESTED] != 0;
-    self.pointer_count = host_i32[HOST_I_POINTER_COUNT];
-    if (self.pointer_count < 0) {
-        self.pointer_count = 0;
-    }
-    if (self.pointer_count > HOST_MAX_POINTERS) {
-        self.pointer_count = HOST_MAX_POINTERS;
-    }
-    self.dropped_pointer_count = host_i32[HOST_I_DROPPED_POINTERS];
-
     self.display.resized = host_i32[HOST_I_RESIZED] != 0;
     self.display.screen_width_px = host_i32[HOST_I_SCREEN_W_PX];
     self.display.screen_height_px = host_i32[HOST_I_SCREEN_H_PX];
@@ -100,6 +186,13 @@ function refresh(self: HostFrame): void {
     self.display.raster_scale = host_f32[HOST_F_RASTER_SCALE];
     self.display.generation = host_i32[HOST_I_DISPLAY_GENERATION];
     self.display.density_generation = host_i32[HOST_I_DENSITY_GENERATION];
+}
+
+// Refresh pointer state along with the timing and display snapshot.
+function refresh_without_keyboard(self: HostFrame): void {
+    self.refresh_without_input();
+    self.pointer_count = host_pointer_count();
+    self.dropped_pointer_count = host_dropped_pointer_count();
 
     for (let index: i32 = 0; index < HOST_MAX_POINTERS; index += 1) {
         let pointer_i32: i32 = HOST_I_POINTER_BASE + index * HOST_I_POINTER_STRIDE;
@@ -115,5 +208,9 @@ function refresh(self: HostFrame): void {
         self.pointers[index].x_normalized = host_f32[pointer_f32 + 4];
         self.pointers[index].y_normalized = host_f32[pointer_f32 + 5];
     }
+}
+
+function refresh(self: HostFrame): void {
+    self.refresh_without_keyboard();
     self.copy_keys();
 }

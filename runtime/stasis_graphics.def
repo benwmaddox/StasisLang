@@ -84,6 +84,8 @@ EXPORTS
     stasis_input_pointer_y_n
     stasis_input_dropped_pointers
     stasis_host_get_frame
+    stasis_host_get_frame_for_input
+    stasis_host_set_input_usage_v1
     stasis_test_push_input_event
     stasis_test_push_display_event
     stasis_test_select_presentation_display

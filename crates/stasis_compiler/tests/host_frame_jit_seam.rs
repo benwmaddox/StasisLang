@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 const RAW_HOST_FRAME: &str = include_str!("../../../src/stdlib/internal/host_frame_raw.stasis");
 const PUBLIC_HOST_FRAME: &str = include_str!("../../../src/stdlib/host_frame.stasis");
+const SCANCODES: &str = include_str!("../../../src/stdlib/sdl_scancodes.stasis");
 const PROBE: &str = include_str!("../../../tests/stasis/seams/host_frame_jit_probe.stasis");
 
 const I32_FIELDS: [&str; 34] = [
@@ -236,15 +237,18 @@ fn expected_checksum(i32s: &[i32], f32s: &[f32]) -> i32 {
 const NATIVE_SOURCE: &str = include_str!("../../../runtime/stasis_graphics.c");
 const NATIVE_HARNESS: &str = include_str!("../../../runtime/tests/host_frame_fixture.c");
 
-// Compile the production function verbatim; only its external inputs are stubbed.
+// Compile the production writers verbatim; only their external inputs are stubbed.
 fn native_host_frame(pointer_count: i32, mutate_writer: bool) -> (Vec<i32>, Vec<f32>) {
-    let signature = "STASIS_EXPORT void stasis_host_get_frame(int32_t* out_i32, float* out_f32) {";
     let native_source = NATIVE_SOURCE.replace("\r\n", "\n");
     let start = native_source
-        .find(signature)
+        .find("STASIS_EXPORT void stasis_host_get_frame_for_input(")
         .expect("native writer definition");
-    let end = start
+    let setter = start
         + native_source[start..]
+            .find("STASIS_EXPORT void stasis_host_set_input_usage_v1(")
+            .expect("input usage setter definition");
+    let end = setter
+        + native_source[setter..]
             .find("\n}\n")
             .expect("native writer end")
         + 3;
@@ -327,6 +331,49 @@ fn native_host_frame(pointer_count: i32, mutate_writer: bool) -> (Vec<i32>, Vec<
         values[..768].iter().map(|v| v.parse().unwrap()).collect(),
         values[768..].iter().map(|v| v.parse().unwrap()).collect(),
     )
+}
+
+#[test]
+fn stdlib_input_demand_matches_the_game() {
+    for (body, keys, pointers) in [
+        ("frame.refresh_without_input(); return 0;", vec![], [0; 8]),
+        (
+            "frame.refresh_without_input(); if ((host_key_is_down(sdl_scancodes.SCANCODE.LEFT) || host_key_is_down(sdl_scancodes.SCANCODE.UP)) && host_pointer_went_up(3)) { return 1; } return 0;",
+            vec![80, 82],
+            [0, 0, 0, 1 << 3, 0, 0, 0, 0],
+        ),
+        (
+            "if (host_key_is_down(dynamic_key)) { return 1; } return 0;",
+            (0..512).collect(),
+            [0; 8],
+        ),
+        (
+            "if (host_pointer_y_logical(dynamic_key) > 0.0) { return 1; } return 0;",
+            vec![],
+            [1 << 5; 8],
+        ),
+        ("frame.refresh_without_keyboard(); return 0;", vec![], [0x3ff; 8]),
+        ("frame.refresh(); return 0;", (0..512).collect(), [0x3ff; 8]),
+    ] {
+        let mut process = JitProcess::new();
+        process.upsert_file("internal/host_frame_raw.stasis", RAW_HOST_FRAME);
+        process.upsert_file("host_frame.stasis", PUBLIC_HOST_FRAME);
+        process.upsert_file("sdl_scancodes.stasis", SCANCODES);
+        process.upsert_file(
+            "main.stasis",
+            &format!(
+                "import \"host_frame.stasis\"; import \"sdl_scancodes.stasis\"; global frame: HostFrame; global dynamic_key: i32; \
+                 function tick(): i32 {{ {body} }}"
+            ),
+        );
+        process.compile().expect("compile input demand fixture");
+        let usage = process
+            .program_snapshot()
+            .expect("game snapshot")
+            .host_frame_input_usage();
+        assert_eq!(usage.keyboard_scancodes().collect::<Vec<_>>(), keys, "{body}");
+        assert_eq!(usage.pointer_field_masks(), pointers, "{body}");
+    }
 }
 
 fn run_probe(raw_host_source: &str, pointer_count: i32, mutate_writer: bool) -> ProbeResult {
