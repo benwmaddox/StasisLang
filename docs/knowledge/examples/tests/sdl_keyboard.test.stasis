@@ -1,7 +1,7 @@
 import "../src/sdl_keyboard.stasis";
 import "/vendor/stasis/stdlib/sdl_scancodes.stasis";
 
-test `left movement reads SDL A and LEFT from refreshed host snapshots`(): bool {
+test `left movement reads SDL A and LEFT from the current host tick`(): bool {
     host_i32[32 + sdl_scancodes.SCANCODE.A] = 1;
     if (!should_move_left()) {
         return false;
