@@ -1,0 +1,138 @@
+// Metadata for a caller-owned array of N procedural sprites. One cache per
+// pool. Begin once per frame; finish each reservation before any other call.
+struct SurfaceCacheSlot {
+    key: i32;
+    valid: bool;
+    pinned: bool;
+    rank: i32;
+}
+
+struct SurfaceCache<N: i32> {
+    slots: SurfaceCacheSlot[N];
+    generation: i32;
+    pending: i32;
+    pending_key: i32;
+    max_builds: i32;
+    max_pixels: i32;
+    hits: i32;
+    misses: i32;
+    builds: i32;
+    evictions: i32;
+    deferred: i32;
+    used_pixels: i32;
+}
+
+function start_pass(self: SurfaceCache<N>, generation: i32, max_builds: i32, max_pixels: i32): void {
+    for (let i: i32 = 0; i < N; i += 1) {
+        self.slots[i].pinned = false;
+        if (self.generation != generation) {
+            self.slots[i].valid = false;
+        }
+    }
+    self.generation = generation;
+    self.pending = 0;
+    self.max_builds = max_builds;
+    self.max_pixels = max_pixels;
+    self.hits = 0;
+    self.misses = 0;
+    self.builds = 0;
+    self.evictions = 0;
+    self.deferred = 0;
+    self.used_pixels = 0;
+}
+
+// Rank zero is newest. Bounded ranks avoid a wrapping frame counter.
+function surface_touch(self: SurfaceCache<N>, slot: i32): void {
+    self.slots[slot].pinned = true;
+    if (self.slots[slot].rank == 0) {
+        return;
+    }
+    for (let i: i32 = 0; i < N; i += 1) {
+        if (self.slots[i].valid && self.slots[i].rank < self.slots[slot].rank) {
+            self.slots[i].rank += 1;
+        }
+    }
+    self.slots[slot].rank = 0;
+}
+
+function lookup(self: SurfaceCache<N>, key: i32): i32 {
+    for (let i: i32 = 0; i < N; i += 1) {
+        if (self.slots[i].valid && self.slots[i].key == key) {
+            self.surface_touch(i);
+            self.hits += 1;
+            return i;
+        }
+    }
+    self.misses += 1;
+    return -1;
+}
+
+// A failed publish still costs work. Charge the attempt here, but keep the
+// old mapping until finish(true). The caller draws directly on deferral.
+function reserve(self: SurfaceCache<N>, key: i32, pixels: i32): i32 {
+    if (self.pending != 0 || pixels <= 0) {
+        return -1;
+    }
+    let free_slot: i32 = -1;
+    let oldest: i32 = -1;
+    let rank: i32 = -1;
+    for (let i: i32 = 0; i < N; i += 1) {
+        if (self.slots[i].valid && self.slots[i].key == key) {
+            return -1;
+        }
+        if (!self.slots[i].pinned) {
+            if (!self.slots[i].valid) {
+                if (free_slot < 0) {
+                    free_slot = i;
+                }
+            } else if (self.slots[i].rank > rank) {
+                rank = self.slots[i].rank;
+                oldest = i;
+            }
+        }
+    }
+    if (free_slot < 0) {
+        free_slot = oldest;
+    }
+    if (free_slot < 0 || self.builds >= self.max_builds || self.max_pixels < pixels || self.used_pixels > self.max_pixels - pixels) {
+        self.deferred += 1;
+        return -1;
+    }
+    self.pending = free_slot + 1;
+    self.pending_key = key;
+    self.used_pixels += pixels;
+    self.builds += 1;
+    return free_slot;
+}
+
+function finish(self: SurfaceCache<N>, success: bool): void {
+    if (self.pending == 0) {
+        return;
+    }
+    let slot: i32 = self.pending - 1;
+    self.pending = 0;
+    if (success) {
+        if (self.slots[slot].valid) {
+            self.evictions += 1;
+        } else {
+            self.slots[slot].rank = N;
+        }
+        self.slots[slot].key = self.pending_key;
+        self.slots[slot].valid = true;
+        self.surface_touch(slot);
+    }
+}
+
+function invalidate(self: SurfaceCache<N>, key: i32): void {
+    for (let i: i32 = 0; i < N; i += 1) {
+        if (self.slots[i].valid && self.slots[i].key == key) {
+            self.slots[i].valid = false;
+            for (let j: i32 = 0; j < N; j += 1) {
+                if (self.slots[j].valid && self.slots[j].rank > self.slots[i].rank) {
+                    self.slots[j].rank -= 1;
+                }
+            }
+            return;
+        }
+    }
+}
