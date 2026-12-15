@@ -1,0 +1,244 @@
+// Caller-owned, row-major CPU surface. Colors are straight-alpha 0xRRGGBBAA.
+struct Surface2D<N: i32> {
+    width: i32;
+    height: i32;
+    pixels: i32[N];
+}
+
+function surface_channel(value: i32): i32 {
+    if (value < 0) {
+        return 0;
+    }
+    if (value > 255) {
+        return 255;
+    }
+    return value;
+}
+
+function surface_rgba(r: i32, g: i32, b: i32, a: i32): i32 {
+    return(surface_channel(r) << 24) | (surface_channel(g) << 16) | (surface_channel(b) << 8) | surface_channel(a);
+}
+
+// Composite a straight-alpha source over the destination with an extra opacity.
+function surface_over(dst: i32, src: i32, opacity: i32): i32 {
+    let sa: i32 =((src & 255) * surface_channel(opacity) + 127) / 255;
+    if (sa == 0) {
+        return dst;
+    }
+    if (sa == 255) {
+        return src | 255;
+    }
+    let da: i32 = dst & 255;
+    let remaining: i32 = 255 - sa;
+    let alpha: i32 = sa * 255 + da * remaining;
+    let r: i32 =(((src >> 24) & 255) * sa * 255 +((dst >> 24) & 255) * da * remaining + alpha / 2) / alpha;
+    let g: i32 =(((src >> 16) & 255) * sa * 255 +((dst >> 16) & 255) * da * remaining + alpha / 2) / alpha;
+    let b: i32 =(((src >> 8) & 255) * sa * 255 +((dst >> 8) & 255) * da * remaining + alpha / 2) / alpha;
+    return surface_rgba(r, g, b, (alpha + 127) / 255);
+}
+
+function paint(self: Surface2D<N>, color: i32): void {
+    let count: i32 = self.width * self.height;
+    for (let i: i32 = 0; i < count; i += 1) {
+        self.pixels[i] = color;
+    }
+}
+
+// Replace rows with a straight-channel gradient. A one-row surface uses top.
+function surface_mix_channel(a: i32, b: i32, t: f32): i32 {
+    return f32_to_i32(i32_to_f32(a) + i32_to_f32(b - a) * t + 0.5);
+}
+
+function gradient(self: Surface2D<N>, top: i32, bottom: i32): void {
+    for (let y: i32 = 0; y < self.height; y += 1) {
+        let t: f32 = 0.0;
+        if (self.height > 1) {
+            t = i32_to_f32(y) / i32_to_f32(self.height - 1);
+        }
+        let r: i32 = surface_mix_channel((top >> 24) & 255, (bottom >> 24) & 255, t);
+        let g: i32 = surface_mix_channel((top >> 16) & 255, (bottom >> 16) & 255, t);
+        let b: i32 = surface_mix_channel((top >> 8) & 255, (bottom >> 8) & 255, t);
+        let a: i32 = surface_mix_channel(top & 255, bottom & 255, t);
+        let color: i32 = surface_rgba(r, g, b, a);
+        for (let x: i32 = 0; x < self.width; x += 1) {
+            self.pixels[y * self.width + x] = color;
+        }
+    }
+}
+
+// Invalid dimensions leave the previous surface intact. Division avoids overflow.
+function resize(self: Surface2D<N>, w: i32, h: i32): bool {
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    if (w > N / h) {
+        return false;
+    }
+    self.width = w;
+    self.height = h;
+    paint(self, 0);
+    return true;
+}
+
+// Clip a positive extent without overflowing start + extent.
+function surface_box_end(start: i32, extent: i32, limit: i32): i32 {
+    if (extent <= 0 || start >= limit) {
+        return 0;
+    }
+    if (start < 0) {
+        let end: i32 = start + extent;
+        if (end < 0) {
+            return 0;
+        }
+        if (end > limit) {
+            return limit;
+        }
+        return end;
+    }
+    if (extent > limit - start) {
+        return limit;
+    }
+    return start + extent;
+}
+
+function box(self: Surface2D<N>, x: i32, y: i32, w: i32, h: i32, color: i32): void {
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    let right: i32 = surface_box_end(x, w, self.width);
+    let bottom: i32 = surface_box_end(y, h, self.height);
+    let left: i32 = x;
+    let top: i32 = y;
+    if (left < 0) {
+        left = 0;
+    }
+    if (top < 0) {
+        top = 0;
+    }
+    for (let py: i32 = top; py < bottom; py += 1) {
+        for (let px: i32 = left; px < right; px += 1) {
+            let index: i32 = py * self.width + px;
+            self.pixels[index] = surface_over(self.pixels[index], color, 255);
+        }
+    }
+}
+
+// Convert a floating bound to an in-range pixel index before integer conversion.
+function surface_bound(value: f32, limit: i32): i32 {
+    if (value <= 0.0) {
+        return 0;
+    }
+    if (value >= i32_to_f32(limit)) {
+        return limit;
+    }
+    return f32_to_i32(value);
+}
+
+function surface2d_coverage(self: Surface2D<N>, x: i32, y: i32, color: i32, coverage: f32): void {
+    if (coverage <= 0.0) {
+        return;
+    }
+    let opacity: i32 = 255;
+    if (coverage < 1.0) {
+        opacity = f32_to_i32(coverage * 255.0 + 0.5);
+    }
+    let index: i32 = y * self.width + x;
+    self.pixels[index] = surface_over(self.pixels[index], color, opacity);
+}
+
+function disc(self: Surface2D<N>, cx: f32, cy: f32, radius: f32, color: i32): void {
+    if (radius <= 0.0) {
+        return;
+    }
+    let reach: f32 = radius + 1.0;
+    let left: i32 = surface_bound(cx - reach, self.width);
+    let right: i32 = surface_bound(cx + reach, self.width);
+    let top: i32 = surface_bound(cy - reach, self.height);
+    let bottom: i32 = surface_bound(cy + reach, self.height);
+    for (let y: i32 = top; y < bottom; y += 1) {
+        let dy: f32 = i32_to_f32(y) + 0.5 - cy;
+        for (let x: i32 = left; x < right; x += 1) {
+            let dx: f32 = i32_to_f32(x) + 0.5 - cx;
+            let distance: f32 = f32_sqrt(dx * dx + dy * dy);
+            let coverage: f32 = radius + 0.5 - distance;
+            self.surface2d_coverage(x, y, color, coverage);
+        }
+    }
+}
+
+function stroke(self: Surface2D<N>, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: i32): void {
+    if (width <= 0.0) {
+        return;
+    }
+    let radius: f32 = width * 0.5;
+    let reach: f32 = radius + 1.0;
+    let min_x: f32 = x1;
+    let max_x: f32 = x2;
+    let min_y: f32 = y1;
+    let max_y: f32 = y2;
+    if (x1 > x2) {
+        min_x = x2;
+        max_x = x1;
+    }
+    if (y1 > y2) {
+        min_y = y2;
+        max_y = y1;
+    }
+    let left: i32 = surface_bound(min_x - reach, self.width);
+    let right: i32 = surface_bound(max_x + reach, self.width);
+    let top: i32 = surface_bound(min_y - reach, self.height);
+    let bottom: i32 = surface_bound(max_y + reach, self.height);
+    let vx: f32 = x2 - x1;
+    let vy: f32 = y2 - y1;
+    let length_sq: f32 = vx * vx + vy * vy;
+    for (let y: i32 = top; y < bottom; y += 1) {
+        for (let x: i32 = left; x < right; x += 1) {
+            let dx: f32 = i32_to_f32(x) + 0.5 - x1;
+            let dy: f32 = i32_to_f32(y) + 0.5 - y1;
+            let t: f32 = 0.0;
+            if (length_sq > 0.0) {
+                t =(dx * vx + dy * vy) / length_sq;
+                if (t < 0.0) {
+                    t = 0.0;
+                }
+                if (t > 1.0) {
+                    t = 1.0;
+                }
+            }
+            let ex: f32 = dx - t * vx;
+            let ey: f32 = dy - t * vy;
+            let distance: f32 = f32_sqrt(ex * ex + ey * ey);
+            let coverage: f32 = radius + 0.5 - distance;
+            self.surface2d_coverage(x, y, color, coverage);
+        }
+    }
+}
+
+function diamond(self: Surface2D<N>, cx: f32, cy: f32, rx: f32, ry: f32, color: i32): void {
+    if (rx <= 0.0 || ry <= 0.0) {
+        return;
+    }
+    let left: i32 = surface_bound(cx - rx - 1.0, self.width);
+    let right: i32 = surface_bound(cx + rx + 1.0, self.width);
+    let top: i32 = surface_bound(cy - ry - 1.0, self.height);
+    let bottom: i32 = surface_bound(cy + ry + 1.0, self.height);
+    let ix: f32 = 1.0 / rx;
+    let iy: f32 = 1.0 / ry;
+    let normal: f32 = f32_sqrt(ix * ix + iy * iy);
+    for (let y: i32 = top; y < bottom; y += 1) {
+        let dy: f32 = i32_to_f32(y) + 0.5 - cy;
+        let ay: f32 = dy;
+        if (ay < 0.0) {
+            ay = -ay;
+        }
+        for (let x: i32 = left; x < right; x += 1) {
+            let ax: f32 = i32_to_f32(x) + 0.5 - cx;
+            if (ax < 0.0) {
+                ax = -ax;
+            }
+            let distance: f32 =(1.0 - ax * ix - ay * iy) / normal;
+            let coverage: f32 = 0.5 + distance;
+            self.surface2d_coverage(x, y, color, coverage);
+        }
+    }
+}
