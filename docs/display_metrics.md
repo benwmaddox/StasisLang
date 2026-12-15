@@ -164,6 +164,13 @@ its slot's area or less moves to a fitting slot, and only one empty shared page
 of a group is kept. Published pixels are never re-prepared. Web and the Android
 Workshop keep their own sizing.
 
+With `graphics.async_sprite_growth` the native runtime does not rebuild a sprite in the draw
+that asks for more. The sprite keeps its raster, one worker makes the larger one (at most two
+jobs at a time, behind the guest's own loads), and the drawing thread uploads it in bands to a slot
+reserved beside the old one, so the old raster is drawn until the last band is in. A job ends
+unused if the sprite is released or reloaded, the density or the renderer changes, or something
+else already made the raster as large. Pages made for these rasters are not cleared first.
+
 The asset manifest currently selects one canonical raster source by path and
 content hash; it does not define density-family variants. When that source is
 smaller than the required physical raster, native SDL and Workshop keep the

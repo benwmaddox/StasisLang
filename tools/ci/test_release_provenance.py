@@ -827,6 +827,12 @@ class ReleaseProvenanceTests(unittest.TestCase):
                 shrink_destination.write_bytes(
                     b"shrink=1\n" if mode == "network" else b"shrink=0\n"
                 )
+                async_source = release / "mobile/shells/common/async_growth.c"
+                async_source.write_bytes(b"async=@STASIS_ASYNC_SPRITE_GROWTH@\n")
+                async_destination = package / "common/async_growth.c"
+                async_destination.write_bytes(
+                    b"async=1\n" if mode == "network" else b"async=0\n"
+                )
                 if mode == "network":
                     (package / "stasis.json").write_text(
                         json.dumps(
@@ -834,6 +840,7 @@ class ReleaseProvenanceTests(unittest.TestCase):
                                 "graphics": {
                                     "sprite_atlas_page_size": atlas_size,
                                     "shrink_unused_sprites": True,
+                                    "async_sprite_growth": True,
                                 }
                             }
                         ),
@@ -865,6 +872,7 @@ class ReleaseProvenanceTests(unittest.TestCase):
                             runtime_source,
                             atlas_source,
                             shrink_source,
+                            async_source,
                         )
                     },
                 }
@@ -888,6 +896,12 @@ class ReleaseProvenanceTests(unittest.TestCase):
                             Parser(), release, package, manifest, project_configuration
                         )
                     shrink_destination.write_bytes(b"shrink=1\n")
+                    async_destination.write_bytes(b"async=0\n")
+                    with self.assertRaisesRegex(ValueError, "does not match release transform"):
+                        verify_mobile_shells(
+                            Parser(), release, package, manifest, project_configuration
+                        )
+                    async_destination.write_bytes(b"async=1\n")
                 mismatched_configuration = self.project_configuration("web")
                 receipt["project_configuration"] = mismatched_configuration
                 (package / "stasis_mobile_package.json").write_text(
