@@ -1,0 +1,126 @@
+import "../../src/stdlib/surface2d.stasis";
+import "../../src/stdlib/surface_compose.stasis";
+import "../../src/stdlib/surface_cache.stasis";
+
+global raster_test: Surface2D<25>;
+global raster_tile: Surface2D<4>;
+global raster_layers: SurfaceDependencies<5>;
+global raster_cache: SurfaceCache<3>;
+
+test `RGBA clamps channels and source over respects straight alpha`(): bool {
+    let red: i32 = surface_rgba(300, -1, 0, 255);
+    let blue: i32 = surface_rgba(0, 0, 255, 255);
+    if (red != -16776961 || blue != 65535 || surface_over(red, blue, 0) != red) {
+        return false;
+    }
+    if (surface_over(blue, red, 128) != surface_rgba(128, 0, 127, 255)) {
+        return false;
+    }
+    let half: i32 = surface_rgba(255, 0, 0, 128);
+    return surface_over(0, half, 255) == half && surface_over(half, half, 255) == surface_rgba(255, 0, 0, 192);
+}
+
+test `resizing rejects invalid areas without destroying active pixels`(): bool {
+    if (!raster_test.resize(5, 5)) {
+        return false;
+    }
+    raster_test.paint(-1);
+    if (raster_test.resize(2, 0) || raster_test.resize(-1, 2) || raster_test.resize(65536, 65536)) {
+        return false;
+    }
+    if (raster_test.width != 5 || raster_test.pixels[24] != -1) {
+        return false;
+    }
+    return raster_test.resize(4, 4) && raster_test.pixels[15] == 0;
+}
+
+test `gradient uses both endpoints and boxes clip to the active rectangle`(): bool {
+    raster_test.resize(3, 3);
+    raster_test.gradient(255, -1);
+    if (raster_test.pixels[2] != 255 || raster_test.pixels[6] != -1) {
+        return false;
+    }
+    raster_test.box(-1, 1, 2, 2147483647, 65535);
+    raster_test.box(2147483647, 0, 2, 2, 65535);
+    return raster_test.pixels[3] == 65535 && raster_test.pixels[6] == 65535 && raster_test.pixels[7] == -1;
+}
+
+test `antialiased shapes use pixel centers and a zero-length stroke is a disc`(): bool {
+    raster_test.resize(5, 5);
+    raster_test.disc(2.5, 2.5, 1.0, -1);
+    let edge: i32 = raster_test.pixels[11] & 255;
+    if (edge < 127 || edge > 128 || raster_test.pixels[12] != -1 || raster_test.pixels[0] != 0) {
+        return false;
+    }
+    raster_test.paint(0);
+    raster_test.stroke(2.5, 2.5, 2.5, 2.5, 2.0, -1);
+    if ((raster_test.pixels[11] & 255) != edge || raster_test.pixels[12] != -1) {
+        return false;
+    }
+    raster_test.paint(0);
+    raster_test.diamond(2.5, 2.5, 2.0, 1.0, -1);
+    return raster_test.pixels[12] == -1 && raster_test.pixels[11] != 0 && raster_test.pixels[2] == 0;
+}
+
+test `tile composition clips and preserves source pixels at different capacities`(): bool {
+    raster_tile.resize(2, 2);
+    raster_tile.paint(255);
+    raster_tile.pixels[1] = -1;
+    raster_test.resize(5, 5);
+    surface_blit(raster_test, raster_tile.pixels, 2, 2, -1, 1, 255);
+    surface_blit_rect(raster_test, raster_tile.pixels, 2, 2, 1, 0, 1, 1, 4, 4, 128);
+    surface_blit(raster_test, raster_tile.pixels, 2, 3, 0, 0, 255);
+    surface_blit(raster_test, raster_tile.pixels, 2, 2, 4, 3, 255);
+    if (raster_test.pixels[5] != -1 || raster_test.pixels[10] != 255 || raster_test.pixels[6] != 0 || raster_test.pixels[0] != 0) {
+        return false;
+    }
+    if (raster_test.pixels[24] != 255 || raster_tile.pixels[1] != -1) {
+        return false;
+    }
+    raster_tile.paint(0);
+    surface_blit_rect(raster_tile, raster_test.pixels, 5, 5, 0, 1, 2, 2, 1, 1, 128);
+    return raster_tile.pixels[3] == -128 && raster_tile.pixels[2] == 0;
+}
+
+test `recipe edits invalidate shared ancestors once and leave unrelated caches warm`(): bool {
+    raster_layers.count = 0;
+    raster_layers.link_surface(1, 2);
+    raster_layers.link_surface(1, 3);
+    raster_layers.link_surface(2, 4);
+    raster_layers.link_surface(3, 4);
+    raster_layers.link_surface(4, 1);
+    if (!raster_layers.link_surface(1, 2) || raster_layers.link_surface(5, 6)) {
+        return false;
+    }
+    raster_cache.start_pass(1, 3, 3);
+    for (let k: i32 = 3; k <= 5; k += 1) {
+        if (raster_cache.reserve(k, 1) < 0) {
+            return false;
+        }
+        raster_cache.finish(true);
+    }
+    let count: i32 = raster_layers.collect_parents(1);
+    if (count != 3) {
+        return false;
+    }
+    for (let i: i32 = 0; i < count; i += 1) {
+        raster_cache.invalidate(raster_layers.affected[i]);
+    }
+    raster_layers.unlink_inputs(4);
+    return raster_cache.lookup(3) < 0 && raster_cache.lookup(4) < 0 && raster_cache.lookup(5) >= 0 && raster_layers.collect_parents(1) == 2;
+}
+
+test `invalid crops and offscreen blits cannot wrap onto another row`(): bool {
+    raster_test.resize(3, 3);
+    raster_test.paint(-1);
+    raster_tile.resize(2, 2);
+    surface_blit(raster_tile, raster_test.pixels, 3, 0, 0, 0, 255);
+    surface_blit_rect(raster_tile, raster_test.pixels, 3, 3, 2, 1, 2, 1, 0, 0, 255);
+    surface_blit(raster_tile, raster_test.pixels, 3, 3, -2147483647, 0, 255);
+    surface_blit(raster_tile, raster_test.pixels, 3, 3, 0, 2147483647, 255);
+    if (raster_tile.pixels[0] != 0 || raster_tile.pixels[3] != 0) {
+        return false;
+    }
+    surface_blit(raster_tile, raster_test.pixels, 3, 3, -1, -1, 128);
+    return raster_tile.pixels[0] == -128 && raster_tile.pixels[3] == -128;
+}

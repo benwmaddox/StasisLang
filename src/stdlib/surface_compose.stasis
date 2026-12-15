@@ -1,0 +1,147 @@
+// Compose caller-owned straight RGBA surfaces in source-over order.
+// Source and destination must be distinct; use an intermediate surface for nesting.
+import "surface2d.stasis";
+
+function surface_blit_rect(
+    dst: Surface2D<N>,
+    src: i32[],
+    src_width: i32,
+    src_height: i32,
+    src_x: i32,
+    src_y: i32,
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    opacity: i32
+): void {
+    if (
+        opacity <= 0
+        || src_width <= 0
+        || src_height <= 0
+        || src_width > src.max_length / src_height
+        || dst.width <= 0
+        || dst.height <= 0
+        || dst.width > N / dst.height
+        || width <= 0
+        || height <= 0
+        || src_x < 0
+        || src_y < 0
+        || src_x > src_width
+        || src_y > src_height
+        || width > src_width - src_x
+        || height > src_height - src_y
+    ) {
+        return;
+    }
+
+    let first_x: i32 = 0;
+    let first_y: i32 = 0;
+    let last_x: i32 = width;
+    let last_y: i32 = height;
+    if (x <= -width || y <= -height || x >= dst.width || y >= dst.height) {
+        return;
+    }
+    if (x < 0) {
+        first_x = -x;
+        if (width - first_x > dst.width) {
+            last_x = first_x + dst.width;
+        }
+    }
+    if (y < 0) {
+        first_y = -y;
+        if (height - first_y > dst.height) {
+            last_y = first_y + dst.height;
+        }
+    }
+    if (x >= 0 && last_x > dst.width - x) {
+        last_x = dst.width - x;
+    }
+    if (y >= 0 && last_y > dst.height - y) {
+        last_y = dst.height - y;
+    }
+    for (let row: i32 = first_y; row < last_y; row += 1) {
+        for (let col: i32 = first_x; col < last_x; col += 1) {
+            let source_index: i32 =(src_y + row) * src_width + src_x + col;
+            let dest_index: i32 =(y + row) * dst.width + x + col;
+            let pixel: i32 = src[source_index];
+            let alpha: i32 = pixel & 255;
+            if (alpha == 255 && opacity >= 255) {
+                dst.pixels[dest_index] = pixel;
+            } else if (alpha > 0) {
+                dst.pixels[dest_index] = surface_over(dst.pixels[dest_index], pixel, opacity);
+            }
+        }
+    }
+}
+
+function surface_blit(dst: Surface2D<N>, src: i32[], src_width: i32, src_height: i32, x: i32, y: i32, opacity: i32): void {
+    surface_blit_rect(dst, src, src_width, src_height, 0, 0, src_width, src_height, x, y, opacity);
+}
+
+// One edge per recipe input. Collect parent keys only when a recipe changes,
+// never on a warm draw. A key may feed several parents or a shared ancestor.
+struct SurfaceDependencies<N: i32> {
+    count: i32;
+    child: i32[N];
+    parent: i32[N];
+    affected: i32[N];
+}
+
+function link_surface(self: SurfaceDependencies<N>, child: i32, parent: i32): bool {
+    if (child == parent) {
+        return false;
+    }
+    for (let i: i32 = 0; i < self.count; i += 1) {
+        if (self.child[i] == child && self.parent[i] == parent) {
+            return true;
+        }
+    }
+    if (self.count >= N) {
+        return false;
+    }
+    self.child[self.count] = child;
+    self.parent[self.count] = parent;
+    self.count += 1;
+    return true;
+}
+
+// Forget the old inputs before redefining a composite.
+function unlink_inputs(self: SurfaceDependencies<N>, parent: i32): void {
+    let kept: i32 = 0;
+    for (let i: i32 = 0; i < self.count; i += 1) {
+        if (self.parent[i] != parent) {
+            self.child[kept] = self.child[i];
+            self.parent[kept] = self.parent[i];
+            kept += 1;
+        }
+    }
+    self.count = kept;
+}
+
+// Invalidate the changed key itself and affected[0..result] in the caller.
+// Each unique parent needs an edge, so N entries suffice even with cycles.
+function collect_parents(self: SurfaceDependencies<N>, key: i32): i32 {
+    let found: i32 = 0;
+    let current: i32 = key;
+    for (let step: i32 = 0; step <= found; step += 1) {
+        if (step > 0) {
+            current = self.affected[step - 1];
+        }
+        for (let i: i32 = 0; i < self.count; i += 1) {
+            if (self.child[i] == current && self.parent[i] != key) {
+                let seen: bool = false;
+                for (let j: i32 = 0; j < found; j += 1) {
+                    if (self.affected[j] == self.parent[i]) {
+                        seen = true;
+                    }
+                }
+                if (!seen) {
+                    self.affected[found] = self.parent[i];
+                    found += 1;
+                }
+            }
+        }
+    }
+    return found;
+}
