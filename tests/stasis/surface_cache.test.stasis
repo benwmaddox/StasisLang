@@ -1,0 +1,167 @@
+import "../../src/stdlib/surface_cache.stasis";
+
+global surface_test_cache: SurfaceCache<3>;
+
+function surface_test_reset(generation: i32, builds: i32, pixels: i32): void {
+    surface_test_cache.start_pass(-1, 0, 0);
+    surface_test_cache.start_pass(generation, builds, pixels);
+}
+
+test `surface cache reuses keys including zero and negative keys`(): bool {
+    surface_test_reset(1, 3, 100);
+    let zero_slot: i32 = surface_test_cache.reserve(0, 10);
+    if (zero_slot < 0) {
+        return false;
+    }
+    surface_test_cache.finish(true);
+    let negative_slot: i32 = surface_test_cache.reserve(-7, 20);
+    if (negative_slot < 0 || negative_slot == zero_slot) {
+        return false;
+    }
+    surface_test_cache.finish(true);
+    surface_test_cache.start_pass(1, 3, 100);
+    if (surface_test_cache.lookup(0) != zero_slot || surface_test_cache.lookup(-7) != negative_slot) {
+        return false;
+    }
+    return surface_test_cache.lookup(99) == -1 && surface_test_cache.hits == 2 && surface_test_cache.misses == 1;
+}
+
+test `surface cache evicts the least recently used unpinned key`(): bool {
+    surface_test_reset(2, 4, 100);
+    let first: i32 = surface_test_cache.reserve(11, 10);
+    surface_test_cache.finish(true);
+    let second: i32 = surface_test_cache.reserve(22, 10);
+    surface_test_cache.finish(true);
+    let third: i32 = surface_test_cache.reserve(33, 10);
+    surface_test_cache.finish(true);
+    if (first < 0 || second < 0 || third < 0) {
+        return false;
+    }
+    surface_test_cache.start_pass(2, 4, 100);
+    if (surface_test_cache.lookup(11) != first) {
+        return false;
+    }
+    let replacement: i32 = surface_test_cache.reserve(44, 10);
+    if (replacement != second) {
+        return false;
+    }
+    surface_test_cache.finish(true);
+    return surface_test_cache.evictions == 1 && surface_test_cache.lookup(22) == -1 && surface_test_cache.lookup(11) == first && surface_test_cache.lookup(33) == third && surface_test_cache.lookup(
+        44
+    ) == replacement;
+}
+
+test `surface cache protects every key used in the current frame`(): bool {
+    surface_test_reset(3, 4, 100);
+    let first: i32 = surface_test_cache.reserve(1, 10);
+    surface_test_cache.finish(true);
+    let second: i32 = surface_test_cache.reserve(2, 10);
+    surface_test_cache.finish(true);
+    let third: i32 = surface_test_cache.reserve(3, 10);
+    surface_test_cache.finish(true);
+    if (first < 0 || second < 0 || third < 0 || surface_test_cache.reserve(4, 10) != -1) {
+        return false;
+    }
+    surface_test_cache.start_pass(3, 4, 100);
+    if (surface_test_cache.lookup(1) != first || surface_test_cache.lookup(2) != second || surface_test_cache.lookup(3) != third) {
+        return false;
+    }
+    if (surface_test_cache.reserve(4, 10) != -1) {
+        return false;
+    }
+    surface_test_cache.start_pass(3, 4, 100);
+    let replacement: i32 = surface_test_cache.reserve(4, 10);
+    if (replacement < 0) {
+        return false;
+    }
+    surface_test_cache.finish(true);
+    return surface_test_cache.lookup(4) == replacement;
+}
+
+test `surface cache failed builds preserve the displaced key and consume budget`(): bool {
+    surface_test_reset(4, 3, 100);
+    let first: i32 = surface_test_cache.reserve(1, 10);
+    surface_test_cache.finish(true);
+    let second: i32 = surface_test_cache.reserve(2, 10);
+    surface_test_cache.finish(true);
+    let third: i32 = surface_test_cache.reserve(3, 10);
+    surface_test_cache.finish(true);
+    if (first < 0 || second < 0 || third < 0) {
+        return false;
+    }
+    surface_test_cache.start_pass(4, 1, 20);
+    let replacement: i32 = surface_test_cache.reserve(4, 20);
+    if (replacement < 0) {
+        return false;
+    }
+    surface_test_cache.finish(false);
+    if (surface_test_cache.reserve(5, 1) != -1) {
+        return false;
+    }
+    return surface_test_cache.builds == 1 && surface_test_cache.used_pixels == 20 && surface_test_cache.evictions == 0 && surface_test_cache.lookup(1) == first && surface_test_cache.lookup(
+        2
+    ) == second && surface_test_cache.lookup(3) == third && surface_test_cache.lookup(4) == -1;
+}
+
+test `surface cache enforces pixel limits and rejects invalid reservations`(): bool {
+    surface_test_reset(5, 2, 10);
+    if (surface_test_cache.reserve(1, 0) != -1 || surface_test_cache.reserve(1, -1) != -1 || surface_test_cache.reserve(1, 11) != -1) {
+        return false;
+    }
+    let first: i32 = surface_test_cache.reserve(1, 6);
+    if (first < 0 || surface_test_cache.reserve(2, 1) != -1) {
+        return false;
+    }
+    surface_test_cache.finish(true);
+    if (surface_test_cache.reserve(2, 5) != -1) {
+        return false;
+    }
+    let second: i32 = surface_test_cache.reserve(2, 4);
+    if (second < 0) {
+        return false;
+    }
+    surface_test_cache.finish(true);
+    return surface_test_cache.builds == 2 && surface_test_cache.used_pixels == 10 && surface_test_cache.reserve(3, 1) == -1 && surface_test_cache.deferred > 0;
+}
+
+test `surface cache invalidation and generation changes discard mappings`(): bool {
+    surface_test_reset(6, 3, 100);
+    let first: i32 = surface_test_cache.reserve(1, 10);
+    surface_test_cache.finish(true);
+    let second: i32 = surface_test_cache.reserve(2, 10);
+    surface_test_cache.finish(true);
+    if (first < 0 || second < 0) {
+        return false;
+    }
+    surface_test_cache.start_pass(6, 3, 100);
+    surface_test_cache.invalidate(1);
+    if (surface_test_cache.lookup(1) != -1 || surface_test_cache.lookup(2) != second) {
+        return false;
+    }
+    surface_test_cache.start_pass(7, 3, 100);
+    if (surface_test_cache.hits != 0 || surface_test_cache.misses != 0 || surface_test_cache.builds != 0 || surface_test_cache.used_pixels != 0) {
+        return false;
+    }
+    return surface_test_cache.lookup(1) == -1 && surface_test_cache.lookup(2) == -1;
+}
+
+global surface_single: SurfaceCache<1>;
+
+test `invalidating a drawn key cannot recycle its sprite until the next pass`(): bool {
+    surface_single.start_pass(10, 2, 20);
+    if (surface_single.reserve(10, 8) != 0) {
+        return false;
+    }
+    surface_single.finish(true);
+    surface_single.invalidate(10);
+    if (surface_single.lookup(10) >= 0 || surface_single.reserve(11, 8) >= 0) {
+        return false;
+    }
+    surface_single.start_pass(10, 1, 20);
+    if (surface_single.reserve(11, 8) != 0) {
+        return false;
+    }
+    surface_single.finish(true);
+    surface_single.start_pass(10, 0, 20);
+    return surface_single.reserve(12, 8) == -1 && surface_single.deferred == 1 && surface_single.lookup(11) == 0;
+}

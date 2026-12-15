@@ -234,6 +234,9 @@ Tests use the same compiler and JIT path as programs, so they exercise language 
 The optional [`rig2d` standard-library module](docs/rig2d.md) provides bounded,
 renderer-independent forward kinematics for rigid cutout characters and articulated props.
 
+The optional [surface cache](docs/surface_cache.md) reuses procedural sprites
+across placements and limits how many pixels a game paints per pass.
+
 ## The Everyday Workflow
 
 Create a project and enter it:
