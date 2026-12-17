@@ -85,6 +85,14 @@ pointer with `primary_pointer_index()`: the first newly pressed slot wins,
 then the first held or just released slot, then slot 0 when the host reported
 any slots; an empty frame returns -1. Check for -1 before indexing.
 
+On Web, a canceled contact or lost pointer capture disappears from the
+snapshot without a release edge. Discard an active gesture if its pointer
+disappears without `went_up`. If a new contact starts before the next tick,
+the host delivers its press after the empty cancellation snapshot.
+Refitting the canvas also remaps a stationary held pointer to the new
+logical coordinates. Only physical pointer motion contributes to the
+logical deltas.
+
 For input bindings that need a few fields, use direct queries such as
 `host_pointer_went_down(0)` and `host_pointer_x_logical(0)`. Pair these with
 `frame.refresh_without_input()` when you also need display or timing data.
