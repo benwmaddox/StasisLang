@@ -4,6 +4,8 @@
   // Direct consumers of this source (including the playground) keep the defaults.
   const RELEASE_WEB_HOST = false;
   const WEB_REPLAY_RUNTIME = true;
+  const WEB_PORTAL_RUNTIME = true;
+  const WEB_COMMAND_BUFFER = true;
   const canvas = document.getElementById("stasis-canvas");
   const hud = RELEASE_WEB_HOST ? null : document.getElementById("stasis-hud");
   const performanceHudQueryEnabled = () => {
@@ -24,10 +26,10 @@
   const errorBox = document.getElementById("stasis-error");
   const loadingBox = document.getElementById("stasis-loading");
   const loadingStatus = document.getElementById("stasis-loading-status");
-  const adControls = document.getElementById("stasis-ad-controls");
-  const adWatchButton = document.getElementById("stasis-ad-watch");
-  const adCancelButton = document.getElementById("stasis-ad-cancel");
-  const adStatus = document.getElementById("stasis-ad-status");
+  const adControls = WEB_PORTAL_RUNTIME && document.getElementById("stasis-ad-controls");
+  const adWatchButton = WEB_PORTAL_RUNTIME && document.getElementById("stasis-ad-watch");
+  const adCancelButton = WEB_PORTAL_RUNTIME && document.getElementById("stasis-ad-cancel");
+  const adStatus = WEB_PORTAL_RUNTIME && document.getElementById("stasis-ad-status");
   const setLoading = (message, state = "loading") => {
     if (!loadingBox) return;
     if (loadingStatus) loadingStatus.textContent = message;
@@ -179,11 +181,11 @@
     });
   }
   const AD_STATE_FAILED = 4;
-  const AD_PROVIDERS = new Set(["crazygames", "gamemonetize", "gamedistribution", "poki"]);
-  const portalProfile = game.portal && typeof game.portal === "object" ? game.portal : { provider: "none" };
-  const portalProvider = typeof portalProfile.provider === "string" && AD_PROVIDERS.has(portalProfile.provider)
+  const AD_PROVIDERS = WEB_PORTAL_RUNTIME && new Set(["crazygames", "gamemonetize", "gamedistribution", "poki"]);
+  const portalProfile = WEB_PORTAL_RUNTIME && (game.portal && typeof game.portal === "object" ? game.portal : { provider: "none" });
+  const portalProvider = WEB_PORTAL_RUNTIME && typeof portalProfile.provider === "string" && AD_PROVIDERS.has(portalProfile.provider)
     ? portalProfile.provider : "none";
-  const unavailableAdLifecycle = Object.freeze({
+  const unavailableAdLifecycle = WEB_PORTAL_RUNTIME && Object.freeze({
     request: () => 0,
     poll: () => AD_STATE_FAILED,
     gameplayBlocked: () => 0,
@@ -233,7 +235,7 @@
     if (!currentAdGesture && gesture?.visible === false) setAdStatus(gesture.message || "");
     else if (currentAdGesture) setAdStatus(gesture.message || "Use a mouse or touch to start this ad.");
   };
-  adWatchButton?.addEventListener("pointerup", event => {
+  WEB_PORTAL_RUNTIME && adWatchButton?.addEventListener("pointerup", event => {
     const activate = currentAdGesture?.activate;
     if (typeof activate !== "function") return;
     try {
@@ -243,12 +245,12 @@
     }
     catch (error) { setAdStatus(`Ad could not start. ${String(error?.message || error)}`); }
   });
-  adWatchButton?.addEventListener("click", event => {
+  WEB_PORTAL_RUNTIME && adWatchButton?.addEventListener("click", event => {
     if (event.detail === 0 && currentAdGesture) {
       setAdStatus("This portal requires a mouse or touch release to start the ad. You can cancel it with the button below.");
     }
   });
-  adCancelButton?.addEventListener("click", () => {
+  WEB_PORTAL_RUNTIME && adCancelButton?.addEventListener("click", () => {
     try { currentAdGesture?.cancel?.(); }
     catch (error) { setAdStatus(`Ad request could not be canceled. ${String(error?.message || error)}`); }
   });
@@ -2474,7 +2476,7 @@
       if (resumeToken === audioLifecycleResumeToken) audioLifecycleResumeInFlight = false;
     });
   };
-  setAdAudioPauseReason = paused => setAudioLifecycleReason("ad", Boolean(paused));
+  if (WEB_PORTAL_RUNTIME) setAdAudioPauseReason = paused => setAudioLifecycleReason("ad", Boolean(paused));
   const enableWebAudio = (userGesture = false) => {
     if (audioLifecycleReasons.size > 0) {
       if (audioContext?.state === "running") {
@@ -2714,12 +2716,12 @@
     stasis_jit_sys_memmove_f32: sysMemcpyF32,
     reject_code_swap: () => { throw new Error("candidate rejected code swap"); },
     stasis_jit_reject_code_swap: () => { throw new Error("candidate rejected code swap"); },
-    stasis_jit_ad_request: kind => callAdNumber("request", 0, kind | 0),
-    stasis_jit_ad_poll: handle => callAdNumber("poll", AD_STATE_FAILED, handle | 0),
-    stasis_jit_ad_gameplay_blocked: () => callAdNumber("gameplayBlocked", 0) ? 1 : 0,
-    stasis_jit_ad_take_reward: handle => callAdNumber("takeReward", 0, handle | 0) ? 1 : 0,
-    stasis_jit_ad_release: handle => callAdVoid("release", handle | 0),
-    stasis_jit_portal_lifecycle: event => callAdVoid("lifecycle", event | 0),
+    stasis_jit_ad_request: kind => WEB_PORTAL_RUNTIME ? callAdNumber("request", 0, kind | 0) : 0,
+    stasis_jit_ad_poll: handle => WEB_PORTAL_RUNTIME ? callAdNumber("poll", AD_STATE_FAILED, handle | 0) : AD_STATE_FAILED,
+    stasis_jit_ad_gameplay_blocked: () => WEB_PORTAL_RUNTIME && callAdNumber("gameplayBlocked", 0) ? 1 : 0,
+    stasis_jit_ad_take_reward: handle => WEB_PORTAL_RUNTIME && callAdNumber("takeReward", 0, handle | 0) ? 1 : 0,
+    stasis_jit_ad_release: handle => { if (WEB_PORTAL_RUNTIME) callAdVoid("release", handle | 0); },
+    stasis_jit_portal_lifecycle: event => { if (WEB_PORTAL_RUNTIME) callAdVoid("lifecycle", event | 0); },
     // @stasis-feature network begin
     stasis_web_network_supported: () => typeof WebSocket === "function" ? 1 : 0,
     stasis_web_network_connect: networkConnect,
@@ -2731,17 +2733,17 @@
     stasis_web_network_last_sequence: () => networkClient.lastSequence,
     // @stasis-feature network end
     // @stasis-import web_input_axis begin
-    web_input_axis: () => isAdGameplayBlocked() ? 0
+    web_input_axis: () => WEB_PORTAL_RUNTIME && isAdGameplayBlocked() ? 0
       : (keys.has("ArrowRight") || keys.has("KeyD") ? 1 : 0) - (keys.has("ArrowLeft") || keys.has("KeyA") ? 1 : 0),
     // @stasis-import web_input_axis end
     // @stasis-import web_input_fire begin
-    web_input_fire: () => !isAdGameplayBlocked() && (keys.has("Space") || (pointer.down && !pointer.cancelPending)) ? 1 : 0,
+    web_input_fire: () => !(WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) && (keys.has("Space") || (pointer.down && !pointer.cancelPending)) ? 1 : 0,
     // @stasis-import web_input_fire end
     // @stasis-import web_pointer_x begin
-    web_pointer_x: () => isAdGameplayBlocked() ? 0 : pointer.x | 0,
+    web_pointer_x: () => WEB_PORTAL_RUNTIME && isAdGameplayBlocked() ? 0 : pointer.x | 0,
     // @stasis-import web_pointer_x end
     // @stasis-import web_pointer_down begin
-    web_pointer_down: () => !isAdGameplayBlocked() && pointer.down && !pointer.cancelPending ? 1 : 0,
+    web_pointer_down: () => !(WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) && pointer.down && !pointer.cancelPending ? 1 : 0,
     // @stasis-import web_pointer_down end
     // @stasis-import stasis_jit_open_external_url begin
     stasis_jit_open_external_url: openExternalUrl,
@@ -3422,7 +3424,7 @@
     if (event.persisted) setAudioLifecycleReason("pagehide", false);
   });
   // @stasis-feature audio end
-  addEventListener("pagehide", event => {
+  if (WEB_PORTAL_RUNTIME) addEventListener("pagehide", event => {
     if (event.persisted) return;
     callAdVoid("dispose");
     adLifecycle = unavailableAdLifecycle;
@@ -4252,7 +4254,10 @@
   function executeCommands() {
     const frameCommands = commands.splice(0, commands.length);
     try {
-      executeStasisBuffer(frameCommands);
+      if (WEB_COMMAND_BUFFER) executeStasisBuffer(frameCommands);
+      else if ((game.renderContractVersion ?? GFX_CMD_LEGACY_VERSION) === GFX_CMD_LEGACY_VERSION) {
+        replayLegacyOnlyFrame(frameCommands);
+      }
     } finally {
       finishFrameTextPreparation();
     }
@@ -4836,8 +4841,8 @@
       if (inputSlots.bulkPointerF32) f32.fill(0, 0, hostPointerF32End);
       for (let i = 0; i < zeroF32.length; i++) f32[zeroF32[i]] = 0;
     }
-    const gameplayBlocked = isAdGameplayBlocked();
-    if (gameplayBlocked) clearAdGameplayInput();
+    const gameplayBlocked = WEB_PORTAL_RUNTIME && isAdGameplayBlocked();
+    if (WEB_PORTAL_RUNTIME && gameplayBlocked) clearAdGameplayInput();
     // A held pointer stays at its browser position when the canvas is refitted.
     // Preserve the event-time coordinates of an unconsumed press or release.
     if ((pointer.hover || pointer.down) && !pointer.wentDown && !pointer.wentUp) {
@@ -5261,7 +5266,7 @@
       event.preventDefault();
       return;
     }
-    if (isAdGameplayBlocked()) {
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) {
       clearAdGameplayInput();
       if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(event.code)) event.preventDefault();
       return;
@@ -5277,11 +5282,11 @@
   });
   addEventListener("keyup", event => {
     if (keys.delete(event.code)) updateHeldScancode(event.code, -1);
-    if (isAdGameplayBlocked()) clearAdGameplayInput();
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) clearAdGameplayInput();
     void applyFullscreenGesture();
   });
   canvas.addEventListener("pointermove", event => {
-    if (isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
     if (pointer.down && (event.pointerId | 0) !== pointer.id) return;
     updatePointer(event);
   });
@@ -5289,7 +5294,7 @@
   addEventListener("pointerdown", () => { void enableWebAudio(true); }, { passive: true });
   // @stasis-feature audio end
   canvas.addEventListener("pointerdown", event => {
-    if (isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
     updatePointer(event);
     if (!pointer.down) markExternalActionGesture();
     pointer.down = true;
@@ -5299,7 +5304,7 @@
   });
   canvas.addEventListener("pointerleave", () => { pointer.hover = false; });
   canvas.addEventListener("pointerup", event => {
-    if (isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
     if (!pointer.down || (event.pointerId | 0) !== pointer.id) return;
     updatePointer(event);
     pointer.down = false;
@@ -5354,8 +5359,10 @@
       if (!getGpuBatcher()) {
         throw activeGpuErrors.get("renderer") || new Error("WebGL2 is required by the Stasis Web renderer");
       }
-      await initializeAdLifecycle();
-      callAdVoid("resetGuest");
+      if (WEB_PORTAL_RUNTIME) {
+        await initializeAdLifecycle();
+        callAdVoid("resetGuest");
+      }
       if (playgroundEnabled) {
         instance = await initializePlayground(playgroundBoot);
       } else {

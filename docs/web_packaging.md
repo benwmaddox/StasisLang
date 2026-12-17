@@ -325,6 +325,11 @@ and after JavaScript minification and metadata projection. Gzip measurements use
 level 9 with an mtime of zero. Network guest bundles embed the exact final
 `game.js` bytes written beside the bundle.
 
+Release packages with portal profile `none` omit the portal adapter code from
+`game.js`. Reachable guest ad imports still return the unavailable result.
+Release packages missing either of the required shared graphics buffers omit
+the command decoder and retain the direct WebGL drawing path.
+
 The visible canvas is WebGL2-only. Sprites, host-private solid texels, lines,
 and prepared text textures use one instanced textured-quad path; logical clips
 map to GL scissors and compatible adjacent sprite/solid commands retain exact
@@ -339,12 +344,10 @@ release export names remain in the Wasm export section while `wasm-opt` may disc
 custom name section. Called overload families that cannot be selected from HIR identity still fail
 with deterministic diagnostics.
 
-Web packaging carries the reachable Wasm import set into host linking. Scalar games that use only
-the direct canvas/math/print bridge receive a small generated JavaScript host containing exactly
-those imported functions. Games using the shared graphics buffers retain the full renderer, while
-audio declarations, helpers, imports, and the sound-unlock UI are removed unless a reachable
-function imports audio. JIT and AOT continue to use the same function-reachability closure before
-backend emission, so unreachable Stasis functions are excluded consistently across targets.
+Web packaging carries the reachable Wasm import set into host linking and retains the bridge
+functions required by the game. It omits audio declarations, helpers, imports, and the sound-unlock
+UI unless a reachable function imports audio. JIT and AOT both compute function reachability
+before backend emission, so unreachable Stasis functions are excluded consistently across targets.
 
 `samples/web_export_smoke` is the end-to-end acceptance project. It verifies compiled movement,
 keyboard and pointer input, Canvas rendering, a Stasis-triggered WebAudio tone, the performance HUD,
