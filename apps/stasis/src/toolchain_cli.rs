@@ -6959,6 +6959,8 @@ fn macos_app_bundle_for_executable(linked_output: &Path) -> Result<PathBuf, Stri
 }
 
 const WEB_INDEX_HTML: &str = include_str!("../../../runtime/web/index.html");
+const WEB_PORTAL_CSS: &str = include_str!("../../../runtime/web/portal.css");
+const WEB_PORTAL_CONTROLS: &str = include_str!("../../../runtime/web/portal_controls.html");
 const WEB_RUNTIME_JS: &str = include_str!("../../../runtime/web/game.js");
 const WEB_AD_LIFECYCLE_JS: &str = include_str!("../../../runtime/web/ad_lifecycle.js");
 const WEB_REPLAY_CONTROLLER_JS: &str = include_str!("../../../runtime/web/replay_controller.mjs");
@@ -7719,9 +7721,11 @@ fn package_web_workspace_with_portal(
         } else {
             release_web_asset_metadata(&audit_asset_metadata)
         };
-        let mut runtime_config = web_runtime_config(workspace, &process, development_build);
+        let mut runtime_config =
+            web_runtime_config(workspace, &process, development_build, replay_enabled);
+        let portal_enabled = portal_profile.provider != WebPortalProvider::None;
         runtime_config["portal"] = json!(portal_profile);
-        if portal_profile.provider == WebPortalProvider::None {
+        if !portal_enabled {
             runtime_config
                 .as_object_mut()
                 .expect("generated Web runtime config object")
@@ -7759,7 +7763,7 @@ fn package_web_workspace_with_portal(
             network_runtime_imported,
             development_build,
             replay_enabled,
-            portal_profile.provider != WebPortalProvider::None,
+            portal_enabled,
         )?
         .replace("__STASIS_WASM_URL__", &wasm_url)
         .replace("__STASIS_WASM_BYTES__", &wasm.bytes.len().to_string());
@@ -7868,6 +7872,7 @@ fn package_web_workspace_with_portal(
         let web_index = web_index_html_with_script(
             &workspace.manifest.name,
             development_build,
+            portal_enabled,
             loading_font_url.as_deref(),
             workspace.manifest.web.as_ref().and_then(|web| web.viewport),
             &game_url,
@@ -8075,12 +8080,20 @@ fn web_index_html(
     loading_font: Option<&str>,
     viewport: Option<WebViewportManifest>,
 ) -> String {
-    web_index_html_with_script(title, development_build, loading_font, viewport, "game.js")
+    web_index_html_with_script(
+        title,
+        development_build,
+        false,
+        loading_font,
+        viewport,
+        "game.js",
+    )
 }
 
 fn web_index_html_with_script(
     title: &str,
     development_build: bool,
+    portal_enabled: bool,
     loading_font: Option<&str>,
     viewport: Option<WebViewportManifest>,
     game_script: &str,
@@ -8118,6 +8131,22 @@ fn web_index_html_with_script(
         })
         .unwrap_or_else(|| (String::new(), String::new()));
     WEB_INDEX_HTML
+        .replace(
+            "    /* __STASIS_PORTAL_CSS__ */",
+            if portal_enabled {
+                WEB_PORTAL_CSS.trim_end()
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "    <!-- __STASIS_PORTAL_CONTROLS__ -->",
+            if portal_enabled {
+                WEB_PORTAL_CONTROLS.trim_end()
+            } else {
+                ""
+            },
+        )
         .replace("__STASIS_GAME_TITLE__", title)
         .replace("__STASIS_PERFORMANCE_HUD_STYLE__", hud_style)
         .replace("__STASIS_PERFORMANCE_HUD__", hud)
@@ -8267,6 +8296,7 @@ fn web_runtime_config(
     workspace: &Workspace,
     process: &WasmProcess,
     development_build: bool,
+    replay_enabled: bool,
 ) -> Value {
     let string_literal_table = process
         .string_literal_metadata()
@@ -8303,14 +8333,23 @@ fn web_runtime_config(
         };
         has("gfx_cmd_construction_reset") && has("gfx_cmd_construction_finish")
     }) as u8;
-    let mut replay_compatibility = process
-        .program_snapshot()
-        .map(|snapshot| snapshot.replay_compatibility());
-    if process.replay_state_snapshot_supported() {
-        if let Some(compatibility) = replay_compatibility.as_mut() {
-            compatibility.state_snapshot.support = "canonical_bytes".to_string();
+    let replay_compatibility = process.program_snapshot().map(|snapshot| {
+        let mut compatibility = snapshot.replay_compatibility();
+        if development_build || replay_enabled {
+            if process.replay_state_snapshot_supported() {
+                compatibility.state_snapshot.support = "canonical_bytes".to_string();
+            }
+            json!(compatibility)
+        } else {
+            // observedInputSlots uses these fields for the live host frame.
+            json!({
+                "schema": compatibility.schema,
+                "host_frame_schema_version": compatibility.host_frame_schema_version,
+                "observed_i32": compatibility.observed_i32,
+                "observed_f32": compatibility.observed_f32,
+            })
         }
-    }
+    });
     let mut config = json!({
         "name": workspace.manifest.name,
         // Static literal payloads live in the Wasm UTF-8 table.  Keep an
@@ -14685,15 +14724,22 @@ mod tests {
         }
         process.compile().expect("compile web sample");
 
-        let release = web_runtime_config(&workspace, &process, false);
+        let release = web_runtime_config(&workspace, &process, false, false);
+        let replay_release = web_runtime_config(&workspace, &process, false, true);
+        let development = web_runtime_config(&workspace, &process, true, false);
+        let full_replay = &replay_release["replayCompatibility"];
+        assert_eq!(full_replay["schema"], "stasis.replay_compatibility.v1");
+        assert_eq!(full_replay["support"], "metadata_only");
+        assert_eq!(full_replay["state_snapshot"]["support"], "canonical_bytes");
+        assert_eq!(&development["replayCompatibility"], full_replay);
         assert_eq!(
-            release["replayCompatibility"]["schema"],
-            "stasis.replay_compatibility.v1"
-        );
-        assert_eq!(release["replayCompatibility"]["support"], "metadata_only");
-        assert_eq!(
-            release["replayCompatibility"]["state_snapshot"]["support"],
-            "canonical_bytes"
+            release["replayCompatibility"],
+            json!({
+                "schema": full_replay["schema"],
+                "host_frame_schema_version": full_replay["host_frame_schema_version"],
+                "observed_i32": full_replay["observed_i32"],
+                "observed_f32": full_replay["observed_f32"],
+            })
         );
         // Text runs pass field addresses, so no struct view table ships.
         assert!(release.get("views").is_none());
@@ -14711,7 +14757,6 @@ mod tests {
         // The host reads exported Wasm globals or memory offsets, never a globals table.
         assert!(release.get("globals").is_none());
 
-        let development = web_runtime_config(&workspace, &process, true);
         assert!(development.get("views").is_none());
         assert!(development.get("globals").is_none());
         assert!(development.get("memory").is_some());
@@ -14743,7 +14788,7 @@ mod tests {
         assert!(!process.imported_symbols().contains("sys_memcpy_u8"));
         assert!(process.copies_bytes());
 
-        let release = web_runtime_config(&workspace, &process, false);
+        let release = web_runtime_config(&workspace, &process, false, false);
         let memory = release["memory"].as_object().expect("release memory");
         for path in ["source", "destination", "scratch"] {
             let layout = memory
@@ -14847,7 +14892,7 @@ mod tests {
             .imported_symbols()
             .contains("stasis_jit_text_run_replace"));
 
-        let release = web_runtime_config(&workspace, &process, false);
+        let release = web_runtime_config(&workspace, &process, false, false);
         assert_eq!(release["memory"]["text"]["byte_backed"], json!(true));
     }
 
@@ -14866,7 +14911,7 @@ mod tests {
             .imported_symbols()
             .contains("stasis_jit_open_external_url"));
 
-        let release = web_runtime_config(&workspace, &process, false);
+        let release = web_runtime_config(&workspace, &process, false, false);
         assert_eq!(release["memory"]["url"]["byte_backed"], json!(true));
         let runtime = link_web_runtime(&process, false, false, false, false, false)
             .expect("link Web runtime");
@@ -14917,7 +14962,7 @@ mod tests {
         assert!(process.imported_symbols().contains("sys_memcpy_i32"));
         assert!(process.imported_symbols().contains("sys_memcpy_f32"));
 
-        let release = web_runtime_config(&workspace, &process, false);
+        let release = web_runtime_config(&workspace, &process, false, false);
         let memory = release["memory"].as_object().expect("release memory");
         for (paths, type_id) in [
             (
