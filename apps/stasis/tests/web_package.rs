@@ -96,6 +96,17 @@ fn stamp() -> u128 {
         .as_nanos()
 }
 
+fn inline_viewport_script(index: &str) -> &str {
+    let (_, rest) = index
+        .split_once("<script>")
+        .expect("inline viewport script");
+    let (script, after) = rest
+        .split_once("</script>")
+        .expect("end of inline viewport script");
+    assert!(!after.contains("<script>"), "duplicate inline script");
+    script.trim()
+}
+
 fn package_with_mode(workspace: &Path, relative_output: &Path, development: bool) -> PathBuf {
     let output = workspace.join(relative_output);
     let mut command = Command::new(env!("CARGO_BIN_EXE_stasis"));
@@ -692,21 +703,28 @@ fn web_package_contains_runnable_static_bundle_without_standalone_html() {
     }
     assert_eq!(index.matches("100svh").count(), 1);
     assert_eq!(index.matches("100dvh").count(), 1);
-    assert_eq!(index.matches("<script>\n    (() => {").count(), 1);
+    let viewport_script = inline_viewport_script(&index);
+    assert_eq!(viewport_script.lines().count(), 1);
+    assert_eq!(viewport_script.matches("STASIS_REFIT_VIEWPORT").count(), 1);
+    assert_eq!(viewport_script.matches("stasis-viewport-extent").count(), 1);
+    for (event, expected_count) in [("resize", 2), ("orientationchange", 1)] {
+        let count: usize = ['"', '\'', '`']
+            .iter()
+            .map(|quote| {
+                viewport_script
+                    .matches(&format!("addEventListener({quote}{event}{quote},"))
+                    .count()
+            })
+            .sum();
+        assert_eq!(count, expected_count, "{event} viewport handlers");
+    }
     assert_eq!(
-        index
-            .matches("      addEventListener(\"resize\", fit)")
+        viewport_script
+            .matches("visualViewport.addEventListener")
             .count(),
-        1
+        2
     );
-    assert_eq!(
-        index
-            .matches("      addEventListener(\"orientationchange\", fit)")
-            .count(),
-        1
-    );
-    assert_eq!(index.matches("visualViewport.addEventListener").count(), 2);
-    assert_eq!(index.matches("new MutationObserver(fit)").count(), 1);
+    assert_eq!(viewport_script.matches("new MutationObserver(").count(), 1);
     assert!(!index.contains("stasis-audio"));
     assert!(!index.contains("Enable sound"));
     for expected in [
@@ -734,10 +752,8 @@ fn web_package_contains_runnable_static_bundle_without_standalone_html() {
         "getGpuBatcher",
         "drawArraysInstanced",
         "drawSprites",
-        "atlasByResource",
         "atlasPages",
         "atlasUploadBytes",
-        "performanceBackend",
         "getContext",
         "WebGL2 is required by the Stasis Web renderer",
         "host_i32",
@@ -1366,10 +1382,10 @@ fn existing_windows_game_packages_command_buffers_sprites_and_font_for_web() {
         "stasis_jit_gfx_cache_text",
         "sysMemcpyI32",
         "sysMemcpyF32",
-        "pointerCount",
         "pointerleave",
         "pointerup",
         "pointercancel",
+        "lostpointercapture",
     ] {
         assert!(
             runtime.contains(expected),
@@ -1608,7 +1624,7 @@ fn web_packages_keep_gl_error_polling_only_for_targeted_gpu_operations() {
         let runtime = fs::read_to_string(output.join("game.js")).expect("read packaged runtime");
 
         assert_eq!(
-            runtime.matches("gl.getError()").count(),
+            runtime.matches(".getError()").count(),
             2,
             "ordinary draw paths must not add WebGL error polls (development={development})"
         );
@@ -1672,6 +1688,10 @@ fn development_web_package_remains_readable_and_retains_asset_diagnostics() {
     assert!(runtime.contains("const canvas = document.getElementById"));
     assert!(runtime.contains("const rasterSprite = async request =>"));
     assert!(runtime.lines().count() > 1000);
+    let viewport_script = inline_viewport_script(&index);
+    assert!(viewport_script.lines().count() > 20);
+    assert!(viewport_script.contains("addEventListener(\"resize\", fit)"));
+    assert!(viewport_script.contains("new MutationObserver(fit)"));
     for expected in [
         "STASIS_PLAYGROUND_BOOT",
         "initializePlayground",
@@ -2027,8 +2047,7 @@ fn existing_audio_game_packages_wav_and_mp3_for_web_audio() {
         "pageshow",
         "suspendWebAudio",
         "shutdownWebAudio",
-        "pendingAudio",
-        "pendingAudioFrames",
+        "pendingAudioFrameLimit",
         "queuedAudioFrames",
         "allocateAudioVoiceHandle",
         "setAudioVoiceVolumePan",
