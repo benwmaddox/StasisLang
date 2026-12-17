@@ -7759,6 +7759,7 @@ fn package_web_workspace_with_portal(
             network_runtime_imported,
             development_build,
             replay_enabled,
+            portal_profile.provider != WebPortalProvider::None,
         )?
         .replace("__STASIS_WASM_URL__", &wasm_url)
         .replace("__STASIS_WASM_BYTES__", &wasm.bytes.len().to_string());
@@ -8133,6 +8134,7 @@ fn link_web_runtime(
     network_enabled: bool,
     development_build: bool,
     replay_enabled: bool,
+    portal_enabled: bool,
 ) -> Result<String, String> {
     let runtime = strip_web_runtime_feature(WEB_RUNTIME_JS, "audio", audio_enabled);
     let runtime = strip_web_runtime_feature(&runtime, "network", network_enabled);
@@ -8140,10 +8142,23 @@ fn link_web_runtime(
     if development_build {
         return Ok(runtime);
     }
-    let runtime = runtime.replace(
+    let mut runtime = runtime.replace(
         "const RELEASE_WEB_HOST = false;",
         "const RELEASE_WEB_HOST = true;",
     );
+    if !portal_enabled {
+        runtime = runtime.replace(
+            "const WEB_PORTAL_RUNTIME = true;",
+            "const WEB_PORTAL_RUNTIME = false;",
+        );
+    }
+    let memory = process.memory_layout();
+    if !memory.contains_key("gfx_cmd_i32") || !memory.contains_key("gfx_cmd_f32") {
+        runtime = runtime.replace(
+            "const WEB_COMMAND_BUFFER = true;",
+            "const WEB_COMMAND_BUFFER = false;",
+        );
+    }
     Ok(if replay_enabled {
         runtime
     } else {
@@ -14744,8 +14759,8 @@ mod tests {
         }
         assert!(!memory.contains_key("unrelated"));
 
-        let runtime =
-            link_web_runtime(&process, false, false, false, false).expect("link Web runtime");
+        let runtime = link_web_runtime(&process, false, false, false, false, false)
+            .expect("link Web runtime");
         assert!(!runtime.contains("sysMemcpyU8"));
     }
 
@@ -14853,8 +14868,8 @@ mod tests {
 
         let release = web_runtime_config(&workspace, &process, false);
         assert_eq!(release["memory"]["url"]["byte_backed"], json!(true));
-        let runtime =
-            link_web_runtime(&process, false, false, false, false).expect("link Web runtime");
+        let runtime = link_web_runtime(&process, false, false, false, false, false)
+            .expect("link Web runtime");
         assert!(runtime.contains("stasis_jit_open_external_url: openExternalUrl"));
     }
 

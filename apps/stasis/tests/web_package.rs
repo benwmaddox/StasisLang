@@ -1144,6 +1144,8 @@ fn web_package_profiles_cover_all_providers_and_none_without_guest_imports() {
     let none_config = runtime_config(&none_runtime);
     assert_eq!(none_config["portal"]["provider"], "none");
     assert!(none_config.get("adLifecycleUrl").is_none());
+    assert!(!none_runtime.contains("STASIS_AD_LIFECYCLE"));
+    assert!(!none_runtime.contains("initializeAdLifecycle"));
     assert!(!none_output.join("ad_lifecycle.js").exists());
     assert!(!none_output.join("crazygames-upload.zip").exists());
     fs::remove_dir_all(&workspace).expect("clean profile-switch fixture");
@@ -1312,6 +1314,8 @@ fn pong_packages_the_single_webgl2_runtime_with_unused_features_stripped() {
         assert!(!runtime.contains(omitted), "JS retained {omitted}");
     }
     assert!(!runtime.contains("AudioContext"));
+    assert!(!runtime.contains("executeStasisBuffer"));
+    assert!(runtime.contains("clearPhysicalTarget"));
     assert!(runtime.contains("keydown"));
     assert!(runtime.contains("pointerdown"));
     assert!(!index.contains("Enable sound"));
@@ -1379,6 +1383,7 @@ fn existing_windows_game_packages_command_buffers_sprites_and_font_for_web() {
     for expected in [
         "gfx_cmd_i32",
         "gfx_cmd_f32",
+        "executeStasisBuffer",
         "stasis_jit_gfx_cache_text",
         "sysMemcpyI32",
         "sysMemcpyF32",
@@ -1687,6 +1692,8 @@ fn development_web_package_remains_readable_and_retains_asset_diagnostics() {
     assert!(index.contains(&format!(r#"<script src="{game_url}"></script>"#)));
     assert!(runtime.contains("const canvas = document.getElementById"));
     assert!(runtime.contains("const rasterSprite = async request =>"));
+    assert!(runtime.contains("const WEB_COMMAND_BUFFER = true;"));
+    assert!(runtime.contains("const WEB_PORTAL_RUNTIME = true;"));
     assert!(runtime.lines().count() > 1000);
     let viewport_script = inline_viewport_script(&index);
     assert!(viewport_script.lines().count() > 20);
