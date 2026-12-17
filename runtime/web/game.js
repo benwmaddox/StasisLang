@@ -1,14 +1,18 @@
 (() => {
   "use strict";
+  // The packager specializes these literals before minifying release bundles.
+  // Direct consumers of this source (including the playground) keep the defaults.
+  const RELEASE_WEB_HOST = false;
+  const WEB_REPLAY_RUNTIME = true;
   const canvas = document.getElementById("stasis-canvas");
-  const hud = document.getElementById("stasis-hud");
+  const hud = RELEASE_WEB_HOST ? null : document.getElementById("stasis-hud");
   const performanceHudQueryEnabled = () => {
     if (!globalThis.location || typeof globalThis.location.search !== "string"
       || typeof URLSearchParams !== "function") return false;
     const value = new URLSearchParams(globalThis.location.search).get("stasis-hud");
     return ["1", "true", "on"].includes(String(value || "").trim().toLowerCase());
   };
-  let performanceHudVisible = performanceHudQueryEnabled();
+  let performanceHudVisible = hud ? performanceHudQueryEnabled() : false;
   const setPerformanceHudVisible = visible => {
     performanceHudVisible = Boolean(visible);
     if (!hud) return;
@@ -16,7 +20,7 @@
     if (hud.dataset) hud.dataset.visible = String(performanceHudVisible);
     if (typeof hud.setAttribute === "function") hud.setAttribute("aria-hidden", String(!performanceHudVisible));
   };
-  setPerformanceHudVisible(performanceHudVisible);
+  if (hud) setPerformanceHudVisible(performanceHudVisible);
   const errorBox = document.getElementById("stasis-error");
   const loadingBox = document.getElementById("stasis-loading");
   const loadingStatus = document.getElementById("stasis-loading-status");
@@ -93,8 +97,8 @@
   let externalActionGeneration = 0;
   let pendingExternalActionGeneration = 0;
   const commands = [];
-  const playgroundBoot = window.STASIS_PLAYGROUND_BOOT || null;
-  const playgroundEnabled = Boolean(playgroundBoot);
+  const playgroundBoot = RELEASE_WEB_HOST ? null : window.STASIS_PLAYGROUND_BOOT || null;
+  const playgroundEnabled = playgroundBoot !== null;
   let playgroundMetadata = playgroundBoot?.metadata || null;
   let game = playgroundMetadata?.config || window.STASIS_GAME || { strings: {}, memory: {}, assets: {} };
   const hostKeyBase = 32;
@@ -156,12 +160,12 @@
   const playgroundSnapshotScratch = new WeakMap();
   let resolvePlaygroundReady;
   let rejectPlaygroundReady;
-  const playgroundReady = new Promise((resolve, reject) => {
-    resolvePlaygroundReady = resolve;
-    rejectPlaygroundReady = reject;
-  });
-  void playgroundReady.catch(() => {});
   if (playgroundEnabled) {
+    const playgroundReady = new Promise((resolve, reject) => {
+      resolvePlaygroundReady = resolve;
+      rejectPlaygroundReady = reject;
+    });
+    void playgroundReady.catch(() => {});
     window.STASIS_PLAYGROUND = Object.freeze({
       ready: playgroundReady,
       swap: request => queuePlaygroundSwap(request),
@@ -607,8 +611,8 @@
   let worstBrowserReplay = 0;
   let worstFrameWork = 0;
   const PERF_ROLLING_CAPACITY = 1200;
-  const performanceWorstTimes = new Float64Array(PERF_ROLLING_CAPACITY);
-  const performanceWorstValues = Array.from({ length: 5 }, () => new Float64Array(PERF_ROLLING_CAPACITY));
+  const performanceWorstTimes = hud ? new Float64Array(PERF_ROLLING_CAPACITY) : null;
+  const performanceWorstValues = hud ? Array.from({ length: 5 }, () => new Float64Array(PERF_ROLLING_CAPACITY)) : null;
   let performanceWorstNext = 0;
   let performanceWorstCount = 0;
   const recordPerformanceWorst = (now, tick, render, wasm, replay, frameWork) => {
@@ -5334,7 +5338,7 @@
       let replayBytes = null;
       if (replaySource !== null) {
         if (!replaySource) throw new Error("stasis-replay requires a same-origin replay URL");
-        if (!game.replayControllerUrl || !game.replayIdentity || !game.replayCompatibility?.state_snapshot) {
+        if (!WEB_REPLAY_RUNTIME || !game.replayControllerUrl || !game.replayIdentity || !game.replayCompatibility?.state_snapshot) {
           throw new Error("this Web package does not contain replay compatibility metadata");
         }
         replayModule = await import(new URL(game.replayControllerUrl, globalThis.location.href).href);

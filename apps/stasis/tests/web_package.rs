@@ -731,9 +731,6 @@ fn web_package_contains_runnable_static_bundle_without_standalone_html() {
         "dataset.atlasUploadCount",
         "dataset.atlasUploadBytes",
         "dataset.uploadedBytes",
-        "PERF_ROLLING_CAPACITY",
-        "performanceWorstTimes",
-        "recordPerformanceWorst",
         "getGpuBatcher",
         "drawArraysInstanced",
         "drawSprites",
@@ -758,6 +755,19 @@ fn web_package_contains_runnable_static_bundle_without_standalone_html() {
         assert!(
             runtime.contains(expected),
             "missing web runtime data {expected}"
+        );
+    }
+    for omitted in [
+        "STASIS_PLAYGROUND_BOOT",
+        "initializePlayground",
+        "PERF_ROLLING_CAPACITY",
+        "performanceWorstTimes",
+        "recordPerformanceWorst",
+        "createReplayController",
+    ] {
+        assert!(
+            !runtime.contains(omitted),
+            "ordinary release Web runtime retained {omitted}"
         );
     }
     assert!(!runtime.contains("GFX_CMD_V2_VERSION"));
@@ -1299,9 +1309,6 @@ fn pong_packages_the_single_webgl2_runtime_with_unused_features_stripped() {
         "dataset.renderPrepMs",
         "dataset.gpuSubmitMs",
         "dataset.presentWaitMs",
-        "PERF_ROLLING_CAPACITY",
-        "recordPerformanceWorst",
-        "recordPerformanceWorst(",
         "getContext",
     ] {
         assert!(
@@ -1383,6 +1390,10 @@ fn existing_windows_game_packages_command_buffers_sprites_and_font_for_web() {
     );
     assert_eq!(config["replayControllerUrl"], replay_controller_url);
     assert!(runtime.contains(&replay_controller_url));
+    assert!(
+        runtime.contains("createReplayController"),
+        "replay-enabled release Web runtime omitted the controller startup"
+    );
     let replay_identity = config["replayIdentity"]
         .as_object()
         .expect("complete packaged replay identity");
@@ -1661,6 +1672,20 @@ fn development_web_package_remains_readable_and_retains_asset_diagnostics() {
     assert!(runtime.contains("const canvas = document.getElementById"));
     assert!(runtime.contains("const rasterSprite = async request =>"));
     assert!(runtime.lines().count() > 1000);
+    for expected in [
+        "STASIS_PLAYGROUND_BOOT",
+        "initializePlayground",
+        "PERF_ROLLING_CAPACITY",
+        "performanceWorstTimes",
+        "recordPerformanceWorst",
+        "createReplayController",
+    ] {
+        assert!(
+            runtime.contains(expected),
+            "development Web runtime omitted {expected}"
+        );
+    }
+    assert!(index.contains(r#"id="stasis-hud""#));
 
     let config = runtime_config(&runtime);
     let asset_urls = config["asset_urls"]
