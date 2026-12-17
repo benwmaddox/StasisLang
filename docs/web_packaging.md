@@ -19,6 +19,11 @@ Release toolchains omit `--development-build`. The default output is
   paths) used by the native LAN host;
 - `stasis_provenance.json`: the normal package provenance receipt.
 
+Release packages keep the WebGL renderer and frame telemetry, and omit the
+browser playground and performance HUD implementation. Release replay execution
+code is included only when the project opts in with `web.replay`. Development
+packages retain the tooling.
+
 For the current renderer mapping, measured Web baseline, and staged design for
 larger rectangle and sprite workloads, see
 [GPU instancing for large Stasis scenes](gpu_instancing_report.md).

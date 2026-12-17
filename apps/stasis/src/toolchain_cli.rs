@@ -7627,16 +7627,14 @@ fn package_web_workspace_with_portal(
             ReachabilityPolicy::Release
         });
         process.set_debug_symbols(development_build);
+        let replay_enabled = workspace
+            .manifest
+            .web
+            .as_ref()
+            .is_some_and(|web| web.replay);
         // Release packages snapshot state only through the replay controller,
         // which `web.replay` opts into; the exports cannot be removed later.
-        process.set_replay_state_snapshot(
-            development_build
-                || workspace
-                    .manifest
-                    .web
-                    .as_ref()
-                    .is_some_and(|web| web.replay),
-        );
+        process.set_replay_state_snapshot(development_build || replay_enabled);
         process.set_project_root(display_path(&workspace.root))?;
         process.set_required_emit_roots(&[
             "main".to_string(),
@@ -7753,20 +7751,21 @@ fn package_web_workspace_with_portal(
             .iter()
             .any(|symbol| symbol.starts_with("stasis_web_network_"));
         let wasm_url = web_content_hash_url("game.wasm", &wasm.bytes);
-        let linked_runtime = link_web_runtime(&process, audio_enabled, network_runtime_imported)?
-            .replace("__STASIS_WASM_URL__", &wasm_url)
-            .replace("__STASIS_WASM_BYTES__", &wasm.bytes.len().to_string());
+        let linked_runtime = link_web_runtime(
+            &process,
+            audio_enabled,
+            network_runtime_imported,
+            development_build,
+            replay_enabled,
+        )?
+        .replace("__STASIS_WASM_URL__", &wasm_url)
+        .replace("__STASIS_WASM_BYTES__", &wasm.bytes.len().to_string());
         let packaged_runtime = if development_build {
             linked_runtime.clone()
         } else {
             minify_web_runtime(&linked_runtime)?
         };
-        let replay_controller_bytes = workspace
-            .manifest
-            .web
-            .as_ref()
-            .is_some_and(|web| web.replay)
-            .then_some(WEB_REPLAY_CONTROLLER_JS.as_bytes());
+        let replay_controller_bytes = replay_enabled.then_some(WEB_REPLAY_CONTROLLER_JS.as_bytes());
         if let Some(replay_controller_bytes) = replay_controller_bytes {
             let replay_controller_url =
                 web_content_hash_url("replay_controller.mjs", replay_controller_bytes);
@@ -8127,10 +8126,27 @@ fn link_web_runtime(
     process: &WasmProcess,
     audio_enabled: bool,
     network_enabled: bool,
+    development_build: bool,
+    replay_enabled: bool,
 ) -> Result<String, String> {
     let runtime = strip_web_runtime_feature(WEB_RUNTIME_JS, "audio", audio_enabled);
     let runtime = strip_web_runtime_feature(&runtime, "network", network_enabled);
-    strip_web_runtime_imports(&runtime, process.imported_symbols())
+    let runtime = strip_web_runtime_imports(&runtime, process.imported_symbols())?;
+    if development_build {
+        return Ok(runtime);
+    }
+    let runtime = runtime.replace(
+        "const RELEASE_WEB_HOST = false;",
+        "const RELEASE_WEB_HOST = true;",
+    );
+    Ok(if replay_enabled {
+        runtime
+    } else {
+        runtime.replace(
+            "const WEB_REPLAY_RUNTIME = true;",
+            "const WEB_REPLAY_RUNTIME = false;",
+        )
+    })
 }
 
 fn strip_web_runtime_imports(
@@ -14703,7 +14719,8 @@ mod tests {
         }
         assert!(!memory.contains_key("unrelated"));
 
-        let runtime = link_web_runtime(&process, false, false).expect("link Web runtime");
+        let runtime =
+            link_web_runtime(&process, false, false, false, false).expect("link Web runtime");
         assert!(!runtime.contains("sysMemcpyU8"));
     }
 
@@ -14811,7 +14828,8 @@ mod tests {
 
         let release = web_runtime_config(&workspace, &process, false);
         assert_eq!(release["memory"]["url"]["byte_backed"], json!(true));
-        let runtime = link_web_runtime(&process, false, false).expect("link Web runtime");
+        let runtime =
+            link_web_runtime(&process, false, false, false, false).expect("link Web runtime");
         assert!(runtime.contains("stasis_jit_open_external_url: openExternalUrl"));
     }
 
