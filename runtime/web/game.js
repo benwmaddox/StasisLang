@@ -93,7 +93,10 @@
   };
   const keys = new Set();
   const heldScancodes = new Map();
-  const pointer = { id: 0, x: 0, y: 0, dx: 0, dy: 0, hover: false, down: false, wentDown: false, wentUp: false };
+  const pointer = {
+    id: 0, x: 0, y: 0, clientX: null, clientY: null,
+    dx: 0, dy: 0, hover: false, down: false, wentDown: false, wentUp: false, cancelPending: false
+  };
   let externalActionGeneration = 0;
   let pendingExternalActionGeneration = 0;
   const commands = [];
@@ -880,8 +883,7 @@
     data.assetAtlasGeneration = String(atlas?.generation || 0);
     data.assetAtlasFallback = document.body.dataset.atlasFallback || "none";
   };
-  const displayCssExtent = () => {
-    const bounds = canvas.getBoundingClientRect?.() || {};
+  const displayCssExtent = (bounds = canvas.getBoundingClientRect?.() || {}) => {
     const width = finitePositive(bounds.width)
       || finitePositive(canvas.clientWidth)
       || display.cssWidth
@@ -924,7 +926,7 @@
   const requestDisplaySync = () => {
     resized = true;
   };
-  const syncDisplayState = () => {
+  const syncDisplayState = bounds => {
     // Older test hosts without a dataset had no separate logical metadata.
     // Preserve their explicit intrinsic resize behavior while real browsers
     // always use the data-logical-* contract above the physical backing.
@@ -934,7 +936,7 @@
       display.logicalHeight = boundedInteger(canvas.height, 1, DISPLAY_MAX_BACKING_HEIGHT, display.logicalHeight);
       logicalExtentPending = true;
     }
-    const extent = displayCssExtent();
+    const extent = displayCssExtent(bounds);
     const available = availablePresentationExtent();
     const requestedDpr = finitePositive(globalThis.devicePixelRatio, 1);
     // Keep the browser's requested DPR observable for host metrics and
@@ -2733,13 +2735,13 @@
       : (keys.has("ArrowRight") || keys.has("KeyD") ? 1 : 0) - (keys.has("ArrowLeft") || keys.has("KeyA") ? 1 : 0),
     // @stasis-import web_input_axis end
     // @stasis-import web_input_fire begin
-    web_input_fire: () => !isAdGameplayBlocked() && (keys.has("Space") || pointer.down) ? 1 : 0,
+    web_input_fire: () => !isAdGameplayBlocked() && (keys.has("Space") || (pointer.down && !pointer.cancelPending)) ? 1 : 0,
     // @stasis-import web_input_fire end
     // @stasis-import web_pointer_x begin
     web_pointer_x: () => isAdGameplayBlocked() ? 0 : pointer.x | 0,
     // @stasis-import web_pointer_x end
     // @stasis-import web_pointer_down begin
-    web_pointer_down: () => !isAdGameplayBlocked() && pointer.down ? 1 : 0,
+    web_pointer_down: () => !isAdGameplayBlocked() && pointer.down && !pointer.cancelPending ? 1 : 0,
     // @stasis-import web_pointer_down end
     // @stasis-import stasis_jit_open_external_url begin
     stasis_jit_open_external_url: openExternalUrl,
@@ -4813,7 +4815,8 @@
   }
 
   function writeHostFrame(timestamp) {
-    syncDisplayState();
+    const bounds = canvas.getBoundingClientRect?.() || {};
+    syncDisplayState(bounds);
     const views = getHostFrameViews();
     if (!views) {
       resizeGenerationPending = false;
@@ -4835,9 +4838,18 @@
     }
     const gameplayBlocked = isAdGameplayBlocked();
     if (gameplayBlocked) clearAdGameplayInput();
+    // A held pointer stays at its browser position when the canvas is refitted.
+    // Preserve the event-time coordinates of an unconsumed press or release.
+    if ((pointer.hover || pointer.down) && !pointer.wentDown && !pointer.wentUp) {
+      const position = logicalPointerPosition(pointer.clientX, pointer.clientY, bounds);
+      pointer.x = position.x;
+      pointer.y = position.y;
+      pointer.hover = pointer.hover && position.inside;
+    }
     const elapsedMs = timestamp - startedAt;
     const focused = document.hasFocus() ? 1 : 0;
-    const pointerCount = !gameplayBlocked && (pointer.hover || pointer.down || pointer.wentDown || pointer.wentUp) ? 1 : 0;
+    const pointerCount = !gameplayBlocked && !pointer.cancelPending
+      && (pointer.hover || pointer.down || pointer.wentDown || pointer.wentUp) ? 1 : 0;
     i32[0] = Math.floor(elapsedMs) | 0;
     i32[7] = pointerCount;
     i32[8] = 0;
@@ -4913,6 +4925,12 @@
 
   function finishHostFrame() {
     clearExternalActionGesture();
+    // Give the guest one empty snapshot to end the canceled gesture. A new
+    // press received before that tick belongs to the following snapshot.
+    if (pointer.cancelPending) {
+      pointer.cancelPending = false;
+      return;
+    }
     pointer.wentDown = false;
     pointer.wentUp = false;
     pointer.dx = 0;
@@ -5189,30 +5207,52 @@
     requestAnimationFrame(frame);
   }
 
-  function updatePointer(event) {
-    if (isAdGameplayBlocked()) {
-      clearAdGameplayInput();
-      return;
-    }
-    const bounds = canvas.getBoundingClientRect();
+  function logicalPointerPosition(clientX, clientY, bounds) {
     const width = Math.max(1, finitePositive(bounds.width, display.cssWidth));
     const height = Math.max(1, finitePositive(bounds.height, display.cssHeight));
-    const right = Number.isFinite(bounds.right) ? bounds.right : bounds.left + width;
-    const bottom = Number.isFinite(bounds.bottom) ? bounds.bottom : bounds.top + height;
+    const left = bounds.left ?? 0;
+    const top = bounds.top ?? 0;
+    const right = Number.isFinite(bounds.right) ? bounds.right : left + width;
+    const bottom = Number.isFinite(bounds.bottom) ? bounds.bottom : top + height;
     const x = Math.round(Math.max(0, Math.min(display.logicalWidth,
-      (event.clientX - bounds.left) * display.logicalWidth / width)));
+      (clientX - left) * display.logicalWidth / width)));
     const y = Math.round(Math.max(0, Math.min(display.logicalHeight,
-      (event.clientY - bounds.top) * display.logicalHeight / height)));
-    const inside = event.clientX >= bounds.left && event.clientX <= right
-      && event.clientY >= bounds.top && event.clientY <= bottom;
+      (clientY - top) * display.logicalHeight / height)));
+    const inside = clientX >= left && clientX <= right && clientY >= top && clientY <= bottom;
+    return { x, y, inside };
+  }
+
+  function updatePointer(event) {
+    const bounds = canvas.getBoundingClientRect();
+    const position = logicalPointerPosition(event.clientX, event.clientY, bounds);
     const fields = inputSlots.primaryPointerFields;
     // Playground candidates may begin reading deltas at the next boundary.
-    if (playgroundEnabled || (fields & (1 << 6))) pointer.dx += x - pointer.x;
-    if (playgroundEnabled || (fields & (1 << 7))) pointer.dy += y - pointer.y;
-    pointer.x = x;
-    pointer.y = y;
+    const trackX = playgroundEnabled || (fields & (1 << 6));
+    const trackY = playgroundEnabled || (fields & (1 << 7));
+    if (trackX || trackY) {
+      // Map both samples using the same bounds so resizing is not input motion.
+      const previous = pointer.clientX === null ? pointer
+        : logicalPointerPosition(pointer.clientX, pointer.clientY, bounds);
+      if (trackX) pointer.dx += position.x - previous.x;
+      if (trackY) pointer.dy += position.y - previous.y;
+    }
+    pointer.x = position.x;
+    pointer.y = position.y;
+    pointer.clientX = event.clientX;
+    pointer.clientY = event.clientY;
     pointer.id = event.pointerId | 0;
-    pointer.hover = event.pointerType !== "touch" && inside;
+    pointer.hover = event.pointerType !== "touch" && position.inside;
+  }
+
+  function cancelPointer(event) {
+    if (!pointer.down || (event.pointerId | 0) !== pointer.id) return;
+    pointer.hover = false;
+    pointer.down = false;
+    pointer.wentDown = false;
+    pointer.wentUp = false;
+    pointer.cancelPending = true;
+    pointer.dx = 0;
+    pointer.dy = 0;
   }
   addEventListener("keydown", event => {
     if (!event.repeat && !keys.has(event.code)) markExternalActionGesture();
@@ -5242,6 +5282,7 @@
   });
   canvas.addEventListener("pointermove", event => {
     if (isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
+    if (pointer.down && (event.pointerId | 0) !== pointer.id) return;
     updatePointer(event);
   });
   // @stasis-feature audio begin
@@ -5259,14 +5300,13 @@
   canvas.addEventListener("pointerleave", () => { pointer.hover = false; });
   canvas.addEventListener("pointerup", event => {
     if (isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
+    if (!pointer.down || (event.pointerId | 0) !== pointer.id) return;
     updatePointer(event);
     pointer.down = false;
     pointer.wentUp = true;
   });
-  canvas.addEventListener("pointercancel", () => {
-    if (isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
-    pointer.hover = false; pointer.down = false; pointer.wentUp = true;
-  });
+  canvas.addEventListener("pointercancel", cancelPointer);
+  canvas.addEventListener("lostpointercapture", cancelPointer);
   addEventListener("blur", clearExternalActionGesture);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) clearExternalActionGesture();

@@ -18,6 +18,8 @@ async function loadRuntime({ logical = [640, 360], css = logical, dpr = 1, inclu
   const events = new Map();
   const raf = [];
   const transforms = [];
+  let left = 10;
+  let top = 20;
   const canvas = {
     width: logical[0], height: logical[1], dataset: {}, style: {},
     listeners: new Map(),
@@ -26,7 +28,9 @@ async function loadRuntime({ logical = [640, 360], css = logical, dpr = 1, inclu
       fillRect() {}, fillText() {}, save() {}, restore() {}, beginPath() {},
       moveTo() {}, lineTo() {}, stroke() {}, drawImage() {}, translate() {}, rotate() {},
     }),
-    getBoundingClientRect: () => ({ left: 10, top: 20, width: css[0], height: css[1], right: 10 + css[0], bottom: 20 + css[1] }),
+    getBoundingClientRect: () => ({
+      left, top, width: css[0], height: css[1], right: left + css[0], bottom: top + css[1]
+    }),
     addEventListener(type, listener) { this.listeners.set(type, listener); },
     setPointerCapture() {}, focus() {}, requestFullscreen: async () => {},
   };
@@ -45,6 +49,8 @@ async function loadRuntime({ logical = [640, 360], css = logical, dpr = 1, inclu
         backing: [i32[24], i32[25]], generation: i32[30], density: i32[31], resized: i32[11],
         desktop: [i32[12], i32[13]],
         pointer: [f32[0], f32[1]], normalized: [f32[4], f32[5]],
+        pointerCount: i32[7], pointerState: [i32[544], i32[545], i32[546], i32[547]],
+        pointerDelta: [f32[2], f32[3]],
       });
     },
     render: () => 0,
@@ -85,7 +91,12 @@ async function loadRuntime({ logical = [640, 360], css = logical, dpr = 1, inclu
   return {
     body, canvas, ticks, transforms, frame, events,
     setDpr(value) { currentDpr = value; events.get("window:resize")?.(); },
-    setCss(width, height) { css[0] = width; css[1] = height; events.get("window:resize")?.(); },
+    setCss(width, height, origin = [left, top]) {
+      css[0] = width;
+      css[1] = height;
+      [left, top] = origin;
+      events.get("window:resize")?.();
+    },
   };
 }
 
@@ -174,6 +185,116 @@ test("CSS pointer coordinates round trip into logical normalized coordinates", a
   runtime.frame();
   assert.deepEqual(runtime.ticks.at(-1).pointer, [400, 200]);
   assert.deepEqual(runtime.ticks.at(-1).normalized, [1, 1]);
+});
+
+test("browser cancellation clears a held gesture without publishing a release", async () => {
+  const runtime = await loadRuntime();
+  const send = (type, pointerId = 7) => runtime.canvas.listeners.get(type)({
+    pointerId, pointerType: "touch", clientX: 110, clientY: 120,
+  });
+  send("pointerdown");
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 1, 1, 0]);
+
+  send("pointercancel", 8);
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 1, 0, 0]);
+
+  send("pointercancel");
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 0);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [0, 0, 0, 0]);
+
+  send("pointerdown");
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 1, 1, 0]);
+  send("pointerup");
+  send("lostpointercapture");
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 0, 0, 1]);
+});
+
+test("a press canceled before the next tick leaves neither pointer edge", async () => {
+  const runtime = await loadRuntime();
+  const event = { pointerId: 7, pointerType: "touch", clientX: 110, clientY: 120 };
+  runtime.canvas.listeners.get("pointerdown")(event);
+  runtime.canvas.listeners.get("pointercancel")(event);
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 0);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [0, 0, 0, 0]);
+});
+
+test("unexpected capture loss clears a held pointer without a release", async () => {
+  const runtime = await loadRuntime();
+  const event = { pointerId: 7, pointerType: "mouse", clientX: 110, clientY: 120 };
+  runtime.canvas.listeners.get("pointerdown")(event);
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 1, 1, 0]);
+
+  runtime.canvas.listeners.get("lostpointercapture")(event);
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 0);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [0, 0, 0, 0]);
+});
+
+test("cancellation reaches the guest before a press received in the same tick", async () => {
+  const runtime = await loadRuntime();
+  const send = (type, pointerId, clientX) => runtime.canvas.listeners.get(type)({
+    pointerId, pointerType: "touch", clientX, clientY: 120,
+  });
+  send("pointerdown", 7, 110);
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 1, 1, 0]);
+
+  send("pointercancel", 7, 110);
+  send("pointerdown", 8, 150);
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 0);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [0, 0, 0, 0]);
+
+  runtime.frame();
+  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [8, 1, 1, 0]);
+  assert.deepEqual(runtime.ticks.at(-1).pointer, [140, 100]);
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [8, 1, 0, 0]);
+});
+
+test("a held pointer follows a resized canvas without creating motion deltas", async () => {
+  const runtime = await loadRuntime({ logical: [400, 200], css: [800, 400], dpr: 2 });
+  const send = (type, clientX, clientY) => runtime.canvas.listeners.get(type)({
+    pointerId: 7, pointerType: "mouse", clientX, clientY,
+  });
+  send("pointerdown", 210, 120);
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointer, [100, 50]);
+  send("pointermove", 310, 170);
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointerDelta, [50, 25]);
+
+  runtime.setCss(400, 200, [60, 40]);
+  runtime.frame();
+  const resized = runtime.ticks.at(-1);
+  assert.deepEqual(resized.pointer, [250, 130]);
+  assert.deepEqual(resized.pointerState, [7, 1, 0, 0]);
+  assert.deepEqual(resized.pointerDelta, [0, 0]);
+
+  // Moving before the next tick must also use the new canvas origin for
+  // both endpoints of the motion delta.
+  runtime.setCss(400, 200, [80, 50]);
+  send("pointermove", 330, 180);
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointer, [250, 130]);
+  assert.deepEqual(runtime.ticks.at(-1).pointerDelta, [20, 10]);
+
+  send("pointerup", 340, 190);
+  runtime.setCss(400, 200, [100, 60]);
+  runtime.frame();
+  assert.deepEqual(runtime.ticks.at(-1).pointer, [260, 140]);
+  assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 0, 0, 1]);
 });
 
 test("1600x720 fitted canvas keeps DPR backing and pointer center and edges through resize", async () => {
