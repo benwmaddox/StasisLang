@@ -107,6 +107,14 @@ fn inline_viewport_script(index: &str) -> &str {
     script.trim()
 }
 
+fn assert_no_portal_ui(index: &str) {
+    assert!(
+        !index.contains("stasis-ad-"),
+        "portal markup or CSS remains"
+    );
+    assert_eq!(index.matches("safe-area-inset-").count(), 8);
+}
+
 fn package_with_mode(workspace: &Path, relative_output: &Path, development: bool) -> PathBuf {
     let output = workspace.join(relative_output);
     let mut command = Command::new(env!("CARGO_BIN_EXE_stasis"));
@@ -668,39 +676,7 @@ fn web_package_contains_runnable_static_bundle_without_standalone_html() {
     assert!(index.contains(r#"id="stasis-loading-status">Preparing…</div>"#));
     assert!(index.contains(r#"id="stasis-loading-progress" role="progressbar""#));
     assert_eq!(index.matches("viewport-fit=cover").count(), 1);
-    let (page_and_loading_styles, ad_controls_styles) = index
-        .split_once("#stasis-ad-controls {")
-        .expect("ad controls safe-area CSS");
-    let ad_controls_rule = ad_controls_styles
-        .split_once('}')
-        .map(|(rule, _)| rule)
-        .expect("ad controls rule terminator");
-    let ad_status_rule = index
-        .split_once("#stasis-ad-status {")
-        .and_then(|(_, styles)| styles.split_once('}').map(|(rule, _)| rule))
-        .expect("ad status rule terminator");
-    assert_eq!(
-        page_and_loading_styles.matches("safe-area-inset-").count(),
-        8
-    );
-    assert_eq!(ad_controls_rule.matches("safe-area-inset-").count(), 4);
-    assert_eq!(ad_status_rule.matches("safe-area-inset-").count(), 3);
-    assert_eq!(index.matches("safe-area-inset-").count(), 15);
-    for inset in [
-        "safe-area-inset-top",
-        "safe-area-inset-right",
-        "safe-area-inset-bottom",
-        "safe-area-inset-left",
-    ] {
-        assert_eq!(ad_controls_rule.matches(inset).count(), 1, "{inset}");
-    }
-    for inset in [
-        "safe-area-inset-right",
-        "safe-area-inset-bottom",
-        "safe-area-inset-left",
-    ] {
-        assert_eq!(ad_status_rule.matches(inset).count(), 1, "{inset}");
-    }
+    assert_no_portal_ui(&index);
     assert_eq!(index.matches("100svh").count(), 1);
     assert_eq!(index.matches("100dvh").count(), 1);
     let viewport_script = inline_viewport_script(&index);
@@ -875,6 +851,26 @@ function render(): i32 { return 0; }
             "missing accessible ad control {expected}"
         );
     }
+    let ad_controls_rule = index
+        .split_once("#stasis-ad-controls {")
+        .and_then(|(_, styles)| styles.split_once('}').map(|(rule, _)| rule))
+        .expect("ad controls safe-area CSS");
+    let ad_status_rule = index
+        .split_once("#stasis-ad-status {")
+        .and_then(|(_, styles)| styles.split_once('}').map(|(rule, _)| rule))
+        .expect("ad status safe-area CSS");
+    assert_eq!(index.matches("safe-area-inset-").count(), 15);
+    assert_eq!(ad_controls_rule.matches("safe-area-inset-").count(), 4);
+    assert_eq!(ad_status_rule.matches("safe-area-inset-").count(), 3);
+    for inset in [
+        "safe-area-inset-right",
+        "safe-area-inset-bottom",
+        "safe-area-inset-left",
+    ] {
+        assert_eq!(ad_controls_rule.matches(inset).count(), 1, "{inset}");
+        assert_eq!(ad_status_rule.matches(inset).count(), 1, "{inset}");
+    }
+    assert_eq!(ad_controls_rule.matches("safe-area-inset-top").count(), 1);
 
     let imports = Command::new("node")
         .arg("-e")
@@ -1146,6 +1142,8 @@ fn web_package_profiles_cover_all_providers_and_none_without_guest_imports() {
     assert!(none_config.get("adLifecycleUrl").is_none());
     assert!(!none_runtime.contains("STASIS_AD_LIFECYCLE"));
     assert!(!none_runtime.contains("initializeAdLifecycle"));
+    let none_index = fs::read_to_string(none_output.join("index.html")).expect("none index");
+    assert_no_portal_ui(&none_index);
     assert!(!none_output.join("ad_lifecycle.js").exists());
     assert!(!none_output.join("crazygames-upload.zip").exists());
     fs::remove_dir_all(&workspace).expect("clean profile-switch fixture");

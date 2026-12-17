@@ -326,7 +326,11 @@ level 9 with an mtime of zero. Network guest bundles embed the exact final
 `game.js` bytes written beside the bundle.
 
 Release packages with portal profile `none` omit the portal adapter code from
-`game.js`. Reachable guest ad imports still return the unavailable result.
+`game.js` and the ad controls and styles from `index.html`. Reachable guest ad
+imports still return the unavailable result.
+When replay is disabled, release `game.js` keeps the host frame schema and
+observed input fields used during live play. Development and replay-enabled
+packages retain the full replay compatibility descriptor.
 Release packages missing either of the required shared graphics buffers omit
 the command decoder and retain the direct WebGL drawing path.
 
