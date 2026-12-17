@@ -21,8 +21,10 @@ Release toolchains omit `--development-build`. The default output is
 
 Release packages keep the WebGL renderer and frame telemetry, and omit the
 browser playground and performance HUD implementation. Release replay execution
-code is included only when the project opts in with `web.replay`. Development
-packages retain the tooling.
+code is included only when the project opts in with `web.replay`. Release
+packaging shortens local JavaScript names and minifies the inline viewport
+script as well as `game.js`. Development packages retain the tooling and
+readable source.
 
 For the current renderer mapping, measured Web baseline, and staged design for
 larger rectangle and sprite workloads, see

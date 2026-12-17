@@ -2,7 +2,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use flate2::{Compression, GzBuilder};
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions};
-use oxc_minifier::{CompressOptions, Minifier, MinifierOptions};
+use oxc_minifier::{
+    CompressOptions, MangleOptions, MangleOptionsKeepNames, Minifier, MinifierOptions,
+};
 use oxc_parser::Parser as JavaScriptParser;
 use oxc_span::SourceType;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -7763,7 +7765,7 @@ fn package_web_workspace_with_portal(
         let packaged_runtime = if development_build {
             linked_runtime.clone()
         } else {
-            minify_web_runtime(&linked_runtime)?
+            minify_web_script(&linked_runtime)?
         };
         let replay_controller_bytes = replay_enabled.then_some(WEB_REPLAY_CONTROLLER_JS.as_bytes());
         if let Some(replay_controller_bytes) = replay_controller_bytes {
@@ -7862,17 +7864,20 @@ fn package_web_workspace_with_portal(
                 })
             })
             .transpose()?;
-        fs::write(
-            staging_root.join("index.html"),
-            web_index_html_with_script(
-                &workspace.manifest.name,
-                development_build,
-                loading_font_url.as_deref(),
-                workspace.manifest.web.as_ref().and_then(|web| web.viewport),
-                &game_url,
-            ),
-        )
-        .map_err(|error| format!("failed to write web index: {error}"))?;
+        let web_index = web_index_html_with_script(
+            &workspace.manifest.name,
+            development_build,
+            loading_font_url.as_deref(),
+            workspace.manifest.web.as_ref().and_then(|web| web.viewport),
+            &game_url,
+        );
+        let web_index = if development_build {
+            web_index
+        } else {
+            minify_web_index_script(&web_index)?
+        };
+        fs::write(staging_root.join("index.html"), web_index)
+            .map_err(|error| format!("failed to write web index: {error}"))?;
 
         if network_library_host_enabled {
             let mut bundle_files = vec![
@@ -8813,12 +8818,12 @@ fn release_web_asset_metadata(audit: &Value) -> Value {
     Value::Object(metadata)
 }
 
-fn minify_web_runtime(source: &str) -> Result<String, String> {
+fn minify_web_script(source: &str) -> Result<String, String> {
     let allocator = Allocator::default();
     let parsed = JavaScriptParser::new(&allocator, source, SourceType::cjs()).parse();
     if !parsed.errors.is_empty() {
         return Err(format!(
-            "failed to parse linked Web runtime for minification: {}",
+            "failed to parse Web JavaScript for minification: {}",
             parsed
                 .errors
                 .iter()
@@ -8830,7 +8835,11 @@ fn minify_web_runtime(source: &str) -> Result<String, String> {
     let mut program = parsed.program;
     let minified = Minifier::new(MinifierOptions {
         compress: Some(CompressOptions::smallest()),
-        mangle: None,
+        mangle: Some(MangleOptions {
+            top_level: Some(false),
+            keep_names: MangleOptionsKeepNames::all_true(),
+            ..MangleOptions::default()
+        }),
         ..MinifierOptions::default()
     })
     .minify(&allocator, &mut program);
@@ -8843,6 +8852,22 @@ fn minify_web_runtime(source: &str) -> Result<String, String> {
         .with_scoping(minified.scoping)
         .build(&program)
         .code)
+}
+
+fn minify_web_index_script(html: &str) -> Result<String, String> {
+    // The viewport fitter is the template's only inline script. Keep it
+    // inline so sizing and the loading shell work before the game JS loads.
+    let (before, rest) = html
+        .rsplit_once("<script>")
+        .ok_or("Web index is missing its inline viewport script")?;
+    let (script, after) = rest
+        .split_once("</script>")
+        .ok_or("Web index has an unterminated inline viewport script")?;
+    let compact = minify_web_script(script)?;
+    if compact.to_ascii_lowercase().contains("</script") {
+        return Err("minified Web viewport script contains an HTML closing script tag".into());
+    }
+    Ok(format!("{before}<script>{compact}</script>{after}"))
 }
 
 fn deterministic_gzip_size(bytes: &[u8]) -> Result<usize, String> {
