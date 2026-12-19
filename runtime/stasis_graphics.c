@@ -44,6 +44,7 @@
 #include "stasis_renderer_lifecycle.h"
 #include "stasis_performance_metrics.h"
 #include "stasis_package_provenance_reader.h"
+#include "cJSON.h"
 #include "stasis_platform_services.h"
 #include "stasis_image_writer.h"
 #include "stasis_sprite_atlas_policy.h"
@@ -97,28 +98,45 @@ static void stasis_sdl_log_output(void* userdata, int category, SDL_LogPriority 
 #endif
 }
 
-static void log_package_provenance(void) {
-    const char* asset_root = SDL_getenv("STASIS_ASSET_ROOT");
-    const char* base = NULL;
+static char g_asset_env[512] = {0};
+
+static bool package_allows_performance_hud(void) {
+    const char* asset_root = g_asset_env[0] ? g_asset_env : getenv("STASIS_ASSET_ROOT");
     if (!asset_root || !*asset_root) {
-        base = SDL_GetBasePath();
-        asset_root = base;
+        asset_root = SDL_GetBasePath();
     }
-    if (!asset_root) return;
+    if (!asset_root) return true;
     char path[1024];
     size_t root_len = strlen(asset_root);
     const char* separator = root_len > 0 &&
         (asset_root[root_len - 1] == '/' || asset_root[root_len - 1] == '\\') ? "" : "/";
     int written = snprintf(
         path, sizeof(path), "%s%sstasis_provenance.json", asset_root, separator);
-    if (written < 0 || (size_t)written >= sizeof(path)) return;
+    if (written < 0 || (size_t)written >= sizeof(path)) return true;
     StasisAssetFile asset;
-    if (!stasis_asset_open(path, &asset)) return;
-    char* manifest = (char*)malloc(STASIS_PACKAGE_PROVENANCE_MAX_BYTES);
+    if (!stasis_asset_open(path, &asset)) {
+#if defined(__APPLE__) && !defined(STASIS_PLATFORM_IOS)
+        // The standalone macOS runner resolves assets from inside the app bundle.
+        const char* bundle_executable_dir = "/Contents/MacOS";
+        size_t suffix_len = strlen(bundle_executable_dir);
+        size_t dir_len = root_len - (root_len > 0 && asset_root[root_len - 1] == '/');
+        if (dir_len < suffix_len ||
+            strncmp(asset_root + dir_len - suffix_len, bundle_executable_dir, suffix_len) != 0) {
+            return true;
+        }
+        written = snprintf(path, sizeof(path), "%s%s../../../stasis_provenance.json", asset_root, separator);
+        if (written < 0 || (size_t)written >= sizeof(path) || !stasis_asset_open(path, &asset)) {
+            return true;
+        }
+#else
+        return true;
+#endif
+    }
+    char* manifest = (char*)malloc(STASIS_PACKAGE_PROVENANCE_MAX_BYTES + 1u);
     if (!manifest) {
         stasis_asset_close(&asset);
         SDL_Log("Stasis package provenance is invalid: allocation failed path=%s", path);
-        return;
+        return true;
     }
     size_t count = 0;
     StasisPackageProvenanceReadResult result = STASIS_PACKAGE_PROVENANCE_READ_OK;
@@ -142,10 +160,15 @@ static void log_package_provenance(void) {
                 "manifest contains an embedded NUL" : "manifest read failed";
         SDL_Log("Stasis package provenance is invalid: %s path=%s", reason, path);
         free(manifest);
-        return;
+        return true;
     }
     SDL_Log("Stasis package provenance: path=%s manifest=%.*s", path, (int)count, manifest);
+    manifest[count] = '\0';
+    cJSON* provenance = cJSON_ParseWithLengthOpts(manifest, count + 1u, NULL, true);
+    bool allows_hud = !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(provenance, "development_build"));
+    cJSON_Delete(provenance);
     free(manifest);
+    return allows_hud;
 }
 
 #if defined(STASIS_GRAPHICS_STATIC)
@@ -278,6 +301,7 @@ static StasisTestDisplayOverride g_test_display_override;
 static StasisRendererLifecycle g_resource_lifecycle;
 static bool g_resource_frame_ready = false;
 static bool g_force_debug_overlay = false;
+static bool g_performance_hud_allowed = true;
 static SDL_AtomicInt g_performance_metrics_requested;
 static bool g_screenshot_taken = false;
 static char g_screenshot_path[1024] = {0};
@@ -1547,7 +1571,7 @@ static void stasis_pump_events(void) {
                     SDL_Log("Stasis quit requested: Escape key");
                     g_should_quit = true;
                 }
-                if (event.key.key == SDLK_F3 && !event.key.repeat) {
+                if (g_performance_hud_allowed && event.key.key == SDLK_F3 && !event.key.repeat) {
                     g_force_debug_overlay = !g_force_debug_overlay;
                     stasis_perf_reset_hud();
                     stasis_host_set_performance_metrics_enabled(
@@ -1652,7 +1676,8 @@ static void stasis_pump_events(void) {
                         &logical_x, &logical_y);
                     stasis_set_pointer_pos_px(idx, logical_x, logical_y);
 #if defined(STASIS_PLATFORM_IOS)
-                    if (stasis_ios_active_finger_count() >= 3 && !g_ios_three_finger_latched) {
+                    if (g_performance_hud_allowed && stasis_ios_active_finger_count() >= 3 &&
+                        !g_ios_three_finger_latched) {
                         g_ios_three_finger_latched = true;
                         g_force_debug_overlay = !g_force_debug_overlay;
                         stasis_perf_reset_hud();
@@ -2470,7 +2495,6 @@ static int g_render_clip_depth = 0;
 
 /* Simple shader + buffer for line rendering */
 static char g_asset_base[512] = {0};
-static char g_asset_env[512] = {0};
 
 STASIS_EXPORT int stasis_set_asset_root(const char* path) {
     if (!path || !*path || strlen(path) >= sizeof(g_asset_base)) return 0;
@@ -4073,7 +4097,8 @@ STASIS_EXPORT int stasis_init_window(int width, int height, const char* title) {
 
     SDL_SetLogOutputFunction(stasis_sdl_log_output, NULL);
     SDL_SetLogPriorities(SDL_LOG_PRIORITY_INFO);
-    log_package_provenance();
+    g_performance_hud_allowed = package_allows_performance_hud();
+    if (!g_performance_hud_allowed) g_force_debug_overlay = false;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         stasis_report_runtime_errorf("SDL initialization failed: %s", SDL_GetError());
         SDL_Log("SDL_Init failed: %s", SDL_GetError());

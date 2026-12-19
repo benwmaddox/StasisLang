@@ -406,6 +406,44 @@ fn hud_text_pixels_by_line(screenshot: &Path) -> Vec<usize> {
 }
 
 #[test]
+fn published_package_keeps_performance_hud_hidden_after_f3() {
+    let runtime_path = PathBuf::from(
+        std::env::var_os("STASIS_RUNTIME_DLL_PATH")
+            .expect("STASIS_RUNTIME_DLL_PATH must name the runtime DLL under test"),
+    );
+    std::env::set_var("STASIS_ENABLE_TEST_INPUT", "1");
+    let package = evidence_root().join("performance-hud-published");
+    fs::create_dir_all(&package).expect("create package fixture directory");
+    fs::write(
+        package.join("stasis_provenance.json"),
+        r#"{"development_build":false}"#,
+    )
+    .expect("write release package provenance");
+
+    let gfx = StasisGraphicsApi::load(&runtime_path).expect("load graphics runtime");
+    gfx.set_asset_root(&package)
+        .expect("set package asset root");
+    assert!(gfx
+        .init_window(HUD_WINDOW_WIDTH, HUD_WINDOW_HEIGHT, "Published Stasis game")
+        .expect("initialize native window"));
+    let native = NativeRecoveryHarness::load(&runtime_path);
+    native.push_f3(true);
+    gfx.host_get_frame(&mut [0; 768], &mut [0.0; 64])
+        .expect("process F3 input");
+    assert_eq!((native.metrics_enabled)(), 0, "F3 must not arm the HUD");
+
+    let screenshot = package.join("frame-after-f3.png");
+    native.screenshot(&screenshot);
+    let (mut i32s, f32s, u8s) = valid_frame();
+    gfx.gfx_submit_u8(&mut i32s, &f32s, &u8s)
+        .expect("present frame after F3");
+    assert_eq!(
+        hud_text_pixels_by_line(&screenshot),
+        vec![0; HUD_LINE_COUNT as usize]
+    );
+}
+
+#[test]
 fn performance_hud_keeps_its_lines_while_the_profiler_rearms_every_frame() {
     let runtime_path = PathBuf::from(
         std::env::var_os("STASIS_RUNTIME_DLL_PATH")

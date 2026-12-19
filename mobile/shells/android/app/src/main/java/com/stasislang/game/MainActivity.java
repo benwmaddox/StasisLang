@@ -41,6 +41,7 @@ import java.nio.charset.StandardCharsets;
 
 public final class MainActivity extends SDLActivity {
     private static final String STASIS_ANDROID_ORIENTATION = "@STASIS_ANDROID_ORIENTATION@";
+    private static final boolean STASIS_PERFORMANCE_HUD = @STASIS_PERFORMANCE_HUD@;
     private static final String INVALID_ASSET_ROOT = ".stasis_asset_root_unavailable";
     private static final long HUD_UPDATE_INTERVAL_MS = 200L;
     private static final long REPLAY_RECEIPT_POLL_INTERVAL_MS = 16L;
@@ -203,7 +204,7 @@ public final class MainActivity extends SDLActivity {
             showRuntimeError("Replay import failed\n" + startupReplayDiagnostic);
         }
         if (startupReplay != null) showRuntimeStatus("Replay loaded for startup.");
-        startPerformanceHudUpdates();
+        if (STASIS_PERFORMANCE_HUD) startPerformanceHudUpdates();
         if (startupReplay != null) startReplayReceiptUpdates();
     }
 
@@ -336,7 +337,7 @@ public final class MainActivity extends SDLActivity {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN
+        if (STASIS_PERFORMANCE_HUD && event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN
                 && event.getPointerCount() >= 3) {
             togglePerformanceHud();
         }
@@ -472,20 +473,22 @@ public final class MainActivity extends SDLActivity {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        performanceHud = new TextView(this);
-        performanceHud.setTextColor(Color.WHITE);
-        performanceHud.setTextSize(10.0f);
-        performanceHud.setSingleLine(false);
-        performanceHud.setPadding(dp(6), dp(4), dp(6), dp(4));
-        performanceHud.setBackgroundColor(Color.argb(150, 20, 28, 38));
-        performanceHud.setContentDescription("Stasis performance timing overlay");
-        performanceHud.setVisibility(View.GONE);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.START);
-        params.setMargins(dp(4), dp(4), dp(4), 0);
-        diagnosticLayer.addView(performanceHud, params);
+        if (STASIS_PERFORMANCE_HUD) {
+            performanceHud = new TextView(this);
+            performanceHud.setTextColor(Color.WHITE);
+            performanceHud.setTextSize(10.0f);
+            performanceHud.setSingleLine(false);
+            performanceHud.setPadding(dp(6), dp(4), dp(6), dp(4));
+            performanceHud.setBackgroundColor(Color.argb(150, 20, 28, 38));
+            performanceHud.setContentDescription("Stasis performance timing overlay");
+            performanceHud.setVisibility(View.GONE);
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.START);
+            params.setMargins(dp(4), dp(4), dp(4), 0);
+            diagnosticLayer.addView(performanceHud, params);
+        }
 
         runtimeStatus = new TextView(this);
         runtimeStatus.setTextColor(Color.rgb(220, 255, 230));

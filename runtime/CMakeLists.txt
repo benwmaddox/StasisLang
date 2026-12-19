@@ -282,7 +282,7 @@ if(STASIS_GRAPHICS_BUILD_TESTS)
 endif()
 
 function(configure_stasis_target target is_static)
-    target_sources(${target} PRIVATE stasis_graphics.c stasis_image_writer.c stasis_audio_assets.c stasis_platform_services.c stasis_svg.cpp)
+    target_sources(${target} PRIVATE stasis_graphics.c stasis_image_writer.c stasis_audio_assets.c stasis_platform_services.c stasis_svg.cpp cJSON.c)
     target_compile_definitions(${target} PRIVATE STASIS_RELEASE_ID="${STASIS_RELEASE_ID}")
     target_compile_definitions(${target} PRIVATE STASIS_BUILD_FINGERPRINT="${STASIS_BUILD_FINGERPRINT}")
     if(STASIS_TEST_PRESENTATION_POISON)
@@ -299,7 +299,7 @@ function(configure_stasis_target target is_static)
     endif()
 
     if(WIN32)
-        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS CJSON_HIDE_SYMBOLS)
     endif()
 
     if(NOT WIN32 AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86"))
@@ -398,7 +398,6 @@ if(STASIS_BUILD_MOBILE_RUNTIME)
             stasis_mobile_runtime.c
             stasis_mobile_aot_runtime.c
             stasis_replay_consumer.c
-            cJSON.c
         )
         configure_stasis_target(${target} ON)
         set_property(TARGET ${target} PROPERTY C_STANDARD 11)
