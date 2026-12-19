@@ -35,9 +35,9 @@ The Web development HUD is hidden by default. Press **F3** to toggle it, or add
 `?stasis-hud=1` to the package URL to start it visible for automation and
 mobile-browser testing. The toggle changes only the diagnostic overlay:
 performance timing and body-dataset telemetry continue to update while it is
-hidden. Release packages do not include the HUD. Desktop uses **F3**, Android
-keeps its three-finger toggle, and iOS uses the same three-finger gesture in the
-shared SDL event path.
+hidden. In native development builds, press **F3** on desktop or use the
+three-finger gesture on Android and iOS. Published packages keep the overlay
+hidden across Web, desktop, Android, and iOS.
 
 Desktop `stasis play --profile-output` exports the same v1 native phase snapshot
 for each metrics-published submission attempt. Those rows share a frame ID with

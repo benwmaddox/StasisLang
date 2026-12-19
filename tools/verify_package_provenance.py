@@ -824,6 +824,7 @@ def verify_mobile_shells(
     )
     replacements = {
         "@STASIS_IMAGE_DECODERS@": ";".join(required_image_decoders(packaged_assets)),
+        "@STASIS_PERFORMANCE_HUD@": "true" if manifest.get("development_build") is True else "false",
         "@STASIS_APP_NAME@": receipt.get("app_name") or receipt["name"],
         "@STASIS_SPRITE_ATLAS_PAGE_SIZE@": str(atlas_page_size),
         "@STASIS_SHRINK_UNUSED_SPRITES@": "1" if shrink_unused_sprites else "0",

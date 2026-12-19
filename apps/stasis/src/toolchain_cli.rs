@@ -10354,6 +10354,14 @@ fn assemble_mobile_shell(
     let image_decoders = image_decoder_list.join(";");
     let replacements = [
         ("@STASIS_IMAGE_DECODERS@", image_decoders.as_str()),
+        (
+            "@STASIS_PERFORMANCE_HUD@",
+            if provenance["development_build"].as_bool() == Some(true) {
+                "true"
+            } else {
+                "false"
+            },
+        ),
         ("@STASIS_APP_NAME@", app_name),
         (
             "@STASIS_SPRITE_ATLAS_PAGE_SIZE@",
@@ -17516,6 +17524,7 @@ mod tests {
         assert!(java.contains("INVALID_ASSET_ROOT"));
         assert!(java.contains("Packaged assets mode="));
         assert!(java.contains("event.getPointerCount() >= 3"));
+        assert!(java.contains("boolean STASIS_PERFORMANCE_HUD = true;"));
         assert!(java.contains("nativeReadPerformanceMetrics"));
         assert!(java.contains("nativeSetPerformanceMetricsEnabled(show)"));
         assert!(java.contains("nativeReadRuntimeError"));
@@ -18776,7 +18785,7 @@ mod tests {
         let workspace = android_test_workspace(&root, Some(relative.clone()));
         let staging = root.join("android-package");
         fs::create_dir_all(&staging).expect("create Android staging");
-        let provenance = local_provenance(true).expect("development provenance");
+        let provenance = local_provenance(false).expect("release provenance");
         assemble_mobile_shell(
             &workspace,
             PackageTarget::AndroidArm64,
@@ -18787,6 +18796,12 @@ mod tests {
             None,
         )
         .expect("assemble branded Android shell");
+
+        let activity = fs::read_to_string(
+            staging.join("android/app/src/main/java/com/stasislang/game/MainActivity.java"),
+        )
+        .expect("read release Android activity");
+        assert!(activity.contains("boolean STASIS_PERFORMANCE_HUD = false;"));
 
         let manifest = fs::read_to_string(staging.join("android/app/src/main/AndroidManifest.xml"))
             .expect("read assembled Android manifest");
