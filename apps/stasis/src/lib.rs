@@ -7012,7 +7012,7 @@ function render(): void {{ {draws} return; }}
     #[test]
     fn performance_hud_uses_additive_snapshot_and_excludes_present_wait() {
         for required in [
-            "event.key.key == SDLK_F3",
+            "g_performance_hud_allowed && event.key.key == SDLK_F3",
             "stasis_host_performance_metrics_enabled",
             "stasis_host_set_performance_metrics",
             "g_perf_pending_guest_render_us",
@@ -7045,10 +7045,11 @@ function render(): void {{ {draws} return; }}
             "finger-up must release its slot before checking the active-finger latch reset"
         );
         assert!(
-            STASIS_GRAPHICS_SOURCE.contains(
-                "if (stasis_ios_active_finger_count() >= 3 && !g_ios_three_finger_latched)"
-            ),
-            "iOS three-finger latch should use the shared active-finger count helper"
+            STASIS_GRAPHICS_SOURCE.contains(concat!(
+                "if (g_performance_hud_allowed && stasis_ios_active_finger_count() >= 3 &&\n",
+                "                        !g_ios_three_finger_latched)"
+            )),
+            "iOS three-finger latch should check HUD availability and the shared active-finger count"
         );
         assert!(
             !STASIS_GRAPHICS_SOURCE.contains(
