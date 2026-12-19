@@ -2142,12 +2142,13 @@ fn write_mobile_asset_bundle(
         })?;
     }
     let game_root = asset_root.join("stasis_game");
+    // `output_dir` is discarded after packaging, so caches live with the project.
     release_assets::prepare_target_assets(
         project_dir,
         target.transcode_target_key(),
         resolved,
         &game_root,
-        &output_dir.join("asset-preparation-cache"),
+        &project_dir.join(".stasis_cache/assets"),
     )
     .map_err(|error| format!("failed to prepare mobile AOT assets: {error}"))?;
     if let Some(font_subsetting) = font_subsetting {
@@ -2157,7 +2158,7 @@ fn write_mobile_asset_bundle(
         release_assets::apply_release_font_subsetting(
             project_dir,
             &game_root,
-            &output_dir.join("asset-preparation-cache/font-subsets"),
+            &project_dir.join(".stasis_cache/font-subsets"),
             snapshot.text_coverage(),
             Some(font_subsetting),
             None,
@@ -3775,6 +3776,76 @@ function render(): i32 { return 0; }
         let expected_handle = stasis_assets::stable_asset_handle(entry).as_i32();
         let bindings = std::fs::read_to_string(&summary.bindings_source).expect("read bindings");
         assert!(bindings.contains(&format!("{{\"assets/svg/used.svg\", {expected_handle}}}")));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn repeat_mobile_aot_package_reuses_the_project_asset_cache() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("stasis_mobile_asset_cache_{stamp}"));
+        let project_dir = root.join("project");
+        let src_dir = project_dir.join("src");
+        let sprite_dir = project_dir.join("assets");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::create_dir_all(&sprite_dir).expect("mkdir assets");
+        // Opaque noise, so the JPEG is much smaller than the PNG master and ships.
+        // JPEG encodes in-process, which keeps this test free of CMake.
+        let mut seed = 0x1234_5678_u32;
+        image::RgbImage::from_fn(64, 64, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(seed >> 8) as u8, (seed >> 16) as u8, (seed >> 24) as u8])
+        })
+        .save(sprite_dir.join("noise.png"))
+        .expect("write sprite");
+        std::fs::write(
+            project_dir.join("stasis.json"),
+            r#"{"manifest_version":1,"name":"Cache","entry":"src/main.stasis","tests":"tests","output":"build","assets":{"targets":{"android":{"format":"jpg","quality":80}}}}"#,
+        )
+        .expect("write stasis.json");
+        std::fs::write(
+            src_dir.join("main.stasis"),
+            r#"function @asset_path(path) request_sprite(path: string, width: i32, height: i32): bool { return true; }
+function main(): i32 { if (request_sprite("../assets/noise.png", 64, 64)) { return 1; } return 0; }
+function tick(): i32 { return 0; }
+function render(): i32 { return 0; }
+"#,
+        )
+        .expect("write source");
+
+        // Packaging stages into a fresh directory each time and discards it.
+        for (run, expected_hit) in [("first", false), ("second", true)] {
+            let output_dir = root.join(run);
+            let summary = write_mobile_aot_engine_bundle(
+                MobileAotTarget::AndroidArm64,
+                &project_dir,
+                Some(Path::new("src/main.stasis")),
+                &output_dir,
+                &[],
+                0,
+                0,
+                true,
+            )
+            .expect("package mobile assets");
+            let report: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(
+                    summary
+                        .asset_dir
+                        .join("stasis_game/stasis_asset_transcode.json"),
+                )
+                .expect("read transcode report"),
+            )
+            .expect("parse transcode report");
+            let files = report["files"].as_array().expect("report files");
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0]["format"], "jpg");
+            assert_eq!(files[0]["cache_hit"], expected_hit, "{run} package");
+            assert!(!output_dir.join("asset-preparation-cache").exists());
+            std::fs::remove_dir_all(&output_dir).expect("discard staging");
+        }
+        assert!(project_dir.join(".stasis_cache/assets").is_dir());
         std::fs::remove_dir_all(&root).ok();
     }
 

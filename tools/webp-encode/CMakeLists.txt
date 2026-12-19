@@ -15,14 +15,15 @@ set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
+# The short dependency name keeps build paths under MSBuild's 260-character limit.
 FetchContent_Declare(
-    stasis_libwebp
+    w
     URL https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz
     URL_HASH SHA256=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
 )
 set(BUILD_SHARED_LIBS OFF)
-FetchContent_MakeAvailable(stasis_libwebp)
-FetchContent_GetProperties(stasis_libwebp SOURCE_DIR libwebp_source)
+FetchContent_MakeAvailable(w)
+FetchContent_GetProperties(w SOURCE_DIR libwebp_source)
 
 add_executable(stasis_webp_encode stasis_webp_encode.c)
 # The webp target holds the encoder and decoder; it links sharpyuv itself.
