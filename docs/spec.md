@@ -1071,6 +1071,15 @@ An array-of-structs field of a struct view (`self.spare`, `self.rig.spare`, a
 `foreach` item's field) can be passed to a `T[]` parameter or iterated with
 `foreach`. Both reach the member's own storage inside the owner.
 
+A local declared with an array-of-structs type (`let list: Rig[] = self.spare;`)
+is another name for that array, not a copy: its address and element count. The
+type must be written. The value is a global array of structs, an
+array-of-structs field of a global struct or of a struct view, or another
+array-of-structs local or parameter.
+`foreach` and `.max_length` use the count the name currently holds. Assigning to
+such a local or parameter with `=` retargets it, except inside a `foreach` over
+that name, which is a compile error.
+
 `target = source` between two struct values of one type (`self.a = self.b`,
 `self.a = source`, `all[i].a = single.b`) copies every scalar field, nested
 structs included. Both element indices are checked before the first store. Only

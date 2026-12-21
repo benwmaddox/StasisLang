@@ -305,3 +305,173 @@ function @host_export(trap_copy_target) trap_copy_target(): i32 {
     duos[to].a = duos[0].b;
     return 0;
 }
+
+// --- Local aliases of arrays of structs ---
+
+// Two members of different lengths: a field's address depends on the length.
+struct Yard {
+    spare: Rig[2];
+    three: Rig[3];
+}
+
+struct Lot {
+    seed: i32;
+    yard: Yard;
+}
+
+global yard: Yard;
+global lot: Lot;
+global rigs: Rig[2];
+
+function stamp_all(all: Rig[], seed: i32): i32 {
+    let seen: i32 = 0;
+    foreach (let r, i in all) {
+        r.tag = seed + i;
+        r.pic.fill(seed + i);
+        r.stamp(100);
+        seen += r.tag + r.tag;
+    }
+    return seen;
+}
+
+function stamped(all: Rig[], seed: i32): bool {
+    for (let i: i32 = 0; i < all.max_length; i += 1) {
+        if (all[i].tag != seed + i + 100 || !all[i].pic.holds(seed + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function mark_through_local(self: Yard, seed: i32): i32 {
+    let list: Rig[] = self.spare;
+    list[1].tag = seed;
+    list[1].pic.fill(seed + 1);
+    return list.max_length;
+}
+
+function mark_through_param(all: Rig[], seed: i32): i32 {
+    let one: Rig[] = all;
+    let two: Rig[] = one;
+    two[1].tag = seed;
+    two[1].pic.fill(seed + 1);
+    return two.max_length;
+}
+
+function retarget(all: Rig[], next: Rig[], seed: i32): i32 {
+    all = next;
+    all[2].pic.fill(seed);
+    return all.max_length;
+}
+
+function pick(self: Yard, wide: bool, seed: i32): i32 {
+    let list: Rig[] = self.spare;
+    if (wide) {
+        list = self.three;
+    }
+    let seen: i32 = 0;
+    foreach (let r in list) {
+        r.pic.image = seed;
+        seen += 1;
+    }
+    return seen * 10 + list.max_length;
+}
+
+function @host_export(alias_array) alias_array(): i32 {
+    if (yard.mark_through_local(10) != 2) {
+        return 1;
+    }
+    if (yard.spare[1].tag != 10 || !yard.spare[1].pic.holds(11) || !yard.spare[0].pic.blank()) {
+        return 2;
+    }
+    if (yard.three[1].tag != 0 || !yard.three[1].pic.blank()) {
+        return 3;
+    }
+
+    let wide: Rig[] = yard.three;
+    wide[2].tag = 12;
+    wide[2].pic.fill(13);
+    if (wide.max_length != 3 || yard.three[2].tag != 12 || !yard.three[2].pic.holds(13)) {
+        return 4;
+    }
+
+    let deep: Rig[] = lot.yard.spare;
+    deep[1].pic.fill(14);
+    if (!lot.yard.spare[1].pic.holds(14) || lot.seed != 0 || !lot.yard.three[1].pic.blank()) {
+        return 5;
+    }
+
+    let loose: Rig[] = rigs;
+    loose[1].pic.fill(15);
+    if (loose.max_length != 2 || !rigs[1].pic.holds(15) || !rigs[0].pic.blank()) {
+        return 6;
+    }
+
+    let exact: Rig[3] = yard.three;
+    exact[0].pic.fill(16);
+    if (exact.max_length != 3 || !yard.three[0].pic.holds(16)) {
+        return 7;
+    }
+
+    if (mark_through_param(yard.three, 17) != 3 || yard.three[1].tag != 17 || !yard.three[1].pic.holds(18)) {
+        return 8;
+    }
+
+    let element: Rig = wide[1];
+    element.tag = 19;
+    wide[0] = wide[1];
+    if (yard.three[0].tag != 19 || !yard.three[0].pic.holds(18)) {
+        return 9;
+    }
+
+    if (stamp_all(wide, 20) != 726 || !stamped(yard.three, 20)) {
+        return 10;
+    }
+    if (stamp_all(yard.spare, 30) != 522 || !stamped(yard.spare, 30) || !stamped(yard.three, 20)) {
+        return 11;
+    }
+
+    let seen: i32 = 0;
+    foreach (let r, i in deep) {
+        r.pic.fill(40 + i);
+        r.tag = i;
+        seen += r.tag + r.pic.image;
+    }
+    if (seen != 82 || !lot.yard.spare[1].pic.holds(41) || !lot.yard.three[0].pic.blank()) {
+        return 12;
+    }
+    foreach (let r in exact) {
+        r.tag = 50;
+    }
+    if (yard.three[2].tag != 50 || yard.spare[1].tag != 131) {
+        return 13;
+    }
+
+    if (retarget(yard.spare, lot.yard.three, 60) != 3 || !lot.yard.three[2].pic.holds(60)) {
+        return 14;
+    }
+
+    if (yard.pick(false, 70) != 22 || yard.spare[1].pic.image != 70 || yard.three[2].pic.image == 70) {
+        return 15;
+    }
+    if (yard.pick(true, 80) != 33 || yard.three[2].pic.image != 80 || yard.spare[1].pic.image != 70) {
+        return 16;
+    }
+    return 42;
+}
+
+function @host_export(trap_alias_index) trap_alias_index(): i32 {
+    let list: Rig[] = yard.spare;
+    let past: i32 = 2;
+    list[past].tag = 1;
+    return 0;
+}
+
+// The index of a walk over three elements is not in range for two.
+function @host_export(trap_alias_walk) trap_alias_walk(): i32 {
+    let list: Rig[] = yard.three;
+    foreach (let r, i in list) {
+        rigs[i].tag = r.tag;
+    }
+    return 0;
+}
