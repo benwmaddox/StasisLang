@@ -195,6 +195,20 @@ Workshop do not read it.
 "graphics": { "shrink_unused_sprites": true }
 ```
 
+Manifest-v2 `graphics.async_sprite_growth` (`true` or `false`, default `false`) applies to the same
+native hosts. By default a sprite drawn above its prepared size is rebuilt larger on the frame that
+draws it, which can take tens or hundreds of milliseconds for a large sheet. When enabled, that draw
+keeps the raster the sprite has, a background thread makes the larger one, and the drawing thread
+uploads it to the atlas in bands of about half a million pixels over the following frames; the sprite
+switches to it after the last band. Art is slightly soft until then. The setting is native only and
+off by default because a game that prepares its art during loading, then expects it sharp at once,
+needs the default. Growth finishes inside the requesting frame while recording, so captured frames
+do not depend on timing. Shrinking (`shrink_unused_sprites`) still rebuilds on the drawing thread.
+
+```json
+"graphics": { "async_sprite_growth": true }
+```
+
 `vendor.stasis.hash_version` versions the hash contract independently of `manifest_version` and
 the selected toolchain release. New projects and `stasis vendor update` write version 2. A version 2
 digest includes slash-normalized relative paths in deterministic order. Valid UTF-8 files without

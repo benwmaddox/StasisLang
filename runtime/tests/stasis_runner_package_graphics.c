@@ -27,6 +27,11 @@ STASIS_TEST_EXPORT int stasis_gfx_set_shrink_unused_sprites(int enabled) {
     return enabled == 1;
 }
 
+STASIS_TEST_EXPORT int stasis_gfx_set_async_sprite_growth(int enabled) {
+    puts("PACKAGED_RUNNER_ASYNC_GROWTH_ENABLED");
+    return enabled == 1;
+}
+
 STASIS_TEST_EXPORT int stasis_init_window(int width, int height, const char *title) {
     (void)width;
     (void)height;

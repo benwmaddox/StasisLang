@@ -2740,3 +2740,30 @@ eviction, such as the planned second sprite size.
 Verification: `cargo test -p stasis_compiler -p stasis_browser_compiler
 --no-fail-fast -- --test-threads=1` (1284 passed); four games packaged for web with `wasm-opt -Oz` and loaded in
 headless Chrome with no console errors.
+
+## 2026-12-06: sprite growth without a pause
+
+- A draw above a sprite's raster size rebuilt the whole sheet on that frame: 33-62 ms
+  for a large one on desktop, and many of them in a row while a camera zoomed.
+- `graphics.async_sprite_growth` (default off; the same plumbing as
+  `shrink_unused_sprites`) keeps the old raster for that draw. One worker
+  rasterizes, converts to straight alpha and pads the result, off the drawing
+  thread; the drawing thread reserves a slot, uploads about 512K pixels a frame,
+  then switches the sprite over and frees the old slot.
+- Measured in Playground Tycoon, packed park, three scripted pinches to 2.2x, real
+  desktop renderer, one line per frame of time spent preparing art: worst frame
+  781 ms -> 3 ms, frames over 8 ms 9 -> 0, over 2 ms 9 -> 20 (bands are about 1 ms
+  each), total 2.8 s -> 0.3 s. Every large copy was in place within about 3 s of
+  the zoom starting. Memory is unchanged: both sizes exist while zoomed.
+- What took the time on the first run: creating a new page cleared it
+  (a 54 MB page took 33 ms). Pages made for background growth now skip the clear.
+- Not covered: shrinking is still immediate, `stasis_restore_renderer_resources`
+  rebuilds on the drawing thread, Web and the Android Workshop, and a phone.
+  A sync rasterization on the drawing thread waits for a worker rasterization
+  (one SVG lock).
+- Written in the nightly-lane order: native runtime tests with the nightly's CMake
+  options (34 pass), release provenance tests, the Unix launcher contract under WSL.
+
+Good: timing the phases found the page clear, which no estimate had. Bad: the
+first measurement used the software renderer and overstated page creation.
+Adjustment: time on the real renderer before choosing what to split.
