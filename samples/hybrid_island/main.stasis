@@ -581,7 +581,10 @@ function update_scene(): bool {
             return false;
         }
     }
-    return island.end_scene(960, 540);
+    if (sweep) {
+        return island.end_scene(960, 540);
+    }
+    return island.end_layer();
 }
 
 function reset_meter(): void {
@@ -609,9 +612,8 @@ function benchmark_step(): void {
     let stage: i32 = sweep_frame / 120;
     let frame: i32 = sweep_frame % 120;
     if (stage >= 14) {
-        if (direct_view) {
-            revision += 1;
-        }
+        // Restore the display-sized cache after the fixed-size benchmark.
+        revision += 1;
         sweep = false;
         age = 180;
         return;
@@ -731,10 +733,12 @@ function update_trains(): bool {
         if (!fleet.end_view()) {
             return false;
         }
-    } else {
+    } else if (sweep) {
         if (!fleet.end_scene(960, 540)) {
             return false;
         }
+    } else if (!fleet.end_layer()) {
+        return false;
     }
     if (fleet.sample_ready && fleet.sampled_triangles == fleet.triangles) {
         meter(fleet.gpu_ms);
@@ -775,6 +779,9 @@ function render(): i32 {
         drawn = -1;
     }
     let updating: bool = drawn != revision;
+    if (!updating) {
+        updating =(train_mode && fleet.layer_changed()) ||(!train_mode && island.layer_changed());
+    }
     if (train_mode) {
         // A quiet drafting grid keeps small details legible at the default scale.
         for (let k: i32 = 0; k < 24; k += 1) {
