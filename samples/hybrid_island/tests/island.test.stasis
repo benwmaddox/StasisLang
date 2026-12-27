@@ -120,3 +120,15 @@ test `culling preserves edge intersections and skips hidden instances before bat
         1.0
     );
 }
+
+test `cached layer follows content density including downscaled windows`(): bool {
+    return scene_pixel_scale(960.0, 540.0, 2.0) == 2.0 && scene_pixel_scale(960.0, 540.0, 0.75) == 0.75 && scene_pixel_scale(960.0, 540.0, 0.0) == 1.0 && scene_pixel_scale(
+        0.0,
+        540.0,
+        1.0
+    ) == 0.0;
+}
+
+test `cached layer preserves aspect under area and axis limits`(): bool {
+    return scene_pixel_scale(1024.0, 1024.0, 4.0) == 2.0 && scene_pixel_scale(2048.0, 256.0, 3.0) == 2.0 && scene_pixel_scale(256.0, 2048.0, 3.0) == 2.0;
+}

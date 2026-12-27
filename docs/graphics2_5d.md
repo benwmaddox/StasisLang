@@ -53,7 +53,7 @@ function refresh_street(actor: Sprite, x: f32, z: f32, second_pose: bool): bool 
     if (!street.draw_billboard(sheet, x, 0.0, z, 1.0, 1.5, u, 0.0, u + 0.5, 1.0)) {
         return false;
     }
-    return street.end_scene(320, 180);
+    return street.end_layer();
 }
 ```
 
@@ -61,6 +61,10 @@ In `render()`, draw the background first. Call
 `refresh_street(actor, 0.0, -1.0, false)` and, on success, draw
 `street.image.draw(0.0, 0.0, 255, 0)`. Draw the HUD last. If publication
 fails, draw a 2D fallback or report the unsupported renderer.
+
+The scene automatically follows [display resolution](graphics3d.md#display-resolution).
+At 2x content scale the 320 by 180 game uses 640 by 360 scene pixels.
+Keep the camera at 32 logical pixels per unit.
 
 Try changing one argument at a time.
 
@@ -83,9 +87,10 @@ Try changing one argument at a time.
   pixels are opaque. Draw translucent overlays through the 2D API.
 - **Crowds.** Change the declaration to `Scene3D<2, 1, 500>` for up to
   500 actors. Submit the wall once, loop over visible actors using one
-  sheet, then call `end_scene` once. All billboards in the scene share a
+  sheet, then call `end_layer` once. All billboards in the scene share a
   single instanced draw. Check every submission for failure.
 - **Idle frames.** Refresh only when the camera, scene or animation changes.
+  Also refresh when `street.layer_changed()` reports a display or resource change.
   Keep drawing the cached image each frame. After a resource generation
   change, restore the source sprite and refresh the scene before reuse.
   Call `street.release_scene()` when finished.

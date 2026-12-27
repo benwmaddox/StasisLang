@@ -55,6 +55,7 @@ struct Scene3D<T: i32, M: i32, B: i32> {
     vertices: f32[T * 18 + 1];
     frame: f32[23 + M * 7 + B * 9];
     cull_backfaces: bool;
+    display_layer: bool;
     direct: bool;
     was_direct: bool;
     distance: f32;
@@ -79,6 +80,10 @@ struct Scene3D<T: i32, M: i32, B: i32> {
     billboard_ms: f32;
     sampled_triangles: i32;
     sampled_billboards: i32;
+    // Cached raster dimensions. The sprite keeps its logical draw size.
+    pixel_width: i32;
+    pixel_height: i32;
+    display_generation: i32;
     image: Sprite;
     atlas: SpriteRef;
     vertex_count: i32;
@@ -196,6 +201,7 @@ function publish_meshes(self: Scene3D<T, M, B>, asset: MeshAsset): bool {
 // cancel a partial packet. A failed write prevents partial publication.
 function begin_scene(self: Scene3D<T, M, B>, camera: Camera3D): void {
     self.frame[0] = 3.0;
+    self.display_layer = false;
     self.direct = false;
     self.distance = camera.distance;
     self.asset_low = 0.0;
@@ -353,18 +359,64 @@ function draw_billboard(
     return true;
 }
 
-function end_scene(self: Scene3D<T, M, B>, width: i32, height: i32): bool {
+// Fit the cached surface within the existing 4096-axis and 4 MiPixel limits.
+// Keep one scale for both axes so a limit never changes the camera aspect.
+function scene_pixel_scale(w: f32, h: f32, density: f32): f32 {
+    if (w <= 0.0 || h <= 0.0) {
+        return 0.0;
+    }
+    let scale: f32 = density;
+    if (scale <= 0.0) {
+        scale = 1.0;
+    }
+    if (w * scale > 4096.0) {
+        scale = 4096.0 / w;
+    }
+    if (h * scale > 4096.0) {
+        scale = 4096.0 / h;
+    }
+    if (w * h * scale * scale > 4194304.0) {
+        scale = math_sqrt(4194304.0 /(w * h));
+    }
+    return scale;
+}
+
+function layer_changed(self: Scene3D<T, M, B>): bool {
+    return !self.image.valid() || self.display_generation != host_i32[HOST_I_DISPLAY_GENERATION] || self.generation != published_sprite_generation();
+}
+
+// Explicit pixel dimensions for fixed-size targets and reduced-resolution passes.
+function end_scene(self: Scene3D<T, M, B>, logical_w: i32, logical_h: i32): bool {
     self.sample_ready = false;
     if (!self.pending) {
         return false;
     }
     self.pending = false;
-    if (self.failed ||(self.view_width > 0 &&(width != self.view_width || height != self.view_height))) {
+    if (
+        self.failed
+        || logical_w <= 0
+        || logical_h <= 0
+        ||(self.view_width > 0 &&(logical_w != self.view_width || logical_h != self.view_height))
+    ) {
         return false;
+    }
+    let width: i32 = logical_w;
+    let height: i32 = logical_h;
+    if (self.display_layer) {
+        let w: f32 = i32_to_f32(logical_w);
+        let h: f32 = i32_to_f32(logical_h);
+        let scale: f32 = scene_pixel_scale(w, h, host_f32[HOST_F_CONTENT_SCALE]);
+        width = f32_to_i32(w * scale + 0.5);
+        height = f32_to_i32(h * scale + 0.5);
+        if (width * height > 4194304) {
+            width = f32_to_i32(w * scale);
+            height = f32_to_i32(h * scale);
+        }
+        self.frame[6] *= scale;
     }
     let generation: i32 = published_sprite_generation();
     let target: SpriteRef = self.image.reference();
-    if (self.direct != self.was_direct || generation != self.generation || self.image.width != width || self.image.height != height) {
+    if (self.direct != self.was_direct || generation != self.generation || self.pixel_width != width || self.pixel_height != height) {
         target = SpriteRef.Invalid;
     }
     self.frame[7] = i32_to_f32(self.meshes);
@@ -398,9 +450,12 @@ function end_scene(self: Scene3D<T, M, B>, width: i32, height: i32): bool {
     if (target == SpriteRef.Invalid) {
         self.image.release();
         self.image.sprite_ref = result;
-        self.image.width = width;
-        self.image.height = height;
     }
+    self.pixel_width = width;
+    self.pixel_height = height;
+    self.image.width = logical_w;
+    self.image.height = logical_h;
+    self.display_generation = host_i32[HOST_I_DISPLAY_GENERATION];
     if (self.profile && self.frame[timing] >= 0.0) {
         self.gpu_ms = self.frame[timing];
         self.billboard_ms = self.frame[timing + 1];
@@ -416,6 +471,14 @@ function end_scene(self: Scene3D<T, M, B>, width: i32, height: i32): bool {
     self.generation = generation;
     self.dirty = self.view_width > 0;
     return true;
+}
+
+// Cached fullscreen layer. Keep camera units and draw coordinates logical.
+function end_layer(self: Scene3D<T, M, B>): bool {
+    self.display_layer = true;
+    let width: i32 = f32_to_i32(host_f32[HOST_F_LOGICAL_W]);
+    let height: i32 = f32_to_i32(host_f32[HOST_F_LOGICAL_H]);
+    return self.end_scene(width, height);
 }
 
 // Direct views publish a deferred fullscreen draw. Use end_scene instead

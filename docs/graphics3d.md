@@ -19,12 +19,28 @@ applies within that scene. Use separate scenes for independent depth layers.
 
 | Use case | Begin | Finish |
 | --- | --- | --- |
-| Geometry owned by one layer | `begin_scene(camera)` | `end_scene(w, h)`, then draw `image` |
-| Shared mesh asset, reusable image | `begin_view(camera, asset, w, h)` | `end_scene(w, h)`, then draw `image` |
+| Fullscreen layer at display density | `begin_scene(camera)` | `end_layer()`, then draw `image` |
+| Fixed pixel budget or thumbnail | `begin_scene(camera)` | `end_scene(w, h)`, then draw `image` |
+| Shared mesh asset, reusable fullscreen image | `begin_view(camera, asset, logical_w, logical_h)` | `end_layer()`, then draw `image` |
 | Shared mesh asset, fullscreen draw | `begin_view(camera, asset, w, h)` | `end_view()` queues the draw itself |
 
 In each case, submit meshes before billboards. The first example builds a
 cached layer. The second reuses its mesh for a fullscreen view.
+
+## Display resolution
+
+Start with **`end_layer()`** for a fullscreen scene. Keep your camera and
+HUD in logical units. A 960 by 540 game at 2x content scale gets a 1920 by
+1080 cached image. Draw it at the origin with `scene.image.draw(0.0, 0.0, 255, 0)`.
+The sprite keeps its logical size. Read `scene.pixel_width` and
+`scene.pixel_height` for the cached target size. If you skip idle updates,
+refresh when `scene.layer_changed()` is true as well as when game state changes.
+
+The scale follows the drawable game area, excluding letterbox bars. Cached
+targets have a 4,096 pixel limit per axis and a 4,194,304 pixel area limit.
+Larger displays use a proportionally smaller cache. For a fixed pixel budget,
+call `end_scene(width, height)` instead. For example, `end_scene(960, 540)`
+still produces 960 by 540 pixels on a high-density screen.
 
 ## A triangle and a sprite
 
@@ -58,7 +74,7 @@ function refresh_layer(source: Sprite): bool {
     if (!layer.draw_billboard(sheet, 0.0, 0.0, 0.5, 0.5, 0.8, 0.0, 0.0, 1.0, 1.0)) {
         return false;
     }
-    return layer.end_scene(320, 180);
+    return layer.end_layer();
 }
 ```
 
@@ -119,8 +135,9 @@ function draw_world(): bool {
 
 Call this during render between background and HUD. Use the logical screen
 size. `end_view()` queues one fullscreen draw in order on D3D11 and WebGL2.
-Android uses a cached target to avoid requiring a depth buffer for 2D games.
-For a static camera, finish with `world.end_scene(960, 540)` and draw
+Android falls back to a cache at the supplied view dimensions for
+`end_view()`. Prefer `end_layer()` for display-density rendering across platforms.
+For a static camera, finish with `world.end_layer()` and draw
 `world.image` as often as needed. Keep assets and views alive through replay.
 Use `world.release_scene()` and `asset.release_meshes()` when finished.
 
@@ -202,8 +219,8 @@ See [Beacon Island](../samples/hybrid_island/main.stasis) for a complete example
 ## GPU timing
 
 Set `scene.profile = true` before submission to request asynchronous GPU
-timestamps. The default is off. After a successful `end_scene` or `end_view`, read the
-following fields only when `scene.sample_ready` is true.
+timestamps. The default is off. After a successful `end_layer`, `end_scene` or
+`end_view`, read the following fields only when `scene.sample_ready` is true.
 
 | Field | Meaning |
 | --- | --- |

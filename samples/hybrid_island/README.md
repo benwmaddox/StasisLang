@@ -28,6 +28,11 @@ input resumes or the renderer needs new resources.
 
 Press Start 2P is distributed under the [SIL Open Font License](assets/OFL.txt).
 
+Both interactive modes use [display-density layers](../../docs/graphics3d.md#display-resolution)
+by default. The 960 by 540 layout stays the same on a higher-density display.
+The cached benchmark sweep fixes the target at 960 by 540 pixels for comparison
+with earlier runs. Direct views follow the active render target on Windows and web.
+
 ## Measuring the GPU
 
 The upper-right display averages recent GPU scene times in milliseconds.
