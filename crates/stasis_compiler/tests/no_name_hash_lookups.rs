@@ -40,7 +40,9 @@ fn hash_helper_calls(sample: &str) -> Vec<String> {
     let root = repo.join("samples").join(sample);
     let mut files = Vec::new();
     collect(&root.join("src"), &root, &mut files);
-    if !root.join("vendor").is_dir() {
+    // Brickout's vendor tree is generated and gitignored. Use the same
+    // sources as clean CI even if a previous local build populated it.
+    if sample == "brickout_defense" {
         let stdlib = repo.join("src/stdlib");
         let mut lib = Vec::new();
         collect(&stdlib, &stdlib, &mut lib);
