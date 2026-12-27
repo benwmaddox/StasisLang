@@ -1,0 +1,102 @@
+import "../../src/stdlib/shadow3d.stasis";
+
+global shadow_test_map: ShadowMap3D;
+global shadow_test_scene: Scene3D<4, 1, 0>;
+global shadow_test_mesh: Mesh3D;
+
+// The receiver has one vertex under the caster and two outside its silhouette.
+function shadow_test_pair(): bool {
+    shadow_test_map.radial_fade = false;
+    shadow_test_scene.clear_meshes();
+    shadow_test_scene.start_mesh(shadow_test_mesh);
+    return shadow_test_scene.triangle(shadow_test_mesh, 0.0, 0.0, -0.2, 0.9, 0.0, -0.2, 0.0, 0.9, -0.2, 1.0, 0.5, 0.25) && shadow_test_scene.triangle(
+        shadow_test_mesh,
+        -0.5,
+        -0.5,
+        0.2,
+        0.0,
+        0.5,
+        0.2,
+        0.5,
+        -0.5,
+        0.2,
+        1.0,
+        1.0,
+        1.0
+    );
+}
+
+test `directional shadows affect only covered colors and mark geometry for upload`(): bool {
+    if (!shadow_test_pair()) {
+        return false;
+    }
+    shadow_test_scene.dirty = false;
+    if (!shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 0.0, 2.0, 1.0, 0.01, 0.5)) {
+        return false;
+    }
+    if (!shadow_test_scene.dirty || shadow_test_scene.vertex_count != 6 || shadow_test_scene.vertices[2] != -0.2) {
+        return false;
+    }
+    if (shadow_test_scene.vertices[3] != 0.5 || shadow_test_scene.vertices[4] != 0.25 || shadow_test_scene.vertices[5] != 0.125) {
+        return false;
+    }
+    return shadow_test_scene.vertices[9] == 1.0 && shadow_test_scene.vertices[15] == 1.0 && shadow_test_scene.vertices[21] == 1.0;
+}
+
+test `radial fade protects the unlit hemisphere and bias removes shallow overlap`(): bool {
+    if (!shadow_test_pair()) {
+        return false;
+    }
+    shadow_test_map.radial_fade = true;
+    if (
+        !shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 0.0, 1.0, 1.0, 0.01, 0.5)
+        || shadow_test_scene.vertices[3] != 1.0
+    ) {
+        return false;
+    }
+    shadow_test_map.radial_fade = false;
+    return shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 0.0, 1.0, 1.0, 0.5, 0.5) && shadow_test_scene.vertices[3] == 1.0;
+}
+
+test `invalid light and invalid mesh leave the selected range untouched`(): bool {
+    if (!shadow_test_pair()) {
+        return false;
+    }
+    shadow_test_scene.dirty = false;
+    if (shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 0.0, 0.0, 1.0, 0.01, 0.5)) {
+        return false;
+    }
+    shadow_test_mesh.first = 3;
+    return !shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 0.0, 1.0, 1.0, 0.01, 0.5) && !shadow_test_scene.dirty && shadow_test_scene.vertices[3] == 1.0;
+}
+
+test `vertical sun filters a clipped edge instead of producing a hard step`(): bool {
+    shadow_test_map.radial_fade = false;
+    shadow_test_scene.clear_meshes();
+    shadow_test_scene.start_mesh(shadow_test_mesh);
+    if (!shadow_test_scene.triangle(shadow_test_mesh, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.2, 0.0, 1.2, 1.0, 1.0, 1.0)) {
+        return false;
+    }
+    if (!shadow_test_scene.triangle(shadow_test_mesh, 0.0, 1.0, -1.5, 0.0, 1.0, 1.5, 2.0, 1.0, 0.0, 1.0, 1.0, 1.0)) {
+        return false;
+    }
+    if (!shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 1.0, 0.0, 1.0, 0.01, 1.0)) {
+        return false;
+    }
+    let value: f32 = shadow_test_scene.vertices[3];
+    return value > 0.32 && value < 0.34 && shadow_test_scene.vertices[9] == 1.0 && shadow_test_scene.vertices[15] == 1.0;
+}
+
+test `baking a submesh clears previous depth and ignores the other range`(): bool {
+    if (!shadow_test_pair() || !shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 0.0, 1.0, 1.0, 0.01, 1.0)) {
+        return false;
+    }
+    shadow_test_scene.start_mesh(shadow_test_mesh);
+    if (!shadow_test_scene.triangle(shadow_test_mesh, 0.0, 0.0, -0.3, 1.0, 0.0, -0.3, 0.0, 1.0, -0.3, 1.0, 1.0, 1.0)) {
+        return false;
+    }
+    if (!shadow_test_scene.bake_shadows(shadow_test_map, shadow_test_mesh, 0.0, 0.0, 1.0, 1.0, 0.01, 0.5)) {
+        return false;
+    }
+    return shadow_test_scene.vertices[3] == 0.0 && shadow_test_scene.vertices[39] == 1.0;
+}

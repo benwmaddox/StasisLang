@@ -26,6 +26,7 @@ layer of a game and keep the rest of your drawing in 2D.
 | --- | --- |
 | Sprites, shapes, text and UI in draw order | [2D graphics](docs/public_graphics_api.md) with `graphics.stasis` |
 | A fixed or tilted view where animated sprites pass behind scenery | [2.5D walkthrough](docs/graphics2_5d.md) with an orthographic camera and depth-tested billboards |
+| A first 3D game | [Star Garden](samples/star_garden/README.md) uses [Model3D](docs/graphics3d.md#make-a-game-with-model3d) for grouped shapes, animated collectibles and pointer picking |
 | A rotating model or many copies of a mesh | [3D scenes](docs/graphics3d.md) with shared geometry, instancing and optional perspective |
 
 Try [Beacon Island and Rail Works](samples/hybrid_island/README.md). Press Space

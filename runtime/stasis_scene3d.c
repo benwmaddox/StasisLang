@@ -14,28 +14,30 @@ static bool whole(float x, int limit) {
 static bool decode_scene(StasisScene3D *s, const float *v, int vlen,
                          float *f, int flen, int w, int h) {
     if (!f || !v || flen < 11 || vlen < 0 || w < 1 || h < 1 ||
-        w > 4096 || h > 4096 || w*h > 4194304 || (!whole(f[0],4) || f[0]<1) ||
+        w > 4096 || h > 4096 || w*h > 4194304 || (!whole(f[0],5) || f[0]<1) ||
         !whole(f[7],4096) || !whole(f[8],4096) || !whole(f[9],f[0] >= 3 ? 1048575 : 65535) ||
         !whole(f[10],1) || f[6] <= 0) return false;
     s->width = w;
     s->height = h;
     s->camera = f + 1;
     s->mesh_count = (int)f[7];
+    s->mesh_stride = f[0] == 5 ? STASIS_ROTATED_MESH_WORDS : STASIS_MESH_WORDS;
     s->billboard_count = (int)f[8];
     s->vertex_count = (int)f[9];
     s->upload = (int)f[10];
-    const int end = 11 + s->mesh_count*7 + s->billboard_count*9;
+    const int end = 11 + s->mesh_count*s->mesh_stride + s->billboard_count*9;
     s->profile = f[0] == 2;
     if (flen < end + (f[0] >= 3 ? 12 : 4*s->profile) || s->vertex_count%3 != 0) return false;
     if (f[0] >= 3) {
         float *extra = f + end;
-        if (!whole(extra[0],7) || !isfinite(extra[1]) || (extra[1] != 0 && extra[1] < 0.01f) ||
+        if (!whole(extra[0],15) || !isfinite(extra[1]) || (extra[1] != 0 && extra[1] < 0.01f) ||
             !whole(extra[2],65535) || !whole(extra[3],32767)) return false;
         s->asset = (int)extra[2] + 65536*(int)extra[3];
         s->geometry_only = f[0] == 4;
         s->profile = (int)extra[0] & 1;
         s->cull = ((int)extra[0] & 2) != 0;
         s->direct = ((int)extra[0] & 4) != 0;
+        s->prelit = ((int)extra[0] & 8) != 0;
         s->distance = extra[1];
         if (s->geometry_only && (!s->upload || s->asset || !s->vertex_count ||
             end != 11 || w != 1 || h != 1 || extra[0] != 0)) return false;
@@ -52,12 +54,12 @@ static bool decode_scene(StasisScene3D *s, const float *v, int vlen,
     }
     s->meshes = f + 11;
     for (int i=0; i<s->mesh_count; ++i) {
-        const float *m = s->meshes + i*7;
+        const float *m = s->meshes + i*s->mesh_stride;
         if (!whole(m[0],s->vertex_count) || !whole(m[1],s->vertex_count) ||
             (int)m[0]%3 || (int)m[1]%3 || m[1]==0 ||
             m[0]+m[1] > s->vertex_count || m[6] <= 0) return false;
     }
-    s->billboards = s->meshes + s->mesh_count*7;
+    s->billboards = s->meshes + s->mesh_count*s->mesh_stride;
     for (int i=0; i<s->billboard_count; ++i) {
         const float *b = s->billboards + i*9;
         if (b[3]<=0 || b[4]<=0 || b[5]==b[7] || b[6]==b[8]) return false;
@@ -162,7 +164,7 @@ static bool defer_view(StasisScene3D *s, int target, int atlas) {
         v->timing[0] = -1;
         if (!SDL_SetPointerPropertyWithCleanup(props, STASIS_VIEW_PROPERTY, v, free_view, NULL)) return false;
     }
-    const int length = 6 + s->mesh_count*7 + s->billboard_count*9;
+    const int length = 6 + s->mesh_count*s->mesh_stride + s->billboard_count*9;
     if (length > v->capacity) {
         float *next = SDL_realloc(v->commands, length*sizeof(float));
         if (!next) return false;
@@ -181,7 +183,7 @@ static bool defer_view(StasisScene3D *s, int target, int atlas) {
     v->scene.vertices = NULL;
     v->scene.camera = v->commands;
     v->scene.meshes = v->commands+6;
-    v->scene.billboards = v->commands+6+s->mesh_count*7;
+    v->scene.billboards = v->commands+6+s->mesh_count*s->mesh_stride;
     v->scene.timing = v->timing;
     v->scene.stats = v->stats;
     v->scene.geometry_target = v->scene.atlas = NULL;

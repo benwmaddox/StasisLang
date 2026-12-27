@@ -1,0 +1,160 @@
+import "../../src/stdlib/mesh3d.stasis";
+import "../../src/stdlib/math.stasis";
+
+global solids_scene: Scene3D<64, 1, 0>;
+global solids_mesh: Mesh3D;
+global solids_builder: MeshBuilder3D;
+global solids_pose: Pose3D;
+global solids_child: Pose3D;
+
+function reset_solids(): void {
+    solids_pose.identity_pose();
+    solids_scene.clear_meshes();
+    solids_scene.start_mesh(solids_mesh);
+    solids_builder.sun.direction(0.0, 1.0, 0.0);
+    solids_builder.sun.ambient = 0.2;
+    solids_builder.sun.diffuse = 0.8;
+}
+
+test `an ellipsoid smoothly shades its equator and poles and closes the seam`(): bool {
+    reset_solids();
+    if (!solids_scene.ellipsoid(solids_builder, solids_mesh, solids_pose, 16777215, 2.0, 1.0, 1.0, 4, 4)) {
+        return false;
+    }
+    if (solids_mesh.count != 72 || solids_scene.vertex_count != 72 || solids_mesh.radius_squared < 3.99) {
+        return false;
+    }
+    let mid: bool = false;
+    for (let i: i32 = 0; i < 432; i += 6) {
+        let y: f32 = solids_scene.vertices[i + 1];
+        let red: f32 = solids_scene.vertices[i + 3];
+        if (y < 0.001 && math_abs(red - 0.2) > 0.001) {
+            return false;
+        }
+        if (y > 0.999 && red < 0.999) {
+            return false;
+        }
+        // At latitude 45 degrees on the long axis, the inverse-scaled normal
+        // has y=2/sqrt(5), rather than the radial direction's 1/sqrt(5).
+        if (y > 0.7 && y < 0.71 && solids_scene.vertices[i] > 1.4) {
+            mid = true;
+            if (math_abs(red - 0.91554) > 0.001) {
+                return false;
+            }
+        }
+    }
+    return mid && solids_scene.vertices[12] == solids_scene.vertices[60] && solids_scene.vertices[15] == solids_scene.vertices[63];
+}
+
+test `cylinder keeps a hard rim and cone skips collapsed triangles`(): bool {
+    reset_solids();
+    if (!solids_scene.tapered_cylinder(solids_builder, solids_mesh, solids_pose, 16777215, 1.0, 1.0, 2.0, 6)) {
+        return false;
+    }
+    let cap: bool = false;
+    let side: bool = false;
+    for (let i: i32 = 0; i < 432; i += 6) {
+        if (solids_scene.vertices[i + 1] == 1.0 && solids_scene.vertices[i + 2] > 0.99) {
+            if (solids_scene.vertices[i + 3] > 0.99) {
+                cap = true;
+            }
+            if (solids_scene.vertices[i + 3] < 0.21) {
+                side = true;
+            }
+        }
+    }
+    return side && cap && solids_mesh.count == 72 && solids_scene.tapered_cylinder(solids_builder, solids_mesh, solids_pose, 255, 1.0, 0.0, 1.0, 6) && solids_mesh.count == 108;
+}
+
+test `a box has outward winding and hard lighting at its top edges`(): bool {
+    reset_solids();
+    solids_pose.x = 5.0;
+    solids_pose.scale = 2.0;
+    if (!solids_scene.box_mesh(solids_builder, solids_mesh, solids_pose, 16711680, 1.0, 2.0, 3.0) || solids_mesh.count != 36) {
+        return false;
+    }
+    let lit: i32 = 0;
+    for (let i: i32 = 0; i < 216; i += 18) {
+        let x: f32 = solids_scene.vertices[i] - 5.0;
+        let y: f32 = solids_scene.vertices[i + 1];
+        let z: f32 = solids_scene.vertices[i + 2];
+        let ux: f32 = solids_scene.vertices[i + 6] - 5.0 - x;
+        let uy: f32 = solids_scene.vertices[i + 7] - y;
+        let uz: f32 = solids_scene.vertices[i + 8] - z;
+        let vx: f32 = solids_scene.vertices[i + 12] - 5.0 - x;
+        let vy: f32 = solids_scene.vertices[i + 13] - y;
+        let vz: f32 = solids_scene.vertices[i + 14] - z;
+        let ny: f32 = uz * vx - ux * vz;
+        if (x *(uy * vz - uz * vy) + y * ny + z *(ux * vy - uy * vx) <= 0.0) {
+            return false;
+        }
+        let red: f32 = 0.2;
+        if (ny > 0.0) {
+            red = 1.0;
+            lit += 1;
+        }
+        for (let j: i32 = i; j < i + 18; j += 6) {
+            if (
+                math_abs(solids_scene.vertices[j] - 5.0) != 1.0
+                || math_abs(solids_scene.vertices[j + 1]) != 2.0
+                || math_abs(solids_scene.vertices[j + 2]) != 3.0
+            ) {
+                return false;
+            }
+            if (
+                math_abs(solids_scene.vertices[j + 3] - red) > 0.001
+                || solids_scene.vertices[j + 4] != 0.0
+                || solids_scene.vertices[j + 5] != 0.0
+            ) {
+                return false;
+            }
+        }
+    }
+    return lit == 2;
+}
+
+test `a box rejects flat dimensions and insufficient room before appending any face`(): bool {
+    reset_solids();
+    if (
+        solids_scene.box_mesh(solids_builder, solids_mesh, solids_pose, 255, 2.0, 0.0, 2.0)
+        || !solids_scene.torus(solids_builder, solids_mesh, solids_pose, 255, 1.0, 0.25, 7, 4)
+    ) {
+        return false;
+    }
+    let radius: f32 = solids_mesh.radius_squared;
+    return !solids_scene.box_mesh(solids_builder, solids_mesh, solids_pose, 255, 10.0, 10.0, 10.0) && solids_mesh.count == 168 && solids_scene.vertex_count == 168 && solids_mesh.radius_squared == radius;
+}
+
+test `a failed primitive cannot leave a partial mesh behind`(): bool {
+    reset_solids();
+    if (!solids_scene.torus(solids_builder, solids_mesh, solids_pose, 255, 1.0, 0.25, 8, 4)) {
+        return false;
+    }
+    return !solids_scene.ellipsoid(solids_builder, solids_mesh, solids_pose, 255, 1.0, 1.0, 1.0, 4, 3) && solids_mesh.count == 192 && solids_scene.vertex_count == 192;
+}
+
+test `invalid dimensions and segment counts fail before writing`(): bool {
+    reset_solids();
+    return !solids_scene.torus(solids_builder, solids_mesh, solids_pose, 255, 1.0, 1.0, 6, 4) && !solids_scene.ellipsoid(
+        solids_builder,
+        solids_mesh,
+        solids_pose,
+        255,
+        1.0,
+        0.0,
+        1.0,
+        4,
+        3
+    ) && !solids_scene.tapered_cylinder(solids_builder, solids_mesh, solids_pose, 255, 1.0, 1.0, 2.0, 2) && solids_scene.vertex_count == 0;
+}
+
+test `a child inherits the local axis and scale at the south pole`(): bool {
+    reset_solids();
+    solids_pose.scale = 2.0;
+    solids_pose.y = -3.0;
+    if (!solids_pose.align_up(0.0, -1.0, 0.0)) {
+        return false;
+    }
+    solids_child.child_pose(solids_pose, 0.0, 1.0, 0.0);
+    return solids_child.y == -5.0 && solids_child.scale == 2.0 && !solids_pose.align_up(0.0, 0.0, 0.0);
+}

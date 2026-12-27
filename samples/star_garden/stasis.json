@@ -1,0 +1,8 @@
+{
+  "manifest_version": 1,
+  "name": "star_garden",
+  "entry": "main.stasis",
+  "tests": "tests",
+  "output": "build",
+  "stdlib": "toolchain"
+}

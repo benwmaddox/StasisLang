@@ -53,8 +53,10 @@ struct Camera3D {
 
 struct Scene3D<T: i32, M: i32, B: i32> {
     vertices: f32[T * 18 + 1];
-    frame: f32[23 + M * 7 + B * 9];
+    frame: f32[23 + M * 9 + B * 9];
     cull_backfaces: bool;
+    // Use interpolated vertex RGB directly when lighting is baked into the mesh.
+    prelit: bool;
     display_layer: bool;
     direct: bool;
     was_direct: bool;
@@ -267,7 +269,35 @@ function visible_sphere(self: Scene3D<T, M, B>, x: f32, y: f32, z: f32, radius: 
     return across >= -right && across <= right && up >= -top && up <= top;
 }
 
+// Version 3 uses seven words per instance. Version 5 appends pitch and
+// roll. Both use the same billboard records and twelve-word trailer.
+function mesh_end(self: Scene3D<T, M, B>): i32 {
+    if (self.frame[0] == 5.0) {
+        return 11 + self.meshes * 9;
+    }
+    return 11 + self.meshes * 7;
+}
+
+// Expand only on the first visible tilt. Copy backwards because the source
+// and destination overlap. Mesh draws always precede billboard draws.
+function @internal expand_rotations(self: Scene3D<T, M, B>): void {
+    for (let index: i32 = self.meshes - 1; index >= 0; index -= 1) {
+        let src: i32 = 11 + index * 7;
+        let dst: i32 = 11 + index * 9;
+        for (let k: i32 = 6; k >= 0; k -= 1) {
+            self.frame[dst + k] = self.frame[src + k];
+        }
+        self.frame[dst + 7] = 0.0;
+        self.frame[dst + 8] = 0.0;
+    }
+    self.frame[0] = 5.0;
+}
+
 function draw_mesh(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32, yaw: f32, scale: f32): bool {
+    return self.draw_rotated_mesh(mesh, x, y, z, 0.0, yaw, 0.0, scale);
+}
+
+function draw_rotated_mesh(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32, pitch: f32, yaw: f32, roll: f32, scale: f32): bool {
     if (
         !self.pending
         || self.failed
@@ -292,7 +322,10 @@ function draw_mesh(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32,
         return false;
     }
     self.triangles += mesh.count / 3;
-    let i: i32 = 11 + self.meshes * 7;
+    if ((pitch != 0.0 || roll != 0.0) && self.frame[0] != 5.0) {
+        self.expand_rotations();
+    }
+    let i: i32 = self.mesh_end();
     self.frame[i] = i32_to_f32(mesh.first);
     self.frame[i + 1] = i32_to_f32(mesh.count);
     self.frame[i + 2] = x;
@@ -300,6 +333,10 @@ function draw_mesh(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32,
     self.frame[i + 4] = z;
     self.frame[i + 5] = yaw;
     self.frame[i + 6] = scale;
+    if (self.frame[0] == 5.0) {
+        self.frame[i + 7] = pitch;
+        self.frame[i + 8] = roll;
+    }
     self.meshes += 1;
     return true;
 }
@@ -344,7 +381,7 @@ function draw_billboard(
         self.failed = true;
         return false;
     }
-    let i: i32 = 11 + self.meshes * 7 + self.billboards * 9;
+    let i: i32 = self.mesh_end() + self.billboards * 9;
     self.atlas = sprite;
     self.frame[i] = x;
     self.frame[i + 1] = y;
@@ -426,7 +463,7 @@ function end_scene(self: Scene3D<T, M, B>, logical_w: i32, logical_h: i32): bool
     if (self.view_width == 0 &&(target == SpriteRef.Invalid || self.dirty)) {
         self.frame[10] = 1.0;
     }
-    let extra: i32 = 11 + self.meshes * 7 + self.billboards * 9;
+    let extra: i32 = self.mesh_end() + self.billboards * 9;
     let flags: i32 = 0;
     if (self.profile) {
         flags += 1;
@@ -436,6 +473,9 @@ function end_scene(self: Scene3D<T, M, B>, logical_w: i32, logical_h: i32): bool
     }
     if (self.direct) {
         flags += 4;
+    }
+    if (self.prelit) {
+        flags += 8;
     }
     self.frame[extra] = i32_to_f32(flags);
     self.frame[extra + 1] = self.distance;

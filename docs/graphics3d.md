@@ -1,15 +1,228 @@
 # Mixing 2D and 3D
 
+## Make a game with Model3D
+
+Start with [Star Garden](../samples/star_garden/README.md), a playable
+mouse and touch game. Its [main file](../samples/star_garden/main.stasis)
+builds an island, animates five collectibles and handles picking and replay.
+All geometry comes from Stasis. For a new vendored project, use this import
+and call `build_toy` once during setup.
+
+```stasis
+import "/vendor/stasis/stdlib/model3d.stasis";
+
+global toy: Model3D<1024, 16>;
+global coin: i32;
+
+function build_toy(): bool {
+    toy.reset_model();
+    toy.camera.pixels_per_unit = 64.0;
+    toy.camera.elevation = 25.0;
+    toy.add_box(0, rgb3(82, 190, 136), 0.0, -0.4, 0.0, 5.0, 0.8, 4.0);
+    coin = toy.add_actor(0.0, 1.0, 0.0);
+    toy.add_ring(coin, rgb3(255, 184, 42), 0.0, 0.0, 0.0, 0.5, 0.12);
+    toy.turn_x(coin, 90.0);
+    return toy.bake();
+}
+```
+
+During a tick call `toy.move_actor(coin, x, y, z, yaw, scale)` with a
+world position, yaw in degrees and positive uniform scale. On a tap,
+`toy.hit_actor(coin, px, py, 0.65, width, height)` checks a circle around
+the projected pivot. Pass logical pointer coordinates and viewport dimensions.
+The radius is in world units and follows actor scale. Call `toy.show_actor(coin, false)`
+to remove the coin from drawing and picking. Between drawing the sky and HUD,
+call `toy.present(width, height)` and check its result.
+
+- The limits reserve triangles and nodes. Node 0 is the static root.
+  Groups, actors and shapes each take one node. Invalid parents and
+  exhausted node capacity return -1 and make baking fail until reset.
+  Check the bake result before playing. Reset keeps camera and light settings.
+- `add_group` gives a local origin to its children. Position comes first
+  after parent and color on shapes. Boxes use full dimensions, spheres
+  and balls use radii, cylinders take bottom radius, top radius and height,
+  and rings take major and tube radii. Use `detail(id, sides, bands)` on
+  round shapes. Cylinders ignore bands.
+- `turn_x`, `turn_y`, `turn_z` and `resize_node` compose local transforms.
+  You can adjust parents after adding children. Bake again after edits.
+  Static shapes share a mesh. Each `add_actor` creates a separate mesh.
+  Actor movement and visibility changes reuse the baked vertices.
+- Set `toy.builder.sun` before baking. For static shadows import
+  `shadow3d.stasis`, declare `global shadows: ShadowMap3D;` and call
+  `toy.bake_with_shadows(shadows, 4.0, 0.01, 0.3)` in place of `bake()`.
+  The last three arguments are extent, depth bias and strength.
+  Moving actors keep their baked colors and do not cast moving shadows.
+
+### Orbit, zoom and follow
+
+Import `/vendor/stasis/stdlib/camera3d.stasis` and declare
+`global controls: OrbitControls3D;`. Pass a refreshed `HostFrame` once per
+tick. The controller rotates the camera on drag and reports a tap on release.
+
+```stasis
+if (controls.update_orbit(toy.camera, input)) {
+    let id: i32 = toy.pick_actor(controls.x, controls.y, 0.65, width, height);
+    toy.show_actor(id, false);
+}
+```
+
+The default drag threshold is six logical pixels. Tune `degrees_per_pixel`,
+`min_elevation` and `max_elevation` per view. Call `controls.cancel_orbit()`
+when a menu takes over input. [Star Garden](../samples/star_garden/main.stasis)
+also reserves space for its HUD when the camera tilts.
+
+- `toy.camera.focus_on(x, y, z)` sets the orbit center. With perspective,
+  `distance` is the distance from that center to the eye.
+- `toy.camera.orbit(10.0, 5.0, 10.0, 80.0)` adds ten degrees of yaw and
+  five of elevation, clamping elevation between ten and eighty degrees.
+- `toy.camera.zoom(1.1, 32.0, 96.0)` increases pixels per unit by 10%
+  within the supplied limits and keeps perspective distance unchanged.
+- `toy.follow_actor(coin, seconds, 0.2)` moves the center toward the actor
+  pivot. Pass elapsed seconds each tick. For a stationary target the gap
+  halves every 0.2 seconds. Use zero half-life to snap immediately.
+  Hidden actors can still be tracked. The function returns false for
+  invalid actors or negative time arguments.
+
+### Rotate an actor during play
+
+```stasis
+toy.rotate_actor(coin, 20.0, 45.0, -12.0);
+toy.pose_actor(coin, 1.5, 1.0, 0.0, 20.0, 45.0, -12.0, 1.25);
+```
+
+The first call sets orientation only. The second sets position, orientation
+and uniform scale together. Both take absolute angles in **pitch, yaw, roll**
+order in degrees. The mesh rotates around the actor origin. Pitch turns +Y
+toward +Z, then roll turns +X toward +Y, then yaw turns +X toward +Z.
+This last convention preserves the existing instance yaw. `move_actor`
+updates yaw while retaining pitch and roll. Pass three zeros to
+`rotate_actor` to restore the baked orientation.
+
+These calls reuse the same geometry and work independently on shared
+instances. They return false on invalid IDs. `pose_actor` also rejects
+nonpositive scales before changing the actor. Exact picking follows all
+three axes. Baked colors and shadows rotate with the mesh and do not
+respond to a change in the direction of the sun relative to the actor.
+
+### Reuse a model
+
+`let second: i32 = toy.add_instance(coin, 1.5, 1.0, 0.0);` creates a
+visible copy with zero rotation and unit scale. It costs one node and no
+additional triangles. You can do this before baking or spawn it during
+play. Check for -1 on failure. A failed live spawn leaves the scene usable.
+Edit geometry on the original and bake again to update all copies. Use
+`move_actor` and `show_actor` independently on any copy. Hide the original
+if it should only serve as a template. Keep copies consecutive in creation
+order so the renderer can batch them into a single instanced draw.
+
+### Choose a target
+
+Both orthographic and perspective cameras accept logical pixels in the
+original view. Undo any extra sprite translation, scaling or rotation first.
+
+| Goal | Call | Result |
+| --- | --- | --- |
+| Check one generous target | `toy.hit_actor(coin, x, y, 0.65, w, h)` | Whether the tap falls in the projected circle |
+| Choose among targets | `toy.pick_actor(x, y, 0.65, w, h)` | Nearest matching actor by pivot depth, or -1 |
+| Pick a visible surface | `toy.pick_mesh(x, y, w, h)` | Actor ID, 0 for scenery, or -1 for empty space |
+
+Circle tests ignore occlusion. For surface picking import
+`/vendor/stasis/stdlib/picking3d.stasis`. The ray checks bounding spheres
+before testing triangles. On large scenes run this on taps. For a floating
+label, declare `global label: ScreenPoint3D;` and call
+`label.project_point(toy.camera, x, y, z, w, h)`. When it returns true,
+`label.x` and `label.y` hold logical pixels. A point within the camera's
+depth range can still lie outside the viewport.
+
+## Lower-level drawing
+
 [2D drawing](public_graphics_api.md) is the most mature graphics path in
 Stasis. Use the newer `graphics3d.stasis` module when meshes, camera projection
 or depth testing help your game. It includes `graphics.stasis`. For a game
 that keeps its existing 2D controls and animation, start with the
 [2.5D walkthrough](graphics2_5d.md).
 
-The mesh API draws flat-lit, colored triangles with position, yaw and uniform
-scale per instance. Sprites can appear in the scene as camera-facing billboards.
+The mesh API draws colored triangles with position, three-axis rotation and uniform
+scale per instance. Flat lighting is the default. For smooth models, use
+[procedural solids and baked shadows](#procedural-solids-and-baked-shadows).
+Sprites can appear in the scene as camera-facing billboards.
 Mesh textures, skeletal animation and general transparent materials are
-outside this API. The sample builds its own shadows and detail levels.
+outside this API.
+
+## Procedural solids and baked shadows
+
+Build static meshes once, before drawing. This example uses two solids in a
+single local space so that the smaller shape casts a shadow on the ground.
+The two imports supplement `graphics3d.stasis`. Use the same stdlib prefix
+as your project.
+
+```stasis
+import "/vendor/stasis/stdlib/graphics3d.stasis";
+import "/vendor/stasis/stdlib/mesh3d.stasis";
+import "/vendor/stasis/stdlib/shadow3d.stasis";
+
+global garden: Scene3D<2048, 1, 0>;
+global island: Mesh3D;
+global tools3d: MeshBuilder3D;
+global ground: Pose3D;
+global tree: Pose3D;
+global shade: ShadowMap3D;
+
+function build_garden(): bool {
+    garden.clear_meshes();
+    garden.start_mesh(island);
+    garden.prelit = true;
+    ground.identity_pose();
+    tree.child_pose(ground, 0.0, 0.55, 0.0);
+    tools3d.sun.direction(-5.0, 9.0, 5.0);
+    tools3d.sun.ambient = 0.68;
+    tools3d.sun.diffuse = 0.42;
+    if (!garden.ellipsoid(tools3d, island, ground, 9626685, 1.0, 0.2, 1.0, 40, 24)) {
+        return false;
+    }
+    if (!garden.tapered_cylinder(tools3d, island, tree, 2513032, 0.23, 0.0, 0.8, 16)) {
+        return false;
+    }
+    return garden.bake_shadows(shade, island, -5.0, 9.0, 5.0, 1.3, 0.008, 0.25);
+}
+```
+
+Use `identity_pose()` on a root. Set translation and positive uniform
+`scale` before creating children. A child copies its parent's transform
+at creation. `align_up(x, y, z)` replaces the basis with a rotation from
++Y to a local surface normal. Pitch, yaw and roll use degrees via
+`pitch_local`, `yaw_local` and `roll_local`. Shape colors are packed
+24-bit RGB integers. Call the helpers on the scene with builder, mesh,
+pose and color followed by these dimensions.
+
+| Helper | Dimensions | Triangle cost |
+| --- | --- | --- |
+| `ellipsoid` | X, Y, Z radii, sides, bands | 2 x sides x (bands - 1) |
+| `tapered_cylinder` | bottom radius, top radius, height, sides | 4 x sides, or 2 x sides for a zero top radius |
+| `torus` | major radius, tube radius, sides, bands | 2 x sides x bands |
+
+Use 3-96 sides and 2-96 bands (at least 3 for a torus in the XY plane).
+The tube radius must be smaller than the major radius. The builder checks
+capacity before appending a solid. It computes analytic normals, including
+inverse scaling for ellipsoids and separate normals at cylinder rims.
+Use `color_triangle(mesh, a, b, c)` with three `LitVertex3D` values for
+custom geometry. Each vertex stores XYZ and RGB in the existing format.
+RGB components must be in [0, 1].
+
+The sun direction points **toward** the light. Optional `rim`, `warmth`
+and `gloss` tune the fill and highlights. A bake projects the selected
+mesh onto a reusable 512 by 512 depth map (1 MiB). The last three arguments
+are half-width about the local origin, depth bias in local units and shadow
+strength from 0 to 1. Set `radial_fade` only for a globe centered at the
+origin. A 3 by 3 depth comparison shades each vertex. Use enough receiver
+vertices to resolve small shadows. The bake multiplies existing RGB in
+place. Rebuild before changing the light or baking a second time.
+
+Lighting and shadows rotate with the mesh. They do not track moving lights
+or cast between independent instances. The entire view uses one lighting
+mode. `prelit` skips the usual per-face light and interpolates RGB directly
+on WebGL, D3D11 and GLES. The v3 view trailer uses bit 8 without changing
+record sizes. Rebuild with matching stdlib and runtime before enabling it.
 
 ## How a scene fits into a frame
 
@@ -81,7 +294,7 @@ function refresh_layer(source: Sprite): bool {
 ## Storage and ordering
 
 - `Scene3D<T, M, B>` reserves space for T triangles, M mesh instances and B
-  billboards. The float arrays take `4 * (18*T + 24 + 7*M + 9*B)` bytes.
+  billboards. The float arrays take `4 * (18*T + 24 + 9*M + 9*B)` bytes.
   The renderer accepts up to 349,525 stored triangles, 4,096 mesh instances and 4,096
   billboards. Each target axis is at most 4,096 pixels with a total limit of
   4,194,304 pixels. Host sprite limits can be lower.
@@ -92,7 +305,14 @@ function refresh_layer(source: Sprite): bool {
   For perspective set `distance` to the eye distance in world units (at least
   0.01). The focus plane keeps the same pixels per unit. Y points up. At zero yaw and
   elevation, positive Z points toward the viewer. Angles are degrees.
-  Mesh transforms take XYZ, yaw and positive uniform scale.
+  Use `draw_mesh(mesh, x, y, z, yaw, scale)` for yaw only or
+  `draw_rotated_mesh(mesh, x, y, z, pitch, yaw, roll, scale)` for full rotation.
+  Both require positive uniform scale and can be mixed in one scene.
+- A yaw-only frame uses version 3 with seven floats per instance. The first
+  visible pitch or roll switches that frame to version 5. Two floats
+  (pitch and roll) follow the original seven on every mesh record. Billboard
+  and trailer layouts stay unchanged. Version 4 still publishes geometry.
+  Rebuild with a matching runtime before using rotated frames.
 - Submit meshes first. Adjacent instances of the same range share a draw.
   Billboards use one sprite sheet and one instanced draw. Positions anchor
   the bottom center. Width and height are in world units. The last four

@@ -1,0 +1,165 @@
+import "model3d.stasis";
+import "graphics3d.stasis";
+import "math.stasis";
+import "stdlib.stasis";
+
+// The ray starts on the camera target plane. Its parameter t is negative
+// shader depth, so smaller t wins even when actors use different scales.
+function pick_node_depth(
+    self: Scene3D<T,
+    M,
+    B>,
+    node: ModelNode3D,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    near: f32,
+    best: f32
+): f32 {
+    if (!node.visible || node.mesh.count == 0) {
+        return best;
+    }
+
+    // Invert the instance transform once. Keep the direction unnormalized
+    // and convert the resulting intersection distance back to world units.
+    let c: f32 = math_cos_degrees(node.yaw);
+    let s: f32 = math_sin_degrees(node.yaw);
+    let x: f32 = ox - node.x;
+    let z: f32 = oz - node.z;
+    ox =(c * x + s * z) / node.size;
+    oy =(oy - node.y) / node.size;
+    oz =(c * z - s * x) / node.size;
+    x = dx;
+    dx = c * x + s * dz;
+    dz = c * dz - s * x;
+
+    // The renderer applies pitch, roll, then yaw. After undoing yaw,
+    // undo roll and pitch on both the origin and direction of the ray.
+    if (node.roll != 0.0) {
+        c = math_cos_degrees(node.roll);
+        s = math_sin_degrees(node.roll);
+        x = ox;
+        ox = c * x + s * oy;
+        oy = c * oy - s * x;
+        x = dx;
+        dx = c * x + s * dy;
+        dy = c * dy - s * x;
+    }
+    if (node.pitch != 0.0) {
+        c = math_cos_degrees(node.pitch);
+        s = math_sin_degrees(node.pitch);
+        let y: f32 = oy;
+        oy = c * y + s * oz;
+        oz = c * oz - s * y;
+        y = dy;
+        dy = c * y + s * dz;
+        dz = c * dz - s * y;
+    }
+
+    // Test the distance from the local origin to the line against the
+    // mesh's existing sphere before examining any triangles.
+    let k: f32 =(ox * dx + oy * dy + oz * dz) /(dx * dx + dy * dy + dz * dz);
+    let bx: f32 = ox - k * dx;
+    let by: f32 = oy - k * dy;
+    let bz: f32 = oz - k * dz;
+    if (bx * bx + by * by + bz * bz > node.mesh.radius_squared * 1.00001) {
+        return best;
+    }
+
+    // Moller-Trumbore on the retained xyz,rgb vertex stream.
+    let end: i32 =(node.mesh.first + node.mesh.count) * 6;
+    for (let i: i32 = node.mesh.first * 6; i < end; i += 18) {
+        let ax: f32 = self.vertices[i];
+        let ay: f32 = self.vertices[i + 1];
+        let az: f32 = self.vertices[i + 2];
+        let ux: f32 = self.vertices[i + 6] - ax;
+        let uy: f32 = self.vertices[i + 7] - ay;
+        let uz: f32 = self.vertices[i + 8] - az;
+        let vx: f32 = self.vertices[i + 12] - ax;
+        let vy: f32 = self.vertices[i + 13] - ay;
+        let vz: f32 = self.vertices[i + 14] - az;
+        let px: f32 = dy * vz - dz * vy;
+        let py: f32 = dz * vx - dx * vz;
+        let pz: f32 = dx * vy - dy * vx;
+        let det: f32 = ux * px + uy * py + uz * pz;
+        if (det > 0.0 ||(det < 0.0 && !self.cull_backfaces)) {
+            let tx: f32 = ox - ax;
+            let ty: f32 = oy - ay;
+            let tz: f32 = oz - az;
+            let u: f32 =(tx * px + ty * py + tz * pz) / det;
+            if (u >= -0.000001 && u <= 1.000001) {
+                let qx: f32 = ty * uz - tz * uy;
+                let qy: f32 = tz * ux - tx * uz;
+                let qz: f32 = tx * uy - ty * ux;
+                let v: f32 =(dx * qx + dy * qy + dz * qz) / det;
+                if (v >= -0.000001 && u + v <= 1.000001) {
+                    let t: f32 = node.size *((vx * qx + vy * qy + vz * qz) / det);
+                    if (t >= near &&(best < near || t < best)) {
+                        best = t;
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// Return the closest visible actor, 0 for static scenery, or -1 for a miss.
+// Coordinates and dimensions are logical pixels in the untransformed view.
+function pick_mesh(self: Model3D<T, N>, px: f32, py: f32, width: i32, height: i32): i32 {
+    let w: f32 = i32_to_f32(width);
+    let h: f32 = i32_to_f32(height);
+    let ppu: f32 = self.camera.pixels_per_unit;
+    let distance: f32 = self.camera.distance;
+    if (!self.baked || px < 0.0 || py < 0.0 || px >= w || py >= h || ppu <= 0.0 ||(distance != 0.0 && distance < 0.01)) {
+        return -1;
+    }
+
+    let cy: f32 = math_cos_degrees(self.camera.yaw);
+    let sy: f32 = math_sin_degrees(self.camera.yaw);
+    let ce: f32 = math_cos_degrees(self.camera.elevation);
+    let se: f32 = math_sin_degrees(self.camera.elevation);
+    let across: f32 =(px - w * 0.5) / ppu;
+    let up: f32 =(h * 0.5 - py) / ppu;
+    let x: f32 = cy * across - sy * se * up;
+    let y: f32 = ce * up;
+    let z: f32 = -sy * across - cy * se * up;
+    let dx: f32 = -sy * ce;
+    let dy: f32 = -se;
+    let dz: f32 = -cy * ce;
+    let near: f32 = -4096.0;
+    let best: f32 = 4096.0;
+    if (distance > 0.0) {
+        // Perspective clip coordinates are (w - 0.02, w), w = 1 + t/d.
+        // The near plane is w = 0.01. There is no finite far plane, so
+        // a value before the near plane denotes no hit yet.
+        near = -0.99 * distance;
+        best = -distance;
+        dx += x / distance;
+        dy += y / distance;
+        dz += z / distance;
+    }
+    let id: i32 = -1;
+    for (let i: i32 = 0; i < self.actor_count; i += 1) {
+        let actor: i32 = self.actors[i];
+        let t: f32 = self.scene.pick_node_depth(
+            self.nodes[actor],
+            self.camera.x + x,
+            self.camera.y + y,
+            self.camera.z + z,
+            dx,
+            dy,
+            dz,
+            near,
+            best
+        );
+        if (t != best) {
+            best = t;
+            id = actor;
+        }
+    }
+    return id;
+}

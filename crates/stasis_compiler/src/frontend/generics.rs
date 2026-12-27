@@ -58,6 +58,13 @@ struct GenericStructDefinition {
 }
 
 #[derive(Debug, Clone)]
+struct OrdinaryFunctionDefinition {
+    file_index: usize,
+    parameter_types: Vec<String>,
+    return_type: String,
+}
+
+#[derive(Debug, Clone)]
 struct GenericFunctionDefinition {
     file_index: usize,
     path: String,
@@ -181,7 +188,7 @@ struct Expansion {
     generic_structs_by_name: BTreeMap<String, Vec<String>>,
     generic_functions: Vec<GenericFunctionDefinition>,
     generic_functions_by_name: BTreeMap<String, Vec<usize>>,
-    ordinary_function_names: BTreeMap<String, Vec<(usize, String, Vec<String>)>>,
+    ordinary_function_names: BTreeMap<String, Vec<OrdinaryFunctionDefinition>>,
     constant_definitions: Vec<ConstantDefinition>,
     constant_values: BTreeMap<String, i32>,
     struct_specializations: BTreeMap<StructSpecializationKey, StructSpecialization>,
@@ -726,8 +733,7 @@ impl Expansion {
         let mut generic_structs_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let generic_functions = Vec::new();
         let generic_functions_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        let ordinary_function_names: BTreeMap<String, Vec<(usize, String, Vec<String>)>> =
-            BTreeMap::new();
+        let ordinary_function_names = BTreeMap::new();
         let mut constant_definitions = Vec::new();
         let mut ordinary_structs_by_name: BTreeMap<String, Vec<OrdinaryStructDefinition>> =
             BTreeMap::new();
@@ -1017,15 +1023,15 @@ impl Expansion {
                     .ordinary_function_names
                     .entry(function.name.clone())
                     .or_default()
-                    .push((
+                    .push(OrdinaryFunctionDefinition {
                         file_index,
-                        module_alias,
-                        function
+                        parameter_types: function
                             .params
-                            .iter()
-                            .map(|parameter| parameter.type_name.clone())
+                            .into_iter()
+                            .map(|parameter| parameter.type_name)
                             .collect(),
-                    ));
+                        return_type: function.return_type_name,
+                    });
             }
         }
         Ok(expansion)
@@ -2004,6 +2010,42 @@ impl Expansion {
                 return Some("f32".to_string());
             }
             return Some(lhs);
+        }
+        if let Some(open) = expression.find('(') {
+            let arguments = &expression[open..];
+            if has_outer_parentheses(arguments) {
+                let target = expression[..open].trim();
+                let (qualifier, name) = target
+                    .rsplit_once('.')
+                    .map_or((None, target), |(prefix, name)| {
+                        (Some(prefix.trim()), name.trim())
+                    });
+                if !self.ordinary_function_names.contains_key(name) {
+                    return None;
+                }
+                let mut actual_types = Vec::new();
+                let module =
+                    if let Some(receiver) = qualifier.and_then(|path| local_paths.get(path)) {
+                        actual_types.push(receiver.clone());
+                        None
+                    } else {
+                        qualifier
+                    };
+                for argument in
+                    split_top_level_arguments(&arguments[1..arguments.len() - 1]).ok()?
+                {
+                    actual_types.push(self.infer_expression_type_text(
+                        &argument,
+                        local_paths,
+                        file_index,
+                    )?);
+                }
+                // Leave ambiguous overloads to ordinary semantic resolution.
+                let mut matches =
+                    self.matching_ordinary_functions(name, module, file_index, &actual_types);
+                let result = matches.next()?;
+                return matches.next().is_none().then(|| result.return_type.clone());
+            }
         }
         if let Some((collection, suffix)) = split_indexed_expression(expression) {
             let collection_type =
@@ -3878,30 +3920,45 @@ impl Expansion {
         file_index: usize,
         actual_types: &[String],
     ) -> bool {
-        let Some(all) = self.ordinary_function_names.get(name) else {
-            return false;
-        };
+        self.matching_ordinary_functions(name, qualifier, file_index, actual_types)
+            .next()
+            .is_some()
+    }
+
+    fn matching_ordinary_functions<'a>(
+        &'a self,
+        name: &str,
+        qualifier: Option<&str>,
+        file_index: usize,
+        actual_types: &'a [String],
+    ) -> impl Iterator<Item = &'a OrdinaryFunctionDefinition> {
+        let all = self
+            .ordinary_function_names
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let qualified_target =
             qualifier.and_then(|alias| self.imported_alias_target(file_index, alias));
-        if qualifier.is_some() && qualified_target.is_none() {
-            return false;
-        }
         let has_local = qualifier.is_none()
             && all
                 .iter()
-                .any(|(candidate_file, _, _)| *candidate_file == file_index);
-        let visible = self.visible_paths(file_index);
+                .any(|candidate| candidate.file_index == file_index);
+        let visible = (!all.is_empty() && qualifier.is_none() && !has_local)
+            .then(|| self.visible_paths(file_index));
         all.iter()
-            .filter(|(candidate_file, _, _)| {
+            .filter(move |candidate| {
                 if let Some(target) = qualified_target {
-                    self.files[*candidate_file].path == target
+                    self.files[candidate.file_index].path == target
                 } else if has_local {
-                    *candidate_file == file_index
+                    candidate.file_index == file_index
                 } else {
-                    visible.contains(&self.files[*candidate_file].path)
+                    visible
+                        .as_ref()
+                        .is_some_and(|paths| paths.contains(&self.files[candidate.file_index].path))
                 }
             })
-            .any(|(candidate_file, _, parameter_types)| {
+            .filter(move |candidate| {
+                let parameter_types = &candidate.parameter_types;
                 parameter_types.len() == actual_types.len()
                     && parameter_types
                         .iter()
@@ -3912,7 +3969,7 @@ impl Expansion {
                                     && self
                                         .materialize_type_readonly(
                                             parameter,
-                                            &self.environment_for_file(*candidate_file),
+                                            &self.environment_for_file(candidate.file_index),
                                         )
                                         .is_ok_and(|resolved| {
                                             ordinary_types_compatible(&resolved, actual)
@@ -7099,6 +7156,33 @@ mod tests {
                 .execute_i32_noarg_by_name("main")
                 .expect("module-local generic receiver calls execute"),
             12
+        );
+    }
+
+    #[test]
+    fn infers_ordinary_call_results_in_generic_arguments() {
+        let mut process = crate::backend::jit::JitProcess::new();
+        process.upsert_file(
+            "main.stasis",
+            "import \"library.stasis\";\n\
+             global toy: library.Model<4>;\n\
+             function main(): i32 { return toy.paint(rgb(1, 2, 3)) + paint(toy, library.rgb(0, 0, 1)); }\n",
+        );
+        process.upsert_file(
+            "library.stasis",
+            "struct Model<N: i32> { colors: i32[N]; }\n\
+             function paint(self: Model<N>, color: i32): i32 { return N + color; }\n\
+             function rgb(r: f32, g: f32, b: f32): f32 { return r + g + b; }\n\
+             function rgb(r: i32, g: i32, b: i32): i32 { return 100 * r + 10 * g + b; }\n",
+        );
+        process
+            .compile()
+            .expect("nested ordinary calls are typed before specialization");
+        assert_eq!(
+            process
+                .execute_i32_noarg_by_name("main")
+                .expect("nested calls execute"),
+            132
         );
     }
 

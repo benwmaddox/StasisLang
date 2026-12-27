@@ -1,0 +1,240 @@
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/camera3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/host_frame.stasis";
+import "hud.stasis";
+
+const WIDTH: i32 = 480;
+const HEIGHT: i32 = 640;
+const STARS: i32 = 5;
+
+struct Star {
+    actor: i32;
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+global garden: Model3D<18000, 180>;
+global stars: Star[STARS];
+global input: HostFrame;
+global orbit_input: OrbitControls3D;
+global score: i32;
+global phase: f32;
+global requested_zoom: f32;
+
+// A shallow disc beneath each tree or cottage gives it a soft green footprint.
+function shade(parent: i32, radius: f32): void {
+    let green: i32 = rgb3(84, 195, 128);
+    garden.add_cylinder(parent, green, 0.08, 0.0, -0.08, radius, radius, 0.018);
+}
+
+// Every tree is a group. Scale its trunk and both tiers in one step.
+function plant(x: f32, z: f32, size: f32): void {
+    let tree: i32 = garden.add_group(0, x, 0.0, z);
+    shade(tree, 0.69);
+    garden.add_cylinder(tree, rgb3(135, 72, 78), 0.0, 0.42, 0.0, 0.15, 0.12, 0.84);
+    garden.add_cylinder(tree, rgb3(22, 147, 137), 0.0, 1.15, 0.0, 0.76, 0.09, 1.37);
+    garden.add_cylinder(tree, rgb3(69, 220, 157), 0.0, 1.81, 0.0, 0.58, 0.0, 1.30);
+    garden.resize_node(tree, size);
+}
+
+function island(): void {
+    garden.add_cylinder(0, rgb3(81, 64, 132), 0.0, -1.96, 0.0, 1.12, 3.42, 1.92);
+    garden.add_cylinder(0, rgb3(148, 93, 137), 0.0, -0.76, 0.0, 3.43, 3.96, 0.48);
+    garden.add_cylinder(0, rgb3(43, 165, 138), 0.0, -0.35, 0.0, 3.98, 4.02, 0.34);
+    garden.add_cylinder(0, rgb3(137, 230, 145), 0.0, -0.09, 0.0, 4.02, 3.92, 0.18);
+    plant(-2.43, -1.21, 1.04);
+    plant(-3.21, -0.30, 0.63);
+    plant(2.35, -1.44, 1.16);
+    plant(3.10, -0.12, 0.77);
+
+    // A little mushroom cottage with an arched door and spotted cap.
+    let home: i32 = garden.add_group(0, 0.0, 0.0, -0.92);
+    shade(home, 1.31);
+    garden.add_cylinder(home, rgb3(255, 224, 165), 0.0, 0.78, 0.0, 1.04, 0.90, 1.56);
+    let berry: i32 = rgb3(255, 93, 98);
+    garden.add_ball(home, berry, 0.0, 1.71, 0.0, 1.52, 1.06, 1.52);
+    let spot: i32 = rgb3(255, 238, 186);
+    garden.add_ball(home, spot, -0.67, 2.55, 0.25, 0.29, 0.13, 0.29);
+    garden.add_ball(home, spot, 0.46, 2.53, 0.68, 0.23, 0.14, 0.23);
+    garden.add_ball(home, spot, 0.63, 2.55, -0.58, 0.20, 0.12, 0.20);
+    let door: i32 = rgb3(99, 65, 100);
+    garden.add_box(home, door, 0.0, 0.31, 0.99, 0.72, 0.62, 0.18);
+    garden.add_ball(home, door, 0.0, 0.60, 0.99, 0.36, 0.36, 0.09);
+    garden.add_sphere(home, rgb3(255, 201, 72), 0.21, 0.43, 1.15, 0.07);
+    let sand: i32 = rgb3(250, 210, 156);
+    for (let i: i32 = 0; i < 5; i += 1) {
+        let step_z: f32 = 0.55 + i32_to_f32(i) * 0.59;
+        let step_x: f32 = math_sin_degrees(i32_to_f32(i) * 47.0) * 0.84;
+        garden.add_ball(0, sand, step_x, 0.0, step_z, 0.40, 0.08, 0.24);
+    }
+    let leaf: i32 = rgb3(30, 177, 129);
+    let blossom: i32 = rgb3(255, 156, 177);
+    for (let i: i32 = 0; i < 12; i += 1) {
+        let a: f32 = i32_to_f32(i) * 30.0 + 15.0;
+        let x: f32 = math_sin_degrees(a) * 3.53;
+        let z: f32 = math_cos_degrees(a) * 3.53;
+        garden.add_ball(0, leaf, x, 0.08, z, 0.44, 0.28, 0.39);
+        let bud: i32 = garden.add_sphere(0, blossom, x, 0.34, z, 0.12);
+        garden.detail(bud, 8, 5);
+    }
+}
+
+function add_star(index: i32, x: f32, y: f32, z: f32): void {
+    stars[index].x = x;
+    stars[index].y = y;
+    stars[index].z = z;
+    if (index > 0) {
+        stars[index].actor = garden.add_instance(stars[0].actor, x, y, z);
+        return;
+    }
+    let actor: i32 = garden.add_actor(x, y, z);
+    stars[0].actor = actor;
+    let gold: i32 = rgb3(255, 205, 44);
+    let face: i32 = garden.add_group(actor, 0.0, 0.0, 0.0);
+    garden.turn_x(face, -28.0);
+    garden.add_ball(face, gold, 0.0, 0.0, 0.0, 0.32, 0.32, 0.21);
+    for (let i: i32 = 0; i < 5; i += 1) {
+        let ray: i32 = garden.add_group(face, 0.0, 0.0, 0.0);
+        let angle: f32 = i32_to_f32(i) * 72.0;
+        garden.turn_z(ray, angle);
+        garden.add_cylinder(ray, gold, 0.0, 0.34, 0.0, 0.20, 0.02, 0.41);
+    }
+    let ink: i32 = rgb3(78, 45, 72);
+    let left: i32 = garden.add_ball(face, ink, -0.10, 0.02, 0.20, 0.035, 0.065, 0.03);
+    let right: i32 = garden.add_ball(face, ink, 0.10, 0.02, 0.20, 0.035, 0.065, 0.03);
+    garden.detail(left, 8, 5);
+    garden.detail(right, 8, 5);
+}
+
+function home_view(): void {
+    requested_zoom = 52.0;
+    garden.camera.y = 0.0;
+    garden.camera.yaw = 0.0;
+    garden.camera.pixels_per_unit = 52.0;
+    garden.camera.elevation = 28.0;
+    orbit_input.cancel_orbit();
+}
+
+// Reserve the score and controls even when the far star rises above the trees.
+// Use resting positions plus bobbing room so animation never shakes the view.
+function frame_garden(): void {
+    let ct: f32 = math_cos_degrees(garden.camera.elevation);
+    let st: f32 = math_sin_degrees(garden.camera.elevation);
+    let cy: f32 = math_cos_degrees(garden.camera.yaw);
+    let sy: f32 = math_sin_degrees(garden.camera.yaw);
+    let top: f32 = 2.90 * ct + 2.80 * st;
+    for (let i: i32 = 0; i < STARS; i += 1) {
+        let along: f32 = stars[i].x * sy + stars[i].z * cy;
+        top = math_max(top, stars[i].y * ct - along * st + 0.68);
+    }
+    let bottom: f32 = math_max(2.92 * ct + 1.12 * st, ct + 3.42 * st);
+    bottom = math_max(bottom, 0.52 * ct + 3.98 * st);
+    garden.camera.pixels_per_unit = math_min(requested_zoom, 416.0 /(top + bottom));
+    garden.camera.y = math_max(0.0, top - 216.0 / garden.camera.pixels_per_unit) / ct;
+}
+
+function build_garden(): bool {
+    garden.reset_model();
+    orbit_input.min_elevation = 15.0;
+    orbit_input.max_elevation = 50.0;
+    home_view();
+    island();
+    add_star(0, -3.32, 2.94, 0.16);
+    add_star(1, 3.32, 2.94, 0.16);
+    add_star(2, -1.88, 1.24, 1.61);
+    add_star(3, 1.88, 1.24, 1.61);
+    add_star(4, 0.0, 0.83, 3.10);
+    return garden.bake();
+}
+
+function restart(): void {
+    home_view();
+    score = 0;
+    phase = 0.0;
+    for (let i: i32 = 0; i < STARS; i += 1) {
+        garden.show_actor(stars[i].actor, true);
+    }
+}
+
+function tap(x: f32, y: f32): void {
+    if (score == STARS) {
+        restart();
+        return;
+    }
+    if (y >= 577.0 && y < 625.0) {
+        if (x >= 140.0 && x < 196.0) {
+            garden.camera.zoom(0.9, 38.0, 56.0);
+        } else if (x >= 212.0 && x < 268.0) {
+            home_view();
+        } else if (x >= 284.0 && x < 340.0) {
+            garden.camera.zoom(1.0 / 0.9, 38.0, 56.0);
+        } else {
+            return;
+        }
+        requested_zoom = garden.camera.pixels_per_unit;
+        frame_garden();
+        return;
+    }
+    let picked: i32 = garden.pick_actor(x, y, 0.62, WIDTH, HEIGHT);
+    if (garden.show_actor(picked, false)) {
+        score += 1;
+    }
+}
+
+function main(): i32 {
+    init_window(WIDTH, HEIGHT, "Star Garden");
+    prepare_hud();
+    if (!build_garden()) {
+        return 1;
+    }
+    restart();
+    return 0;
+}
+
+// One shared mesh, with an independent nod, turn and sideways rock per star.
+function animate_stars(): void {
+    for (let i: i32 = 0; i < STARS; i += 1) {
+        let star: Star = stars[i];
+        if (garden.actor_visible(star.actor)) {
+            let angle: f32 = phase + i32_to_f32(i) * 72.0;
+            let wave: f32 = math_sin_degrees(angle);
+            let tilt: f32 = 28.0 - garden.camera.elevation + 9.0 * math_sin_degrees(angle * 2.0);
+            let facing: f32 = 18.0 * wave - garden.camera.yaw;
+            let rock: f32 = 14.0 * math_cos_degrees(angle);
+            garden.pose_actor(star.actor, star.x, star.y + 0.12 * wave, star.z, tilt, facing, rock, 1.0);
+        }
+    }
+}
+
+function tick(): i32 {
+    input.refresh();
+    if (input.quit_requested) {
+        return 1;
+    }
+    let yaw: f32 = garden.camera.yaw;
+    let elevation: f32 = garden.camera.elevation;
+    let tapped: bool = orbit_input.update_orbit(garden.camera, input);
+    if (garden.camera.yaw != yaw || garden.camera.elevation != elevation) {
+        frame_garden();
+    }
+    if (tapped) {
+        tap(orbit_input.x, orbit_input.y);
+    }
+    phase += 2.0;
+    if (phase >= 360.0) {
+        phase -= 360.0;
+    }
+    animate_stars();
+    return 0;
+}
+
+function render(): i32 {
+    draw_sky();
+    if (!garden.present(WIDTH, HEIGHT)) {
+        return 1;
+    }
+    draw_hud(score);
+    return 0;
+}

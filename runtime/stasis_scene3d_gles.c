@@ -25,23 +25,29 @@
     "}\n"
 
 static const char mesh_vs[] =
-    "#version 300 es\n"
     CAMERA_GLSL
     "layout(location=0) in vec3 position; layout(location=1) in vec3 rgb;\n"
-    "layout(location=2) in vec3 origin; layout(location=3) in vec2 yawScale;\n"
+    "layout(location=2) in vec3 origin; layout(location=3) in vec4 transform;\n"
     "out vec3 world; out vec3 color;\n"
     "void main() {\n"
-    "  float angle = radians(yawScale.x); vec2 rotation = vec2(cos(angle),sin(angle));\n"
-    "  vec3 p = position * yawScale.y;\n"
+    "  float angle = radians(transform.x); vec2 rotation = vec2(cos(angle),sin(angle));\n"
+    "  vec3 p = position * transform.y;\n"
+    "#ifdef ROTATED\n"
+    "  vec2 tilt = radians(transform.zw), s = sin(tilt), c = cos(tilt);\n"
+    "  p.yz = vec2(p.y*c.x-p.z*s.x, p.y*s.x+p.z*c.x);\n"
+    "  p.xy = vec2(p.x*c.y-p.y*s.y, p.x*s.y+p.y*c.y);\n"
+    "#endif\n"
     "  p.xz = vec2(p.x*rotation.x-p.z*rotation.y, dot(p.xz,rotation.yx));\n"
     "  world = p + origin; color = rgb;\n"
     "  gl_Position = projectPoint(world,0.0);\n"
     "}\n";
 
 static const char mesh_fs[] =
-    "#version 300 es\nprecision highp float;\n"
+    "precision highp float;\n"
     "in vec3 world; in vec3 color; out vec4 result;\n"
+    "uniform bool prelit;\n"
     "void main() {\n"
+    "  if (prelit) { result = vec4(color,1.0); return; }\n"
     "  vec3 normal = normalize(cross(dFdx(world),dFdy(world)));\n"
     "  if (gl_FrontFacing) normal = -normal;\n"
     "  float light = 0.62 + 0.42 * clamp(dot(normal,vec3(-0.48,0.84,0.25)),0.0,1.0);\n"
@@ -49,7 +55,6 @@ static const char mesh_fs[] =
     "}\n";
 
 static const char sprite_vs[] =
-    "#version 300 es\n"
     CAMERA_GLSL
     "layout(location=0) in vec3 foot; layout(location=1) in vec2 size;\n"
     "layout(location=2) in vec4 crop; uniform vec4 atlas; out vec2 uv;\n"
@@ -61,7 +66,7 @@ static const char sprite_vs[] =
     "}\n";
 
 static const char sprite_fs[] =
-    "#version 300 es\nprecision highp float;\n"
+    "precision highp float;\n"
     "in vec2 uv; uniform highp sampler2D image; out vec4 result;\n"
     "void main() {\n"
     "  vec4 c = texture(image,uv); if (c.a < 0.5) discard;\n"
@@ -70,7 +75,7 @@ static const char sprite_fs[] =
 
 typedef struct {
     GLuint program, vao;
-    GLint center, angles, units, atlas;
+    GLint center, angles, units, atlas, prelit;
 } ScenePass;
 
 // Keep the packaged runtime's GLESv2 link interface. Resolve core ES3
@@ -167,7 +172,7 @@ typedef struct {
     SceneTimers *timers;
     bool checked_timers;
     GLuint framebuffer, depth, sampler, instances;
-    ScenePass meshes, sprites;
+    ScenePass meshes, rotated_meshes, sprites;
     int instance_capacity;
 } SceneTarget;
 
@@ -211,7 +216,7 @@ static bool begin_timer(SceneTarget *t, const StasisScene3D *s) {
     if (q->pending == TIMER_SLOTS) return false;
     const int slot = (q->head + q->pending) % TIMER_SLOTS;
     int triangles = 0;
-    for (int i = 0; i < s->mesh_count; ++i) triangles += (int)s->meshes[i * 7 + 1] / 3;
+    for (int i = 0; i < s->mesh_count; ++i) triangles += (int)s->meshes[i * s->mesh_stride + 1] / 3;
     q->triangles[slot] = triangles;
     q->billboards[slot] = s->billboard_count;
     q->BeginQuery(GL_TIME_ELAPSED_EXT, q->ids[slot]);
@@ -233,16 +238,18 @@ static void SDLCALL destroy_target(void *userdata, void *value) {
         api->DeleteVertexArrays(1, &t->sprites.vao);
         glDeleteBuffers(1, &t->instances);
         if (t->meshes.program) glDeleteProgram(t->meshes.program);
+        if (t->rotated_meshes.program) glDeleteProgram(t->rotated_meshes.program);
         if (t->sprites.program) glDeleteProgram(t->sprites.program);
     }
     SDL_free(t->timers);
     SDL_free(t);
 }
 
-static GLuint compile_stage(GLenum kind, const char *source) {
+static GLuint compile_stage(GLenum kind, const char *source, bool rotated) {
     GLuint shader = glCreateShader(kind);
     if (!shader) return 0;
-    glShaderSource(shader, 1, &source, NULL);
+    const char *parts[] = {"#version 300 es\n", rotated ? "#define ROTATED\n" : "", source};
+    glShaderSource(shader, 3, parts, NULL);
     glCompileShader(shader);
     GLint ok = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
@@ -256,10 +263,10 @@ static GLuint compile_stage(GLenum kind, const char *source) {
     return shader;
 }
 
-static bool init_pass(const SceneGLES3 *api, ScenePass *pass, bool sprites) {
-    GLuint vs = compile_stage(GL_VERTEX_SHADER, sprites ? sprite_vs : mesh_vs);
+static bool init_pass(const SceneGLES3 *api, ScenePass *pass, bool sprites, bool rotated) {
+    GLuint vs = compile_stage(GL_VERTEX_SHADER, sprites ? sprite_vs : mesh_vs, rotated);
     if (!vs) return false;
-    GLuint fs = compile_stage(GL_FRAGMENT_SHADER, sprites ? sprite_fs : mesh_fs);
+    GLuint fs = compile_stage(GL_FRAGMENT_SHADER, sprites ? sprite_fs : mesh_fs, false);
     GLuint program = fs ? glCreateProgram() : 0;
     if (program) {
         glAttachShader(program, vs);
@@ -283,6 +290,7 @@ static bool init_pass(const SceneGLES3 *api, ScenePass *pass, bool sprites) {
     pass->center = glGetUniformLocation(program, "center");
     pass->angles = glGetUniformLocation(program, "angles");
     pass->units = glGetUniformLocation(program, "units");
+    pass->prelit = glGetUniformLocation(program, "prelit");
     if (sprites) {
         api->GenVertexArrays(1, &pass->vao);
         api->BindVertexArray(pass->vao);
@@ -308,6 +316,7 @@ static void bind_pass(const SceneGLES3 *api, const StasisScene3D *s, const Scene
     const float *c = s->camera;
     const float yaw = c[3] * RAD, tilt = c[4] * RAD;
     glUseProgram(pass->program);
+    if (pass->prelit >= 0) glUniform1i(pass->prelit, s->prelit);
     glUniform3fv(pass->center, 1, c);
     glUniform4f(pass->angles, cosf(yaw), sinf(yaw), cosf(tilt), sinf(tilt));
     glUniform3f(pass->units, 2.0f * c[5] / s->width, 2.0f * c[5] / s->height,
@@ -480,13 +489,15 @@ static bool prepare_geometry(const StasisScene3D *s, const SceneGLES3 *api, Scen
 
 static bool prepare(const StasisScene3D *s, SceneTarget *t) {
     const SceneGLES3 *api = &t->api;
-    if (s->mesh_count && !t->meshes.program && !init_pass(api, &t->meshes, false)) return false;
-    const int mesh_words = 7 * s->mesh_count;
+    const bool rotated = s->mesh_stride == STASIS_ROTATED_MESH_WORDS;
+    ScenePass *mesh_pass = rotated ? &t->rotated_meshes : &t->meshes;
+    if (s->mesh_count && !mesh_pass->program && !init_pass(api, mesh_pass, false, rotated)) return false;
+    const int mesh_words = s->mesh_stride * s->mesh_count;
     const int sprite_words = 9 * s->billboard_count;
     const int words = mesh_words + sprite_words;
     if (!words) return true;
     if (s->billboard_count && !t->sprites.program) {
-        if (!init_pass(api, &t->sprites, true)) return false;
+        if (!init_pass(api, &t->sprites, true, false)) return false;
         api->GenSamplers(1, &t->sampler);
         api->SamplerParameteri(t->sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         api->SamplerParameteri(t->sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -572,15 +583,16 @@ bool stasis_scene3d_render(const StasisScene3D *s) {
                 glCullFace(GL_BACK);
                 glEnable(GL_CULL_FACE);
             }
-            bind_pass(api, s, &t->meshes);
+            const int stride = s->mesh_stride;
+            bind_pass(api, s, stride == STASIS_ROTATED_MESH_WORDS ? &t->rotated_meshes : &t->meshes);
             api->BindVertexArray(geometry->vao);
             for (int i = 0; i < s->mesh_count;) {
-                const float *m = &s->meshes[i * 7];
+                const float *m = &s->meshes[i * stride];
                 int end = i + 1;
-                while (end < s->mesh_count && s->meshes[end * 7] == m[0] &&
-                       s->meshes[end * 7 + 1] == m[1]) ++end;
-                instance_attribute(2, 3, 7, i * 7 + 2);
-                instance_attribute(3, 2, 7, i * 7 + 5);
+                while (end < s->mesh_count && s->meshes[end * stride] == m[0] &&
+                       s->meshes[end * stride + 1] == m[1]) ++end;
+                instance_attribute(2, 3, stride, i * stride + 2);
+                instance_attribute(3, stride - 5, stride, i * stride + 5);
                 if (geometry->indices) {
                     const uintptr_t offset = (uintptr_t)m[0] * sizeof(uint32_t);
                     api->DrawElementsInstanced(GL_TRIANGLES, (GLsizei)m[1], GL_UNSIGNED_INT,
@@ -595,7 +607,7 @@ bool stasis_scene3d_render(const StasisScene3D *s) {
         }
         if (sprites) {
             bind_pass(api, s, &t->sprites);
-            const uintptr_t base = s->mesh_count * 7;
+            const uintptr_t base = s->mesh_count * s->mesh_stride;
             instance_attribute(0, 3, 9, base);
             instance_attribute(1, 2, 9, base + 3);
             instance_attribute(2, 4, 9, base + 5);
