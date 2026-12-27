@@ -4,6 +4,7 @@
  */
 
 #include <SDL3/SDL.h>
+#include "stasis_scene3d.h"
 #include <SDL3_image/SDL_image.h>
 #include "stasis_image_formats.h"
 #if defined(STASIS_IMAGE_PLUGINS) && !defined(_WIN32)
@@ -515,7 +516,12 @@ typedef struct SpriteEntry {
     int alloc_w;
     int alloc_h;
     float u0, v0, u1, v1;
-    uint64_t mtime;
+    union {
+        uint64_t mtime; /* File-backed sprite */
+#ifdef _WIN32
+        bool (*replay)(SDL_Texture *); /* Deferred published sprite */
+#endif
+    };
     uint64_t normalized_path_hash;
     uint64_t raster_hash;
     SDL_Texture* sdl_tex;
@@ -783,6 +789,8 @@ static void stasis_invalidate_renderer_resources(int discard_gpu_handles) {
     for (int i = 0; i < g_sprite_capacity; i++) {
         SpriteEntry* entry = &g_sprites[i];
         if (!entry->used) continue;
+        if (entry->page_index < 0 && entry->sdl_tex && !discard_gpu_handles)
+            SDL_DestroyTexture(entry->sdl_tex);
         entry->sdl_tex = NULL;
         entry->needs_reraster = 1;
     }
@@ -6565,7 +6573,17 @@ static int stasis_draw_mixed_order_span(
             }
             for (int offset = 0; offset < count; offset++) {
                 SpriteEntry* entry = stasis_mixed_sprite_entry(cmd_i32, first + offset);
-                if (!entry) continue;
+                if (!entry) {
+                    // Non-atlas targets have no white texel. Keep the surrounding
+                    // painter order and the active clip through direct replay.
+                    if (quad_count > 0) {
+                        stasis_submit_mixed_geometry(g_sprite_atlas_pages[page_index].texture, quad_count);
+                        quad_count = 0;
+                    }
+                    page_index = -1;
+                    stasis_draw_ordered_sprite(cmd_i32, cmd_f32, first + offset);
+                    continue;
+                }
                 if (page_index >= 0 && entry->page_index != page_index) {
                     stasis_submit_mixed_geometry(g_sprite_atlas_pages[page_index].texture, quad_count);
                     quad_count = 0;
@@ -8764,6 +8782,86 @@ static SpriteEntry* sprite_fallback_get(void) {
     return &g_sprite_fallback;
 }
 
+// Only the optional scene archive member calls this function. A dedicated
+// texture remains outside atlas packing, so no CPU pixels or page copies exist.
+int stasis_scene3d_prepare(StasisScene3D *s, int target, int atlas) {
+    if (!g_renderer || !g_window) return 0;
+    s->renderer = g_renderer;
+    const int kind = s->geometry_only ? -2 : s->direct ? -3 : -1;
+    if (s->asset) {
+        SpriteEntry *owner = sprite_get(s->asset);
+        if (!owner || !owner->published || owner->page_index != -2 || !owner->sdl_tex ||
+            owner->surface_generation != g_resource_lifecycle.surface_generation ||
+            owner->renderer_generation != g_resource_lifecycle.renderer_generation ||
+            SDL_GetNumberProperty(SDL_GetTextureProperties(owner->sdl_tex),
+                                  "stasis.scene3d.count", -1) != s->vertex_count) return 0;
+        s->geometry_target = owner->sdl_tex;
+    }
+    if (s->billboard_count) {
+        SpriteEntry *a = sprite_get(atlas);
+        if (!a || a->page_index < -1 || !a->sdl_tex || a->surface_generation != g_resource_lifecycle.surface_generation ||
+            a->renderer_generation != g_resource_lifecycle.renderer_generation) return 0;
+        s->atlas = a->sdl_tex;
+        s->u0 = a->u0; s->v0 = a->v0;
+        s->u1 = a->u1; s->v1 = a->v1;
+    }
+    if (target) {
+        SpriteEntry *e = sprite_get(target);
+        if (!e || !e->published || e->page_index != kind || !e->sdl_tex ||
+            SDL_GetNumberProperty(SDL_GetTextureProperties(e->sdl_tex), SDL_PROP_TEXTURE_ACCESS_NUMBER, -1) != SDL_TEXTUREACCESS_TARGET ||
+            e->surface_generation != g_resource_lifecycle.surface_generation ||
+            e->renderer_generation != g_resource_lifecycle.renderer_generation ||
+            e->w != s->width || e->h != s->height) return 0;
+        s->target = e->sdl_tex;
+        return target;
+    }
+    stasis_sprite_limits_init();
+    if (s->width > g_sprite_max_dimension || s->height > g_sprite_max_dimension ||
+        (int64_t)s->width*s->height > g_sprite_max_pixels) return 0;
+    int slot = 0;
+    for (;;) {
+        if (slot >= g_sprite_capacity && !ensure_sprite_table_capacity(slot + 1)) return 0;
+        if (!g_sprites[slot].used && !g_sprites[slot].retired) break;
+        ++slot;
+    }
+    SDL_Texture *tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32,
+        SDL_TEXTUREACCESS_TARGET, s->direct ? 1 : s->width, s->direct ? 1 : s->height);
+    if (!tex) return 0;
+    if (!SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND) ||
+        !SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST)) {
+        SDL_DestroyTexture(tex);
+        return 0;
+    }
+    if (s->geometry_only) {
+        if (!SDL_SetNumberProperty(SDL_GetTextureProperties(tex), "stasis.scene3d.count", s->vertex_count)) {
+            SDL_DestroyTexture(tex);
+            return 0;
+        }
+        s->geometry_target = tex;
+    }
+    SpriteEntry *e = &g_sprites[slot];
+    uint32_t generation = e->generation;
+    memset(e, 0, sizeof(*e));
+    e->generation = generation;
+    e->page_index = kind;
+#ifdef _WIN32
+    if (s->direct) {
+        e->needs_reraster = 1;
+        e->replay = s->replay;
+    }
+#endif
+    e->published = e->used = e->ref_count = 1;
+    e->w = e->max_w = e->required_w = e->source_w = s->width;
+    e->h = e->max_h = e->required_h = e->source_h = s->height;
+    e->u1 = e->v1 = 1.0f;
+    e->sampling_multiplier = 1.0;
+    e->surface_generation = g_resource_lifecycle.surface_generation;
+    e->renderer_generation = g_resource_lifecycle.renderer_generation;
+    e->sdl_tex = s->target = tex;
+    ++g_sprite_count;
+    return sprite_handle_for_slot(slot);
+}
+
 STASIS_EXPORT void stasis_gfx_release_sprite(int handle) {
     SpriteEntry* e = sprite_get(handle);
     if (!e) return;
@@ -8778,6 +8876,8 @@ STASIS_EXPORT void stasis_gfx_release_sprite(int handle) {
         g_sprite_atlas_pages[e->page_index].texture == e->sdl_tex) {
         stasis_sprite_atlas_release_allocation(
             e->page_index, e->alloc_x, e->alloc_y, e->alloc_w, e->alloc_h);
+    } else if (e->sdl_tex && e->page_index < 0) {
+        SDL_DestroyTexture(e->sdl_tex);
     }
     e->sdl_tex = NULL;
     free(e->path);
@@ -8828,24 +8928,30 @@ static void stasis_gfx_draw_sprite_internal(int handle, float x, float y, float 
      * Re-baking per draw-size can overflow the atlas when sizes fluctuate frame-to-frame.
      * Sprites are baked at their load-time max size (max_w/max_h) and drawn scaled.
      */
-    if (e->needs_reraster && e->path) {
-        int required_w = 0;
-        int required_h = 0;
-        (void)stasis_sprite_prepared_extent(e->max_w, e->max_h,
-            e->sampling_multiplier >= 1.0 ? e->sampling_multiplier : 1.0,
-            &required_w, &required_h);
-        if (e->failed_required_w != required_w || e->failed_required_h != required_h) {
-            if (!sprite_build_into_entry_sized(e, e->path, e->max_w, e->max_h)) {
-                e->failed_required_w = required_w;
-                e->failed_required_h = required_h;
+    if (e->needs_reraster) {
+#ifdef _WIN32
+        // Deferred sprites use the existing redraw path. Ordinary sprites
+        // never need to inspect a callback or look up a texture property.
+        if (!e->path && e->published && e->replay) {
+            if (full_source && tint_rgba == 0xffffffffu && x == 0 && y == 0 &&
+                w == e->w && h == e->h && rot_degrees == 0 && scale_x == 1 && scale_y == 1 &&
+                !e->replay(e->sdl_tex)) stasis_host_report_runtime_error(SDL_GetError());
+            return;
+        }
+#endif
+        if (e->path) {
+            int required_w = 0;
+            int required_h = 0;
+            (void)stasis_sprite_prepared_extent(e->max_w, e->max_h,
+                e->sampling_multiplier >= 1.0 ? e->sampling_multiplier : 1.0,
+                &required_w, &required_h);
+            if (e->failed_required_w != required_w || e->failed_required_h != required_h) {
+                if (!sprite_build_into_entry_sized(e, e->path, e->max_w, e->max_h)) {
+                    e->failed_required_w = required_w;
+                    e->failed_required_h = required_h;
+                }
             }
         }
-    }
-    if (e->published &&
-        (e->surface_generation != g_resource_lifecycle.surface_generation ||
-         e->renderer_generation != g_resource_lifecycle.renderer_generation)) {
-        /* Lost with the renderer; the guest publishes it again. */
-        return;
     }
     if (e->surface_generation != g_resource_lifecycle.surface_generation ||
         e->renderer_generation != g_resource_lifecycle.renderer_generation) {

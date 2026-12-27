@@ -80,7 +80,7 @@ function writeText(memory, text, at = 920000) {
   return [at + 8, Math.max(256, bytes.length), at, at + 4];
 }
 
-async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered = null, clips = [], sprites = 0, spriteHandles = [], spriteSize = null, spriteSizes = null, spriteUv = [0.1, 0.2, 0.9, 0.8], spriteXOffset = null, spritePivot = [4, 5], spriteScale = [1, 1], instanceFlags = 0, runMetadata = [0, 0, 0, 0, 0], webgl = true, throwing = false, textureThrow = false, textureFailureAt = 0, drawError = false, textureGlErrorAt = 0, imageReady = true, timing = false, realTime = false, dpr = 1, cssExtent = [640, 360], imageExtent = [16, 16], assetMetadata = {}, assets = {}, createImageBitmap = null, imageDecode = null, fetchBlob = null, hudQuery = "", atlasBudgetBytes = undefined, spriteAtlasPageSize = 512, omitSpriteAtlasPageSize = false, maxTextureSize = 4096, expectReady = true, renderContractVersion = 7, renderFlags = 0, clearColor = [0, 0, 0, 0], textRasterUnavailable = false } = {}) {
+async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered = null, clips = [], sprites = 0, spriteHandles = [], spriteSize = null, spriteSizes = null, spriteUv = [0.1, 0.2, 0.9, 0.8], spriteXOffset = null, fullscreenSprite = false, spritePivot = [4, 5], spriteScale = [1, 1], instanceFlags = 0, runMetadata = [0, 0, 0, 0, 0], webgl = true, throwing = false, textureThrow = false, textureFailureAt = 0, drawError = false, textureGlErrorAt = 0, imageReady = true, timing = false, realTime = false, dpr = 1, cssExtent = [640, 360], imageExtent = [16, 16], assetMetadata = {}, assets = {}, createImageBitmap = null, imageDecode = null, fetchBlob = null, hudQuery = "", atlasBudgetBytes = undefined, spriteAtlasPageSize = 512, omitSpriteAtlasPageSize = false, maxTextureSize = 4096, expectReady = true, renderContractVersion = 7, renderFlags = 0, clearColor = [0, 0, 0, 0], textRasterUnavailable = false } = {}) {
   const memory = new WebAssembly.Memory({ initial: 16 });
   const i32 = new Int32Array(memory.buffer, 0, I32_COUNT);
   const f32 = new Float32Array(memory.buffer, F32_OFFSET, F32_COUNT);
@@ -239,6 +239,10 @@ async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered
         f32[baseF + 7] = partial ? (spriteUv[3] - spriteUv[1]) * dimensions[1] : 0;
         f32[baseF + 8] = spritePivot[0]; f32[baseF + 9] = spritePivot[1];
         f32[baseF + 10] = spriteScale[0]; f32[baseF + 11] = spriteScale[1]; f32[baseF + 12] = index * 10;
+        if (fullscreenSprite) {
+          i32[baseI + 1] = -1;
+          f32.set([0, 0, 640, 360], baseF);
+        }
       }
       clips.forEach((clip, index) => {
         const base = CLIP_BASE + index * 4;
@@ -294,7 +298,7 @@ async function loadRuntime({ rects = 0, rectSizes = null, rectAlpha = 1, ordered
   if (expectReady) assert.equal(body.dataset.ready, "true");
   else await expectedFailure;
   return {
-    stats, body, errorBox, hud, rasterStats, canvas, offscreen, env, contextObject, frame: () => raf.shift()(now),
+    stats, body, errorBox, hud, rasterStats, canvas, offscreen, env, contextObject, memory, gl, frame: () => raf.shift()(now),
     setPresentation(width, height, nextDpr = contextObject.devicePixelRatio) {
       cssExtent[0] = width;
       cssExtent[1] = height;
@@ -2317,4 +2321,251 @@ test("PNG sheet crops stay in logical source coordinates at physical density", a
     assert.equal(Math.round((uv[2] - uv[0]) * 512), 8 * dpr);
     assert.equal(Math.round((uv[3] - uv[1]) * 512), 16 * dpr);
   }
+});
+
+function installSceneGl(gl) {
+  const stats = { framebuffers: 0, released: 0, invalidations: 0, staticUploads: 0,
+    indexed: [], cull: [], distances: [], buffers: [], deleted: 0 };
+  Object.assign(gl, {
+    TRIANGLES: 27, FRAMEBUFFER: 28, RENDERBUFFER: 29, FRAMEBUFFER_COMPLETE: 30,
+    DEPTH_COMPONENT24: 31, DEPTH_TEST: 32, DEPTH_BUFFER_BIT: 64, DEPTH_ATTACHMENT: 34,
+    COLOR_ATTACHMENT0: 35, RGBA8: 36, ELEMENT_ARRAY_BUFFER: 37, UNSIGNED_INT: 38,
+    FRONT: 39, BACK: 40, CULL_FACE: 41, DEPTH: 42,
+    uniform1f(_loc, value) { stats.distances.push(value); },
+    cullFace(face) { stats.cull.push(face); },
+    drawElementsInstanced(...args) { stats.indexed.push(args); },
+    deleteBuffer() { stats.deleted++; },
+    createFramebuffer() { stats.framebuffers++; return {}; },
+    createRenderbuffer() { return {}; },
+    bindFramebuffer(_target, handle) { stats.bound = handle; },
+    deleteFramebuffer() { stats.released++; },
+    bufferData(_target, data, usage) {
+      if (usage === gl.STATIC_DRAW) {
+        stats.staticUploads++;
+        stats.buffers.push(data);
+      }
+    },
+    invalidateFramebuffer(_target, attachments) {
+      assert.deepEqual([...attachments], [stats.bound ? gl.DEPTH_ATTACHMENT : gl.DEPTH]);
+      stats.invalidations++;
+    },
+    uniform3f() {}, uniform4f() {}, deleteShader() {}, bindRenderbuffer() {}, deleteRenderbuffer() {},
+    texStorage2D() {}, renderbufferStorage() {}, framebufferTexture2D() {}, framebufferRenderbuffer() {},
+    checkFramebufferStatus() { return gl.FRAMEBUFFER_COMPLETE; }
+  });
+  return stats;
+}
+
+test("optional 3D scenes use one billboard run, resident vertices and a regular sprite target", async () => {
+  const runtime = await loadRuntime({ sprites: 1, spriteHandles: [2], spriteUv: [0, 0, 1, 1],
+    renderContractVersion: 8, renderFlags: 2 });
+  const { env, gl, memory, stats } = runtime;
+  const gpu = installSceneGl(gl);
+  const verts = new Float32Array(memory.buffer, 940000, 18);
+  verts.set([-1,0,0,1,0,0, 1,0,0,0,1,0, 0,1,0,0,0,1]);
+  const frame = new Float32Array(memory.buffer, 944000, 25 + 500*9);
+  frame.set([1, 0,0,0, 0,30,24, 2,500,3,1, 0,3, 0,0,0,0,1, 0,3, 1,0,0,0,1]);
+  for (let i = 0; i < 500; i++) frame.set([0,0,0, 1,1, 0,0,1,1], 25 + i*9);
+  const publish = (target, source = 1, length = frame.length) => env.stasis_jit_scene3d(
+    target, source, verts.byteOffset, verts.length, 0,0, frame.byteOffset, length, 0,0, 160,90);
+  assert.equal(publish(0, 1, frame.length - 1), 0);
+  frame[11] = 1;
+  assert.equal(publish(0), 0);
+  frame[11] = 0;
+  frame[3] = Infinity;
+  assert.equal(publish(0), 0);
+  frame[3] = 0;
+  assert.equal(gpu.framebuffers, 0);
+  const handle = publish(0);
+  assert.equal(handle, 2);
+  assert.deepEqual(stats.instances.slice(-2), [2, 500]);
+  assert.equal(gpu.bound, null);
+  assert.equal(gpu.invalidations, 1);
+  frame[10] = 0;
+  assert.equal(publish(handle, handle), 0);
+  assert.equal(publish(handle), handle);
+  assert.equal(gpu.framebuffers, 1);
+  assert.equal(gpu.staticUploads, 1);
+  assert.equal(gpu.invalidations, 2);
+  runtime.frame();
+  assert.equal(stats.instances.at(-1), 1);
+  env.stasis_jit_gfx_release_sprite(handle);
+  assert.equal(gpu.released, 1);
+  assert.equal(publish(handle), 0);
+  frame[10] = 1;
+  assert.equal(publish(0), 3);
+  const generation = env.stasis_jit_gfx_published_generation();
+  runtime.loseContext();
+  runtime.restoreContext();
+  assert.notEqual(env.stasis_jit_gfx_published_generation(), generation);
+  assert.equal(gpu.released, 2);
+  assert.equal(publish(3), 0);
+  assert.equal(publish(0), 4);
+});
+test("scene GPU timers are opt-in, nonblocking, tagged and discarded on disjoint", async () => {
+  const { env, gl, memory } = await loadRuntime({ sprites: 1, spriteHandles: [2], spriteUv: [0,0,1,1] });
+  installSceneGl(gl);
+  const data = new Float32Array(memory.buffer, 944000, 24);
+  data.set([1, 0,0,0, 0,30,24, 0,1,0,1, 0,0,0, 1,1, 0,0,1,1]);
+  let created = 0, deleted = 0, begun = 0, ended = 0, available = false, disjoint = false;
+  const original = gl.getParameter.bind(gl);
+  Object.assign(gl, {
+    getExtension(name) {
+      assert.equal(name, "EXT_disjoint_timer_query_webgl2");
+      return { TIME_ELAPSED_EXT: 700, GPU_DISJOINT_EXT: 701 };
+    },
+    getParameter(key) { return key === 701 ? disjoint : original(key); },
+    QUERY_RESULT_AVAILABLE: 702, QUERY_RESULT: 703,
+    getQuery() { return null; },
+    createQuery() { return { index: ++created }; },
+    beginQuery() { ++begun; }, endQuery() { ++ended; },
+    deleteQuery() { ++deleted; },
+    getQueryParameter(query, key) {
+      if (key === gl.QUERY_RESULT_AVAILABLE) return available;
+      assert.ok(available);
+      return query.index * 1000000;
+    }
+  });
+  const render = (handle, n = 24) => env.stasis_jit_scene3d(handle, 1, 940000, 1, 0,0,
+    data.byteOffset, n, 0,0, 160,90);
+  const handle = render(0);
+  assert.equal(handle, 2);
+  assert.equal(created, 0);
+  data[0] = 2;
+  assert.equal(render(handle, 23), 0);
+  for (let i = 0; i < 10; ++i) {
+    assert.equal(render(handle), handle);
+    assert.equal(data[20], -1);
+  }
+  assert.equal(created, 8);
+  assert.equal(begun, 8);
+  assert.equal(ended, 8);
+  available = true;
+  data[8] = 0;
+  assert.equal(render(handle), handle);
+  assert.deepEqual([...data.slice(11,15)], [8,-1,0,1]);
+  disjoint = true;
+  assert.equal(render(handle), handle);
+  assert.equal(data[11], -1);
+  assert.equal(deleted, 8);
+  gl.getExtension = () => null;
+  assert.equal(render(0), 3);
+  assert.equal(data[11], -1);
+  assert.equal(created, 8);
+});
+
+
+async function sharedSceneFixture() {
+  const runtime = await loadRuntime({ sprites: 1, spriteHandles: [3], spriteUv: [0,0,1,1],
+    fullscreenSprite: true, renderContractVersion: 8, renderFlags: 2 });
+  const { env, gl, memory } = runtime;
+  const gpu = installSceneGl(gl);
+  const verts = new Float32Array(memory.buffer, 940000, 36);
+  const a = [0,0,0,1,0,0], b = [1,0,0,0,1,0], c = [0,1,0,0,0,1];
+  // Same position as A but a different color must remain a separate vertex.
+  verts.set([...a,...b,...c,...c,...b,0,0,0,0,1,0]);
+  const frame = new Float32Array(memory.buffer, 944000, 37);
+  const publish = (target, size = [640,360], vn = 1, fn = frame.length) =>
+    env.stasis_jit_scene3d(target, 0, verts.byteOffset, vn, 0,0, frame.byteOffset, fn, 0,0, ...size);
+  frame.set([4, 0,0,0, 0,0,1, 0,0,6,1]);
+  assert.equal(publish(0, [1,1], verts.length, 22), 0);
+  assert.equal(publish(0, [2,1], verts.length), 0);
+  const asset = publish(0, [1,1], verts.length);
+  assert.equal(asset, 2);
+  assert.deepEqual([...frame.slice(13,15)], [asset,0]);
+  assert.deepEqual([...frame.slice(19,23)], [4,120,120,0]);
+  assert.equal(gpu.framebuffers, 0);
+  assert.deepEqual([...gpu.buffers[1]], [0,1,2,2,1,3]);
+  frame.fill(0);
+  frame.set([3, 0,0,0, 0,30,10, 2,0,6,0, 3,3, 0,0,0,0,1, 3,3, 1,0,0,0,1, 2,4,asset,0]);
+  return { runtime, gpu, asset, frame, publish };
+}
+
+test("3D indexed geometry is shared across scene targets and reports instance-only updates", async () => {
+  const { runtime, gpu, asset, frame, publish } = await sharedSceneFixture();
+  const { gl, env } = runtime;
+  assert.equal(publish(asset), 0);
+  assert.equal(publish(0, undefined, 1, 36), 0);
+  for (const [index, invalid] of [[9,9],[10,1],[25,8],[26,0.001],[26,NaN],[27,65536],[28,1]]) {
+    const value = frame[index];
+    frame[index] = invalid;
+    assert.equal(publish(0), 0);
+    frame[index] = value;
+  }
+  const first = publish(0);
+  assert.equal(first, 3);
+  assert.deepEqual(gpu.indexed, [[gl.TRIANGLES,3,gl.UNSIGNED_INT,12,2]]);
+  assert.deepEqual(gpu.cull, [gl.FRONT, gl.BACK]);
+  assert.deepEqual(gpu.distances, [4]);
+  assert.deepEqual([...frame.slice(33)], [4,120,56,1]);
+  const second = publish(0, [320,180]);
+  assert.equal(second, 4);
+  env.stasis_jit_gfx_release_sprite(second);
+  assert.equal(gpu.deleted, 1);
+  frame[18] = 0;
+  assert.equal(publish(first), first);
+  assert.equal(frame[36], 2);
+  assert.equal(gpu.staticUploads, 2);
+  env.stasis_jit_gfx_release_sprite(asset);
+  assert.equal(gpu.deleted, 3);
+  assert.equal(publish(first), 0);
+});
+
+test("direct 3D defers fullscreen replay, copies active inputs and skips color targets", async () => {
+  const { runtime, gpu, frame, publish } = await sharedSceneFixture();
+  const { gl } = runtime;
+  const original = gl.getParameter.bind(gl);
+  Object.assign(gl, {
+    getExtension: () => ({ TIME_ELAPSED_EXT: 700, GPU_DISJOINT_EXT: 701 }),
+    getParameter: key => key === 701 ? false : original(key),
+    QUERY_RESULT_AVAILABLE: 702, QUERY_RESULT: 703,
+    getQuery: () => null, createQuery: () => ({}),
+    beginQuery() {}, endQuery() {}, deleteQuery() {},
+    getQueryParameter: (_q, key) => key === gl.QUERY_RESULT_AVAILABLE ? true : 1250000
+  });
+  frame[25] = 7;
+  const snapshot = frame.slice();
+  assert.equal(publish(0, [320,180]), 0);
+  const target = publish(0);
+  assert.equal(target, 3);
+  assert.equal(gpu.framebuffers, 0);
+  assert.equal(gpu.indexed.length, 0);
+  assert.equal(frame[29], -1);
+  assert.deepEqual([...frame.slice(33)], [0,0,0,0]);
+  frame[25] = 2;
+  assert.equal(publish(target), 0);
+  frame.fill(0);
+  runtime.frame();
+  assert.deepEqual(gpu.indexed, [[gl.TRIANGLES,3,gl.UNSIGNED_INT,12,2]]);
+  assert.equal(gpu.cull[0], gl.BACK);
+  assert.deepEqual(gpu.distances, [4]);
+  assert.equal(gpu.invalidations, 1);
+  assert.equal(gpu.bound, null);
+  frame.set(snapshot);
+  assert.equal(publish(target), target);
+  assert.deepEqual([...frame.slice(33)], [4,120,56,1]);
+  assert.equal(frame[29], -1);
+  runtime.frame();
+  assert.equal(publish(target), target);
+  assert.deepEqual([...frame.slice(29,33)], [1.25,-1,2,0]);
+  assert.equal(publish(target), target);
+  assert.deepEqual([...frame.slice(33)], [0,0,0,0]);
+});
+
+test("3D geometry uses Uint32 index ranges above the original vertex limit", async () => {
+  const { memory, env, gl } = await loadRuntime();
+  const gpu = installSceneGl(gl);
+  memory.grow(32);
+  const n = 65538;
+  const verts = new Float32Array(memory.buffer, 1048576, n * 6);
+  const frame = new Float32Array(memory.buffer, 944000, 30);
+  frame.set([1, 0,0,0, 0,0,1, 1,0,n,1, 65535,3, 0,0,0,0,1]);
+  const publish = () => env.stasis_jit_scene3d(0,0, verts.byteOffset,verts.length,0,0,
+    frame.byteOffset,frame.length,0,0, 160,90);
+  assert.equal(publish(), 0);
+  frame[0] = 3;
+  assert.ok(publish());
+  assert.deepEqual(gpu.indexed, [[gl.TRIANGLES,3,gl.UNSIGNED_INT,65535*4,1]]);
+  assert.equal(gpu.buffers[1].BYTES_PER_ELEMENT, 4);
+  assert.deepEqual([...frame.slice(26)], [1,24+n*4,24+n*4+28,1]);
 });

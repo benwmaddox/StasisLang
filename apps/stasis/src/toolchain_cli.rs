@@ -143,6 +143,10 @@ const MOBILE_RUNTIME_FILES: &[&str] = &[
     "stasis_audio_assets.h",
     "stasis_recording_audio.h",
     "stasis_graphics.c",
+    "stasis_scene3d.h",
+    "stasis_scene3d.c",
+    "stasis_scene3d_d3d11.cpp",
+    "stasis_scene3d_gles.c",
     "stasis_mixed_quad_planner.h",
     "stasis_sprite_atlas_policy.h",
     "stasis_image_writer.c",
@@ -14709,7 +14713,11 @@ mod tests {
         assert!(allocation.contains("drainPendingErrors();"));
         assert!(allocation.contains("gl.texImage2D"));
         assert_eq!(WEB_RUNTIME_JS.matches("drainPendingErrors();").count(), 5);
-        assert_eq!(WEB_RUNTIME_JS.matches("failIfBad();").count(), 5);
+        // Scene creation, geometry publication and instance buffer growth check
+        // allocations. Reusing the buffers must not add any query to a 2D draw.
+        let flat = strip_web_runtime_imports(WEB_RUNTIME_JS, &BTreeSet::new()).unwrap();
+        assert_eq!(flat.matches("failIfBad();").count(), 5);
+        assert_eq!(WEB_RUNTIME_JS.matches("failIfBad();").count(), 8);
         assert_eq!(WEB_RUNTIME_JS.matches("gl.getError()").count(), 2);
     }
 
@@ -14924,6 +14932,52 @@ mod tests {
         let runtime = link_web_runtime(&process, false, false, false, false, false)
             .expect("link Web runtime");
         assert!(runtime.contains("stasis_jit_open_external_url: openExternalUrl"));
+    }
+
+    #[test]
+    fn web_scene_renderer_is_linked_only_for_reachable_scene_imports() {
+        let compile = |render: &str| {
+            let mut process = WasmProcess::new();
+            process
+                .set_project_root(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../..")
+                        .to_string_lossy(),
+                )
+                .expect("repository root");
+            process.set_required_emit_roots(&["main".to_string(), "render".to_string()]);
+            process.upsert_file(
+                "scene_pruning.stasis",
+                format!(
+                    r#"import "src/stdlib/graphics3d.stasis";
+                       global scene: Scene3D<1, 1, 1>;
+                       global camera: Camera3D;
+                       function main(): i32 {{ return 0; }}
+                       function render(): i32 {{ {render} return 0; }}"#
+                ),
+            );
+            process.compile().expect("compile scene fixture");
+            process
+        };
+        let unused = compile("clear(0.0, 0.0, 0.0, 1.0);");
+        let live = compile(
+            "camera.pixels_per_unit = 16.0; scene.begin_scene(camera); if (!scene.end_scene(64, 64)) { return 1; }",
+        );
+        for development in [false, true] {
+            let flat = link_web_runtime(&unused, false, false, development, false, false).unwrap();
+            let scene = link_web_runtime(&live, false, false, development, false, false).unwrap();
+            for symbol in [
+                "stasis_jit_scene3d",
+                "sceneGeneration",
+                "scenePrograms",
+                "gl.DEPTH_TEST",
+                "gl.createFramebuffer",
+                "renderScene3d",
+            ] {
+                assert!(scene.contains(symbol), "missing linked feature {symbol}");
+                assert!(!flat.contains(symbol), "unused feature leaked {symbol}");
+            }
+        }
     }
 
     #[test]

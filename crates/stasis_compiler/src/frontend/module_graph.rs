@@ -345,6 +345,7 @@ pub(crate) fn is_recognized_graphics_implementation_path(path: &str) -> bool {
     let path = path.trim_start_matches("./");
     let is_graphics_file = |root: &str| {
         path == format!("{root}/graphics.stasis")
+            || path.strip_suffix("/graphics3d.stasis") == Some(root)
             || path == format!("{root}/asset_tasks.stasis")
             || path == format!("{root}/internal/gfx_cmd.stasis")
     };
@@ -359,6 +360,7 @@ pub(crate) fn is_recognized_graphics_implementation_path(path: &str) -> bool {
             is_graphics_file(root)
                 || path
                     .strip_suffix("/graphics.stasis")
+                    .or_else(|| path.strip_suffix("/graphics3d.stasis"))
                     .or_else(|| path.strip_suffix("/asset_tasks.stasis"))
                     .or_else(|| path.strip_suffix("/internal/gfx_cmd.stasis"))
                     .is_some_and(|prefix| prefix == *root || prefix.ends_with(&format!("/{root}")))
@@ -376,6 +378,11 @@ pub(crate) fn is_recognized_graphics_implementation_source(path: &str, source: &
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../src/stdlib/internal/gfx_cmd.stasis"
+        ))
+    } else if normalized.ends_with("/graphics3d.stasis") {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/stdlib/graphics3d.stasis"
         ))
     } else if normalized.ends_with("/asset_tasks.stasis")
         || normalized == "src/stdlib/asset_tasks.stasis"
@@ -407,6 +414,7 @@ pub(crate) fn is_privileged_graphics_extern(name: &str, symbol: &str) -> bool {
             "stasis_jit_sprite_load_path"
                 | "stasis_jit_sprite_from_indexed"
                 | "stasis_jit_sprite_from_rgba"
+                | "stasis_jit_scene3d"
                 | "stasis_jit_text_run_load"
                 | "stasis_jit_text_run_replace"
                 | "stasis_jit_asset_request_sprite"
@@ -1107,6 +1115,7 @@ mod tests {
         for source in [
             "function @extern(\"stasis_jit_gfx_release_sprite\") release_alias(value: i32): void;",
             "function @extern(\"stasis_jit_sprite_load_path\") load_alias(value: i32): void;",
+            "function @extern(\"stasis_jit_scene3d\") scene_alias(value: i32): void;",
             "function @extern(\"stasis_gfx_submit\") submit_alias(): void;",
             "extern function gfx_release_sprite(value: i32): void;",
             "extern function gfx_load_sprite(path: string, width: i32, height: i32): i32;",
@@ -1119,6 +1128,7 @@ mod tests {
         for spoof_path in [
             "src/stdlib/graphics.stasis",
             "vendor/stasis/stdlib/graphics.stasis",
+            "vendor/stasis/stdlib/graphics3d.stasis",
             "src/my/stdlib/graphics.stasis",
             "src/my/stdlib/internal/gfx_cmd.stasis",
             "src/tests/stasis/main.stasis",
@@ -1149,6 +1159,10 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../src/stdlib/graphics.stasis"
         ));
+        let graphics3d = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/stdlib/graphics3d.stasis"
+        ));
         let asset_tasks = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../src/stdlib/asset_tasks.stasis"
@@ -1159,6 +1173,15 @@ mod tests {
         ));
         for (implementation_path, source) in [
             ("src/stdlib/graphics.stasis", graphics),
+            ("src/stdlib/graphics3d.stasis", graphics3d),
+            (
+                ".stasis_cache/toolchain/src/stdlib/graphics3d.stasis",
+                graphics3d,
+            ),
+            (
+                "samples/example/vendor/stasis/stdlib/graphics3d.stasis",
+                graphics3d,
+            ),
             ("src/stdlib/asset_tasks.stasis", asset_tasks),
             ("src/stdlib/internal/gfx_cmd.stasis", gfx_cmd),
             (

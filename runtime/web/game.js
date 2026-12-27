@@ -146,6 +146,9 @@
     "load_font", "stasis_load_font", "measure_text", "stasis_measure_text", "stasis_jit_measure_text",
     "stasis_jit_sprite_load_path", "stasis_jit_sprite_from_indexed", "stasis_jit_sprite_from_rgba",
     "stasis_jit_gfx_published_generation",
+    // @stasis-import stasis_jit_scene3d begin
+    "stasis_jit_scene3d",
+    // @stasis-import stasis_jit_scene3d end
     "stasis_jit_gfx_cache_text",
     "stasis_jit_text_run_load", "stasis_jit_text_run_replace",
     "reject_code_swap", "stasis_jit_reject_code_swap",
@@ -2695,6 +2698,85 @@
       setAdStatus("Ads are unavailable. You can keep playing.");
     }
   };
+  // @stasis-import stasis_jit_scene3d begin
+  let sceneGeneration = 1;
+  // Views borrow guest memory only for this import. Never retain them across memory.grow.
+  const publishScene3d = (target, source, vp, vn, _vl, _vc, fp, fn, _fl, _fc, width, height) => {
+    const buffer = arrayWindow(fp, fn, 4);
+    if (!buffer || !arrayWindow(vp, vn, 4) || ((fp | vp) & 3) !== 0 || fn < 11 ||
+        width < 1 || width > 4096 || height < 1 || height > 4096 || width * height > 4194304) return 0;
+    const data = new Float32Array(buffer, fp, fn);
+    const meshes = data[7], count = data[8], vertices = data[9], upload = data[10];
+    const start = 11 + meshes * 7;
+    const end = start + count * 9;
+    const version = data[0], extended = version === 3 || version === 4;
+    const trailer = extended ? 12 : version === 2 ? 4 : 0;
+    if ((!extended && version !== 1 && version !== 2) || data[6] <= 0 ||
+        !Number.isInteger(meshes) || meshes < 0 || meshes > 4096 ||
+        !Number.isInteger(count) || count < 0 || count > 4096 || end + trailer > fn ||
+        !Number.isInteger(vertices) || vertices < 0 || vertices > (extended ? 1048575 : 65535) ||
+        vertices % 3 || (upload !== 0 && upload !== 1)) return 0;
+    const flags = extended ? data[end] : 0;
+    const distance = extended ? data[end+1] : 0;
+    const low = extended ? data[end+2] : 0, high = extended ? data[end+3] : 0;
+    if (!Number.isInteger(flags) || flags < 0 || flags > 7 ||
+        !Number.isFinite(distance) || (distance !== 0 && distance < Math.fround(0.01)) ||
+        !Number.isInteger(low) || low < 0 || low > 65535 ||
+        !Number.isInteger(high) || high < 0 || high > 32767) return 0;
+    const asset = low + high * 65536;
+    const direct = !!(flags & 4);
+    if (version === 4 && (target || source || flags || asset || meshes || count ||
+        !upload || !vertices || width !== 1 || height !== 1)) return 0;
+    if (asset ? upload || asset === target || sprites.get(asset)?.sceneGeometry?.count !== vertices
+              : vertices * 6 > vn || (!target && !upload) || (direct && vertices)) return 0;
+    for (let i = 1; i < end; i++) if (!Number.isFinite(data[i])) return 0;
+    for (let i = 11; i < start; i += 7) {
+      if (data[i] < 0 || data[i] % 3 || data[i + 1] <= 0 || data[i + 1] % 3 ||
+          data[i] + data[i + 1] > vertices || data[i + 6] <= 0) return 0;
+    }
+    for (let i = start; i < end; i += 9) {
+      if (data[i + 3] <= 0 || data[i + 4] <= 0 || data[i + 5] === data[i + 7] ||
+          data[i + 6] === data[i + 8]) return 0;
+      for (let j = i + 5; j < i + 9; j++) if (data[j] < 0 || data[j] > 1) return 0;
+    }
+    const geometry = upload ? new Float32Array(buffer, vp, vertices * 6) : null;
+    if (geometry) for (let i = 0; i < geometry.length; i++) {
+      if (!Number.isFinite(geometry[i]) || (i % 6 >= 3 && (geometry[i] < 0 || geometry[i] > 1))) return 0;
+    }
+    const old = sprites.get(target);
+    if (target && (!old?.scene || old.width !== width || old.height !== height ||
+        old.scene.direct !== direct)) return 0;
+    if (!asset && !upload && vertices !== (old?.scene?.local?.count ?? 0)) return 0;
+    const sprite = count ? sprites.get(source) : null;
+    if (count && (source === target || !sprite?.ready || sprite.scene?.direct)) return 0;
+    const renderer = getGpuBatcher();
+    if (!renderer || width > renderer.maxTextureSize || height > renderer.maxTextureSize) return 0;
+    try {
+      if (version === 4) {
+        const mesh = renderer.uploadSceneGeometry(geometry);
+        const handle = nextHandle++;
+        sprites.set(handle, { sceneGeometry: mesh, published: true, generation: 1, ready: false });
+        data[end+2] = handle & 65535;
+        data[end+3] = handle >>> 16;
+        data[end+8] = mesh.unique;
+        data[end+9] = data[end+10] = mesh.bytes;
+        data[end+11] = 0;
+        return handle;
+      }
+      const scene = renderer.renderScene3d(old?.scene, sprite, data, geometry, width, height);
+      if (!scene) return 0;
+      if (old) return target;
+      const handle = nextHandle++;
+      const resource = { scene, width, height, logicalWidth: width, logicalHeight: height,
+        drawable: scene.page.texture, published: true, generation: 1, ready: true };
+      sprites.set(handle, resource);
+      return handle;
+    } catch (error) {
+      publishGpuError(error, "scene3d");
+      return 0;
+    }
+  };
+  // @stasis-import stasis_jit_scene3d end
   const imports = { env: {
     sin_fast: value => Math.sin(value),
     cos_fast: value => Math.cos(value),
@@ -2805,6 +2887,9 @@
     stasis_jit_measure_text: (font, data, len, lengthAddr) =>
       measureText(font, stringValue(data, len, lengthAddr)),
     stasis_jit_gfx_published_generation: () => 1,
+    // @stasis-import stasis_jit_scene3d begin
+    stasis_jit_scene3d: publishScene3d,
+    // @stasis-import stasis_jit_scene3d end
     stasis_jit_sprite_from_indexed: (id, il, _ia, _ic, at, width, height, pd, pl) =>
       publishedSprite(indexedPixelsToRgba([id, il], at, width, height, [pd, pl]), width, height),
     stasis_jit_sprite_from_rgba: (data, dataLen, _a, _c, at, width, height) =>
@@ -2958,6 +3043,9 @@
     }
     return JSON.stringify(value);
   };
+  // @stasis-import stasis_jit_scene3d begin
+  imports.env.stasis_jit_gfx_published_generation = () => sceneGeneration;
+  // @stasis-import stasis_jit_scene3d end
   const withoutPlaygroundAssets = config => {
     const { assets: _assets, asset_urls: _assetUrls, asset_metadata: _assetMetadata,
       assetMetadata: _camelAssetMetadata, ...rest } = config || {};
@@ -3439,6 +3527,9 @@
       const target = canvas;
       const gl = target.getContext("webgl2", {
         alpha: false, premultipliedAlpha: true, antialias: false,
+        // @stasis-import stasis_jit_scene3d begin
+        depth: true,
+        // @stasis-import stasis_jit_scene3d end
         preserveDrawingBuffer: false
       });
       if (!gl) throw new Error("WebGL2 is required by the Stasis Web renderer");
@@ -3570,6 +3661,15 @@
       const dispose = () => {
         if (disposed) return;
         disposed = true;
+        // @stasis-import stasis_jit_scene3d begin
+        sceneGeneration++;
+        for (const [handle, resource] of sprites) if (resource.scene || resource.sceneGeometry) {
+          if (resource.scene) destroyScene3d(resource.scene);
+          else destroySceneGeometry(resource.sceneGeometry);
+          sprites.delete(handle);
+        }
+        if (scenePrograms) for (const shader of scenePrograms) gl.deleteProgram(shader.program);
+        // @stasis-import stasis_jit_scene3d end
         for (const page of atlasPages) {
           gl.deleteTexture?.(page.texture);
           page.deleted = true;
@@ -3801,6 +3901,9 @@
         atlasUploadBytes += paddedWidth * paddedHeight * 4;
       };
       const atlasFor = (resource, variant) => {
+        // @stasis-import stasis_jit_scene3d begin
+        if (resource.scene) return resource.scene;
+        // @stasis-import stasis_jit_scene3d end
         const selected = variant?.drawable ? variant : {
           key: "full", drawable: resource.drawable, width: resource.width, height: resource.height
         };
@@ -3882,6 +3985,10 @@
         for (const entry of variants.values()) releaseAtlasEntry(entry);
       };
       const releaseResource = resource => {
+        // @stasis-import stasis_jit_scene3d begin
+        if (resource.scene) { destroyScene3d(resource.scene); return; }
+        if (resource.sceneGeometry) { destroySceneGeometry(resource.sceneGeometry); return; }
+        // @stasis-import stasis_jit_scene3d end
         const variants = atlasByResource.get(resource);
         if (!variants) return;
         atlasByResource.delete(resource);
@@ -3915,7 +4022,432 @@
           }
         };
       };
+      // @stasis-import stasis_jit_scene3d begin
+      let scenePrograms, timerEpoch = 0;
+      const buildScenePrograms = () => {
+        const projection = `#version 300 es
+          uniform vec3 center;
+          uniform vec4 basis;
+          uniform vec2 scale;
+          uniform float cameraDistance;
+          // Match the top-down UV convention used by ordinary sprite uploads.
+          vec4 project(vec3 world, vec2 offset, float bias) {
+            vec3 p = world - center;
+            float across = dot(p.xz, vec2(basis.x, -basis.y));
+            float along = dot(p.xz, basis.yx);
+            float up = p.y*basis.z - along*basis.w;
+            float depth = along*basis.z + p.y*basis.w;
+            vec2 xy = (vec2(across,up)+offset)*scale;
+            if (cameraDistance == 0.0) return vec4(xy, -(depth+bias)/4096.0, 1.0);
+            float w = 1.0 - (depth+bias)/cameraDistance;
+            return vec4(xy, w-0.02, w);
+          }
+        `;
+        const link = (name, vs, fs) => {
+          const { program, vertex, fragment } = makeProgram(name, projection + vs, fs);
+          gl.deleteShader(vertex);
+          gl.deleteShader(fragment);
+          const shader = { program };
+          for (const uniform of ["center", "basis", "scale", "region", "cameraDistance"]) {
+            shader[uniform] = gl.getUniformLocation(program, uniform);
+          }
+          return shader;
+        };
+        const mesh = link("scene mesh", `
+          layout(location=0) in vec3 pos;
+          layout(location=1) in vec3 rgb;
+          layout(location=2) in vec3 translate;
+          layout(location=3) in vec2 transform;
+          out vec3 world;
+          out vec3 color;
+          void main() {
+            float angle = radians(transform.x);
+            float c = cos(angle), s = sin(angle);
+            world = translate + transform.y * vec3(pos.x*c-pos.z*s, pos.y, pos.x*s+pos.z*c);
+            color = rgb;
+            gl_Position = project(world,vec2(0),0.0);
+          }`, `#version 300 es
+          precision highp float;
+          in vec3 world;
+          in vec3 color;
+          out vec4 result;
+          void main() {
+            vec3 normal = normalize(cross(dFdx(world),dFdy(world)));
+            if (!gl_FrontFacing) normal = -normal;
+            float light = 0.62 + 0.42*clamp(dot(normal,vec3(-0.48,0.84,0.25)),0.0,1.0);
+            result = vec4(color*light,1.0);
+          }`);
+        try {
+          const billboard = link("scene billboard", `
+            layout(location=0) in vec3 foot;
+            layout(location=1) in vec2 extent;
+            layout(location=2) in vec4 uv;
+            layout(location=3) in vec2 corner;
+            uniform vec4 region;
+            out vec2 coord;
+            void main() {
+              gl_Position = project(foot,vec2(corner.x-0.5,1.0-corner.y)*extent,0.015);
+              coord = region.xy + mix(uv.xy,uv.zw,corner)*region.zw;
+            }`, `#version 300 es
+            precision highp float;
+            in vec2 coord;
+            uniform sampler2D image;
+            out vec4 result;
+            void main() {
+              // Match native point sampling without changing the shared 2D atlas filter.
+              ivec2 size = textureSize(image,0);
+              ivec2 pixel = clamp(ivec2(coord * vec2(size)),ivec2(0),size - 1);
+              vec4 texel = texelFetch(image,pixel,0);
+              if (texel.a < 0.5) discard;
+              result = vec4(texel.rgb,1.0);
+            }`);
+          return [mesh,billboard];
+        } catch (error) {
+          gl.deleteProgram(mesh.program);
+          throw error;
+        }
+      };
+      // Only profiled scene targets own queries. Never block on the GPU or
+      // substitute JS elapsed time when the timer extension is unavailable.
+      const beginSceneTimer = (scene, data, end) => {
+        data[end] = -1;
+        if (scene.timer === undefined) {
+          const ext = gl.getExtension("EXT_disjoint_timer_query_webgl2");
+          scene.timer = ext ? { ext, slots: [], pending: 0, head: 0, epoch: timerEpoch } : null;
+        }
+        const timer = scene.timer;
+        if (!timer) return null;
+        const { ext, slots } = timer;
+        // A disjoint affects every target in the context. Reading the flag
+        // consumes it, so other targets must also reject their old intervals.
+        if (gl.getParameter(ext.GPU_DISJOINT_EXT)) timerEpoch++;
+        if (timer.epoch !== timerEpoch) {
+          timer.epoch = timerEpoch;
+          for (const slot of slots) gl.deleteQuery(slot.query);
+          slots.length = timer.head = timer.pending = 0;
+          return null;
+        }
+        while (timer.pending) {
+          const slot = slots[timer.head];
+          if (!gl.getQueryParameter(slot.query, gl.QUERY_RESULT_AVAILABLE)) break;
+          const ns = gl.getQueryParameter(slot.query, gl.QUERY_RESULT);
+          if (ns > 0) {
+            data[end] = ns / 1e6;
+            data[end+1] = -1;
+            data[end+2] = slot.triangles;
+            data[end+3] = slot.billboards;
+          }
+          timer.head = (timer.head + 1) % 8;
+          timer.pending--;
+        }
+        if (timer.pending === 8 || gl.getQuery(ext.TIME_ELAPSED_EXT, gl.CURRENT_QUERY)) return null;
+        const index = (timer.head + timer.pending) % 8;
+        if (!slots[index]) {
+          const query = gl.createQuery();
+          if (!query) return null;
+          slots[index] = { query };
+        }
+        const slot = slots[index];
+        slot.triangles = 0;
+        for (let i = 0; i < data[7]; i++) slot.triangles += data[12 + i*7] / 3;
+        slot.billboards = data[8];
+        gl.beginQuery(ext.TIME_ELAPSED_EXT, slot.query);
+        timer.pending++;
+        return ext;
+      };
+      // Build the index stream just once, before the immutable upload. Exact
+      // comparisons include color so vertices at a material seam stay distinct.
+      const compactGeometry = source => {
+        const count = source.length / 6;
+        const words = new Uint32Array(source.buffer, source.byteOffset, source.length);
+        const packed = new Uint32Array(source.length), indices = new Uint32Array(count);
+        let buckets = 16;
+        while (buckets < count * 2) buckets *= 2;
+        const table = new Uint32Array(buckets);
+        let unique = 0;
+        for (let i = 0; i < count; i++) {
+          const start = i*6;
+          let hash = 2166136261;
+          for (let k = 0; k < 6; k++) hash = Math.imul(hash ^ words[start+k], 16777619);
+          let slot = (hash ^ (hash >>> 16)) & (buckets - 1);
+          let probes = 0;
+          while (table[slot]) {
+            const other = (table[slot]-1)*6;
+            let k = 0;
+            while (k < 6 && packed[other+k] === words[start+k]) k++;
+            if (k === 6) break;
+            // Bound collision work even for pathological vertex streams.
+            if (++probes > 96) return { vertices: source, indices: null };
+            slot = (slot+1) & (buckets-1);
+          }
+          if (!table[slot]) {
+            for (let k = 0; k < 6; k++) packed[unique*6+k] = words[start+k];
+            table[slot] = ++unique;
+            // Every future vertex can only increase the compact storage cost.
+            if (unique*24 + count*4 >= source.byteLength) return { vertices: source, indices: null };
+          }
+          indices[i] = table[slot]-1;
+        }
+        return { vertices: new Float32Array(packed.buffer, 0, unique*6), indices };
+      };
+      const destroySceneGeometry = mesh => {
+        if (!mesh || mesh.disposed) return;
+        gl.deleteBuffer(mesh.buffer);
+        if (mesh.elements) gl.deleteBuffer(mesh.elements);
+        mesh.disposed = true;
+      };
+      const uploadSceneGeometry = source => {
+        failIfLost();
+        const { vertices, indices } = compactGeometry(source);
+        const mesh = { buffer: gl.createBuffer(), elements: indices && gl.createBuffer(),
+          count: source.length / 6, unique: vertices.length / 6,
+          bytes: vertices.byteLength + (indices?.byteLength || 0) };
+        try {
+          if (!mesh.buffer || (indices && !mesh.elements)) throw gpuFailure("WebGL2 scene geometry allocation failed");
+          gl.bindVertexArray(null);
+          gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+          gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+          if (indices) {
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.elements);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+          }
+          failIfBad();
+          return mesh;
+        } catch (error) {
+          destroySceneGeometry(mesh);
+          throw error;
+        } finally {
+          gl.bindBuffer(gl.ARRAY_BUFFER, null);
+          if (indices) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+        }
+      };
+      const destroyScene3d = scene => {
+        if (scene.timer) for (const slot of scene.timer.slots) gl.deleteQuery(slot.query);
+        if (!scene.direct) {
+          gl.deleteFramebuffer(scene.fbo);
+          gl.deleteRenderbuffer(scene.depth);
+          gl.deleteTexture(scene.page.texture);
+        }
+        gl.deleteVertexArray(scene.vao);
+        destroySceneGeometry(scene.local);
+        gl.deleteBuffer(scene.instances);
+        atlasAllocatedBytes -= scene.bytes;
+      };
+      const createScene3d = (width, height, direct) => {
+        const bytes = direct ? 0 : width * height * 8;
+        if (atlasBudgetBytes !== null && atlasAllocatedBytes + bytes > atlasBudgetBytes) {
+          throw gpuFailure("WebGL2 scene exceeds web.atlas_budget_bytes");
+        }
+        // A direct page is just an ordered draw token. No color texture or FBO.
+        const page = { domain: "scene3d", size: 1, texture: direct ? {} : gl.createTexture() };
+        const scene = { page, x: 0, y: 0, width: 1, height: 1, bytes, direct,
+          fbo: direct ? null : gl.createFramebuffer(), depth: direct ? null : gl.createRenderbuffer(),
+          vao: gl.createVertexArray(), instances: gl.createBuffer(), capacity: 0 };
+        atlasAllocatedBytes += bytes;
+        try {
+          if (!page.texture || !scene.vao || !scene.instances || (!direct && (!scene.fbo || !scene.depth))) {
+            throw gpuFailure("WebGL2 scene allocation failed");
+          }
+          if (direct) {
+            if (gl.getContextAttributes?.()?.depth === false) throw gpuFailure("WebGL2 direct scene requires depth");
+            page.texture.directScene = scene;
+            return scene;
+          }
+          gl.bindTexture(gl.TEXTURE_2D, page.texture);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+          gl.bindRenderbuffer(gl.RENDERBUFFER, scene.depth);
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fbo);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, page.texture, 0);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, scene.depth);
+          if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+            throw gpuFailure("WebGL2 scene framebuffer incomplete");
+          }
+          failIfBad();
+          return scene;
+        } catch (error) {
+          destroyScene3d(scene);
+          throw error;
+        }
+      };
+      const renderScene3d = (old, sprite, data, geometry, width, height) => {
+        failIfLost();
+        const end = 11 + data[7]*7 + data[8]*9;
+        const extended = data[0] === 3, flags = extended ? data[end] : 0;
+        const direct = !!(flags & 4);
+        if (direct && (width !== display.logicalWidth || height !== display.logicalHeight)) return null;
+        const asset = extended ? data[end+2] + 65536 * data[end+3] : 0;
+        const shared = asset ? sprites.get(asset).sceneGeometry : null;
+        scenePrograms ||= buildScenePrograms();
+        let scene = old;
+        try {
+          scene ||= createScene3d(width, height, direct);
+          if (geometry || shared) {
+            const local = geometry?.length ? uploadSceneGeometry(geometry) : null;
+            destroySceneGeometry(scene.local);
+            scene.local = local;
+          }
+          const mesh = shared || scene.local;
+          if (flags & 1) data[end+4] = -1;
+          if (direct) {
+            // Copy back only completed replays. Canceled frames issue no draw or upload.
+            data.fill(0, end+8, end+12);
+            if (scene.packet) {
+              if (flags & 1) for (let i = 0; i < 4; i++) data[end+4+i] = scene.packet[scene.report+i];
+              for (let i = 4; i < 8; i++) data[end+4+i] = scene.packet[scene.report+i];
+            }
+            // Save only the active records, never a view into growable Wasm memory.
+            if (!scene.packet || scene.packet.length < end+12) scene.packet = new Float32Array(end+12);
+            scene.packet.set(data.subarray(0,end+4));
+            scene.report = end+4;
+            scene.packet.fill(0, end+4, end+12);
+            scene.packet[scene.report] = -1;
+            scene.sprite = sprite;
+            scene.mesh = mesh;
+            scene.logicalWidth = width;
+            scene.logicalHeight = height;
+          } else {
+            drawScene3d(scene, sprite, data, mesh, width, height);
+          }
+          return scene;
+        } catch (error) {
+          if (scene && !old) destroyScene3d(scene);
+          throw error;
+        }
+      };
+      const drawScene3d = (scene, sprite, data, mesh, width, height) => {
+        if (mesh?.disposed || (sprite && !sprite.ready)) throw gpuFailure("Released WebGL2 scene input");
+        const atlas = sprite && atlasFor(sprite, spriteVariantFor(sprite, false));
+        if (sprite && !atlas) throw gpuFailure("Missing WebGL2 scene atlas");
+        const count = data[8], stop = 11 + data[7]*7;
+        const end = stop + count*9, floats = end - 11;
+        const flags = data[0] === 3 ? data[end] : 0;
+        const distance = data[0] === 3 ? data[end+1] : 0;
+        const direct = scene.direct;
+        let timer = null;
+        try {
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindVertexArray(scene.vao);
+          if (floats) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, scene.instances);
+            if (scene.capacity < floats) {
+              gl.bufferData(gl.ARRAY_BUFFER, floats*4, gl.DYNAMIC_DRAW);
+              failIfBad();
+              scene.capacity = floats;
+            }
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 11, floats);
+          }
+          if (data[0] === 2 || (flags & 1)) timer = beginSceneTimer(scene, data, data[0] === 2 ? end : end+4);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fbo);
+          gl.viewport(0, 0, direct ? display.backingWidth : width, direct ? display.backingHeight : height);
+          gl.disable(gl.BLEND);
+          gl.enable(gl.DEPTH_TEST);
+          if (direct) {
+            gl.clear(gl.DEPTH_BUFFER_BIT);
+          } else {
+            gl.disable(gl.SCISSOR_TEST);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          }
+          const yaw = data[4]*Math.PI/180, tilt = data[5]*Math.PI/180;
+          const use = shader => {
+            gl.useProgram(shader.program);
+            gl.uniform3f(shader.center, data[1], data[2], data[3]);
+            gl.uniform4f(shader.basis, Math.cos(yaw), Math.sin(yaw), Math.cos(tilt), Math.sin(tilt));
+            gl.uniform2f(shader.scale, 2*data[6]/width, (direct ? 2 : -2)*data[6]/height);
+            gl.uniform1f(shader.cameraDistance, distance);
+          };
+          const attribute = (id, size, stride, offset, divisor) => {
+            gl.enableVertexAttribArray(id);
+            gl.vertexAttribPointer(id, size, gl.FLOAT, false, stride*4, offset*4);
+            gl.vertexAttribDivisor(id, divisor);
+          };
+          let runs = 0;
+          if (data[7]) {
+            use(scenePrograms[0]);
+            if (flags & 2) {
+              // Offscreen targets invert Y to match the 2D atlas UV convention.
+              gl.cullFace(direct ? gl.BACK : gl.FRONT);
+              gl.enable(gl.CULL_FACE);
+            }
+            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.elements);
+            attribute(0,3,6,0,0);
+            attribute(1,3,6,3,0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, scene.instances);
+            for (let i = 11; i < stop;) {
+              let next = i + 7;
+              while (next < stop && data[next] === data[i] && data[next+1] === data[i+1]) next += 7;
+              attribute(2,3,7,i-11+2,1);
+              attribute(3,2,7,i-11+5,1);
+              if (mesh.elements) {
+                gl.drawElementsInstanced(gl.TRIANGLES, data[i+1], gl.UNSIGNED_INT, data[i]*4, (next-i)/7);
+              } else {
+                gl.drawArraysInstanced(gl.TRIANGLES, data[i], data[i+1], (next-i)/7);
+              }
+              runs++;
+              i = next;
+            }
+            if (flags & 2) gl.disable(gl.CULL_FACE);
+          }
+          if (count) {
+            use(scenePrograms[1]);
+            const size = atlas.page.size;
+            gl.uniform4f(scenePrograms[1].region, atlas.x/size, atlas.y/size, atlas.width/size, atlas.height/size);
+            gl.bindTexture(gl.TEXTURE_2D, atlas.page.texture);
+            gl.bindBuffer(gl.ARRAY_BUFFER, scene.instances);
+            attribute(0,3,9,stop-11,1);
+            attribute(1,2,9,stop-11+3,1);
+            attribute(2,4,9,stop-11+5,1);
+            gl.bindBuffer(gl.ARRAY_BUFFER, unitBuffer);
+            attribute(3,2,2,0,0);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+          }
+          gl.invalidateFramebuffer(gl.FRAMEBUFFER, [direct ? gl.DEPTH : gl.DEPTH_ATTACHMENT]);
+          if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+          timer = null;
+          failIfLost();
+          if (data[0] === 3) {
+            data[end+8] = mesh?.unique || 0;
+            data[end+9] = mesh?.bytes || 0;
+            data[end+10] = floats*4 + (data[10] ? data[end+9] : 0);
+            data[end+11] = runs + (count ? 1 : 0);
+          }
+        } finally {
+          if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+          if (flags & 2) {
+            gl.disable(gl.CULL_FACE);
+            gl.cullFace(gl.BACK);
+          }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+          gl.bindVertexArray(null);
+          gl.bindBuffer(gl.ARRAY_BUFFER, null);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.disable(gl.DEPTH_TEST);
+          gl.enable(gl.BLEND);
+          gl.viewport(0, 0, display.backingWidth, display.backingHeight);
+          gl.useProgram(null);
+        }
+      };
+      // @stasis-import stasis_jit_scene3d end
       const draw = (values, count, texture) => {
+        // @stasis-import stasis_jit_scene3d begin
+        if (texture.directScene) {
+          const scene = texture.directScene;
+          if (count !== 1 || values[0] !== 0 || values[1] !== 0 ||
+              values[2] !== display.logicalWidth || values[3] !== display.logicalHeight ||
+              values[4] !== 0 || values[5] !== 0 || values[6] !== 1 || values[7] !== 1 ||
+              values[8] !== 1 || values[9] !== 1 || values[10] !== 1 || values[11] !== 1 ||
+              values[12] !== 0 || values[13] !== 1) throw gpuFailure("Direct 3D requires an unmodified fullscreen draw");
+          drawScene3d(scene, scene.sprite, scene.packet, scene.mesh, scene.logicalWidth, scene.logicalHeight);
+          return;
+        }
+        // @stasis-import stasis_jit_scene3d end
         const width = display.backingWidth;
         const height = display.backingHeight;
         const logicalWidth = Math.max(1, display.logicalWidth);
@@ -3998,7 +4530,13 @@
         },
         atlasFor,
         stageResource,
+        // @stasis-import stasis_jit_scene3d begin
+        renderScene3d, uploadSceneGeometry,
+        // @stasis-import stasis_jit_scene3d end
         solidFor: preferredPage => {
+          // @stasis-import stasis_jit_scene3d begin
+          if (preferredPage?.domain === "scene3d") preferredPage = null;
+          // @stasis-import stasis_jit_scene3d end
           const page = (!preferredPage?.deleted && preferredPage)
             || atlasPages.find(candidate => !candidate.deleted
               && (candidate.domain === "sprite" || candidate.size === sharedPageSize))

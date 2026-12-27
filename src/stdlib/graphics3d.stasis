@@ -1,0 +1,438 @@
+import "graphics.stasis";
+import "math.stasis";
+
+function @internal @effects(graphics)@extern("stasis_jit_scene3d") scene3d_publish(
+    target: SpriteRef,
+    atlas: SpriteRef,
+    vertices: f32[],
+    frame: f32[],
+    width: i32,
+    height: i32
+): SpriteRef;
+
+// Caller-owned storage. T triangles, M mesh instances and B billboard instances.
+// Meshes are local to their scene. Positions use Y up, angles are in degrees.
+struct Mesh3D {
+    first: i32;
+    count: i32;
+    radius_squared: f32;
+}
+
+// A published immutable geometry buffer can be shared between views.
+// The token follows the ordinary sprite resource lifetime.
+struct MeshAsset {
+    token: Sprite;
+    low: f32;
+    high: f32;
+    generation: i32;
+    vertex_count: i32;
+    unique_vertices: i32;
+    geometry_bytes: i32;
+}
+
+function valid(self: MeshAsset): bool {
+    return self.token.valid() && self.generation == published_sprite_generation();
+}
+
+function release_meshes(self: MeshAsset): void {
+    self.token.release();
+    self.vertex_count = 0;
+    self.low = 0.0;
+    self.high = 0.0;
+}
+
+struct Camera3D {
+    x: f32;
+    y: f32;
+    z: f32;
+    yaw: f32;
+    elevation: f32;
+    pixels_per_unit: f32;
+    distance: f32;
+}
+
+struct Scene3D<T: i32, M: i32, B: i32> {
+    vertices: f32[T * 18 + 1];
+    frame: f32[23 + M * 7 + B * 9];
+    cull_backfaces: bool;
+    direct: bool;
+    was_direct: bool;
+    distance: f32;
+    asset_low: f32;
+    asset_high: f32;
+    available: i32;
+    view_width: i32;
+    view_height: i32;
+    cos_yaw: f32;
+    sin_yaw: f32;
+    cos_tilt: f32;
+    sin_tilt: f32;
+    triangles: i32;
+    culled: i32;
+    unique_vertices: i32;
+    geometry_bytes: i32;
+    uploaded_bytes: i32;
+    draw_calls: i32;
+    profile: bool;
+    sample_ready: bool;
+    gpu_ms: f32;
+    billboard_ms: f32;
+    sampled_triangles: i32;
+    sampled_billboards: i32;
+    image: Sprite;
+    atlas: SpriteRef;
+    vertex_count: i32;
+    meshes: i32;
+    billboards: i32;
+    generation: i32;
+    pending: bool;
+    dirty: bool;
+    failed: bool;
+}
+
+// Geometry is retained on the GPU until edited, resized or lost.
+function clear_meshes(self: Scene3D<T, M, B>): void {
+    self.vertex_count = 0;
+    self.dirty = true;
+    self.pending = false;
+}
+
+function start_mesh(self: Scene3D<T, M, B>, mesh: Mesh3D): void {
+    mesh.first = self.vertex_count;
+    mesh.count = 0;
+    mesh.radius_squared = 0.0;
+}
+
+function triangle(
+    self: Scene3D<T,
+    M,
+    B>,
+    mesh: Mesh3D,
+    ax: f32,
+    ay: f32,
+    az: f32,
+    bx: f32,
+    by: f32,
+    bz: f32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    r: f32,
+    g: f32,
+    b: f32
+): bool {
+    if (
+        self.pending
+        || self.vertex_count < 0
+        || self.vertex_count / 3 >= T
+        || self.vertex_count >= 1048575
+        || mesh.first + mesh.count != self.vertex_count
+    ) {
+        return false;
+    }
+    let i: i32 = self.vertex_count * 6;
+    self.vertices[i] = ax;
+    self.vertices[i + 1] = ay;
+    self.vertices[i + 2] = az;
+    self.vertices[i + 6] = bx;
+    self.vertices[i + 7] = by;
+    self.vertices[i + 8] = bz;
+    self.vertices[i + 12] = cx;
+    self.vertices[i + 13] = cy;
+    self.vertices[i + 14] = cz;
+    for (let k: i32 = 0; k < 3; k += 1) {
+        self.vertices[i + k * 6 + 3] = r;
+        self.vertices[i + k * 6 + 4] = g;
+        self.vertices[i + k * 6 + 5] = b;
+    }
+    let a2: f32 = ax * ax + ay * ay + az * az;
+    let b2: f32 = bx * bx + by * by + bz * bz;
+    let c2: f32 = cx * cx + cy * cy + cz * cz;
+    if (a2 > mesh.radius_squared) {
+        mesh.radius_squared = a2;
+    }
+    if (b2 > mesh.radius_squared) {
+        mesh.radius_squared = b2;
+    }
+    if (c2 > mesh.radius_squared) {
+        mesh.radius_squared = c2;
+    }
+    self.vertex_count += 3;
+    mesh.count += 3;
+    self.dirty = true;
+    return true;
+}
+
+// Publish all ranges in one operation. Only replace the old asset on success.
+function publish_meshes(self: Scene3D<T, M, B>, asset: MeshAsset): bool {
+    if (self.pending || self.vertex_count <= 0) {
+        return false;
+    }
+    for (let i: i32 = 0; i < 23; i += 1) {
+        self.frame[i] = 0.0;
+    }
+    self.frame[0] = 4.0;
+    self.frame[6] = 1.0;
+    self.frame[9] = i32_to_f32(self.vertex_count);
+    self.frame[10] = 1.0;
+    let result: SpriteRef = scene3d_publish(SpriteRef.Invalid, SpriteRef.Invalid, self.vertices, self.frame, 1, 1);
+    if (result == SpriteRef.Invalid) {
+        return false;
+    }
+    asset.release_meshes();
+    asset.token.sprite_ref = result;
+    asset.token.width = 1;
+    asset.token.height = 1;
+    asset.low = self.frame[13];
+    asset.high = self.frame[14];
+    asset.generation = published_sprite_generation();
+    asset.vertex_count = self.vertex_count;
+    asset.unique_vertices = f32_to_i32(self.frame[19]);
+    asset.geometry_bytes = f32_to_i32(self.frame[20]);
+    return true;
+}
+
+// The scene packet is independent of the ordinary 2D frame. Begin again to
+// cancel a partial packet. A failed write prevents partial publication.
+function begin_scene(self: Scene3D<T, M, B>, camera: Camera3D): void {
+    self.frame[0] = 3.0;
+    self.direct = false;
+    self.distance = camera.distance;
+    self.asset_low = 0.0;
+    self.asset_high = 0.0;
+    self.available = self.vertex_count;
+    self.view_width = 0;
+    self.view_height = 0;
+    self.triangles = 0;
+    self.culled = 0;
+    self.frame[1] = camera.x;
+    self.frame[2] = camera.y;
+    self.frame[3] = camera.z;
+    self.frame[4] = camera.yaw;
+    self.frame[5] = camera.elevation;
+    self.frame[6] = camera.pixels_per_unit;
+    self.atlas = SpriteRef.Invalid;
+    self.meshes = 0;
+    self.billboards = 0;
+    self.pending = true;
+    self.failed = camera.pixels_per_unit <= 0.0 ||(camera.distance != 0.0 && camera.distance < 0.01);
+}
+
+// Asset-backed views may reserve zero local triangles. Cache the basis once
+// for conservative sphere rejection before writing any instance records.
+function begin_view(self: Scene3D<T, M, B>, camera: Camera3D, asset: MeshAsset, width: i32, height: i32): bool {
+    self.begin_scene(camera);
+    if (self.failed || !asset.valid() || width <= 0 || height <= 0) {
+        self.failed = true;
+        return false;
+    }
+    self.asset_low = asset.low;
+    self.asset_high = asset.high;
+    self.available = asset.vertex_count;
+    self.view_width = width;
+    self.view_height = height;
+    self.cos_yaw = math_cos_degrees(camera.yaw);
+    self.sin_yaw = math_sin_degrees(camera.yaw);
+    self.cos_tilt = math_cos_degrees(camera.elevation);
+    self.sin_tilt = math_sin_degrees(camera.elevation);
+    return true;
+}
+
+function visible_sphere(self: Scene3D<T, M, B>, x: f32, y: f32, z: f32, radius: f32): bool {
+    let dx: f32 = x - self.frame[1];
+    let dy: f32 = y - self.frame[2];
+    let dz: f32 = z - self.frame[3];
+    let across: f32 = dx * self.cos_yaw - dz * self.sin_yaw;
+    let along: f32 = dz * self.cos_yaw + dx * self.sin_yaw;
+    let up: f32 = dy * self.cos_tilt - along * self.sin_tilt;
+    let toward: f32 = along * self.cos_tilt + dy * self.sin_tilt;
+    let w: f32 = 1.0;
+    if (self.distance > 0.0) {
+        w = 1.0 -(toward - radius) / self.distance;
+        if (w < 0.01) {
+            return false;
+        }
+    } else if (toward - radius > 4096.0 || toward + radius < -4096.0) {
+        return false;
+    }
+    let half: f32 = 0.5 * w / self.frame[6];
+    let right: f32 = i32_to_f32(self.view_width) * half + radius;
+    let top: f32 = i32_to_f32(self.view_height) * half + radius;
+    return across >= -right && across <= right && up >= -top && up <= top;
+}
+
+function draw_mesh(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32, yaw: f32, scale: f32): bool {
+    if (
+        !self.pending
+        || self.failed
+        || self.billboards != 0
+        || mesh.first < 0
+        || mesh.count <= 0
+        || mesh.first > self.available - mesh.count
+        || scale <= 0.0
+    ) {
+        self.failed = true;
+        return false;
+    }
+    if (self.view_width > 0) {
+        let radius: f32 = math_sqrt(mesh.radius_squared) * scale;
+        if (!self.visible_sphere(x, y, z, radius)) {
+            self.culled += 1;
+            return true;
+        }
+    }
+    if (self.meshes >= M || self.meshes >= 4096) {
+        self.failed = true;
+        return false;
+    }
+    self.triangles += mesh.count / 3;
+    let i: i32 = 11 + self.meshes * 7;
+    self.frame[i] = i32_to_f32(mesh.first);
+    self.frame[i + 1] = i32_to_f32(mesh.count);
+    self.frame[i + 2] = x;
+    self.frame[i + 3] = y;
+    self.frame[i + 4] = z;
+    self.frame[i + 5] = yaw;
+    self.frame[i + 6] = scale;
+    self.meshes += 1;
+    return true;
+}
+
+// A single cutout run per scene. UVs refer to the logical SpriteRef, never
+// to a physical atlas page. Reverse the two u coordinates to face left.
+function draw_billboard(
+    self: Scene3D<T,
+    M,
+    B>,
+    sprite: SpriteRef,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    h: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32
+): bool {
+    if (
+        !self.pending
+        || self.failed
+        || self.billboards >= B
+        || self.billboards >= 4096
+        || sprite == SpriteRef.Invalid
+        ||(self.billboards != 0 && sprite != self.atlas)
+        || w <= 0.0
+        || h <= 0.0
+        || u0 == u1
+        || v0 == v1
+        || u0 < 0.0
+        || v0 < 0.0
+        || u1 < 0.0
+        || v1 < 0.0
+        || u0 > 1.0
+        || v0 > 1.0
+        || u1 > 1.0
+        || v1 > 1.0
+    ) {
+        self.failed = true;
+        return false;
+    }
+    let i: i32 = 11 + self.meshes * 7 + self.billboards * 9;
+    self.atlas = sprite;
+    self.frame[i] = x;
+    self.frame[i + 1] = y;
+    self.frame[i + 2] = z;
+    self.frame[i + 3] = w;
+    self.frame[i + 4] = h;
+    self.frame[i + 5] = u0;
+    self.frame[i + 6] = v0;
+    self.frame[i + 7] = u1;
+    self.frame[i + 8] = v1;
+    self.billboards += 1;
+    return true;
+}
+
+function end_scene(self: Scene3D<T, M, B>, width: i32, height: i32): bool {
+    self.sample_ready = false;
+    if (!self.pending) {
+        return false;
+    }
+    self.pending = false;
+    if (self.failed ||(self.view_width > 0 &&(width != self.view_width || height != self.view_height))) {
+        return false;
+    }
+    let generation: i32 = published_sprite_generation();
+    let target: SpriteRef = self.image.reference();
+    if (self.direct != self.was_direct || generation != self.generation || self.image.width != width || self.image.height != height) {
+        target = SpriteRef.Invalid;
+    }
+    self.frame[7] = i32_to_f32(self.meshes);
+    self.frame[8] = i32_to_f32(self.billboards);
+    self.frame[9] = i32_to_f32(self.available);
+    self.frame[10] = 0.0;
+    if (self.view_width == 0 &&(target == SpriteRef.Invalid || self.dirty)) {
+        self.frame[10] = 1.0;
+    }
+    let extra: i32 = 11 + self.meshes * 7 + self.billboards * 9;
+    let flags: i32 = 0;
+    if (self.profile) {
+        flags += 1;
+    }
+    if (self.cull_backfaces) {
+        flags += 2;
+    }
+    if (self.direct) {
+        flags += 4;
+    }
+    self.frame[extra] = i32_to_f32(flags);
+    self.frame[extra + 1] = self.distance;
+    self.frame[extra + 2] = self.asset_low;
+    self.frame[extra + 3] = self.asset_high;
+    let timing: i32 = extra + 4;
+    self.frame[timing] = -1.0;
+    let result: SpriteRef = scene3d_publish(target, self.atlas, self.vertices, self.frame, width, height);
+    if (result == SpriteRef.Invalid) {
+        return false;
+    }
+    if (target == SpriteRef.Invalid) {
+        self.image.release();
+        self.image.sprite_ref = result;
+        self.image.width = width;
+        self.image.height = height;
+    }
+    if (self.profile && self.frame[timing] >= 0.0) {
+        self.gpu_ms = self.frame[timing];
+        self.billboard_ms = self.frame[timing + 1];
+        self.sampled_triangles = f32_to_i32(self.frame[timing + 2]);
+        self.sampled_billboards = f32_to_i32(self.frame[timing + 3]);
+        self.sample_ready = true;
+    }
+    self.unique_vertices = f32_to_i32(self.frame[extra + 8]);
+    self.geometry_bytes = f32_to_i32(self.frame[extra + 9]);
+    self.uploaded_bytes = f32_to_i32(self.frame[extra + 10]);
+    self.draw_calls = f32_to_i32(self.frame[extra + 11]);
+    self.was_direct = self.direct;
+    self.generation = generation;
+    self.dirty = self.view_width > 0;
+    return true;
+}
+
+// Direct views publish a deferred fullscreen draw. Use end_scene instead
+// when the image must be cached, transformed or drawn more than once.
+function end_view(self: Scene3D<T, M, B>): bool {
+    if (self.view_width <= 0) {
+        return false;
+    }
+    self.direct = true;
+    if (!self.end_scene(self.view_width, self.view_height)) {
+        return false;
+    }
+    self.image.draw(0.0, 0.0, 255, 0);
+    return true;
+}
+
+function release_scene(self: Scene3D<T, M, B>): void {
+    self.image.release();
+    self.pending = false;
+}

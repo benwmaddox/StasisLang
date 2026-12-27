@@ -118,6 +118,7 @@ float stasis_jit_gfx_measure_text_cached_height(int32_t handle);
 int32_t stasis_jit_sprite_load_path(uint8_t *path, int32_t path_len, int32_t *path_length, int32_t *path_chars, int32_t width, int32_t height);
 int32_t stasis_jit_gfx_published_generation(void);
 int32_t stasis_jit_sprite_from_indexed(uint8_t *indices, int32_t indices_len, int32_t *indices_length, int32_t *indices_chars, int32_t at, int32_t width, int32_t height, uint8_t *palette, int32_t palette_len, int32_t *palette_length, int32_t *palette_chars);
+int32_t stasis_jit_scene3d(int32_t target, int32_t atlas, const float *vertices, int32_t vertex_capacity, int32_t *vl, int32_t *vc, float *frame, int32_t frame_capacity, int32_t *fl, int32_t *fc, int32_t width, int32_t height);
 int32_t stasis_jit_sprite_from_rgba(uint8_t *pixels, int32_t pixels_len, int32_t *pixels_length, int32_t *pixels_chars, int32_t at, int32_t width, int32_t height);
 int stasis_jit_text_run_load(int32_t *font_cell, int32_t *handle_cell, float *height_cell, float *width_cell, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars);
 int stasis_jit_text_run_replace(int32_t *font_cell, int32_t *handle_cell, float *height_cell, float *width_cell, int32_t font, uint8_t *text, int32_t text_len, int32_t *text_length, int32_t *text_chars);
