@@ -1,0 +1,63 @@
+import "../main.stasis";
+import "../scenery.stasis";
+import "../delivery.stasis";
+import "../people.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/navigation.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+
+test `a tour of every house follows walkable cells and never counts twice`(): bool {
+    if (!start_market()) {
+        return false;
+    }
+    for (let i: i32 = 0; i < 20; i += 1) {
+        send_to_shop(i);
+        for (let t: i32 = 0; t < 600 && walking; t += 1) {
+            advance_order();
+            let x: i32 = f32_to_i32(math_round(courier_x));
+            let z: i32 = f32_to_i32(math_round(courier_z));
+            if (!roads.walkable(x + 14, z + 11) ||((z == -2 || z == -1) && !bridge_at(x))) {
+                return false;
+            }
+        }
+        if (walking || delivered != i + 1 || !shops[i].visited) {
+            return false;
+        }
+    }
+    send_to_shop(19);
+    advance_order();
+    return delivered == 20 && message == 2;
+}
+
+test `a blocked tap preserves the route and an interrupted delivery gives no credit`(): bool {
+    if (!start_market()) {
+        return false;
+    }
+    send_to_shop(0);
+    for (let t: i32 = 0; t < 5; t += 1) {
+        advance_order();
+    }
+    route_to(0, -1, -1);
+    if (!walking || target_shop != 0 || message != 3) {
+        return false;
+    }
+    send_to_shop(17);
+    for (let t: i32 = 0; t < 300 && walking; t += 1) {
+        advance_order();
+    }
+    return delivered == 1 && shops[17].visited && !shops[0].visited;
+}
+
+test `a populated town keeps mesh counts stable through movement and relighting`(): bool {
+    if (!build_market() || house_count != 20 || tree_count != 100 || crowd[19].body <= 0) {
+        return false;
+    }
+    let vertices: i32 = town.scene.vertex_count;
+    let x: f32 = town.nodes[crowd[19].body].x;
+    tick_number += 13;
+    animate_market();
+    if (town.nodes[crowd[19].body].x == x || !tap_market(880.0, 24.0) || !dark) {
+        return false;
+    }
+    return vertices == town.scene.vertex_count && tap_market(shops[0].marker.x, shops[0].marker.y) && target_shop == 0;
+}

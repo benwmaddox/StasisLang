@@ -1,0 +1,140 @@
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/prefab3d.stasis";
+import "scenery.stasis";
+import "delivery.stasis";
+
+struct Trader {
+    body: i32;
+    left: i32;
+    right: i32;
+    shade: i32;
+}
+
+global crowd: Trader[20];
+global glints: i32[26];
+global tick_number: i32;
+global dark: bool;
+
+function bead(parent: i32, color: i32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32): i32 {
+    let part: i32 = town.add_ball(parent, color, x, y, z, w, h, d);
+    town.detail(part, 7, 4);
+    return part;
+}
+
+function tailor(coat: i32, cap: i32, hero: bool): i32 {
+    let body: i32 = town.define_prefab();
+    let ink: i32 = rgb3(48, 30, 43);
+    let face: i32 = rgb3(255, 189, 116);
+    if (hero) {
+        face = rgb3(250, 104, 39);
+        for (let i: i32 = -1; i <= 1; i += 2) {
+            let ear_x: f32 = i32_to_f32(i) * 0.23;
+            town.add_cylinder(body, face, ear_x, 1.44, 0.01, 0.14, 0.01, 0.32);
+        }
+        bead(body, rgb3(255, 233, 164), 0.0, 1.05, 0.305, 0.21, 0.112, 0.09);
+        bead(body, ink, 0.0, 1.09, 0.385, 0.06, 0.045, 0.045);
+        town.add_box(body, rgb3(141, 69, 31), 0.0, 0.63, -0.26, 0.45, 0.39, 0.23);
+    } else {
+        bead(body, cap, 0.0, 1.36, 0.0, 0.43, 0.2, 0.4);
+        bead(body, cap, 0.0, 1.28, 0.074, 0.46, 0.06, 0.43);
+        bead(body, coat, 0.0, 1.55, 0.0, 0.085, 0.09, 0.085);
+    }
+    bead(body, coat, 0.0, 0.6, 0.0, 0.33, 0.4, 0.26);
+    bead(body, cap, 0.0, 0.85, 0.0, 0.35, 0.105, 0.31);
+    bead(body, face, 0.0, 1.15, 0.0, 0.4, 0.342, 0.36);
+    for (let side: i32 = -1; side <= 1; side += 2) {
+        let s: f32 = i32_to_f32(side);
+        bead(body, ink, 0.15 * s, 1.166, 0.32, 0.044, 0.067, 0.038);
+        bead(body, coat, 0.31 * s, 0.62, 0.0, 0.116, 0.205, 0.12);
+        bead(body, face, 0.31 * s, 0.45, 0.064, 0.095, 0.106, 0.095);
+    }
+    return body;
+}
+
+function build_people(): bool {
+    let styles: i32[4];
+    styles[0] = tailor(rgb3(19, 116, 124), rgb3(255, 211, 62), true);
+    styles[1] = tailor(rgb3(154, 57, 73), rgb3(255, 177, 54), false);
+    styles[2] = tailor(rgb3(44, 101, 127), rgb3(232, 82, 56), false);
+    styles[3] = tailor(rgb3(104, 68, 128), rgb3(132, 192, 123), false);
+    let boot: i32 = town.define_prefab();
+    bead(boot, rgb3(57, 31, 43), 0.0, 0.15, 0.045, 0.132, 0.165, 0.175);
+    let shadow: i32 = town.define_prefab();
+    bead(shadow, rgb3(103, 86, 62), 0.0, 0.0, 0.0, 0.54, 0.013, 0.34);
+    for (let i: i32 = 0; i < 20; i += 1) {
+        let style: i32 = 0;
+        if (i != 0) {
+            style = 1 + i % 3;
+        }
+        let actor: Trader = crowd[i];
+        let template: i32 = styles[style];
+        actor.body = town.add_prefab(template, 0.0, 0.0, 0.0, 0.0, 1.0);
+        actor.left = town.add_prefab(boot, 0.0, 0.0, 0.0, 0.0, 1.0);
+        actor.right = town.add_prefab(boot, 0.0, 0.0, 0.0, 0.0, 1.0);
+        actor.shade = town.add_prefab(shadow, 0.0, 0.0, 0.0, 0.0, 1.0);
+        if (actor.body < 0 || actor.left < 0 || actor.right < 0 || actor.shade < 0) {
+            return false;
+        }
+    }
+    let light: i32 = town.define_prefab();
+    town.add_box(light, rgb3(181, 242, 231), 0.0, 0.0, 0.0, 0.55, 0.014, 0.06);
+    for (let k: i32 = 0; k < 26; k += 1) {
+        glints[k] = town.add_prefab(light, 0.0, 0.0, 0.0, 0.0, 1.0);
+        if (glints[k] < 0) {
+            return false;
+        }
+    }
+    return !town.failed;
+}
+
+function stride(i: i32, x: f32, z: f32, yaw: f32, size: f32, pace: f32): void {
+    let actor: Trader = crowd[i];
+    let angle: f32 = i32_to_f32((tick_number + i * 7) % 32) * 11.25;
+    let swing: f32 = math_sin_degrees(angle) * pace;
+    let y: f32 = 0.097;
+    if (z > -2.7 && z < -0.3) {
+        y = 0.205;
+    }
+    let c: f32 = math_cos_degrees(yaw);
+    let s: f32 = math_sin_degrees(yaw);
+    let dx: f32 = size *(0.15 * c - 0.155 * swing * s);
+    let dz: f32 = size *(0.15 * s + 0.155 * swing * c);
+    let lift: f32 = y + 0.074 * math_abs(swing);
+    let left_y: f32 = y + math_max(0.0, -swing * 0.08);
+    let right_y: f32 = y + math_max(0.0, swing * 0.08);
+    town.move_actor(actor.body, x, lift, z, yaw, size);
+    town.move_actor(actor.left, x - dx, left_y, z - dz, yaw, size);
+    town.move_actor(actor.right, x + dx, right_y, z + dz, yaw, size);
+    let sign: f32 = 1.0;
+    if (dark) {
+        sign = -1.0;
+    }
+    town.move_actor(actor.shade, x + sign * 0.13 * size, y, z - 0.063, -16.0 * sign, size);
+}
+
+function animate_market(): void {
+    let speed: f32 = 0.0;
+    if (walking) {
+        speed = 1.0;
+    }
+    stride(0, courier_x, courier_z, heading, 1.19, speed);
+    for (let i: i32 = 1; i < 20; i += 1) {
+        let u: i32 =(tick_number + 59 * i) % 240;
+        let yaw: f32 = -64.0;
+        if (u >= 120) {
+            u = 240 - u;
+            yaw = 64.0;
+        }
+        let x: f32 = i32_to_f32(shops[i].x) - 1.92 + i32_to_f32(u) * 0.032;
+        let z: f32 = i32_to_f32(shops[i].z) + 2.0;
+        stride(i, x, z, yaw, 0.81, 0.82);
+    }
+    for (let k: i32 = 0; k < 26; k += 1) {
+        let wave: f32 = math_sin_degrees(i32_to_f32((tick_number + 17 * k) % 120) * 3.0);
+        let px: f32 = i32_to_f32((k * 43 + tick_number / 2) % 330) * 0.1 - 16.5;
+        let pz: f32 = -2.21 + i32_to_f32(k % 6) * 0.28;
+        town.move_actor(glints[k], px, 0.069, pz, 0.0, 0.92 + 0.62 * wave);
+    }
+}

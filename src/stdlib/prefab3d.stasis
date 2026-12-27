@@ -1,0 +1,117 @@
+import "model3d.stasis";
+import "mesh3d.stasis";
+import "math.stasis";
+
+// Build geometry under an invisible actor. Its mesh is baked once, even
+// when every placement is a shared instance created later during play.
+function define_prefab(self: Model3D<T, N>): i32 {
+    if (self.failed || self.baked || self.scene.pending || self.count < 1 || self.count >= N) {
+        return -1;
+    }
+    let source: i32 = self.add_actor(0.0, 0.0, 0.0);
+    self.show_actor(source, false);
+    return source;
+}
+
+function prefab_finite(value: f32): bool {
+    // Subtracting either infinity or NaN from itself yields NaN.
+    return value - value == 0.0;
+}
+
+function can_place_prefab(self: Model3D<T, N>, source: i32, x: f32, y: f32, z: f32, yaw: f32, size: f32): bool {
+    if (self.failed || self.scene.pending || self.count >= N || !self.is_actor(source)) {
+        return false;
+    }
+    let node: ModelNode3D = self.nodes[source];
+    if (node.source != source || node.first_part <= source || node.first_part >= self.count) {
+        return false;
+    }
+    if (!prefab_finite(x) || !prefab_finite(y) || !prefab_finite(z)) {
+        return false;
+    }
+    return yaw >= -360000.0 && yaw <= 360000.0 && size > 0.0 && prefab_finite(size);
+}
+
+// Independent actor transform and visibility, shared geometry and material.
+function add_prefab(self: Model3D<T, N>, source: i32, x: f32, y: f32, z: f32, yaw: f32, size: f32): i32 {
+    if (!self.can_place_prefab(source, x, y, z, yaw, size)) {
+        return -1;
+    }
+    let id: i32 = self.add_instance(source, x, y, z);
+    if (id >= 0) {
+        self.move_actor(id, x, y, z, yaw, size);
+    }
+    return id;
+}
+
+// Stamp geometry into a static group for independent edits and baked shadows.
+// Preflight the entire hierarchy so bad parents or a full model leave no parts.
+function stamp_prefab(self: Model3D<T, N>, source: i32, parent: i32, x: f32, y: f32, z: f32, yaw: f32, size: f32): i32 {
+    if (self.baked || !self.can_place_prefab(source, x, y, z, yaw, size)) {
+        return -1;
+    }
+    if (parent < 0 || parent >= self.count || self.nodes[parent].owner != 0 || self.nodes[parent].source != 0) {
+        return -1;
+    }
+    let limit: i32 = self.count;
+    let needed: i32 = 1;
+    let last: i32 = source;
+    for (let i: i32 = source + 1; i < limit; i += 1) {
+        let node: ModelNode3D = self.nodes[i];
+        if (node.owner == source) {
+            if (node.parent < source || node.parent >= i || self.nodes[node.parent].owner != source) {
+                return -1;
+            }
+            needed += 1;
+            last = i;
+        }
+    }
+    if (needed > N - limit) {
+        return -1;
+    }
+
+    // Apply the renderer's actor yaw *before* the prototype's local basis.
+    let root: i32 = self.add_group(parent, x, y, z);
+    let base: Pose3D = self.nodes[source].local;
+    let pose: Pose3D = self.nodes[root].local;
+    let c: f32 = math_cos_degrees(yaw);
+    let s: f32 = math_sin_degrees(yaw);
+    pose.x += size *(c * base.x - s * base.z);
+    pose.y += size * base.y;
+    pose.z += size *(s * base.x + c * base.z);
+    pose.scale = size * base.scale;
+    for (let k: i32 = 0; k < 9; k += 3) {
+        pose.axes[k] = c * base.axes[k] - s * base.axes[k + 2];
+        pose.axes[k + 1] = base.axes[k + 1];
+        pose.axes[k + 2] = s * base.axes[k] + c * base.axes[k + 2];
+    }
+    self.nodes[root].material = self.nodes[source].material;
+
+    // A contiguous prototype needs only an index offset. If other actors
+    // interrupt the sequence, count the earlier siblings and ancestors
+    // owned by this prototype. Avoid a model-sized temporary on the stack.
+    let contiguous: bool = last - source + 1 == needed;
+    for (let i: i32 = source + 1; i <= last; i += 1) {
+        let part: ModelNode3D = self.nodes[i];
+        if (part.owner == source) {
+            let destination: i32 = root + part.parent - source;
+            if (!contiguous) {
+                destination = root;
+                for (let j: i32 = source + 1; j <= part.parent; j += 1) {
+                    if (self.nodes[j].owner == source) {
+                        destination += 1;
+                    }
+                }
+            }
+            let id: i32 = -1;
+            if (part.shape == ModelShape3D.Group) {
+                id = self.add_group(destination, 0.0, 0.0, 0.0);
+            } else {
+                id = self.model_part(destination, part.rgb, 0.0, 0.0, 0.0, part.a, part.b, part.c, part.sides, part.bands, part.shape);
+            }
+            self.nodes[id].local.child_pose(part.local, 0.0, 0.0, 0.0);
+            self.nodes[id].material = part.material;
+        }
+    }
+    return root;
+}

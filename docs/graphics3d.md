@@ -115,6 +115,39 @@ Edit geometry on the original and bake again to update all copies. Use
 if it should only serve as a template. Keep copies consecutive in creation
 order so the renderer can batch them into a single instanced draw.
 
+### Build a prefab and choose its material
+
+Import `prefab3d.stasis` and `model3d.stasis`. Define each prototype once,
+before baking. Build its shapes under the returned hidden actor.
+
+```stasis
+let pine: i32 = village.define_prefab();
+let trunk: i32 = village.add_cylinder(pine, rgb3(110, 68, 36), 0.0, 0.5, 0.0, 0.2, 0.14, 1.0);
+let crown: i32 = village.add_cylinder(pine, rgb3(42, 135, 83), 0.0, 1.4, 0.0, 0.8, 0.02, 1.8);
+village.set_material(trunk, MATERIAL_WOOD);
+village.set_material(crown, MATERIAL_FOLIAGE);
+let tree: i32 = village.add_prefab(pine, 3.0, 0.0, 1.0, 25.0, 1.2);
+let grove: i32 = village.stamp_prefab(pine, 0, -3.0, 0.0, 1.0, 25.0, 1.2);
+```
+
+Both placements take position, yaw in degrees and uniform scale. Check for
+negative IDs before using them.
+
+- `add_prefab` uses one actor slot. It shares the original vertices and
+  lighting, even when rotated. You can spawn it after baking without
+  reuploading the mesh.
+- `stamp_prefab` takes an extra static parent ID. It copies the hierarchy
+  before baking. Budget nodes and triangles for each copy. Stamps can be
+  edited independently and participate in the scenery shadow bake.
+
+`set_material` changes how vertex lighting responds to the sun. Presets are
+`MATERIAL_MATTE`, `MATERIAL_WOOD`, `MATERIAL_STONE`, `MATERIAL_FOLIAGE`,
+`MATERIAL_METAL`, `MATERIAL_WATER` and `MATERIAL_EMISSIVE`. Water is opaque.
+Emissive surfaces keep their base color during lighting and do not illuminate
+neighbors. The shadow bake is a separate pass. The default `MATERIAL_INHERIT`
+uses the nearest group or actor finish, falling back to the scene sun.
+Change a shared finish on the source, then bake and republish the mesh.
+
 ### Choose a target
 
 Both orthographic and perspective cameras accept logical pixels in the
@@ -133,6 +166,27 @@ label, declare `global label: ScreenPoint3D;` and call
 `label.project_point(toy.camera, x, y, z, w, h)`. When it returns true,
 `label.x` and `label.y` hold logical pixels. A point within the camera's
 depth range can still lie outside the viewport.
+
+### Route characters around obstacles
+
+Use `collision3d.stasis` to describe solid footprints. Set a `Box3D` with
+`set_box(x, y, z, half_width, half_height, half_depth)`. Check the result.
+Invalid input leaves the previous box unchanged. `overlaps(other)` and
+`touches_sphere(x, y, z, radius)` include touching boundaries. A finite
+`segment_hit(ax, ay, az, bx, by, bz)` returns the first hit fraction from
+zero to one, or -1 for a miss.
+
+For a walkable floor, import `navigation.stasis` and declare a
+`NavGrid<1024>`. Call `reset_grid(width, height)` with up to 1,024 cells,
+then `block_cell(x, z, true)` at walls. Test each cell against a sphere
+the size of the character so routes leave space around corners.
+
+`find_path(sx, sz, gx, gz)` runs a four-neighbor breadth-first search.
+On success, read `path[0]` through `path[count - 1]`, including both endpoints.
+Decode each cell as `x = id % width`, `z = id / width`. A failed search or a
+changed obstacle clears the count. Copy a route before reusing the grid for
+another character. [River Market](../samples/river_market/delivery.stasis)
+shows how to interrupt a route between simulation ticks.
 
 ## Cache a mesh as a sprite
 

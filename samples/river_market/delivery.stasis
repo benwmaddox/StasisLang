@@ -1,0 +1,154 @@
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/navigation.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/collision3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/picking3d.stasis";
+
+struct Shop {
+    bounds: Box3D;
+    x: i32;
+    z: i32;
+    visited: bool;
+    marker: ScreenPoint3D;
+}
+
+global shops: Shop[20];
+global roads: NavGrid<1024>;
+global courier_x: f32;
+global courier_z: f32;
+global heading: f32;
+global walking: bool;
+global target_shop: i32;
+global delivered: i32;
+global leg: i32;
+global message: i32;
+global greeting: i32;
+global ground: GroundPoint3D;
+
+function bridge_at(x: i32): bool {
+    return x == -9 || x == -3 || x == 3 || x == 9;
+}
+
+function street(row: i32): i32 {
+    if (row < 2) {
+        return row * 5 - 8;
+    }
+    return row * 5 - 7;
+}
+
+function start_market(): bool {
+    courier_x = 3.0;
+    courier_z = 3.0;
+    heading = 0.0;
+    target_shop = -1;
+    walking = false;
+    delivered = 0;
+    greeting = 0;
+    message = 0;
+    if (!roads.reset_grid(29, 22)) {
+        return false;
+    }
+    for (let i: i32 = 0; i < 20; i += 1) {
+        let shop: Shop = shops[i];
+        shop.x =(i % 5) * 6 - 12;
+        shop.z = street(i / 5) - 2;
+        shop.visited = false;
+        if (i % 2 == 0) {
+            // The tree beside every second cottage occupies the adjacent verge.
+            roads.block_cell(shop.x + 14 + 2 *(i % 4 - 1), shop.z + 11, true);
+        }
+        if (!shop.bounds.set_box(i32_to_f32(shop.x), 1.0, i32_to_f32(shop.z), 1.6, 1.0, 1.1)) {
+            return false;
+        }
+    }
+    for (let z: i32 = -11; z <= 10; z += 1) {
+        for (let x: i32 = -14; x <= 14; x += 1) {
+            let blocked: bool =(z == -2 || z == -1) && !bridge_at(x);
+            for (let j: i32 = 0; j < 20 && !blocked; j += 1) {
+                blocked = shops[j].bounds.touches_sphere(i32_to_f32(x), 0.5, i32_to_f32(z), 0.34);
+            }
+            if (blocked) {
+                roads.block_cell(x + 14, z + 11, true);
+            }
+        }
+    }
+    return true;
+}
+
+function say(kind: i32): void {
+    message = kind;
+    greeting = 150;
+}
+
+function arrive(): void {
+    walking = false;
+    if (target_shop >= 0) {
+        if (shops[target_shop].visited) {
+            say(2);
+        } else {
+            shops[target_shop].visited = true;
+            delivered += 1;
+            say(1);
+        }
+    }
+    target_shop = -1;
+}
+
+function route_to(x: i32, z: i32, shop: i32): void {
+    if (!roads.walkable(x + 14, z + 11)) {
+        say(3);
+        return;
+    }
+    let sx: i32 = f32_to_i32(math_round(courier_x));
+    let sz: i32 = f32_to_i32(math_round(courier_z));
+    if (!roads.find_path(sx + 14, sz + 11, x + 14, z + 11)) {
+        walking = false;
+        target_shop = -1;
+        say(3);
+        return;
+    }
+    message = 0;
+    greeting = 0;
+    target_shop = shop;
+    walking = true;
+    // A new order can arrive halfway across an edge. Return to its nearest
+    // center before changing direction so the courier never cuts a corner.
+    leg = 0;
+}
+
+function send_to_shop(i: i32): void {
+    route_to(shops[i].x, shops[i].z + 2, i);
+}
+
+function advance_order(): void {
+    if (greeting > 0) {
+        greeting -= 1;
+        if (greeting == 0) {
+            message = 0;
+        }
+    }
+    if (!walking) {
+        return;
+    }
+    let id: i32 = roads.path[leg];
+    let x: f32 = i32_to_f32(id % 29 - 14);
+    let z: f32 = i32_to_f32(id / 29 - 11);
+    let dx: f32 = x - courier_x;
+    let dz: f32 = z - courier_z;
+    let distance: f32 = math_sqrt(dx * dx + dz * dz);
+    if (distance > 0.001) {
+        heading = math_atan2_degrees(-dx, dz);
+    }
+    if (distance <= 0.125) {
+        courier_x = x;
+        courier_z = z;
+        leg += 1;
+        if (leg == roads.count) {
+            arrive();
+        }
+    } else {
+        courier_x += dx * 0.125 / distance;
+        courier_z += dz * 0.125 / distance;
+    }
+}
