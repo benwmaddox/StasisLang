@@ -8429,9 +8429,16 @@ function render(): void {{ {draws} return; }}
 
     #[test]
     fn invalid_sprite_draws_use_the_atlas_page_placeholder() {
+        assert!(STASIS_GRAPHICS_SOURCE.contains("static SpriteEntry g_sprite_fallback"));
+        assert!(STASIS_GRAPHICS_SOURCE.contains("if (!e) e = sprite_fallback_get()"));
+        // Stop at the helper's closing brace regardless of which function follows it.
+        let (_, body) = STASIS_GRAPHICS_SOURCE
+            .split_once("static SpriteEntry* sprite_fallback_get(void) {")
+            .expect("fallback sprite helper");
+        let (fallback_source, _) = body
+            .split_once("\n}")
+            .expect("end of fallback sprite helper");
         for required in [
-            "static SpriteEntry g_sprite_fallback",
-            "if (!e) e = sprite_fallback_get()",
             "next.atlas_x = page->placeholder_x;",
             "next.atlas_y = page->placeholder_y;",
             "next.u0 = (float)page->placeholder_x / (float)page->width;",
@@ -8441,18 +8448,10 @@ function render(): void {{ {draws} return; }}
             "next.sdl_tex = page->texture;",
         ] {
             assert!(
-                STASIS_GRAPHICS_SOURCE.contains(required),
+                fallback_source.contains(required),
                 "fallback sprite should use the atlas page placeholder: {required}"
             );
         }
-        let fallback_start = STASIS_GRAPHICS_SOURCE
-            .find("static SpriteEntry* sprite_fallback_get(void) {")
-            .expect("fallback sprite helper");
-        let fallback_end = STASIS_GRAPHICS_SOURCE[fallback_start..]
-            .find("STASIS_EXPORT void stasis_gfx_release_sprite")
-            .expect("fallback sprite helper boundary")
-            + fallback_start;
-        let fallback_source = &STASIS_GRAPHICS_SOURCE[fallback_start..fallback_end];
         assert!(!fallback_source.contains("SDL_CreateTexture("));
         assert!(!fallback_source.contains("sprite_upload_standalone"));
     }
