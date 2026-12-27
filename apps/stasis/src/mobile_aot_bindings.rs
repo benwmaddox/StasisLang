@@ -1,6 +1,6 @@
-use crate::build_aot_direct_storage_source;
 use crate::compiler_backend::{
-    append_replay_state_snapshot_bridge_source, replay_snapshot_bridge_can_emit, state_block_places,
+    append_replay_state_snapshot_bridge_source, build_storage_source,
+    replay_snapshot_bridge_can_emit, state_block_places,
 };
 use stasis_assets::{load_project_asset_manifest, AssetFormat, AssetLimits, ResolvedAssetManifest};
 use stasis_compiler::backend::input_usage::{HOST_F32_COUNT, HOST_I32_COUNT};
@@ -125,9 +125,11 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
         "#include <stdint.h>\n#include <string.h>\n#include \"stasis_mobile_aot_runtime.h\"\n\n\
 #if defined(_WIN32)\n#define STASIS_EXPORT __declspec(dllexport)\n#else\n#define STASIS_EXPORT __attribute__((visibility(\"default\")))\n#endif\n\n",
     );
-    out.push_str(&build_aot_direct_storage_source(
+    let mut startup = String::new();
+    out.push_str(&build_storage_source(
         state_layout,
         Some(program),
+        Some(&mut startup),
     )?);
     if let Some(snapshot) =
         replay_state_snapshot.filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot))
@@ -230,6 +232,7 @@ pub fn write_mobile_aot_bindings_source_with_profile_and_assets_and_snapshot(
     );
     let host_globals = host_global_addresses(state_layout, &mut out)?;
     out.push_str("\nvoid stasis_aot_bind_runtime_globals(void) {\n");
+    out.push_str(&startup);
     out.push_str(&format!(
         "    stasis_mobile_bind_host_globals(&(StasisHostGlobals){{{host_globals}}});\n"
     ));
