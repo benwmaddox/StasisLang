@@ -1,0 +1,230 @@
+import "model3d.stasis";
+import "mesh3d.stasis";
+import "stdlib.stasis";
+import "math.stasis";
+
+// Each actor's mesh is authored relative to the joint at its origin.
+// Joint offsets are in parent coordinates. Actor 0 is a geometry-free pivot.
+struct Joint3D {
+    actor: i32;
+    parent: i32;
+    x: f32;
+    y: f32;
+    z: f32;
+    pitch: f32;
+    yaw: f32;
+    roll: f32;
+    size: f32;
+    world: Pose3D;
+}
+
+struct Rig3D<K: i32> {
+    joints: Joint3D[K];
+    count: i32;
+    failed: bool;
+}
+
+function reset_rig(self: Rig3D<K>): void {
+    self.count = 0;
+    self.failed = false;
+}
+
+function pose_joint(self: Rig3D<K>, id: i32, x: f32, y: f32, z: f32, pitch: f32, yaw: f32, roll: f32, size: f32): bool {
+    if (id < 0 || id >= self.count || size <= 0.0) {
+        return false;
+    }
+    let joint: Joint3D = self.joints[id];
+    joint.x = x;
+    joint.y = y;
+    joint.z = z;
+    joint.pitch = pitch;
+    joint.yaw = yaw;
+    joint.roll = roll;
+    joint.size = size;
+    return true;
+}
+
+function rotate_joint(self: Rig3D<K>, id: i32, pitch: f32, yaw: f32, roll: f32): bool {
+    if (id < 0 || id >= self.count) {
+        return false;
+    }
+    self.joints[id].pitch = pitch;
+    self.joints[id].yaw = yaw;
+    self.joints[id].roll = roll;
+    return true;
+}
+
+// Parent -1 anchors a root. Requiring an existing parent makes one forward
+// pass sufficient for any depth, including chains of invisible pivots.
+function add_joint(self: Rig3D<K>, parent: i32, actor: i32, x: f32, y: f32, z: f32): i32 {
+    if (self.failed || parent < -1 || parent >= self.count || actor < 0 || self.count >= K) {
+        self.failed = true;
+        return -1;
+    }
+    if (actor > 0) {
+        for (let i: i32 = 0; i < self.count; i += 1) {
+            if (self.joints[i].actor == actor) {
+                self.failed = true;
+                return -1;
+            }
+        }
+    }
+    let id: i32 = self.count;
+    self.count += 1;
+    self.joints[id].parent = parent;
+    self.joints[id].actor = actor;
+    self.pose_joint(id, x, y, z, 0.0, 0.0, 0.0, 1.0);
+    return id;
+}
+
+function compose_joint(self: Joint3D): void {
+    self.world.scale *= self.size;
+    // Post-multiply the parent's basis in reverse application order.
+    // Instance yaw rotates around -Y. Pitch and roll use +X and +Z.
+    if (self.yaw != 0.0) {
+        self.world.yaw_local(-self.yaw);
+    }
+    if (self.roll != 0.0) {
+        self.world.roll_local(self.roll);
+    }
+    if (self.pitch != 0.0) {
+        self.world.pitch_local(self.pitch);
+    }
+}
+
+// Convert to the packet's three angles only at the actor boundary. Children
+// inherit the composed basis directly, including when roll reaches 90 degrees.
+function apply_joint(self: Joint3D, node: ModelNode3D): void {
+    let pose: Pose3D = self.world;
+    node.x = pose.x;
+    node.y = pose.y;
+    node.z = pose.z;
+    node.size = pose.scale;
+    let horizontal: f32 = math_sqrt(pose.axes[0] * pose.axes[0] + pose.axes[2] * pose.axes[2]);
+    node.roll = math_atan2_degrees(pose.axes[1], horizontal);
+    if (horizontal < 0.00001) {
+        node.pitch = 0.0;
+        node.yaw = math_atan2_degrees(-pose.axes[6], pose.axes[8]);
+    } else {
+        node.pitch = math_atan2_degrees(-pose.axes[7], pose.axes[4]);
+        node.yaw = math_atan2_degrees(pose.axes[2], pose.axes[0]);
+    }
+}
+
+// Validate bindings before changing actors. Neither mesh buffers nor the
+// actor's visibility change. The same transforms drive rendering and picking.
+function apply_rig(self: Rig3D<K>, nodes: ModelNode3D[], count: i32): bool {
+    if (self.failed || count <= 0 || count > nodes.max_length) {
+        return false;
+    }
+    for (let i: i32 = 0; i < self.count; i += 1) {
+        let joint: Joint3D = self.joints[i];
+        if (joint.actor >= count || nodes[joint.actor].owner != joint.actor) {
+            return false;
+        }
+        if (joint.parent == -1) {
+            joint.world.identity_pose();
+            joint.world.x = joint.x;
+            joint.world.y = joint.y;
+            joint.world.z = joint.z;
+        } else {
+            joint.world.child_pose(self.joints[joint.parent].world, joint.x, joint.y, joint.z);
+        }
+        joint.compose_joint();
+    }
+    for (let i: i32 = 0; i < self.count; i += 1) {
+        let joint: Joint3D = self.joints[i];
+        if (joint.actor != 0) {
+            joint.apply_joint(nodes[joint.actor]);
+        }
+    }
+    return true;
+}
+
+// Use game ticks or an integer animation counter. Reduce before converting
+// to float so a long-running idle animation keeps its original phase.
+function rig_wave(tick: i32, period: i32, phase_degrees: f32): f32 {
+    if (period <= 0) {
+        return 0.0;
+    }
+    let angle: f32 = i32_to_f32(tick % period) * 360.0 / i32_to_f32(period);
+    return math_sin_degrees(angle + phase_degrees);
+}
+
+function rig_smooth(start: f32, end: f32, tick: i32, duration: i32): f32 {
+    if (tick < 0) {
+        return start;
+    }
+    if (tick >= duration) {
+        return end;
+    }
+    let t: f32 = i32_to_f32(tick) / i32_to_f32(duration);
+    return start +(end - start) * t * t *(3.0 - 2.0 * t);
+}
+
+// A track is immutable during playback. Sample the same track at different
+// integer ticks for left/right strides, multiple characters or replay.
+struct RotationKey3D {
+    tick: i32;
+    pitch: f32;
+    yaw: f32;
+    roll: f32;
+}
+
+struct RotationTrack3D<K: i32> {
+    keys: RotationKey3D[K];
+    count: i32;
+}
+
+function reset_track(self: RotationTrack3D<K>): void {
+    self.count = 0;
+}
+
+// Start at tick zero. Author unwrapped degrees to choose the direction of
+// a turn, including complete revolutions and angles crossing 180 degrees.
+function key_rotation(self: RotationTrack3D<K>, tick: i32, pitch: f32, yaw: f32, roll: f32): bool {
+    if (self.count >= K ||(self.count == 0 && tick != 0)) {
+        return false;
+    }
+    if (self.count > 0 && tick <= self.keys[self.count - 1].tick) {
+        return false;
+    }
+    let key: RotationKey3D = self.keys[self.count];
+    key.tick = tick;
+    key.pitch = pitch;
+    key.yaw = yaw;
+    key.roll = roll;
+    self.count += 1;
+    return true;
+}
+
+// Ease between keys. A one-shot holds its last key. For a seamless loop,
+// end on the first orientation at the desired period in ticks.
+function play_rotation(self: RotationTrack3D<K>, joint: Joint3D, tick: i32, looping: bool): bool {
+    if (self.count == 0) {
+        return false;
+    }
+    let duration: i32 = self.keys[self.count - 1].tick;
+    if (looping && duration > 0) {
+        tick = tick % duration;
+        if (tick < 0) {
+            tick += duration;
+        }
+    }
+    for (let i: i32 = 1; i < self.count; i += 1) {
+        let b: RotationKey3D = self.keys[i];
+        if (tick < b.tick) {
+            let a: RotationKey3D = self.keys[i - 1];
+            let t: f32 = rig_smooth(0.0, 1.0, tick - a.tick, b.tick - a.tick);
+            joint.pitch = a.pitch + t *(b.pitch - a.pitch);
+            joint.yaw = a.yaw + t *(b.yaw - a.yaw);
+            joint.roll = a.roll + t *(b.roll - a.roll);
+            return true;
+        }
+    }
+    let last: RotationKey3D = self.keys[self.count - 1];
+    joint.pitch = last.pitch;
+    joint.yaw = last.yaw;
+    joint.roll = last.roll;
+    return true;
+}

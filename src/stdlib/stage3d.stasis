@@ -1,0 +1,249 @@
+import "graphics.stasis";
+import "graphics3d.stasis";
+import "model3d.stasis";
+import "sprite3d.stasis";
+import "stdlib.stasis";
+import "math.stasis";
+
+// Bucket raster sizes to avoid recreating a target for each zoom step.
+// Keep logical draw size independent of raster resolution.
+function sprite_pixels(logical: f32, density: f32, limit: i32): i32 {
+    if (!(logical > 0.0) || limit <= 0) {
+        return 0;
+    }
+    if (!(density > 0.0)) {
+        density = 1.0;
+    }
+    let cap: i32 = limit;
+    if (cap > 2048) {
+        cap = 2048;
+    }
+    let n: i32 = 32;
+    for (let i: i32 = 0; i < 6; i += 1) {
+        if (n >= cap) {
+            return cap;
+        }
+        if (i32_to_f32(n) >= logical * density) {
+            return n;
+        }
+        n *= 2;
+    }
+    return cap;
+}
+
+// Choose bounds by projected diameter, with a hysteresis band when zooming.
+struct Detail3D {
+    level: i32;
+    pixels: i32;
+}
+
+function choose_detail(self: Detail3D, diameter: f32, density: f32, limit: i32): i32 {
+    if (!(density > 0.0)) {
+        density = 1.0;
+    }
+    let projected: f32 = diameter * density;
+    if (self.pixels <= 0 || self.pixels > limit || projected > i32_to_f32(self.pixels) || projected < i32_to_f32(self.pixels) * 0.42) {
+        self.pixels = sprite_pixels(diameter, density, limit);
+    }
+    let px: f32 = math_min(projected, i32_to_f32(self.pixels));
+    if (px > 104.0 ||(self.level == 2 && px >= 88.0)) {
+        self.level = 2;
+    } else if (px > 36.0 ||(self.level > 0 && px >= 28.0)) {
+        self.level = 1;
+    } else {
+        self.level = 0;
+    }
+    return self.level;
+}
+
+// Apply after construction and before bake. Rebuild only on a level change.
+// This preset replaces explicit detail on all curved parts in the actor.
+function detail_actor(self: Model3D<T, N>, actor: i32, detail: Detail3D): bool {
+    if (!self.is_actor(actor) || self.nodes[actor].source != actor) {
+        return false;
+    }
+    let sides: i32 = 8;
+    let bands: i32 = 4;
+    if (detail.level == 1) {
+        sides = 12;
+        bands = 7;
+    }
+    if (detail.level == 2) {
+        sides = 20;
+        bands = 12;
+    }
+    for (let part: i32 = self.nodes[actor].first_part; part >= 0; part = self.nodes[part].next_part) {
+        let p: ModelNode3D = self.nodes[part];
+        if (p.shape == ModelShape3D.Ball || p.shape == ModelShape3D.Ring || p.shape == ModelShape3D.Cylinder) {
+            self.detail(part, sides, bands);
+        }
+    }
+    return !self.failed;
+}
+
+function capture_icon(
+    self: SpriteCache3D<N>,
+    key: i32,
+    asset: MeshAsset,
+    mesh: Mesh3D,
+    camera: Camera3D,
+    detail: Detail3D,
+    span: f32,
+    yaw: f32
+): i32 {
+    if (detail.pixels <= 0 || !(span > 0.0)) {
+        return -1;
+    }
+    let previous: f32 = camera.pixels_per_unit;
+    camera.pixels_per_unit = i32_to_f32(detail.pixels) / span;
+    let slot: i32 = self.capture(key, asset, mesh, camera, detail.pixels, detail.pixels, 0.0, yaw, 0.0);
+    camera.pixels_per_unit = previous;
+    return slot;
+}
+
+// Stable back-to-front ordering using world-space anchors. Entries can be
+// cached sprites or live passes, identified by caller-selected integer IDs.
+struct DepthQueue3D<N: i32> {
+    count: i32;
+    ids: i32[N];
+    depths: f32[N];
+    point: ScreenPoint3D;
+}
+
+function order_depth(self: DepthQueue3D<N>, id: i32, depth: f32): bool {
+    if (self.count >= N || !(depth == depth)) {
+        return false;
+    }
+    let index: i32 = self.count;
+    for (let i: i32 = self.count; i > 0 && self.depths[i - 1] > depth; i -= 1) {
+        self.depths[i] = self.depths[i - 1];
+        self.ids[i] = self.ids[i - 1];
+        index = i - 1;
+    }
+    self.depths[index] = depth;
+    self.ids[index] = id;
+    self.count += 1;
+    return true;
+}
+
+function order_at(self: DepthQueue3D<N>, id: i32, camera: Camera3D, x: f32, y: f32, z: f32, width: i32, height: i32): bool {
+    if (!self.point.project_point(camera, x, y, z, width, height)) {
+        return false;
+    }
+    return self.order_depth(id, self.point.depth);
+}
+
+// Optional in-game inspection. Select an actor by index in the model's
+// actors array. GPU timings are delayed and only describe a submitted pass.
+struct Inspector3D {
+    enabled: bool;
+    toggle_down: bool;
+    next_down: bool;
+    selected: i32;
+    triangles: i32;
+    draw_calls: i32;
+    uploaded_bytes: i32;
+    culled: i32;
+    gpu_ms: f32;
+    sample_ready: bool;
+}
+
+function inspect_keys(self: Inspector3D, toggle: bool, next: bool, count: i32): void {
+    if (toggle && !self.toggle_down) {
+        self.enabled = !self.enabled;
+    }
+    if (self.enabled && next && !self.next_down) {
+        self.selected += 1;
+    }
+    if (self.selected >= count) {
+        self.selected = 0;
+    }
+    self.toggle_down = toggle;
+    self.next_down = next;
+}
+
+function observe_pass(self: Scene3D<T, M, B>, panel: Inspector3D): void {
+    panel.triangles = self.triangles;
+    panel.draw_calls = self.draw_calls;
+    panel.uploaded_bytes = self.uploaded_bytes;
+    panel.culled = self.culled;
+    panel.gpu_ms = self.gpu_ms;
+    panel.sample_ready = self.sample_ready;
+}
+
+function inspect_pass(
+    panel: Inspector3D,
+    line: ascii[],
+    label: ascii[],
+    nodes: ModelNode3D[],
+    actors: i32[],
+    count: i32,
+    font: i32,
+    x: f32,
+    y: f32
+): void {
+    if (!panel.enabled) {
+        return;
+    }
+    fill_rect(x, y, 354.0, 142.0, 0.035, 0.045, 0.09, 0.94);
+    copy(line, label);
+    append(line, "   I close   N next");
+    draw_text(font, line, x + 9.0, y + 6.0, 0.6, 0.92, 1.0, 1.0);
+    copy(line, "Triangles ");
+    append_i32(line, panel.triangles);
+    append(line, "   Draws ");
+    append_i32(line, panel.draw_calls);
+    draw_text(font, line, x + 9.0, y + 31.0, 1.0, 1.0, 1.0, 1.0);
+    copy(line, "Last pass GPU ");
+    if (panel.sample_ready) {
+        append_i32(line, f32_to_i32(panel.gpu_ms * 1000.0 + 0.5));
+        append(line, " us");
+    } else {
+        append(line, "pending");
+    }
+    draw_text(font, line, x + 9.0, y + 56.0, 1.0, 1.0, 1.0, 1.0);
+    copy(line, "Upload ");
+    append_i32(line, panel.uploaded_bytes);
+    append(line, " B   Culled ");
+    append_i32(line, panel.culled);
+    draw_text(font, line, x + 9.0, y + 81.0, 1.0, 1.0, 1.0, 1.0);
+    if (panel.selected >= 0 && panel.selected < count && panel.selected < actors.max_length) {
+        let id: i32 = actors[panel.selected];
+        if (id < 0 || id >= nodes.max_length) {
+            return;
+        }
+        let node: ModelNode3D = nodes[id];
+        copy(line, "Actor ");
+        append_i32(line, id);
+        append(line, "   Tris ");
+        append_i32(line, node.mesh.count / 3);
+        append(line, "   Yaw ");
+        append_i32(line, f32_to_i32(node.yaw));
+        draw_text(font, line, x + 9.0, y + 106.0, 1.0, 0.85, 0.5, 1.0);
+    }
+}
+
+// Depth-test a cached portrait against individual pixels of live meshes.
+// The quad is screen-aligned and flat at the anchor depth. lift moves its
+// center vertically in camera units without moving it closer to the eye.
+function draw_cached_billboard(
+    self: Scene3D<T,
+    M,
+    B>,
+    view: SpriteView3D,
+    camera: Camera3D,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    h: f32,
+    lift: f32
+): bool {
+    let offset: f32 = lift - h * 0.5;
+    let along: f32 = -math_sin_degrees(camera.elevation) * offset;
+    x += math_sin_degrees(camera.yaw) * along;
+    y += math_cos_degrees(camera.elevation) * offset;
+    z += math_cos_degrees(camera.yaw) * along;
+    let sprite: SpriteRef = view.scene.image.reference();
+    return self.draw_billboard(sprite, x, y, z, w, h, 0.0, 0.0, 1.0, 1.0);
+}

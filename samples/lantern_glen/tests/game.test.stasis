@@ -1,0 +1,42 @@
+import "../main.stasis";
+
+test `static scenery fits a single cacheable mesh`(): bool {
+    return build_village() && village.actor_count == 1 && village.nodes[0].mesh.count > 0 && village.nodes[0].mesh.count == village.scene.vertex_count;
+}
+
+test `a ground tap steers the fox within the clearing`(): bool {
+    if (!build_cast()) {
+        return false;
+    }
+    restart();
+    tap(630.0, 360.0);
+    for (let i: i32 = 0; i < 80; i += 1) {
+        advance();
+    }
+    return !walking && player_x == 4.7 && player_z == 0.0 && !home;
+}
+
+test `walk to each lantern and return to the cottage`(): bool {
+    if (!build_cast()) {
+        return false;
+    }
+    restart();
+    for (let i: i32 = 0; i < 3; i += 1) {
+        tap(lights[i].screen.x, lights[i].screen.y);
+        for (let j: i32 = 0; j < 110; j += 1) {
+            advance();
+        }
+        if (collected != i + 1 || walking || home) {
+            return false;
+        }
+    }
+    tap(320.0, 240.0);
+    for (let j: i32 = 0; j < 110; j += 1) {
+        advance();
+    }
+    if (!home) {
+        return false;
+    }
+    tap(320.0, 670.0);
+    return !home && collected == 0 && !lights[2].taken;
+}

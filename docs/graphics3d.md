@@ -134,6 +134,153 @@ label, declare `global label: ScreenPoint3D;` and call
 `label.x` and `label.y` hold logical pixels. A point within the camera's
 depth range can still lie outside the viewport.
 
+## Cache a mesh as a sprite
+
+[Lantern Glen](../samples/lantern_glen/main.stasis) draws a village once,
+repeats a single lantern image and animates a live fox. A fixed view of a
+complex mesh makes a good sprite. Keep freely rotating objects and objects
+that need mutual depth testing in the same live scene.
+
+Import `sprite3d.stasis` alongside `model3d.stasis` and `graphics3d.stasis`.
+For a baked model named `props` and its actor ID `lamp`, declare the pool
+and asset globally. Call this helper once per rendered frame.
+
+```stasis
+global icons: SpriteCache3D<4>;
+global shapes: MeshAsset;
+
+function draw_icons(): bool {
+    if (!shapes.valid() && !props.scene.publish_meshes(shapes)) {
+        return false;
+    }
+    icons.prelit = true;
+    icons.begin_sprites(1, 6400);
+    let slot: i32 = icons.capture(7, shapes, props.nodes[lamp].mesh, props.camera, 80, 80, 0.0, 0.0, 0.0);
+    if (slot < 0) {
+        return false;
+    }
+    icons.draw_cached(slot, 10.0, 20.0);
+    return icons.draw_cached(slot, 100.0, 20.0);
+}
+```
+
+The three angles are pitch, yaw and roll in degrees. Capture draws a single
+mesh at the origin with unit scale. Aim the camera at the mesh's local
+center. Actor visibility and world transforms do not affect this portrait.
+Use mesh 0 for a model's static parts. For a live pass with the same upload,
+call `props.present_shared(shapes, width, height)`. Republish after rebaking.
+
+- Call `begin_sprites(max_builds, max_pixels)` once per pool per frame.
+  These limits cover rasterization attempts. Geometry uploads and resident
+  texture memory are separate costs. Size the pool and its targets accordingly.
+- Use a stable integer key per desired image. The cache checks the asset,
+  mesh range, angles, camera, dimensions and lighting flags. Separate keys
+  keep different directions or animation frames resident. A hit spends no
+  build budget. Inspect `icons.budget.hits`, `builds`, `used_pixels` and
+  `deferred` to tune a scene.
+- Slots remain pinned for the frame. A miss may replace the least recently
+  used unpinned image. A negative return means no usable image. Draw a
+  fallback or retry next frame. Request the slot again each frame.
+- On graphics resource loss, republish invalid assets. The next pass drops
+  old mappings. Call `icons.release_sprites()` and `shapes.release_meshes()`
+  when leaving the scene after the last queued draw has finished.
+
+For tap-to-walk movement, import `picking3d.stasis` and declare a
+`GroundPoint3D`. Call `point.pick_ground(camera, px, py, ground_y, width, height)`
+with logical coordinates and the original scene camera. On success,
+`point.x` and `point.z` locate the horizontal plane intersection. A miss
+leaves the last point intact. Check walkability separately.
+
+## Animate a model in ticks
+
+Import `rig3d.stasis` with `model3d.stasis`. Give each moving part its own
+actor. Place the geometry relative to its hinge. A joint's position and
+rotation are local to its parent. Actor ID zero creates an empty pivot.
+Parents must precede children. The rig validates bindings before applying
+any actor updates. Hidden parts keep their transforms.
+
+```stasis
+global toy_rig: Rig3D<3>;
+global wave: RotationTrack3D<3>;
+global wrist: i32;
+
+function bind_toy(torso: i32, hand: i32): bool {
+    toy_rig.reset_rig();
+    let body: i32 = toy_rig.add_joint(-1, torso, 0.0, 0.0, 0.0);
+    let elbow: i32 = toy_rig.add_joint(body, 0, 0.25, 0.7, 0.0);
+    wrist = toy_rig.add_joint(elbow, hand, 0.0, 0.25, 0.0);
+    wave.reset_track();
+    wave.key_rotation(0, 0.0, 0.0, -20.0);
+    wave.key_rotation(8, 0.0, 0.0, 20.0);
+    wave.key_rotation(16, 0.0, 0.0, -20.0);
+    return !toy_rig.failed;
+}
+
+function pose_toy(tick_index: i32): bool {
+    wave.play_rotation(toy_rig.joints[wrist], tick_index, true);
+    return toy_rig.apply_rig(toy.nodes, toy.count);
+}
+```
+
+Call `bind_toy` once with two actors in the model named `toy`. Call
+`pose_toy` with a simulation counter before picking or drawing. The final
+argument to `play_rotation` selects looping. A one-shot holds its final pose.
+Use `rig_wave(tick_index, period, degrees)` for a periodic stride and
+`rig_smooth(start, end, tick_index, duration)` for an eased transition.
+Applying a pose preserves the mesh upload.
+
+## Change the sun and cast moving shadows
+
+Import `sunlight3d.stasis`. For a small baked model, call
+`model.builder.sun.direction(x, y, z)` and `model.relight(scratch)` where
+`scratch` is a caller-owned `Pose3D`. The light is in world coordinates.
+This step evaluates analytic normals at the current actor orientations,
+expands shared instances into independently shaded geometry and replaces
+vertex colors. Budget for the expanded triangles. Republish any shared
+asset afterward. Keep static scenery on `bake_with_shadows` and rebuild
+when the sun changes. Relighting alone discards a previous shadow bake.
+
+For moving shadows use `CastShadow3D<K>` with room for K actor meshes.
+See [the fox and lanterns](../samples/lantern_glen/main.stasis). Call
+`shadow_basis(camera, sun)` when the view or sun changes. Pass the
+animated actor IDs to `cast_shadow` with the shared geometry, an anchor
+on the floor, the square span in world units and the raster size. Call
+`draw_shadow` at the projected anchor with the span in logical pixels and
+the desired opacity. Release `view.release_scene()` on teardown.
+The shadow is a silhouette on a horizontal plane. It requires a downward
+orthographic camera and a sun above the horizon. Keep casters above
+the plane and within the capture bounds. It cannot wrap onto walls.
+
+## Sprite depth, resolution and inspection
+
+Import `stage3d.stasis`. Call `detail.choose_detail(diameter, density, cap)`
+on a persistent `Detail3D` for each independently sized asset. Pass logical
+pixels, display content scale and a maximum side length. The result selects
+coarse, medium or fine detail. The retained thresholds prevent chatter.
+`model.detail_actor(id, detail)` replaces curved-part subdivisions on a
+source actor. Bake and republish on a level change. The raster target in
+`detail.pixels` can change independently. `capture_icon` uses that size
+and restores the camera's original scale.
+
+For true mesh occlusion, submit the live meshes first and call
+`scene.draw_cached_billboard(pool.views[slot], camera, x, y, z, w, h, lift)`
+for each copy before ending the same pass. Reserve billboard capacity.
+The cached image is a flat cutout centered at the world anchor. Width,
+height and vertical offset are in world units. Transparent pixels leave
+the scene visible. All copies in one pass must use the same image.
+For different images or translucent 2D layers use `DepthQueue3D<N>`,
+reset `count` to zero and add world anchors with `order_at`. Draw sorted
+IDs in order. This second method sorts whole images.
+
+`Inspector3D.inspect_keys` takes two held-key states and the actor count.
+Use I and N (SDL scancodes 12 and 17) to match the panel's prompts.
+Set `scene.profile` only while inspecting. Call `scene.observe_pass(panel)`
+after rendering, then `panel.inspect_pass(line, label, model.nodes,
+model.actors, model.actor_count, font, x, y)`. Supply an `ascii[96]` line
+buffer and a loaded font. The overlay reports submitted triangles, draws,
+uploaded bytes, culled instances, the selected mesh and GPU microseconds.
+Timing can be pending on a cached frame or unavailable in software.
+
 ## Lower-level drawing
 
 [2D drawing](public_graphics_api.md) is the most mature graphics path in
@@ -408,10 +555,12 @@ reduce color and depth traffic. Android discards depth after the pass.
 | Windows | SDL Direct3D 11, feature level 11 with context-state support | Direct |
 | Web | WebGL 2 | Direct |
 | Packaged Android | SDL OpenGL ES renderer with a GLES 3 context | Cached target drawn for you |
-| Embedded Workshop, software recording and other backends | Scene publication unavailable | Provide a 2D fallback |
+| [Desktop software recording](headless_recording.md#recording-3d-scenes) | CPU rasterization, retained meshes, depth and billboard cutouts | GPU timing unavailable |
+| Embedded Workshop and other unsupported backends | Scene publication unavailable | Provide a 2D fallback |
 
-There is no CPU rasterizer. Check the result of publication on the target
-device. If the scene is required, report the missing renderer to the player.
+The CPU renderer is available for desktop software recording. Check the
+result of publication on the target device. If the scene is required,
+report the missing renderer to the player.
 
 ### Budgeting for mobile
 

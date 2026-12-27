@@ -285,6 +285,12 @@ function(configure_stasis_target target is_static)
     target_sources(${target} PRIVATE stasis_graphics.c stasis_image_writer.c stasis_audio_assets.c stasis_platform_services.c stasis_svg.cpp cJSON.c)
     # Isolated objects: static 2D packages never reference the scene entry.
     target_sources(${target} PRIVATE stasis_scene3d.c)
+    # The recorder uses the shared graphics runtime. Keep the CPU rasterizer
+    # out of direct-bound game executables and mobile archives.
+    if(NOT is_static)
+        target_sources(${target} PRIVATE stasis_scene3d_software.c)
+        target_compile_definitions(${target} PRIVATE STASIS_SCENE3D_SOFTWARE)
+    endif()
     if(WIN32)
         target_sources(${target} PRIVATE stasis_scene3d_d3d11.cpp)
     elseif(ANDROID)
@@ -468,6 +474,14 @@ if(STASIS_GRAPHICS_BUILD_TESTS AND (TARGET stasis_graphics_static OR TARGET stas
     target_link_libraries(stasis_scene3d_frame_test PRIVATE
         $<IF:$<TARGET_EXISTS:SDL3::SDL3>,SDL3::SDL3,SDL3::SDL3-static>)
     add_test(NAME stasis_scene3d_frame_contract COMMAND stasis_scene3d_frame_test)
+
+    add_executable(stasis_scene3d_software_test tests/stasis_scene3d_software_test.c stasis_scene3d_software.c)
+    target_link_libraries(stasis_scene3d_software_test PRIVATE
+        $<IF:$<TARGET_EXISTS:SDL3::SDL3>,SDL3::SDL3,SDL3::SDL3-static>)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(stasis_scene3d_software_test PRIVATE m)
+    endif()
+    add_test(NAME stasis_scene3d_software_contract COMMAND stasis_scene3d_software_test)
 
     add_executable(stasis_sprite_atlas_reservation_test tests/stasis_sprite_atlas_reservation_test.c)
     if(TARGET stasis_graphics_static)

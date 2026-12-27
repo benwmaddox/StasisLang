@@ -3869,8 +3869,14 @@ fn run_play_in_process_inner(
         .tick_budget_us()?
         .map(|budget| TickBudgetDiagnostics::new(budget, tick_budget_generation));
     load_and_apply_play_data_bindings(&data_binding_paths, Some(&jit))?;
+    // A recording runs a fixed program. Projects without a live-reload hook
+    // can still be recorded, while declared hooks keep their ABI validation.
+    let mut entrypoints = EngineEntrypoints::runtime_default();
+    if capture.is_some() && !jit.has_on_code_swap() {
+        entrypoints.on_code_swap = None;
+    }
     let package = jit
-        .build_engine_package(&EngineEntrypoints::runtime_default())
+        .build_engine_package(&entrypoints)
         .map_err(|error| format!("failed to build engine package: {error}"))?;
     let uses_compact_replay = matches!(replay, Some(PlayReplayConfig::Record(_)))
         || replay_player.as_ref().is_some_and(ReplayPlayer::is_compact);

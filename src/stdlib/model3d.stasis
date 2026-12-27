@@ -403,6 +403,21 @@ function render_model(self: Model3D<T, N>, width: i32, height: i32): bool {
         return false;
     }
     self.scene.begin_scene(self.camera);
+    self.submit_actors();
+    return self.scene.end_scene(width, height);
+}
+
+// Reuse the same immutable upload for live actors and offscreen sprites.
+// Republish the model's meshes after a new bake.
+function present_shared(self: Model3D<T, N>, asset: MeshAsset, width: i32, height: i32): bool {
+    if (!self.baked || !self.scene.begin_view(self.camera, asset, width, height)) {
+        return false;
+    }
+    self.submit_actors();
+    return self.scene.end_view();
+}
+
+function submit_actors(self: Model3D<T, N>): void {
     for (let i: i32 = 0; i < self.actor_count; i += 1) {
         let id: i32 = self.actors[i];
         if (self.nodes[id].visible && self.nodes[id].mesh.count > 0) {
@@ -418,7 +433,6 @@ function render_model(self: Model3D<T, N>, width: i32, height: i32): bool {
             );
         }
     }
-    return self.scene.end_scene(width, height);
 }
 
 function present(self: Model3D<T, N>, width: i32, height: i32): bool {

@@ -36,6 +36,30 @@ fn camera3d_stasis_tests() {
 }
 
 #[test]
+fn rig3d_stasis_tests() {
+    run_surface_tests(
+        "tests/stasis/rig3d.test.stasis",
+        include_str!("../../../tests/stasis/rig3d.test.stasis"),
+    );
+}
+
+#[test]
+fn stage3d_stasis_tests() {
+    run_surface_tests(
+        "tests/stasis/stage3d.test.stasis",
+        include_str!("../../../tests/stasis/stage3d.test.stasis"),
+    );
+}
+
+#[test]
+fn sprite3d_stasis_tests() {
+    run_surface_tests(
+        "tests/stasis/sprite3d.test.stasis",
+        include_str!("../../../tests/stasis/sprite3d.test.stasis"),
+    );
+}
+
+#[test]
 fn picking3d_stasis_tests() {
     run_surface_tests(
         "tests/stasis/picking3d.test.stasis",

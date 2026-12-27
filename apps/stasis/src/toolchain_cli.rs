@@ -145,6 +145,7 @@ const MOBILE_RUNTIME_FILES: &[&str] = &[
     "stasis_graphics.c",
     "stasis_scene3d.h",
     "stasis_scene3d.c",
+    "stasis_scene3d_software.c",
     "stasis_scene3d_d3d11.cpp",
     "stasis_scene3d_gles.c",
     "stasis_mixed_quad_planner.h",

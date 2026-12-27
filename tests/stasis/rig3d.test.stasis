@@ -1,0 +1,162 @@
+import "../../src/stdlib/rig3d.stasis";
+import "../../src/stdlib/model3d.stasis";
+import "../../src/stdlib/math.stasis";
+import "../../src/stdlib/picking3d.stasis";
+
+global puppet: Model3D<36, 12>;
+global skeleton: Rig3D<3>;
+global gait: RotationTrack3D<3>;
+
+function rig_close(a: f32, b: f32): bool {
+    return math_abs(a - b) < 0.0001;
+}
+
+test `pivots carry actor offsets through parent rotation and scale`(): bool {
+    puppet.reset_model();
+    skeleton.reset_rig();
+    let hand: i32 = puppet.add_actor(0.0, 0.0, 0.0);
+    let root: i32 = skeleton.add_joint(-1, 0, 0.0, 0.0, 0.0);
+    let arm: i32 = skeleton.add_joint(root, 0, 0.0, 2.0, 0.0);
+    skeleton.add_joint(arm, hand, 0.0, 1.0, 0.0);
+    skeleton.pose_joint(root, 4.0, 5.0, 6.0, 0.0, 90.0, 0.0, 2.0);
+    skeleton.rotate_joint(arm, 90.0, 0.0, 0.0);
+    if (!skeleton.apply_rig(puppet.nodes, puppet.count)) {
+        return false;
+    }
+    let node: ModelNode3D = puppet.nodes[hand];
+    return rig_close(node.x, 2.0) && rig_close(node.y, 9.0) && rig_close(node.z, 6.0) && rig_close(node.size, 2.0);
+}
+
+test `two tilted joints move the pickable mesh without rebuilding vertices`(): bool {
+    puppet.reset_model();
+    skeleton.reset_rig();
+    puppet.camera.pixels_per_unit = 100.0;
+    let hand: i32 = puppet.add_actor(0.0, 0.0, 0.0);
+    puppet.add_box(hand, 255, 0.3, -0.7, 0.9, 0.04, 0.04, 0.04);
+    if (!puppet.bake()) {
+        return false;
+    }
+    puppet.scene.dirty = false;
+    let root: i32 = skeleton.add_joint(-1, 0, 0.0, 0.0, 0.0);
+    let wrist: i32 = skeleton.add_joint(root, hand, 0.0, 0.0, 0.0);
+    skeleton.rotate_joint(root, 47.0, 63.0, -30.0);
+    skeleton.rotate_joint(wrist, -25.0, 30.0, 20.0);
+    if (!skeleton.apply_rig(puppet.nodes, puppet.count)) {
+        return false;
+    }
+    // Independent X, Z, -Y rotations project the center to (-0.91270,-0.68870).
+    if (puppet.pick_mesh(108.73, 268.87, 400, 400) != hand || puppet.pick_mesh(230.0, 270.0, 400, 400) != -1) {
+        return false;
+    }
+    skeleton.rotate_joint(root, 0.0, 0.0, 0.0);
+    skeleton.rotate_joint(wrist, 0.0, 0.0, 0.0);
+    if (!skeleton.apply_rig(puppet.nodes, puppet.count)) {
+        return false;
+    }
+    return !puppet.scene.dirty && puppet.pick_mesh(230.0, 270.0, 400, 400) == hand;
+}
+
+test `quarter turn rolls keep the actor and child aligned for both signs`(): bool {
+    puppet.reset_model();
+    skeleton.reset_rig();
+    puppet.camera.pixels_per_unit = 100.0;
+    let arm: i32 = puppet.add_actor(0.0, 0.0, 0.0);
+    puppet.add_box(arm, 255, 0.0, 0.0, 1.0, 0.05, 0.05, 0.05);
+    let hand: i32 = puppet.add_actor(0.0, 0.0, 0.0);
+    let root: i32 = skeleton.add_joint(-1, arm, 0.0, 0.0, 0.0);
+    skeleton.add_joint(root, hand, 0.0, 0.0, 1.0);
+    if (!puppet.bake()) {
+        return false;
+    }
+    for (let sign: i32 = -1; sign <= 1; sign += 2) {
+        let roll: f32 = 90.0;
+        let target_x: f32 = 0.906308;
+        if (sign < 0) {
+            roll = -90.0;
+            target_x = -0.087156;
+        }
+        skeleton.rotate_joint(root, 35.0, -30.0, roll);
+        if (!skeleton.apply_rig(puppet.nodes, puppet.count)) {
+            return false;
+        }
+        let x: f32 = 200.0 + target_x * 100.0;
+        if (!rig_close(puppet.nodes[hand].x, target_x) || puppet.pick_mesh(x, 200.0, 400, 400) != arm) {
+            return false;
+        }
+    }
+    return true;
+}
+
+test `invalid bindings leave the previous pose intact and reset recovers capacity`(): bool {
+    puppet.reset_model();
+    skeleton.reset_rig();
+    let body: i32 = puppet.add_actor(12.0, 0.0, 0.0);
+    let part: i32 = puppet.add_box(body, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    skeleton.add_joint(-1, body, 9.0, 0.0, 0.0);
+    skeleton.add_joint(0, part, 1.0, 0.0, 0.0);
+    if (skeleton.apply_rig(puppet.nodes, puppet.count) || puppet.nodes[body].x != 12.0) {
+        return false;
+    }
+    if (skeleton.add_joint(-1, body, 0.0, 0.0, 0.0) != -1) {
+        return false;
+    }
+    skeleton.reset_rig();
+    if (skeleton.add_joint(0, 0, 0.0, 0.0, 0.0) != -1) {
+        return false;
+    }
+    skeleton.reset_rig();
+    for (let i: i32 = 0; i < 3; i += 1) {
+        skeleton.add_joint(i - 1, 0, 1.0, 0.0, 0.0);
+    }
+    if (skeleton.add_joint(2, body, 0.0, 0.0, 0.0) != -1 || skeleton.apply_rig(puppet.nodes, puppet.count)) {
+        return false;
+    }
+    skeleton.reset_rig();
+    skeleton.add_joint(-1, body, 9.0, 0.0, 0.0);
+    return skeleton.apply_rig(puppet.nodes, puppet.count) && puppet.nodes[body].x == 9.0;
+}
+
+test `animation counters repeat on exact game ticks and ease to a stop`(): bool {
+    return rig_close(rig_wave(2000000005, 20, 0.0), 1.0) && rig_close(rig_wave(5, 20, 180.0), -1.0) && rig_wave(5, 0, 90.0) == 0.0 && rig_smooth(
+        -10.0,
+        30.0,
+        -1,
+        8
+    ) == -10.0 && rig_smooth(-10.0, 30.0, 4, 8) == 10.0 && rig_smooth(-10.0, 30.0, 12, 8) == 30.0 && rig_smooth(-10.0, 30.0, 0, 0) == 30.0;
+}
+
+test `a shared rotation track can loop and hold independent poses on two actors`(): bool {
+    puppet.reset_model();
+    skeleton.reset_rig();
+    gait.reset_track();
+    let left: i32 = puppet.add_actor(0.0, 0.0, 0.0);
+    let right: i32 = puppet.add_actor(0.0, 0.0, 0.0);
+    skeleton.add_joint(-1, left, -1.0, 0.0, 0.0);
+    skeleton.add_joint(-1, right, 1.0, 0.0, 0.0);
+    if (gait.play_rotation(skeleton.joints[0], 1, true) || gait.key_rotation(1, 10.0, 0.0, 0.0)) {
+        return false;
+    }
+    gait.key_rotation(0, 30.0, 0.0, 0.0);
+    if (gait.key_rotation(0, 99.0, 0.0, 0.0)) {
+        return false;
+    }
+    gait.key_rotation(8, -30.0, 0.0, 0.0);
+    gait.key_rotation(16, 30.0, 0.0, 0.0);
+    if (gait.key_rotation(24, -30.0, 0.0, 0.0)) {
+        return false;
+    }
+    gait.play_rotation(skeleton.joints[0], 18, true);
+    gait.play_rotation(skeleton.joints[1], -6, true);
+    if (!skeleton.apply_rig(puppet.nodes, puppet.count)) {
+        return false;
+    }
+    if (!rig_close(puppet.nodes[left].pitch, 20.625) || !rig_close(puppet.nodes[right].pitch, -20.625)) {
+        return false;
+    }
+    gait.play_rotation(skeleton.joints[0], 24, false);
+    gait.play_rotation(skeleton.joints[1], 24, true);
+    if (!skeleton.apply_rig(puppet.nodes, puppet.count)) {
+        return false;
+    }
+    return rig_close(puppet.nodes[left].pitch, 30.0) && rig_close(puppet.nodes[right].pitch, -30.0);
+}

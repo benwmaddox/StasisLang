@@ -1,0 +1,76 @@
+import "../../src/stdlib/graphics3d.stasis";
+import "../../src/stdlib/surface_cache.stasis";
+import "../../src/stdlib/sprite3d.stasis";
+
+global pool: SpriteCache3D<1>;
+global shape: Mesh3D;
+global geometry: MeshAsset;
+global lens: Camera3D;
+
+// Seed a successful publication without a graphics host.
+function seed_view(): void {
+    pool.budget.start_pass(-1, 0, 0);
+    pool.budget.start_pass(3, 1, 4096);
+    pool.budget.reserve(7, 4096);
+    pool.budget.finish(true);
+    geometry.low = 17.0;
+    shape.count = 30;
+    lens.pixels_per_unit = 24.0;
+    lens.yaw = 12.0;
+    pool.prelit = true;
+    let view: SpriteView3D = pool.views[0];
+    view.scene.begin_scene(lens);
+    view.scene.asset_low = geometry.low;
+    view.scene.prelit = true;
+    view.scene.view_width = 64;
+    view.scene.view_height = 64;
+    view.count = shape.count;
+    pool.budget.start_pass(3, 1, 4096);
+}
+
+function find_pose(yaw: f32): i32 {
+    return pool.find_sprite_view(7, geometry, shape, lens, 64, 64, 0.0, yaw, 0.0);
+}
+
+test `warm sprites cost no builds and changing pose preserves queued pixels`(): bool {
+    seed_view();
+    if (find_pose(0.0) != 0 || pool.budget.builds != 0 || pool.budget.hits != 1) {
+        return false;
+    }
+    if (find_pose(45.0) != -1 || pool.budget.reserve(7, 4096) != -1) {
+        return false;
+    }
+    pool.budget.start_pass(3, 1, 4096);
+    return pool.budget.reserve(7, 4096) == 0;
+}
+
+test `camera lighting and mesh revisions invalidate a cached view`(): bool {
+    seed_view();
+    lens.yaw += 1.0;
+    if (find_pose(0.0) != -1) {
+        return false;
+    }
+    seed_view();
+    pool.prelit = false;
+    if (find_pose(0.0) != -1) {
+        return false;
+    }
+    seed_view();
+    geometry.low += 1.0;
+    if (find_pose(0.0) != -1) {
+        return false;
+    }
+    seed_view();
+    shape.count += 3;
+    if (find_pose(0.0) != -1) {
+        return false;
+    }
+    seed_view();
+    return pool.find_sprite_view(7, geometry, shape, lens, 64, 63, 0.0, 0.0, 0.0) == -1;
+}
+
+test `device loss drops cached poses even with zero rebuild budget`(): bool {
+    seed_view();
+    pool.budget.start_pass(4, 0, 0);
+    return find_pose(0.0) == -1 && pool.budget.reserve(7, 4096) == -1 && pool.budget.deferred == 1;
+}

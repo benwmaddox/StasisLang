@@ -1,0 +1,167 @@
+import "model3d.stasis";
+import "mesh3d.stasis";
+import "rig3d.stasis";
+import "graphics3d.stasis";
+import "graphics.stasis";
+import "math.stasis";
+import "stdlib.stasis";
+
+// Small moving models can shade their analytic normals in world space.
+// Transform the light into local coordinates once per actor, including
+// instances with different orientations. Never shade a previously lit color.
+function light_pose(self: Pose3D, node: ModelNode3D): void {
+    self.identity_pose();
+    self.yaw_local(-node.yaw);
+    self.roll_local(node.roll);
+    self.pitch_local(node.pitch);
+}
+
+function relight(self: Model3D<T, N>, basis: Pose3D): bool {
+    if (!self.baked || self.failed || self.scene.pending) {
+        return false;
+    }
+    let sun: Sun3D = self.builder.sun;
+    let x: f32 = sun.x;
+    let y: f32 = sun.y;
+    let z: f32 = sun.z;
+    self.scene.clear_meshes();
+    for (let j: i32 = 0; j < self.actor_count; j += 1) {
+        let id: i32 = self.actors[j];
+        let node: ModelNode3D = self.nodes[id];
+        basis.light_pose(node);
+        sun.x = basis.axes[0] * x + basis.axes[1] * y + basis.axes[2] * z;
+        sun.y = basis.axes[3] * x + basis.axes[4] * y + basis.axes[5] * z;
+        sun.z = basis.axes[6] * x + basis.axes[7] * y + basis.axes[8] * z;
+        self.scene.start_mesh(node.mesh);
+        for (let i: i32 = self.nodes[node.source].first_part; i >= 0; i = self.nodes[i].next_part) {
+            if (!self.emit_model_part(node.mesh, self.nodes[i])) {
+                sun.x = x;
+                sun.y = y;
+                sun.z = z;
+                self.scene.clear_meshes();
+                self.baked = false;
+                return false;
+            }
+        }
+    }
+    sun.x = x;
+    sun.y = y;
+    sun.z = z;
+    return true;
+}
+
+// Project animated meshes along the sun onto a horizontal plane. The
+// orthographic silhouette uses the original asset, with no vertex upload.
+// Its two scale factors and rotation recover the ground-plane projection.
+struct CastShadow3D<K: i32> {
+    view: Scene3D<0, K, 0>;
+    camera: Camera3D;
+    basis: Pose3D;
+    joint: Joint3D;
+    projected: ModelNode3D;
+    stretch_x: f32;
+    stretch_y: f32;
+    rotation: f32;
+    valid: bool;
+}
+
+function shadow_basis(self: CastShadow3D<K>, camera: Camera3D, sun: Sun3D): bool {
+    self.valid = false;
+    let tilt: f32 = math_sin_degrees(camera.elevation);
+    if (camera.distance != 0.0 || tilt < 0.001 || sun.y < 0.001) {
+        return false;
+    }
+    let c: f32 = math_cos_degrees(camera.yaw);
+    let s: f32 = math_sin_degrees(camera.yaw);
+    // Rows of the linear ground projection in screen right/up coordinates.
+    // Right = (c, a, -s), up = (-s*tilt, b, -c*tilt).
+    let a: f32 =(s * sun.z - c * sun.x) / sun.y;
+    let b: f32 = tilt *(s * sun.x + c * sun.z) / sun.y;
+    let diff: f32 = 1.0 + a * a - tilt * tilt - b * b;
+    let angle: f32 = 0.0;
+    if (math_abs(diff) + math_abs(a * b) > 0.000001) {
+        angle = 0.5 * math_atan2_degrees(2.0 * a * b, diff);
+    }
+    let u: f32 = math_cos_degrees(angle);
+    let v: f32 = math_sin_degrees(angle);
+    let h: f32 = u * a + v * b;
+    let k: f32 = -v * a + u * b;
+    let w: f32 = math_sqrt(u * u + h * h + v * v * tilt * tilt);
+    let t: f32 = math_sqrt(v * v + k * k + u * u * tilt * tilt);
+    if (!(w > 0.0 && t > 0.0)) {
+        return false;
+    }
+    self.stretch_x = w;
+    self.stretch_y = t;
+    self.rotation = -angle;
+    let p: Pose3D = self.basis;
+    p.identity_pose();
+    p.axes[0] =(u * c - v * s * tilt) / w;
+    p.axes[3] = h / w;
+    p.axes[6] =(-u * s - v * c * tilt) / w;
+    p.axes[1] =(-v * c - u * s * tilt) / t;
+    p.axes[4] = k / t;
+    p.axes[7] =(v * s - u * c * tilt) / t;
+    p.axes[2] = p.axes[3] * p.axes[7] - p.axes[6] * p.axes[4];
+    p.axes[5] = p.axes[6] * p.axes[1] - p.axes[0] * p.axes[7];
+    p.axes[8] = p.axes[0] * p.axes[4] - p.axes[3] * p.axes[1];
+    self.valid = true;
+    return true;
+}
+
+function shadow_actor(self: CastShadow3D<K>, actor: ModelNode3D, x: f32, y: f32, z: f32): void {
+    let joint: Joint3D = self.joint;
+    joint.world.child_pose(self.basis, actor.x - x, actor.y - y, actor.z - z);
+    joint.yaw = actor.yaw;
+    joint.pitch = actor.pitch;
+    joint.roll = actor.roll;
+    joint.size = actor.size;
+    joint.compose_joint();
+    joint.apply_joint(self.projected);
+}
+
+// Center a square light-space target at (x, ground, z). span is in world units.
+// Pass only casters above the ground. The receiver is an unbounded plane.
+function cast_shadow(
+    self: CastShadow3D<K>,
+    asset: MeshAsset,
+    nodes: ModelNode3D[],
+    actors: i32[],
+    count: i32,
+    x: f32,
+    ground_y: f32,
+    z: f32,
+    span: f32,
+    pixels: i32
+): bool {
+    if (!self.valid || count <= 0 || count > actors.max_length || span <= 0.0 || pixels <= 0) {
+        return false;
+    }
+    self.camera.pixels_per_unit = i32_to_f32(pixels) / span;
+    self.view.prelit = true;
+    if (!self.view.begin_view(self.camera, asset, pixels, pixels)) {
+        return false;
+    }
+    for (let i: i32 = 0; i < count; i += 1) {
+        let id: i32 = actors[i];
+        if (id < 0 || id >= nodes.max_length) {
+            return false;
+        }
+        let node: ModelNode3D = nodes[id];
+        if (node.visible && node.mesh.count > 0) {
+            self.shadow_actor(node, x, ground_y, z);
+            let p: ModelNode3D = self.projected;
+            if (!self.view.draw_rotated_mesh(node.mesh, p.x, p.y, p.z, p.pitch, p.yaw, p.roll, p.size)) {
+                return false;
+            }
+        }
+    }
+    return self.view.end_scene(pixels, pixels);
+}
+
+function draw_shadow(self: CastShadow3D<K>, x: f32, y: f32, span_pixels: f32, alpha: i32): void {
+    let w: f32 = span_pixels * self.stretch_x;
+    let h: f32 = span_pixels * self.stretch_y;
+    let tint: i32 = sprite_tint(0, 0, 0, alpha);
+    self.view.image.draw_styled(x - w * 0.5, y - h * 0.5, w, h, self.rotation, false, false, tint);
+}

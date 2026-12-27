@@ -1,0 +1,117 @@
+import "../../src/stdlib/model3d.stasis";
+import "../../src/stdlib/graphics3d.stasis";
+import "../../src/stdlib/sunlight3d.stasis";
+import "../../src/stdlib/mesh3d.stasis";
+import "../../src/stdlib/stage3d.stasis";
+import "../../src/stdlib/math.stasis";
+
+global detail_probe: Detail3D;
+global queue_probe: DepthQueue3D<3>;
+global stage_camera: Camera3D;
+global stage_panel: Inspector3D;
+global stage_model: Model3D<32, 6>;
+global stage_basis: Pose3D;
+global stage_shadow: CastShadow3D<2>;
+
+test `resolution is bounded and mesh choice does not flicker near thresholds`(): bool {
+    if (sprite_pixels(33.0, 2.0, 256) != 128 || sprite_pixels(90.0, 3.0, 192) != 192 || sprite_pixels(0.0, 1.0, 128) != 0) {
+        return false;
+    }
+    detail_probe.choose_detail(120.0, 1.0, 256);
+    if (detail_probe.choose_detail(93.0, 1.0, 256) != 2 || detail_probe.pixels != 128) {
+        return false;
+    }
+    if (detail_probe.choose_detail(52.0, 1.0, 256) != 1 || detail_probe.pixels != 64) {
+        return false;
+    }
+    return detail_probe.choose_detail(15.0, 1.0, 256) == 0 && detail_probe.pixels == 32;
+}
+
+test `cached sprites follow depth across camera turns and ties are stable`(): bool {
+    queue_probe.count = 0;
+    stage_camera.pixels_per_unit = 50.0;
+    stage_camera.yaw = 90.0;
+    stage_camera.elevation = 0.0;
+    queue_probe.order_at(4, stage_camera, 1.0, 0.0, 0.0, 640, 480);
+    queue_probe.order_at(5, stage_camera, -1.0, 0.0, 0.0, 640, 480);
+    queue_probe.order_at(6, stage_camera, 1.0, 0.0, 0.0, 640, 480);
+    return queue_probe.ids[0] == 5 && queue_probe.ids[1] == 4 && queue_probe.ids[2] == 6 && !queue_probe.order_depth(7, 0.0);
+}
+
+test `sun rotates independently of a shared actor without cumulative darkening`(): bool {
+    stage_model.reset_model();
+    let body: i32 = stage_model.add_actor(0.0, 0.0, 0.0);
+    stage_model.add_box(body, 16777215, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let second: i32 = stage_model.add_instance(body, 2.0, 0.0, 0.0);
+    stage_model.rotate_actor(second, 0.0, 180.0, 0.0);
+    stage_model.builder.sun.direction(1.0, 0.0, 0.0);
+    if (!stage_model.bake() || !stage_model.relight(stage_basis)) {
+        return false;
+    }
+    let a: f32 = stage_model.scene.vertices[3];
+    let b: f32 = stage_model.scene.vertices[219];
+    if (math_abs(a - b) < 0.1 || stage_model.scene.vertex_count != 72) {
+        return false;
+    }
+    stage_model.builder.sun.direction(-1.0, 0.0, 0.0);
+    if (!stage_model.relight(stage_basis)) {
+        return false;
+    }
+    return math_abs(stage_model.scene.vertices[3] - b) < 0.001 && math_abs(stage_model.scene.vertices[219] - a) < 0.001;
+}
+
+test `silhouette matches analytic sun ray on a rotated ground plane`(): bool {
+    stage_camera.yaw = 35.0;
+    stage_camera.elevation = 38.0;
+    stage_model.builder.sun.direction(-5.0, 9.0, 5.0);
+    if (!stage_shadow.shadow_basis(stage_camera, stage_model.builder.sun)) {
+        return false;
+    }
+    let p: ModelNode3D = stage_model.nodes[0];
+    p.x = 1.0;
+    p.y = 1.8;
+    p.z = 2.0;
+    p.size = 1.0;
+    stage_shadow.shadow_actor(p, 0.0, 0.0, 0.0);
+    let right: f32 = stage_shadow.projected.x * stage_shadow.stretch_x;
+    let up: f32 = stage_shadow.projected.y * stage_shadow.stretch_y;
+    let u: f32 = math_cos_degrees(-stage_shadow.rotation);
+    let v: f32 = math_sin_degrees(-stage_shadow.rotation);
+    let x: f32 = 2.0 * math_cos_degrees(35.0) - math_sin_degrees(35.0);
+    let y: f32 = -math_sin_degrees(38.0) *(2.0 * math_sin_degrees(35.0) + math_cos_degrees(35.0));
+    if (math_abs(right * u - up * v - x) > 0.001 || math_abs(right * v + up * u - y) > 0.001) {
+        return false;
+    }
+    stage_model.builder.sun.direction(0.0, -1.0, 0.0);
+    return !stage_shadow.shadow_basis(stage_camera, stage_model.builder.sun);
+}
+
+test `inspector uses key edges and resets selection after model change`(): bool {
+    stage_panel.inspect_keys(true, false, 4);
+    stage_panel.inspect_keys(true, true, 4);
+    stage_panel.inspect_keys(true, true, 4);
+    if (!stage_panel.enabled || stage_panel.selected != 1) {
+        return false;
+    }
+    stage_panel.inspect_keys(false, false, 1);
+    return stage_panel.selected == 0;
+}
+
+global detail_model: Model3D<2048, 10>;
+
+test `detail presets rebuild the actor and its instances with the same mesh`(): bool {
+    detail_model.reset_model();
+    let a: i32 = detail_model.add_actor(0.0, 0.0, 0.0);
+    detail_model.add_sphere(a, 16777215, 0.0, 0.0, 0.0, 1.0);
+    let b: i32 = detail_model.add_instance(a, 2.0, 0.0, 0.0);
+    detail_probe.choose_detail(14.0, 1.0, 256);
+    if (!detail_model.detail_actor(a, detail_probe) || !detail_model.bake()) {
+        return false;
+    }
+    let coarse: i32 = detail_model.scene.vertex_count;
+    detail_probe.choose_detail(90.0, 2.0, 256);
+    if (!detail_model.detail_actor(a, detail_probe) || !detail_model.bake()) {
+        return false;
+    }
+    return coarse > 0 && detail_model.scene.vertex_count > coarse && detail_model.nodes[b].mesh.count == detail_model.scene.vertex_count;
+}

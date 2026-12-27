@@ -202,7 +202,7 @@ int32_t stasis_jit_scene3d(int32_t target, int32_t atlas,
     StasisScene3D s = {0};
     if (!decode_scene(&s,vertices,vertex_capacity,frame,frame_capacity,width,height) ||
         (s.geometry_only && (target || atlas)) || (!target && !s.upload && !s.asset) || (s.billboard_count && (!atlas || atlas == target))) return 0;
-#if defined(_WIN32) || defined(__ANDROID__)
+#if defined(_WIN32) || defined(__ANDROID__) || defined(STASIS_SCENE3D_SOFTWARE)
 #if defined(__ANDROID__)
     // A default GLES framebuffer may lack depth. Never require it for 2D.
     s.direct = 0;
@@ -212,6 +212,20 @@ int32_t stasis_jit_scene3d(int32_t target, int32_t atlas,
 #endif
     int handle = stasis_scene3d_prepare(&s,target,atlas);
     if (!handle) return 0;
+#ifdef STASIS_SCENE3D_SOFTWARE
+    if (s.software) {
+        if (!stasis_scene3d_software(&s)) {
+            if (!target) stasis_gfx_release_sprite(handle);
+            return 0;
+        }
+        if (s.geometry_only) {
+            frame[13] = (float)(handle & 65535);
+            frame[14] = (float)((unsigned)handle >> 16);
+        }
+        return handle;
+    }
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
 #ifdef _WIN32
     if (s.direct) {
         if (defer_view(&s,handle,atlas)) return handle;
@@ -225,6 +239,7 @@ int32_t stasis_jit_scene3d(int32_t target, int32_t atlas,
         trace_sample(&s);
         return handle;
     }
+#endif
     if (!target) stasis_gfx_release_sprite(handle);
 #else
     SDL_SetError("Scene3D requires a supported hardware renderer");
