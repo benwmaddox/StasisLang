@@ -1,9 +1,30 @@
 # Mixing 2D and 3D
 
-Import `graphics3d.stasis` in games that need it. It includes `graphics.stasis`.
-A scene owns its storage and an ordinary `Sprite` named `image`. Draw the image
+[2D drawing](public_graphics_api.md) is the most mature graphics path in
+Stasis. Use the newer `graphics3d.stasis` module when meshes, camera projection
+or depth testing help your game. It includes `graphics.stasis`. For a game
+that keeps its existing 2D controls and animation, start with the
+[2.5D walkthrough](graphics2_5d.md).
+
+The mesh API draws flat-lit, colored triangles with position, yaw and uniform
+scale per instance. Sprites can appear in the scene as camera-facing billboards.
+Mesh textures, skeletal animation and general transparent materials are
+outside this API. The sample builds its own shadows and detail levels.
+
+## How a scene fits into a frame
+
+A cached scene owns its storage and a `Sprite` named `image`. Draw the image
 between the background and HUD in the usual `render()` function. Depth only
 applies within that scene. Use separate scenes for independent depth layers.
+
+| Use case | Begin | Finish |
+| --- | --- | --- |
+| Geometry owned by one layer | `begin_scene(camera)` | `end_scene(w, h)`, then draw `image` |
+| Shared mesh asset, reusable image | `begin_view(camera, asset, w, h)` | `end_scene(w, h)`, then draw `image` |
+| Shared mesh asset, fullscreen draw | `begin_view(camera, asset, w, h)` | `end_view()` queues the draw itself |
+
+In each case, submit meshes before billboards. The first example builds a
+cached layer. The second reuses its mesh for a fullscreen view.
 
 ## A triangle and a sprite
 
@@ -68,7 +89,12 @@ function refresh_layer(source: Sprite): bool {
 
 ## Sharing meshes and choosing a pass
 
-For changing cameras, build ranges once and call `layer.publish_meshes(asset)`.
+This example uses `layer`, `shape` and `view` from above. Call `make_shape()`
+once before `draw_world()`. To try perspective, set `view.distance = 8.0`
+and rotate the camera with `view.yaw`. Set distance back to zero for an
+orthographic view. Changing the camera does not require rebuilding the mesh.
+
+Build ranges once and call `layer.publish_meshes(asset)`.
 It fills a caller-owned `MeshAsset` and leaves the old asset intact on failure.
 The renderer indexes equal position and color records at upload if the index
 saves space. No mesh data crosses the host boundary again for these views.
@@ -105,11 +131,31 @@ Group repeated ranges together. The sample chooses a range by projected size.
 Inspect `culled`, `triangles`, `draw_calls`, `uploaded_bytes`, `unique_vertices`
 and `geometry_bytes`. Direct pass counters reflect the previous replay.
 
-For static glTF 2.0 or GLB geometry, run
-`python tools/mesh3d_import.py input.glb model.stasis --name model`.
-The offline importer emits a Stasis builder with transformed positions and
-flat base colors. It limits each export to 21,845 triangles. Split larger
-sources or use the procedural builder. No glTF reader ships in the game.
+## Import a static model
+
+From the repository root, run the [offline importer](../tools/mesh3d_import.py).
+Choose a new output filename because the tool overwrites that file.
+
+```sh
+python tools/mesh3d_import.py wagon.glb wagon.stasis --name wagon
+```
+
+1. Export a static triangle mesh as glTF 2.0 or GLB. Use opaque, single-sided
+   materials with a base color. Textures, vertex colors, skinning and morph
+   targets are unsupported. The default scene import applies node transforms.
+   Use `--mesh 0` for the first mesh in local coordinates without those transforms.
+2. Place the generated file beside the game entry and add `import "wagon.stasis";`.
+   The command prints the builder signature. For example, a 120-triangle export
+   needs `global builder: Scene3D<120, 1, 1>;` and `global wagon: Mesh3D;`.
+   Copy the actual capacity from the signature.
+3. Call `build_wagon(builder, wagon)` during setup. It clears the builder, so
+   use dedicated storage. Publish with `builder.publish_meshes(asset)` and
+   pass `wagon` to `world.draw_mesh` in the view example. Check each result.
+   Keep the builder or a way to rebuild it for device recovery.
+
+The importer accepts up to 21,845 triangles per export. This is separate from
+the larger runtime capacity. Split larger models or generate geometry in Stasis.
+No glTF parser ships in the game.
 
 ## Power and platform limits
 
@@ -120,11 +166,30 @@ any procedural source sprites first. The scene has no independent clock.
 The ordinary 2D loop can continue to draw the cached image. Smaller targets
 reduce color and depth traffic. Android discards depth after the pass.
 
-Windows uses SDL Direct3D 11 with feature level 11 and context-state support.
-Android packaged games require an SDL OpenGL ES renderer with a GLES 3 context.
-Web packages require WebGL 2. Unsupported renderers, software recording and
-the embedded Workshop host cannot publish a scene. Handle a false result
-with a game-specific fallback. There is no CPU rasterizer.
+| Target | Scene support | Fullscreen `end_view()` |
+| --- | --- | --- |
+| Windows | SDL Direct3D 11, feature level 11 with context-state support | Direct |
+| Web | WebGL 2 | Direct |
+| Packaged Android | SDL OpenGL ES renderer with a GLES 3 context | Cached target drawn for you |
+| Embedded Workshop, software recording and other backends | Scene publication unavailable | Provide a 2D fallback |
+
+There is no CPU rasterizer. Check the result of publication on the target
+device. If the scene is required, report the missing renderer to the player.
+
+### Budgeting for mobile
+
+- Keep static scenery cached when only the HUD changes. A change inside a
+  depth-tested scene, including a billboard pose, requires a fresh scene pass.
+- For a smaller cached target, scale `pixels_per_unit` with the target dimensions
+  to preserve framing, then scale the resulting sprite to the display size.
+- Choose mesh detail in game code. At orthographic scale, a model four world
+  units wide at 10 pixels per unit occupies about 40 pixels before rotation.
+  [Rail Works](../samples/hybrid_island/README.md#reference-measurements) uses
+  projected width to select one of four prebuilt meshes. The renderer does
+  not generate lower-detail geometry.
+- Track GPU time, draw calls and uploaded bytes while moving and while idle.
+  The sample's desktop measurements are useful for comparing workloads.
+  Check sustained frame times, heat and power on the phones you intend to ship.
 
 The 2D command layout is unchanged. Native static packages link scene objects
 on demand. Web packaging prunes unreachable scene imports and their JavaScript.
@@ -137,7 +202,7 @@ See [Beacon Island](../samples/hybrid_island/main.stasis) for a complete example
 ## GPU timing
 
 Set `scene.profile = true` before submission to request asynchronous GPU
-timestamps. The default is off. After a successful `end_scene`, read the
+timestamps. The default is off. After a successful `end_scene` or `end_view`, read the
 following fields only when `scene.sample_ready` is true.
 
 | Field | Meaning |

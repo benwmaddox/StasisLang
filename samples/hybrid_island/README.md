@@ -1,4 +1,8 @@
-# Beacon Island
+# Beacon Island and Rail Works
+
+Start on the island for [2.5D sprite animation and occlusion](../../docs/graphics2_5d.md).
+Press T for [3D mesh instancing](../../docs/graphics3d.md#sharing-meshes-and-choosing-a-pass).
+Both modes use the ordinary 2D API for the background and HUD.
 
 Use a toolchain built with [graphics3d](../../docs/graphics3d.md). From the
 repository root, run the following commands to build the Windows game.

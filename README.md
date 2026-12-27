@@ -16,6 +16,23 @@ It is built around a simple bargain: give up hidden allocation and invisible run
 
 The compatibility boundary is documented in [`docs/runtime_compatibility.md`](docs/runtime_compatibility.md). Source-language, standard-library, and compiler APIs are developer-facing; generated command buffers and runtime artifacts are rebuilt together against the single current downstream ABI.
 
+## Choosing a rendering approach
+
+**2D is the most mature graphics path in Stasis.** Start there for sprite games,
+menus and tools. The optional GPU scene API is newer. You can use it for one
+layer of a game and keep the rest of your drawing in 2D.
+
+| What you want to draw | Where to start |
+| --- | --- |
+| Sprites, shapes, text and UI in draw order | [2D graphics](docs/public_graphics_api.md) with `graphics.stasis` |
+| A fixed or tilted view where animated sprites pass behind scenery | [2.5D walkthrough](docs/graphics2_5d.md) with an orthographic camera and depth-tested billboards |
+| A rotating model or many copies of a mesh | [3D scenes](docs/graphics3d.md) with shared geometry, instancing and optional perspective |
+
+Try [Beacon Island and Rail Works](samples/hybrid_island/README.md). Press Space
+to switch between one and 500 animated foxes, or T to inspect the train model.
+Check [platform support](docs/graphics3d.md#power-and-platform-limits) before
+choosing a scene for a shipping target.
+
 ## Why Stasis Exists
 
 Game code is easiest to reason about when the important facts are visible:
