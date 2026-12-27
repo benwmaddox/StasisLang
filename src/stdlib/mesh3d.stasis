@@ -1,0 +1,414 @@
+import "graphics3d.stasis";
+import "math.stasis";
+import "stdlib.stasis";
+
+// Rigid, column-major basis with a uniform parent scale. Local dimensions
+// are independent, so ellipsoids and tapered sides keep analytic normals.
+struct Pose3D {
+    x: f32;
+    y: f32;
+    z: f32;
+    axes: f32[9];
+    scale: f32;
+}
+
+function identity_pose(self: Pose3D): void {
+    self.x = 0.0;
+    self.y = 0.0;
+    self.z = 0.0;
+    self.scale = 1.0;
+    for (let i: i32 = 0; i < 9; i += 1) {
+        self.axes[i] = 0.0;
+    }
+    self.axes[0] = 1.0;
+    self.axes[4] = 1.0;
+    self.axes[8] = 1.0;
+}
+
+function child_pose(self: Pose3D, parent: Pose3D, x: f32, y: f32, z: f32): void {
+    self.x = parent.x + parent.scale *(parent.axes[0] * x + parent.axes[3] * y + parent.axes[6] * z);
+    self.y = parent.y + parent.scale *(parent.axes[1] * x + parent.axes[4] * y + parent.axes[7] * z);
+    self.z = parent.z + parent.scale *(parent.axes[2] * x + parent.axes[5] * y + parent.axes[8] * z);
+    self.scale = parent.scale;
+    for (let i: i32 = 0; i < 9; i += 1) {
+        self.axes[i] = parent.axes[i];
+    }
+}
+
+// Shortest rotation taking local +Y onto the supplied direction.
+function align_up(self: Pose3D, x: f32, y: f32, z: f32): bool {
+    let length: f32 = math_sqrt(x * x + y * y + z * z);
+    if (length < 0.000001) {
+        return false;
+    }
+    x /= length;
+    y /= length;
+    z /= length;
+    let k: f32 = 1.0;
+    if (y < -0.999999) {
+        // Stable near the antipode, where 1 + y loses precision.
+        if (x * x + z * z < 0.000000000001) {
+            self.axes[0] = -1.0;
+            self.axes[1] = 0.0;
+            self.axes[2] = 0.0;
+            self.axes[3] = 0.0;
+            self.axes[4] = -1.0;
+            self.axes[5] = 0.0;
+            self.axes[6] = 0.0;
+            self.axes[7] = 0.0;
+            self.axes[8] = 1.0;
+            return true;
+        }
+        k =(1.0 - y) /(x * x + z * z);
+    } else {
+        k = 1.0 /(1.0 + y);
+    }
+    self.axes[0] = 1.0 - x * x * k;
+    self.axes[1] = -x;
+    self.axes[2] = -x * z * k;
+    self.axes[3] = x;
+    self.axes[4] = y;
+    self.axes[5] = z;
+    self.axes[6] = -x * z * k;
+    self.axes[7] = -z;
+    self.axes[8] = 1.0 - z * z * k;
+    return true;
+}
+
+function rotate_basis(self: Pose3D, a: i32, b: i32, degrees: f32): void {
+    if (a < 0 || a > 6 || b < 0 || b > 6 || a == b || a % 3 != 0 || b % 3 != 0) {
+        return;
+    }
+    let c: f32 = math_cos_degrees(degrees);
+    let s: f32 = math_sin_degrees(degrees);
+    for (let i: i32 = 0; i < 3; i += 1) {
+        let u: f32 = self.axes[a + i];
+        let v: f32 = self.axes[b + i];
+        self.axes[a + i] = u * c + v * s;
+        self.axes[b + i] = v * c - u * s;
+    }
+}
+
+function pitch_local(self: Pose3D, degrees: f32): void {
+    self.rotate_basis(3, 6, degrees);
+}
+
+function yaw_local(self: Pose3D, degrees: f32): void {
+    self.rotate_basis(6, 0, degrees);
+}
+
+function roll_local(self: Pose3D, degrees: f32): void {
+    self.rotate_basis(0, 3, degrees);
+}
+
+struct LitVertex3D {
+    x: f32;
+    y: f32;
+    z: f32;
+    r: f32;
+    g: f32;
+    b: f32;
+}
+
+function color_triangle(self: Scene3D<T, M, B>, mesh: Mesh3D, a: LitVertex3D, b: LitVertex3D, c: LitVertex3D): bool {
+    let k: i32 = self.vertex_count * 6;
+    if (!self.triangle(mesh, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, a.r, a.g, a.b)) {
+        return false;
+    }
+    self.vertices[k + 9] = b.r;
+    self.vertices[k + 10] = b.g;
+    self.vertices[k + 11] = b.b;
+    self.vertices[k + 15] = c.r;
+    self.vertices[k + 16] = c.g;
+    self.vertices[k + 17] = c.b;
+    return true;
+}
+
+struct Sun3D {
+    x: f32 = -0.43685;
+    y: f32 = 0.78633;
+    z: f32 = 0.43685;
+    ambient: f32 = 0.76;
+    diffuse: f32 = 0.36;
+    rim: f32;
+    warmth: f32;
+    gloss: f32;
+}
+
+function direction(self: Sun3D, x: f32, y: f32, z: f32): bool {
+    let len: f32 = math_sqrt(x * x + y * y + z * z);
+    if (len < 0.000001) {
+        return false;
+    }
+    self.x = x / len;
+    self.y = y / len;
+    self.z = z / len;
+    return true;
+}
+
+enum Solid3D {
+    Sphere,
+    Cylinder,
+    Torus,
+}
+
+// Reuse one builder for every shape. Only two latitude rings are live.
+struct MeshBuilder3D {
+    sun: Sun3D;
+    ring: LitVertex3D[194];
+    sa: f32[97];
+    ca: f32[97];
+    r: f32;
+    g: f32;
+    b: f32;
+}
+
+function light_vertex(self: MeshBuilder3D, p: LitVertex3D, pose: Pose3D, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32): void {
+    p.x = pose.x + pose.scale *(pose.axes[0] * x + pose.axes[3] * y + pose.axes[6] * z);
+    p.y = pose.y + pose.scale *(pose.axes[1] * x + pose.axes[4] * y + pose.axes[7] * z);
+    p.z = pose.z + pose.scale *(pose.axes[2] * x + pose.axes[5] * y + pose.axes[8] * z);
+    let len: f32 = math_sqrt(nx * nx + ny * ny + nz * nz);
+    let a: f32 =(pose.axes[0] * nx + pose.axes[3] * ny + pose.axes[6] * nz) / len;
+    let b: f32 =(pose.axes[1] * nx + pose.axes[4] * ny + pose.axes[7] * nz) / len;
+    let c: f32 =(pose.axes[2] * nx + pose.axes[5] * ny + pose.axes[8] * nz) / len;
+    let sun: f32 = math_max(0.0, self.sun.x * a + self.sun.y * b + self.sun.z * c);
+    let rim: f32 = math_max(0.0, 0.26726 * a + 0.53452 * b - 0.80178 * c);
+    let spec: f32 = sun * sun * sun * self.sun.gloss;
+    let brightness: f32 = self.sun.ambient + sun * self.sun.diffuse + rim * self.sun.rim;
+    p.r = math_clamp(self.r * brightness + spec, 0.0, 1.0);
+    p.g = math_clamp(self.g *(brightness - self.sun.warmth *(1.0 - b)) + spec, 0.0, 1.0);
+    p.b = math_clamp(self.b *(brightness - self.sun.warmth + 0.6 * rim * self.sun.rim) + spec, 0.0, 1.0);
+}
+
+function prepare_solid(self: Scene3D<T, M, B>, builder: MeshBuilder3D, mesh: Mesh3D, pose: Pose3D, rgb: i32, triangles: i32): bool {
+    if (pose.scale <= 0.0 || rgb < 0 || rgb > 16777215 || self.pending || self.vertex_count < 0 || mesh.first + mesh.count != self.vertex_count) {
+        return false;
+    }
+    if (triangles <= 0 || triangles > T - self.vertex_count / 3 || triangles >(1048575 - self.vertex_count) / 3) {
+        return false;
+    }
+    builder.r = i32_to_f32(rgb / 65536) / 255.0;
+    builder.g = i32_to_f32((rgb / 256) % 256) / 255.0;
+    builder.b = i32_to_f32(rgb % 256) / 255.0;
+    return true;
+}
+
+// Full dimensions, centered at the pose. Each face owns its four normals.
+function box_mesh(
+    self: Scene3D<T,
+    M,
+    B>,
+    builder: MeshBuilder3D,
+    mesh: Mesh3D,
+    pose: Pose3D,
+    rgb: i32,
+    width: f32,
+    height: f32,
+    depth: f32
+): bool {
+    if (width <= 0.0 || height <= 0.0 || depth <= 0.0 || !self.prepare_solid(builder, mesh, pose, rgb, 12)) {
+        return false;
+    }
+    let x: f32 = width * 0.5;
+    let y: f32 = height * 0.5;
+    let z: f32 = depth * 0.5;
+    for (let face: i32 = 0; face < 6; face += 1) {
+        let sign: f32 = 1.0;
+        if (face % 2 == 1) {
+            sign = -1.0;
+        }
+        // Cycle XYZ to preserve winding, reversing U on negative faces.
+        for (let i: i32 = 0; i < 4; i += 1) {
+            let u: f32 = -sign;
+            let v: f32 = -1.0;
+            if (i == 1 || i == 2) {
+                u = sign;
+            }
+            if (i >= 2) {
+                v = 1.0;
+            }
+            if (face < 2) {
+                builder.light_vertex(builder.ring[i], pose, sign * x, u * y, v * z, sign, 0.0, 0.0);
+            } else if (face < 4) {
+                builder.light_vertex(builder.ring[i], pose, v * x, sign * y, u * z, 0.0, sign, 0.0);
+            } else {
+                builder.light_vertex(builder.ring[i], pose, u * x, v * y, sign * z, 0.0, 0.0, sign);
+            }
+        }
+        if (
+            !self.color_triangle(mesh, builder.ring[0], builder.ring[1], builder.ring[2])
+            || !self.color_triangle(mesh, builder.ring[0], builder.ring[2], builder.ring[3])
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function build_solid(
+    self: Scene3D<T,
+    M,
+    B>,
+    builder: MeshBuilder3D,
+    mesh: Mesh3D,
+    pose: Pose3D,
+    kind: Solid3D,
+    rgb: i32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    ratio: f32,
+    sides: i32,
+    bands: i32
+): bool {
+    if (sides < 3 || sides > 96 || bands < 2 || bands > 96 || sx <= 0.0 || sy <= 0.0 || sz <= 0.0) {
+        return false;
+    }
+    let triangles: i32 = 2 * sides *(bands - 1);
+    if (kind == Solid3D.Torus) {
+        if (bands < 3 || ratio <= 0.0 || ratio >= 1.0) {
+            return false;
+        }
+        triangles = 2 * sides * bands;
+    }
+    if (kind == Solid3D.Cylinder) {
+        if (ratio < 0.0 || bands != 5) {
+            return false;
+        }
+        triangles = 4 * sides;
+        if (ratio == 0.0) {
+            triangles = 2 * sides;
+        }
+    }
+    if (!self.prepare_solid(builder, mesh, pose, rgb, triangles)) {
+        return false;
+    }
+    for (let i: i32 = 0; i < sides; i += 1) {
+        let angle: f32 = 360.0 * i32_to_f32(i) / i32_to_f32(sides);
+        builder.sa[i] = math_sin_degrees(angle);
+        builder.ca[i] = math_cos_degrees(angle);
+    }
+    builder.sa[sides] = builder.sa[0];
+    builder.ca[sides] = builder.ca[0];
+    for (let j: i32 = 0; j <= bands; j += 1) {
+        let row: i32 =(j % 2) * 97;
+        let prev: i32 = 97 - row;
+        let angle: f32 = 180.0 * i32_to_f32(j) / i32_to_f32(bands) - 90.0;
+        let radius: f32 = math_cos_degrees(angle);
+        let h: f32 = math_sin_degrees(angle);
+        if (j == 0 || j == bands) {
+            radius = 0.0;
+        }
+        let nx: f32 = radius;
+        let ny: f32 = h;
+        let first: bool = j > 1;
+        let second: bool = j < bands;
+        if (kind == Solid3D.Cylinder) {
+            // Split cap rims so they do not share normals with the side.
+            radius = 1.0;
+            h = -0.5;
+            if (j >= 3) {
+                h = 0.5;
+                radius = ratio;
+            }
+            if (j == 0 || j == 5) {
+                radius = 0.0;
+            }
+            nx = 1.0;
+            ny = 1.0 - ratio;
+            if (j < 2 || j > 3) {
+                nx = 0.0;
+                ny = h;
+            }
+            first = j == 3 ||(j == 5 && ratio > 0.0);
+            second = j == 1 ||(j == 3 && ratio > 0.0);
+        }
+        if (kind == Solid3D.Torus) {
+            nx = math_cos_degrees(angle * 2.0);
+            ny = math_sin_degrees(angle * 2.0);
+            radius = 1.0 + ratio * nx;
+            h = ratio * ny;
+            first = true;
+            second = true;
+        }
+        for (let i: i32 = 0; i <= sides; i += 1) {
+            let s: f32 = builder.sa[i];
+            let c: f32 = builder.ca[i];
+            if (kind == Solid3D.Torus) {
+                builder.light_vertex(builder.ring[row + i], pose, sx * radius * c, sy * radius * s, sz * h, nx * c / sx, nx * s / sy, ny / sz);
+            } else {
+                builder.light_vertex(builder.ring[row + i], pose, sx * radius * s, sy * h, sz * radius * c, nx * s / sx, ny / sy, nx * c / sz);
+            }
+            if (i > 0 && j > 0) {
+                if (first && !self.color_triangle(mesh, builder.ring[prev + i - 1], builder.ring[prev + i], builder.ring[row + i])) {
+                    return false;
+                }
+                if (
+                    second
+                    && !self.color_triangle(mesh, builder.ring[prev + i - 1], builder.ring[row + i], builder.ring[row + i - 1])
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+function ellipsoid(
+    self: Scene3D<T,
+    M,
+    B>,
+    builder: MeshBuilder3D,
+    mesh: Mesh3D,
+    pose: Pose3D,
+    rgb: i32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    sides: i32,
+    bands: i32
+): bool {
+    let kind: Solid3D = Solid3D.Sphere;
+    return self.build_solid(builder, mesh, pose, kind, rgb, rx, ry, rz, 0.0, sides, bands);
+}
+
+function tapered_cylinder(
+    self: Scene3D<T,
+    M,
+    B>,
+    builder: MeshBuilder3D,
+    mesh: Mesh3D,
+    pose: Pose3D,
+    rgb: i32,
+    bottom: f32,
+    top: f32,
+    height: f32,
+    sides: i32
+): bool {
+    if (bottom <= 0.0) {
+        return false;
+    }
+    let kind: Solid3D = Solid3D.Cylinder;
+    return self.build_solid(builder, mesh, pose, kind, rgb, bottom, height, bottom, top / bottom, sides, 5);
+}
+
+function torus(
+    self: Scene3D<T,
+    M,
+    B>,
+    builder: MeshBuilder3D,
+    mesh: Mesh3D,
+    pose: Pose3D,
+    rgb: i32,
+    radius: f32,
+    tube: f32,
+    sides: i32,
+    bands: i32
+): bool {
+    if (radius <= 0.0) {
+        return false;
+    }
+    let kind: Solid3D = Solid3D.Torus;
+    return self.build_solid(builder, mesh, pose, kind, rgb, radius, radius, radius, tube / radius, sides, bands);
+}

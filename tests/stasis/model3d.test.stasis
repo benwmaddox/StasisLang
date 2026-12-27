@@ -1,0 +1,126 @@
+import "../../src/stdlib/model3d.stasis";
+import "../../src/stdlib/math.stasis";
+
+global toy: Model3D<768, 10>;
+global tiny_model: Model3D<12, 3>;
+
+test `nested groups resolve at bake and actors retain separate contiguous meshes`(): bool {
+    toy.reset_model();
+    let group: i32 = toy.add_group(0, 1.0, 0.0, 0.0);
+    let cube: i32 = toy.add_box(group, rgb3(10, 20, 30), 1.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let actor: i32 = toy.add_actor(1.0, 2.0, 3.0);
+    toy.add_sphere(actor, 255, 0.0, 0.0, 0.0, 1.0);
+    toy.add_cylinder(group, 255, 0.0, 0.0, 0.0, 1.0, 0.5, 2.0);
+    toy.add_ring(actor, 255, 0.0, 0.0, 0.0, 2.0, 0.2);
+    toy.resize_node(group, 2.0);
+    toy.turn_z(group, 90.0);
+    if (
+        !toy.bake()
+        || toy.solids != 4
+        || toy.nodes[actor].mesh.first != toy.nodes[0].mesh.count
+        || toy.nodes[actor].mesh.count != 1728
+    ) {
+        return false;
+    }
+    if (math_abs(toy.nodes[cube].world.x - 1.0) > 0.001 || math_abs(toy.nodes[cube].world.y - 2.0) > 0.001) {
+        return false;
+    }
+    let count: i32 = toy.scene.vertex_count;
+    toy.camera.pixels_per_unit = 10.0;
+    toy.camera.yaw = 90.0;
+    if (
+        !toy.move_actor(actor, 0.0, 1.0, 2.0, 45.0, 2.0)
+        || !toy.hit_actor(actor, 89.0, 40.0, 0.5, 200, 100)
+        || toy.hit_actor(actor, 91.0, 40.0, 0.5, 200, 100)
+    ) {
+        return false;
+    }
+    toy.show_actor(actor, false);
+    if (!toy.baked || toy.hit_actor(actor, 80.0, 40.0, 0.5, 200, 100) || toy.move_actor(cube, 0.0, 0.0, 0.0, 0.0, 1.0)) {
+        return false;
+    }
+    toy.turn_x(group, 15.0);
+    toy.turn_y(group, 45.0);
+    return !toy.baked && toy.bake() && toy.scene.vertex_count == count;
+}
+
+test `capacity errors suppress partial models and reset permits reuse`(): bool {
+    tiny_model.reset_model();
+    tiny_model.add_box(0, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    tiny_model.add_box(0, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (tiny_model.bake() || tiny_model.scene.vertex_count != 0) {
+        return false;
+    }
+    if (tiny_model.add_group(0, 0.0, 0.0, 0.0) != -1 || !tiny_model.failed) {
+        return false;
+    }
+    tiny_model.reset_model();
+    let id: i32 = tiny_model.add_ball(0, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    tiny_model.point_up(id, 0.0, 1.0, 0.0);
+    tiny_model.detail(id, 3, 3);
+    return tiny_model.bake() && tiny_model.scene.vertex_count == 36;
+}
+
+global copies: Model3D<24, 8>;
+
+test `instances share one mesh across spawning and rebaking`(): bool {
+    copies.reset_model();
+    let source: i32 = copies.add_actor(0.0, 0.0, 0.0);
+    copies.add_box(source, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let second: i32 = copies.add_instance(source, 0.0, 0.0, 2.0);
+    if (!copies.bake() || copies.scene.vertex_count != 36 || copies.nodes[second].mesh.count != 36) {
+        return false;
+    }
+    let third: i32 = copies.add_instance(second, 0.0, 0.0, 4.0);
+    copies.show_actor(source, false);
+    if (!copies.baked || copies.nodes[third].mesh.count != 36 || !copies.nodes[third].visible) {
+        return false;
+    }
+    copies.add_box(0, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (
+        !copies.bake()
+        || copies.scene.vertex_count != 72
+        || copies.nodes[third].mesh.first != 36
+        || copies.nodes[second].mesh.first != 36
+    ) {
+        return false;
+    }
+    if (copies.add_group(third, 0.0, 0.0, 0.0) != -1 || copies.bake()) {
+        return false;
+    }
+    copies.reset_model();
+    return copies.add_instance(0, 0.0, 0.0, 0.0) == -1 && !copies.bake();
+}
+
+test `failed live spawns leave the current frame playable`(): bool {
+    tiny_model.reset_model();
+    let actor: i32 = tiny_model.add_actor(0.0, 0.0, 0.0);
+    tiny_model.add_box(actor, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (!tiny_model.bake() || tiny_model.add_instance(actor, 1.0, 0.0, 0.0) != -1) {
+        return false;
+    }
+    return tiny_model.baked && !tiny_model.failed && tiny_model.actor_visible(actor) && tiny_model.scene.vertex_count == 36;
+}
+
+test `touch picking resolves depth, perspective scaling and clipping`(): bool {
+    copies.reset_model();
+    let far: i32 = copies.add_actor(2.0, 0.0, 0.0);
+    copies.add_box(far, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let near: i32 = copies.add_instance(far, 1.0, 0.0, 5.0);
+    copies.camera.pixels_per_unit = 10.0;
+    copies.camera.distance = 10.0;
+    if (
+        !copies.bake()
+        || copies.pick_actor(120.0, 50.0, 0.5, 200, 100) != near
+        || !copies.hit_actor(near, 129.0, 50.0, 0.5, 200, 100)
+    ) {
+        return false;
+    }
+    copies.show_actor(near, false);
+    if (copies.pick_actor(120.0, 50.0, 0.5, 200, 100) != far) {
+        return false;
+    }
+    copies.show_actor(near, true);
+    copies.move_actor(near, 0.0, 0.0, 11.0, 0.0, 1.0);
+    return copies.pick_actor(100.0, 50.0, 0.5, 200, 100) == -1;
+}

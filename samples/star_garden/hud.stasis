@@ -1,0 +1,103 @@
+import "/.stasis_cache/toolchain/src/stdlib/graphics.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+
+// Five rows of five bits per letter keep the sample free of font assets.
+global glyph: i32[128];
+
+function prepare_hud(): void {
+    glyph[65] = 15269425; // A
+    glyph[66] = 32045630; // B
+    glyph[68] = 32032318; // D
+    glyph[69] = 33061407; // E
+    glyph[71] = 16277039; // G
+    glyph[72] = 18415153; // H
+    glyph[73] = 32641183; // I
+    glyph[76] = 17318431; // L
+    glyph[78] = 18667121; // N
+    glyph[79] = 15255086; // O
+    glyph[80] = 32045584; // P
+    glyph[82] = 32045649; // R
+    glyph[83] = 16267326; // S
+    glyph[84] = 32641156; // T
+    glyph[89] = 18393220; // Y
+}
+
+function label(word: ascii[], y: f32, size: f32): void {
+    let count: i32 = length(word);
+    let left: f32 = 240.0 -(i32_to_f32(count) * 6.0 - 1.0) * size * 0.5;
+    for (let i: i32 = 0; i < count; i += 1) {
+        let bits: i32 = glyph[to_i32(word[i])];
+        for (let j: i32 = 0; j < 25; j += 1) {
+            if (((bits >> (24 - j)) & 1) != 0) {
+                let x: f32 = left + size * i32_to_f32(i * 6 + j % 5);
+                fill_rect(x, y + size * i32_to_f32(j / 5), size, size, 1.0, 0.96, 0.81, 1.0);
+            }
+        }
+    }
+}
+
+function draw_sky(): void {
+    clear(0.09, 0.09, 0.28, 1.0);
+    for (let i: i32 = 0; i < 80; i += 1) {
+        let t: f32 = i32_to_f32(i) / 80.0;
+        fill_rect(0.0, i32_to_f32(i) * 8.0, 480.0, 8.0, 0.09 + t * 0.38, 0.09 + t * 0.25, 0.28 + t * 0.43, 1.0);
+    }
+    for (let i: i32 = 0; i < 58; i += 1) {
+        let x: f32 = i32_to_f32((i * 127 + 36) % 474);
+        let y: f32 = i32_to_f32((i * i * 37 + i * 19) % 412 + 118);
+        fill_rect(x, y, 2.0, 2.0, 0.92, 0.91, 1.0, 0.72);
+        if (i % 4 == 0) {
+            fill_rect(x - 3.0, y, 8.0, 2.0, 0.92, 0.91, 1.0, 0.55);
+            fill_rect(x, y - 4.0, 2.0, 10.0, 0.92, 0.91, 1.0, 0.55);
+        }
+    }
+}
+
+// A raised key with four-pixel steps at the corners. The entire key,
+// including its bottom edge, fits in the 56 by 48 touch target.
+function camera_key(x: f32): void {
+    fill_rect(x - 24.0, 577.0, 48.0, 48.0, 0.18, 0.12, 0.38, 1.0);
+    fill_rect(x - 28.0, 581.0, 56.0, 40.0, 0.18, 0.12, 0.38, 1.0);
+    fill_rect(x - 20.0, 581.0, 40.0, 36.0, 0.38, 0.31, 0.69, 1.0);
+    fill_rect(x - 24.0, 585.0, 48.0, 28.0, 0.38, 0.31, 0.69, 1.0);
+    fill_rect(x - 20.0, 581.0, 40.0, 4.0, 0.68, 0.61, 0.95, 1.0);
+}
+
+function camera_keys(): void {
+    camera_key(168.0);
+    camera_key(240.0);
+    camera_key(312.0);
+    fill_rect(156.0, 597.0, 24.0, 4.0, 1.0, 0.96, 0.81, 1.0);
+    fill_rect(300.0, 597.0, 24.0, 4.0, 1.0, 0.96, 0.81, 1.0);
+    fill_rect(310.0, 587.0, 4.0, 24.0, 1.0, 0.96, 0.81, 1.0);
+    // The house returns the camera to its starting angle and zoom.
+    for (let i: i32 = 0; i < 4; i += 1) {
+        let step: f32 = i32_to_f32(i) * 4.0;
+        fill_rect(238.0 - step, 587.0 + step, 4.0 + step * 2.0, 4.0, 1.0, 0.79, 0.18, 1.0);
+    }
+    fill_rect(230.0, 603.0, 20.0, 8.0, 1.0, 0.96, 0.81, 1.0);
+    fill_rect(238.0, 603.0, 4.0, 8.0, 0.18, 0.12, 0.38, 1.0);
+}
+
+function draw_hud(points: i32): void {
+    label("STAR GARDEN", 24.0, 6.0);
+    for (let i: i32 = 0; i < 5; i += 1) {
+        let x: f32 = 168.0 + i32_to_f32(i) * 36.0;
+        for (let j: i32 = -2; j <= 2; j += 1) {
+            let half: f32 = 10.0 - 2.0 * i32_to_f32(j * j);
+            let y: f32 = 82.0 + i32_to_f32(j) * 4.0;
+            if (i < points) {
+                fill_rect(x - half, y, 2.0 * half, 4.0, 1.0, 0.79, 0.18, 1.0);
+            } else {
+                fill_rect(x - half, y, 2.0 * half, 4.0, 0.37, 0.36, 0.66, 1.0);
+            }
+        }
+    }
+    if (points == 5) {
+        label("PLAY AGAIN", 565.0, 4.0);
+    } else {
+        label("TAP THE STARS", 531.0, 3.0);
+        label("DRAG TO ORBIT", 553.0, 3.0);
+        camera_keys();
+    }
+}

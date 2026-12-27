@@ -2700,6 +2700,8 @@
   };
   // @stasis-import stasis_jit_scene3d begin
   let sceneGeneration = 1;
+  // v5 appends pitch and roll to each v3 mesh instance. Billboards stay at nine floats.
+  const sceneMeshStride = version => version === 5 ? 9 : 7;
   // Views borrow guest memory only for this import. Never retain them across memory.grow.
   const publishScene3d = (target, source, vp, vn, _vl, _vc, fp, fn, _fl, _fc, width, height) => {
     const buffer = arrayWindow(fp, fn, 4);
@@ -2707,9 +2709,10 @@
         width < 1 || width > 4096 || height < 1 || height > 4096 || width * height > 4194304) return 0;
     const data = new Float32Array(buffer, fp, fn);
     const meshes = data[7], count = data[8], vertices = data[9], upload = data[10];
-    const start = 11 + meshes * 7;
+    const version = data[0], extended = version === 3 || version === 4 || version === 5;
+    const stride = sceneMeshStride(version);
+    const start = 11 + meshes * stride;
     const end = start + count * 9;
-    const version = data[0], extended = version === 3 || version === 4;
     const trailer = extended ? 12 : version === 2 ? 4 : 0;
     if ((!extended && version !== 1 && version !== 2) || data[6] <= 0 ||
         !Number.isInteger(meshes) || meshes < 0 || meshes > 4096 ||
@@ -2719,7 +2722,7 @@
     const flags = extended ? data[end] : 0;
     const distance = extended ? data[end+1] : 0;
     const low = extended ? data[end+2] : 0, high = extended ? data[end+3] : 0;
-    if (!Number.isInteger(flags) || flags < 0 || flags > 7 ||
+    if (!Number.isInteger(flags) || flags < 0 || flags > 15 ||
         !Number.isFinite(distance) || (distance !== 0 && distance < Math.fround(0.01)) ||
         !Number.isInteger(low) || low < 0 || low > 65535 ||
         !Number.isInteger(high) || high < 0 || high > 32767) return 0;
@@ -2730,7 +2733,7 @@
     if (asset ? upload || asset === target || sprites.get(asset)?.sceneGeometry?.count !== vertices
               : vertices * 6 > vn || (!target && !upload) || (direct && vertices)) return 0;
     for (let i = 1; i < end; i++) if (!Number.isFinite(data[i])) return 0;
-    for (let i = 11; i < start; i += 7) {
+    for (let i = 11; i < start; i += stride) {
       if (data[i] < 0 || data[i] % 3 || data[i + 1] <= 0 || data[i + 1] % 3 ||
           data[i] + data[i + 1] > vertices || data[i + 6] <= 0) return 0;
     }
@@ -3668,7 +3671,7 @@
           else destroySceneGeometry(resource.sceneGeometry);
           sprites.delete(handle);
         }
-        if (scenePrograms) for (const shader of scenePrograms) gl.deleteProgram(shader.program);
+        for (const shader of scenePrograms.values()) gl.deleteProgram(shader.program);
         // @stasis-import stasis_jit_scene3d end
         for (const page of atlasPages) {
           gl.deleteTexture?.(page.texture);
@@ -4023,8 +4026,15 @@
         };
       };
       // @stasis-import stasis_jit_scene3d begin
-      let scenePrograms, timerEpoch = 0;
-      const buildScenePrograms = () => {
+      let timerEpoch = 0;
+      const scenePrograms = new Map();
+      // Each rotated record fits three vec3 uniforms, including the mesh
+      // range. Keep well below WebGL2's 256 vertex uniform vector minimum.
+      const poseLimit = 64;
+      const meshProgramKind = data => data[0] !== 5 ? "mesh"
+        : data[7] > 1 && data[7] <= poseLimit ? "poses" : "rotated";
+      const sceneProgram = kind => {
+        if (scenePrograms.has(kind)) return scenePrograms.get(kind);
         const projection = `#version 300 es
           uniform vec3 center;
           uniform vec4 basis;
@@ -4048,37 +4058,58 @@
           gl.deleteShader(vertex);
           gl.deleteShader(fragment);
           const shader = { program };
-          for (const uniform of ["center", "basis", "scale", "region", "cameraDistance"]) {
+          if (kind === "poses") shader.poses = gl.getUniformLocation(program, "poses[0]");
+          for (const uniform of ["center", "basis", "scale", "region", "cameraDistance", "prelit"]) {
             shader[uniform] = gl.getUniformLocation(program, uniform);
           }
+          scenePrograms.set(kind, shader);
           return shader;
         };
-        const mesh = link("scene mesh", `
+        if (kind !== "billboard") {
+          // Compile the additional rotations only for v5. The yaw-only
+          // shader has no extra trigonometry or per-vertex branch.
+          const rotated = kind !== "mesh";
+          const poses = kind === "poses";
+          return link("scene mesh", `
           layout(location=0) in vec3 pos;
           layout(location=1) in vec3 rgb;
+          ${poses ? `uniform vec3 poses[${poseLimit*3}];` : `
           layout(location=2) in vec3 translate;
-          layout(location=3) in vec2 transform;
+          layout(location=3) in ${rotated ? "vec4" : "vec2"} transform;`}
           out vec3 world;
           out vec3 color;
           void main() {
+            ${poses ? `
+            int base = gl_InstanceID * 3;
+            vec3 translate = vec3(poses[base].z, poses[base+1].xy);
+            vec4 transform = vec4(poses[base+1].z, poses[base+2]);` : ""}
+            vec3 p = pos;
+            ${rotated ? `
+            vec2 angles = radians(transform.zw);
+            vec2 co = cos(angles), si = sin(angles);
+            p.yz = vec2(co.x*p.y-si.x*p.z, si.x*p.y+co.x*p.z);
+            p.xy = vec2(co.y*p.x-si.y*p.y, si.y*p.x+co.y*p.y);
+            ` : ""}
             float angle = radians(transform.x);
             float c = cos(angle), s = sin(angle);
-            world = translate + transform.y * vec3(pos.x*c-pos.z*s, pos.y, pos.x*s+pos.z*c);
+            world = translate + transform.y * vec3(p.x*c-p.z*s, p.y, p.x*s+p.z*c);
             color = rgb;
             gl_Position = project(world,vec2(0),0.0);
           }`, `#version 300 es
           precision highp float;
           in vec3 world;
           in vec3 color;
+          uniform bool prelit;
           out vec4 result;
           void main() {
+            if (prelit) { result = vec4(color,1.0); return; }
             vec3 normal = normalize(cross(dFdx(world),dFdy(world)));
             if (!gl_FrontFacing) normal = -normal;
             float light = 0.62 + 0.42*clamp(dot(normal,vec3(-0.48,0.84,0.25)),0.0,1.0);
             result = vec4(color*light,1.0);
           }`);
-        try {
-          const billboard = link("scene billboard", `
+        }
+        return link("scene billboard", `
             layout(location=0) in vec3 foot;
             layout(location=1) in vec2 extent;
             layout(location=2) in vec4 uv;
@@ -4101,11 +4132,6 @@
               if (texel.a < 0.5) discard;
               result = vec4(texel.rgb,1.0);
             }`);
-          return [mesh,billboard];
-        } catch (error) {
-          gl.deleteProgram(mesh.program);
-          throw error;
-        }
       };
       // Only profiled scene targets own queries. Never block on the GPU or
       // substitute JS elapsed time when the timer extension is unavailable.
@@ -4149,7 +4175,8 @@
         }
         const slot = slots[index];
         slot.triangles = 0;
-        for (let i = 0; i < data[7]; i++) slot.triangles += data[12 + i*7] / 3;
+        const stride = sceneMeshStride(data[0]);
+        for (let i = 0; i < data[7]; i++) slot.triangles += data[12 + i*stride] / 3;
         slot.billboards = data[8];
         gl.beginQuery(ext.TIME_ELAPSED_EXT, slot.query);
         timer.pending++;
@@ -4276,13 +4303,15 @@
       };
       const renderScene3d = (old, sprite, data, geometry, width, height) => {
         failIfLost();
-        const end = 11 + data[7]*7 + data[8]*9;
-        const extended = data[0] === 3, flags = extended ? data[end] : 0;
+        const end = 11 + data[7]*sceneMeshStride(data[0]) + data[8]*9;
+        const extended = data[0] === 3 || data[0] === 5, flags = extended ? data[end] : 0;
         const direct = !!(flags & 4);
         if (direct && (width !== display.logicalWidth || height !== display.logicalHeight)) return null;
         const asset = extended ? data[end+2] + 65536 * data[end+3] : 0;
         const shared = asset ? sprites.get(asset).sceneGeometry : null;
-        scenePrograms ||= buildScenePrograms();
+        // Link before accepting a deferred view, so errors surface at publication.
+        if (data[7]) sceneProgram(meshProgramKind(data));
+        if (data[8]) sceneProgram("billboard");
         let scene = old;
         try {
           scene ||= createScene3d(width, height, direct);
@@ -4323,23 +4352,29 @@
         if (mesh?.disposed || (sprite && !sprite.ready)) throw gpuFailure("Released WebGL2 scene input");
         const atlas = sprite && atlasFor(sprite, spriteVariantFor(sprite, false));
         if (sprite && !atlas) throw gpuFailure("Missing WebGL2 scene atlas");
-        const count = data[8], stop = 11 + data[7]*7;
+        const rotated = data[0] === 5, extended = data[0] === 3 || rotated;
+        const stride = sceneMeshStride(data[0]);
+        const count = data[8], stop = 11 + data[7]*stride;
         const end = stop + count*9, floats = end - 11;
-        const flags = data[0] === 3 ? data[end] : 0;
-        const distance = data[0] === 3 ? data[end+1] : 0;
+        const kind = meshProgramKind(data);
+        const poses = kind === "poses";
+        const bufferStart = poses ? stop : 11;
+        const bufferFloats = end - bufferStart;
+        const flags = extended ? data[end] : 0;
+        const distance = extended ? data[end+1] : 0;
         const direct = scene.direct;
         let timer = null;
         try {
           gl.activeTexture(gl.TEXTURE0);
           gl.bindVertexArray(scene.vao);
-          if (floats) {
+          if (bufferFloats) {
             gl.bindBuffer(gl.ARRAY_BUFFER, scene.instances);
-            if (scene.capacity < floats) {
-              gl.bufferData(gl.ARRAY_BUFFER, floats*4, gl.DYNAMIC_DRAW);
+            if (scene.capacity < bufferFloats) {
+              gl.bufferData(gl.ARRAY_BUFFER, bufferFloats*4, gl.DYNAMIC_DRAW);
               failIfBad();
-              scene.capacity = floats;
+              scene.capacity = bufferFloats;
             }
-            gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 11, floats);
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, bufferStart, bufferFloats);
           }
           if (data[0] === 2 || (flags & 1)) timer = beginSceneTimer(scene, data, data[0] === 2 ? end : end+4);
           gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fbo);
@@ -4368,7 +4403,9 @@
           };
           let runs = 0;
           if (data[7]) {
-            use(scenePrograms[0]);
+            const shader = scenePrograms.get(kind);
+            use(shader);
+            gl.uniform1i(shader.prelit, (flags & 8) ? 1 : 0);
             if (flags & 2) {
               // Offscreen targets invert Y to match the 2D atlas UV convention.
               gl.cullFace(direct ? gl.BACK : gl.FRONT);
@@ -4379,15 +4416,32 @@
             attribute(0,3,6,0,0);
             attribute(1,3,6,3,0);
             gl.bindBuffer(gl.ARRAY_BUFFER, scene.instances);
+            if (poses) {
+              gl.disableVertexAttribArray(2);
+              gl.disableVertexAttribArray(3);
+            }
             for (let i = 11; i < stop;) {
-              let next = i + 7;
-              while (next < stop && data[next] === data[i] && data[next+1] === data[i+1]) next += 7;
-              attribute(2,3,7,i-11+2,1);
-              attribute(3,2,7,i-11+5,1);
-              if (mesh.elements) {
-                gl.drawElementsInstanced(gl.TRIANGLES, data[i+1], gl.UNSIGNED_INT, data[i]*4, (next-i)/7);
+              let next = i + stride;
+              while (next < stop && data[next] === data[i] && data[next+1] === data[i+1]) next += stride;
+              // A single transform is constant for the entire draw. Avoid
+              // fetching divisor-one attributes for every vertex on ANGLE.
+              if (poses) {
+                // ANGLE can spend milliseconds fetching per-instance
+                // attributes. Upload the contiguous run without repacking.
+                gl.uniform3fv(shader.poses, data, i, next-i);
+              } else if (next === i + stride) {
+                gl.disableVertexAttribArray(2);
+                gl.disableVertexAttribArray(3);
+                gl.vertexAttrib4f(2, data[i+2], data[i+3], data[i+4], 1);
+                gl.vertexAttrib4f(3, data[i+5], data[i+6], rotated ? data[i+7] : 0, rotated ? data[i+8] : 1);
               } else {
-                gl.drawArraysInstanced(gl.TRIANGLES, data[i], data[i+1], (next-i)/7);
+                attribute(2,3,stride,i-11+2,1);
+                attribute(3,rotated ? 4 : 2,stride,i-11+5,1);
+              }
+              if (mesh.elements) {
+                gl.drawElementsInstanced(gl.TRIANGLES, data[i+1], gl.UNSIGNED_INT, data[i]*4, (next-i)/stride);
+              } else {
+                gl.drawArraysInstanced(gl.TRIANGLES, data[i], data[i+1], (next-i)/stride);
               }
               runs++;
               i = next;
@@ -4395,14 +4449,15 @@
             if (flags & 2) gl.disable(gl.CULL_FACE);
           }
           if (count) {
-            use(scenePrograms[1]);
+            const shader = scenePrograms.get("billboard");
+            use(shader);
             const size = atlas.page.size;
-            gl.uniform4f(scenePrograms[1].region, atlas.x/size, atlas.y/size, atlas.width/size, atlas.height/size);
+            gl.uniform4f(shader.region, atlas.x/size, atlas.y/size, atlas.width/size, atlas.height/size);
             gl.bindTexture(gl.TEXTURE_2D, atlas.page.texture);
             gl.bindBuffer(gl.ARRAY_BUFFER, scene.instances);
-            attribute(0,3,9,stop-11,1);
-            attribute(1,2,9,stop-11+3,1);
-            attribute(2,4,9,stop-11+5,1);
+            attribute(0,3,9,stop-bufferStart,1);
+            attribute(1,2,9,stop-bufferStart+3,1);
+            attribute(2,4,9,stop-bufferStart+5,1);
             gl.bindBuffer(gl.ARRAY_BUFFER, unitBuffer);
             attribute(3,2,2,0,0);
             gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
@@ -4411,7 +4466,7 @@
           if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
           timer = null;
           failIfLost();
-          if (data[0] === 3) {
+          if (extended) {
             data[end+8] = mesh?.unique || 0;
             data[end+9] = mesh?.bytes || 0;
             data[end+10] = floats*4 + (data[10] ? data[end+9] : 0);

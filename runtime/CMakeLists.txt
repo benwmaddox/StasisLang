@@ -464,6 +464,11 @@ if(STASIS_BUILD_MOBILE_RUNTIME)
 endif()
 
 if(STASIS_GRAPHICS_BUILD_TESTS AND (TARGET stasis_graphics_static OR TARGET stasis_graphics))
+    add_executable(stasis_scene3d_frame_test tests/stasis_scene3d_frame_test.c)
+    target_link_libraries(stasis_scene3d_frame_test PRIVATE
+        $<IF:$<TARGET_EXISTS:SDL3::SDL3>,SDL3::SDL3,SDL3::SDL3-static>)
+    add_test(NAME stasis_scene3d_frame_contract COMMAND stasis_scene3d_frame_test)
+
     add_executable(stasis_sprite_atlas_reservation_test tests/stasis_sprite_atlas_reservation_test.c)
     if(TARGET stasis_graphics_static)
         target_link_libraries(stasis_sprite_atlas_reservation_test PRIVATE stasis_graphics_static)

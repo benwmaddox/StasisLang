@@ -1,0 +1,117 @@
+import "../../src/stdlib/model3d.stasis";
+import "../../src/stdlib/graphics3d.stasis";
+import "../../src/stdlib/graphics.stasis";
+import "../../src/stdlib/stdlib.stasis";
+
+enum SpriteRef {
+    RotationAtlas = 9,
+}
+
+global rotations: Scene3D<1, 5, 1>;
+global rotation_mesh: Mesh3D;
+global rotation_camera: Camera3D;
+global rotating_toys: Model3D<12, 4>;
+
+function prepare_rotations(): void {
+    rotation_camera.pixels_per_unit = 20.0;
+    rotations.vertex_count = 3;
+    rotation_mesh.count = 3;
+    rotation_mesh.radius_squared = 1.0;
+    rotations.begin_scene(rotation_camera);
+}
+
+test `late rotation preserves overlapping mesh records and shifts billboard start`(): bool {
+    prepare_rotations();
+    for (let i: i32 = 1; i <= 3; i += 1) {
+        let f: f32 = i32_to_f32(i);
+        if (!rotations.draw_mesh(rotation_mesh, f, f + 1.0, f + 2.0, f + 3.0, f + 4.0)) {
+            return false;
+        }
+    }
+    if (rotations.frame[0] != 3.0 || rotations.mesh_end() != 32) {
+        return false;
+    }
+    if (!rotations.draw_rotated_mesh(rotation_mesh, 1.0, 2.0, 3.0, 17.0, 25.0, -31.0, 2.0)) {
+        return false;
+    }
+    if (!rotations.draw_mesh(rotation_mesh, 4.0, 5.0, 6.0, 90.0, 1.0)) {
+        return false;
+    }
+    for (let i: i32 = 0; i < 3; i += 1) {
+        let base: i32 = 11 + 9 * i;
+        if (
+            rotations.frame[base] != 0.0
+            || rotations.frame[base + 1] != 3.0
+            || rotations.frame[base + 7] != 0.0
+            || rotations.frame[base + 8] != 0.0
+        ) {
+            return false;
+        }
+        for (let j: i32 = 2; j <= 6; j += 1) {
+            if (rotations.frame[base + j] != i32_to_f32(i + j - 1)) {
+                return false;
+            }
+        }
+    }
+    let atlas: SpriteRef = SpriteRef.RotationAtlas;
+    if (!rotations.draw_billboard(atlas, 8.0, 7.0, 6.0, 2.0, 1.0, 0.0, 0.0, 1.0, 1.0)) {
+        return false;
+    }
+    return rotations.frame[0] == 5.0 && rotations.frame[43] == 25.0 && rotations.frame[44] == 2.0 && rotations.frame[45] == 17.0 && rotations.frame[46] == -31.0 && rotations.frame[52] == 90.0 && rotations.frame[54] == 0.0 && rotations.frame[55] == 0.0 && rotations.frame[56] == 8.0 && rotations.frame[64] == 1.0 && rotations.triangles == 5;
+}
+
+test `culled tilts stay compact and each frame chooses its own format`(): bool {
+    prepare_rotations();
+    rotations.draw_rotated_mesh(rotation_mesh, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 1.0);
+    if (rotations.frame[0] != 5.0) {
+        return false;
+    }
+    prepare_rotations();
+    rotations.view_width = 100;
+    rotations.view_height = 100;
+    rotations.cos_yaw = 1.0;
+    rotations.cos_tilt = 1.0;
+    if (!rotations.draw_rotated_mesh(rotation_mesh, 20.0, 0.0, 0.0, 45.0, 0.0, 12.0, 1.0)) {
+        return false;
+    }
+    return rotations.culled == 1 && rotations.meshes == 0 && rotations.frame[0] == 3.0 && rotations.draw_rotated_mesh(
+        rotation_mesh,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        30.0,
+        0.0,
+        1.0
+    ) && rotations.mesh_end() == 18;
+}
+
+test `live orientation preserves shared geometry and resets on reuse`(): bool {
+    rotating_toys.reset_model();
+    let actor: i32 = rotating_toys.add_actor(0.0, 0.0, 0.0);
+    let box: i32 = rotating_toys.add_box(actor, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (!rotating_toys.bake() || rotating_toys.rotate_actor(box, 1.0, 2.0, 3.0)) {
+        return false;
+    }
+    let copy: i32 = rotating_toys.add_instance(actor, 0.0, 1.0, 0.0);
+    rotating_toys.scene.dirty = false;
+    if (!rotating_toys.rotate_actor(copy, 15.0, 90.0, -8.0) || !rotating_toys.move_actor(copy, 1.0, 0.0, 0.0, 45.0, 2.0)) {
+        return false;
+    }
+    if (
+        !rotating_toys.baked
+        || rotating_toys.scene.dirty
+        || rotating_toys.scene.vertex_count != 36
+        || rotating_toys.nodes[copy].pitch != 15.0
+        || rotating_toys.nodes[copy].yaw != 45.0
+        || rotating_toys.nodes[copy].roll != -8.0
+        || rotating_toys.nodes[actor].pitch != 0.0
+    ) {
+        return false;
+    }
+    rotating_toys.reset_model();
+    rotating_toys.add_actor(0.0, 0.0, 0.0);
+    rotating_toys.add_group(0, 0.0, 0.0, 0.0);
+    let reused: i32 = rotating_toys.add_actor(0.0, 0.0, 0.0);
+    return reused == copy && rotating_toys.nodes[reused].roll == 0.0 && rotating_toys.nodes[reused].pitch == 0.0;
+}

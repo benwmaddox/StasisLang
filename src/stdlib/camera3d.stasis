@@ -1,0 +1,122 @@
+import "model3d.stasis";
+import "graphics3d.stasis";
+import "math.stasis";
+import "host_frame.stasis";
+import "ui_pointer.stasis";
+
+// The camera's position is the orbit target in either projection.
+// Positive yaw turns toward +X. Elevation is measured from the horizon.
+function orbit(self: Camera3D, yaw_delta: f32, elevation_delta: f32, low: f32, high: f32): bool {
+    if (low < -90.0 || high > 90.0 || low > high) {
+        return false;
+    }
+    self.yaw = math_wrap_degrees(self.yaw + yaw_delta);
+    self.elevation = math_clamp(self.elevation + elevation_delta, low, high);
+    return true;
+}
+
+// A lens zoom changes the image scale without moving the perspective eye.
+function zoom(self: Camera3D, factor: f32, minimum: f32, maximum: f32): bool {
+    if (self.pixels_per_unit <= 0.0 || factor <= 0.0 || minimum <= 0.0 || maximum < minimum) {
+        return false;
+    }
+    self.pixels_per_unit = math_clamp(self.pixels_per_unit * factor, minimum, maximum);
+    return true;
+}
+
+function focus_on(self: Camera3D, x: f32, y: f32, z: f32): void {
+    self.x = x;
+    self.y = y;
+    self.z = z;
+}
+
+// A zero half-life snaps to the actor. Supply elapsed time in seconds.
+// This approaches the same stationary target at any tick rate.
+function follow_actor(self: Model3D<T, N>, id: i32, seconds: f32, half_life: f32): bool {
+    if (!self.is_actor(id) || seconds < 0.0 || half_life < 0.0) {
+        return false;
+    }
+    let blend: f32 = 1.0;
+    if (half_life > 0.0) {
+        blend = 1.0 - math_exp(-0.69314718 * seconds / half_life);
+    }
+    self.camera.x +=(self.nodes[id].x - self.camera.x) * blend;
+    self.camera.y +=(self.nodes[id].y - self.camera.y) * blend;
+    self.camera.z +=(self.nodes[id].z - self.camera.z) * blend;
+    return true;
+}
+
+// One controller per view. Logical pixels keep the drag threshold independent
+// of display density. A press locks to one pointer until release or loss.
+struct OrbitControls3D {
+    degrees_per_pixel: f32 = 0.35;
+    drag_threshold: f32 = 6.0;
+    min_elevation: f32 = -85.0;
+    max_elevation: f32 = 85.0;
+    active: bool;
+    dragging: bool;
+    slot: i32;
+    pointer_id: i32;
+    start_x: f32;
+    start_y: f32;
+    x: f32;
+    y: f32;
+}
+
+function cancel_orbit(self: OrbitControls3D): void {
+    self.active = false;
+    self.dragging = false;
+}
+
+// Call once per input tick. Only a completed tap returns true. If the host
+// coalesces a press and release into one frame, it still produces one tap.
+function update_orbit(self: OrbitControls3D, camera: Camera3D, frame: HostFrame): bool {
+    if (self.active) {
+        if (self.slot >= frame.pointer_count || frame.pointers[self.slot].id != self.pointer_id) {
+            self.cancel_orbit();
+        }
+    }
+    if (!self.active) {
+        let slot: i32 = frame.primary_pointer_index();
+        if (slot < 0) {
+            return false;
+        }
+        if (!frame.pointers[slot].went_down) {
+            return false;
+        }
+        self.slot = slot;
+        self.pointer_id = frame.pointers[slot].id;
+        self.active = true;
+        self.dragging = false;
+        self.start_x = frame.pointers[slot].x_logical;
+        self.start_y = frame.pointers[slot].y_logical;
+        self.x = self.start_x;
+        self.y = self.start_y;
+    }
+    let pointer: HostPointerFrame = frame.pointers[self.slot];
+    if (!pointer.is_down && !pointer.went_up) {
+        self.cancel_orbit();
+        return false;
+    }
+    let dx: f32 = pointer.x_logical - self.start_x;
+    let dy: f32 = pointer.y_logical - self.start_y;
+    if (dx * dx + dy * dy > self.drag_threshold * self.drag_threshold) {
+        self.dragging = true;
+    }
+    if (self.dragging) {
+        camera.orbit(
+            (self.x - pointer.x_logical) * self.degrees_per_pixel,
+            (pointer.y_logical - self.y) * self.degrees_per_pixel,
+            self.min_elevation,
+            self.max_elevation
+        );
+    }
+    self.x = pointer.x_logical;
+    self.y = pointer.y_logical;
+    if (pointer.went_up) {
+        let tap: bool = !self.dragging;
+        self.cancel_orbit();
+        return tap;
+    }
+    return false;
+}

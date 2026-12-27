@@ -26,6 +26,7 @@ cbuffer Camera : register(b0) {
     float2 scale;
     float2 atlasSize;
     float4 region;
+    uint prelit;
 };
 float4 project(float3 world, float bias) {
     float3 p = world - center;
@@ -53,7 +54,16 @@ Face meshVS(float3 pos:POSITION, float3 rgb:COLOR, float3 origin:ORIGIN,
     o.color = rgb;
     return o;
 }
+Face rotatedMeshVS(float3 pos:POSITION, float3 rgb:COLOR, float3 origin:ORIGIN,
+                   float angle:ANGLE, float size:SIZE, float2 pitchRoll:TILT) {
+    float2 s,c;
+    sincos(radians(pitchRoll), s, c);
+    pos.yz = float2(pos.y*c.x-pos.z*s.x, pos.y*s.x+pos.z*c.x);
+    pos.xy = float2(pos.x*c.y-pos.y*s.y, pos.x*s.y+pos.y*c.y);
+    return meshVS(pos, rgb, origin, angle, size);
+}
 float4 meshPS(Face i, bool front:SV_IsFrontFace):SV_Target {
+    if (prelit) return float4(i.color,1);
     // Screen y increases downwards. The rasterizer regards clockwise as front.
     float3 n = normalize(cross(ddx(i.world),ddy(i.world)));
     if (!front) n = -n;
@@ -149,8 +159,9 @@ struct Camera {
     float yaw[2], elevation[2];
     float scale[2], atlasSize[2];
     float region[4];
+    UINT prelit, padding[3];
 };
-static_assert(sizeof(Camera) == 64, "D3D11 camera constant buffer");
+static_assert(sizeof(Camera) == 80, "D3D11 camera constant buffer");
 
 struct Program {
     ComPtr<ID3D11VertexShader> vs;
@@ -159,7 +170,7 @@ struct Program {
 
     bool init(ID3D11Device *device, decltype(&D3DCompile) compile, const char *vertex, const char *pixel,
               const D3D11_INPUT_ELEMENT_DESC *elements, UINT count) {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < (pixel ? 2 : 1); ++i) {
             ComPtr<ID3DBlob> code, error;
             HRESULT hr =
                 compile(shaders, sizeof(shaders) - 1, nullptr, nullptr, nullptr, i ? pixel : vertex,
@@ -265,7 +276,7 @@ struct Pipeline {
     ComPtr<ID3DDeviceContextState> sceneState;
     ComPtr<ID3D11RasterizerState> raster, cull;
     ComPtr<ID3D11Buffer> camera;
-    Program mesh, sprite;
+    Program mesh, rotatedMesh, sprite;
     Stream meshes, billboards;
     std::unique_ptr<GpuTimers> timers;
     bool triedTimers = false;
@@ -319,7 +330,8 @@ struct Pipeline {
             {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"ORIGIN", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 8, D3D11_INPUT_PER_INSTANCE_DATA, 1},
             {"ANGLE", 0, DXGI_FORMAT_R32_FLOAT, 1, 20, D3D11_INPUT_PER_INSTANCE_DATA, 1},
-            {"SIZE", 0, DXGI_FORMAT_R32_FLOAT, 1, 24, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
+            {"SIZE", 0, DXGI_FORMAT_R32_FLOAT, 1, 24, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"TILT", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 28, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
         const D3D11_INPUT_ELEMENT_DESC spriteInputs[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
             {"SIZE", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_INSTANCE_DATA, 1},
@@ -330,9 +342,12 @@ struct Pipeline {
         auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile"));
         bool ok =
             compile &&
-            mesh.init(source, compile, "meshVS", "meshPS", meshInputs, SDL_arraysize(meshInputs)) &&
+            mesh.init(source, compile, "meshVS", "meshPS", meshInputs, SDL_arraysize(meshInputs) - 1) &&
+            rotatedMesh.init(source, compile, "rotatedMeshVS", nullptr, meshInputs,
+                             SDL_arraysize(meshInputs)) &&
             sprite.init(source, compile, "spriteVS", "spritePS", spriteInputs,
                         SDL_arraysize(spriteInputs));
+        rotatedMesh.ps = mesh.ps;
         FreeLibrary(compiler);
         if (!compile)
             return SDL_SetError("Scene3D D3DCompile unavailable");
@@ -549,7 +564,9 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
     if (s.billboard_count && !atlas)
         return false;
     auto *ctx = p->context.Get();
-    if (!p->meshes.write(device, ctx, s.meshes, s.mesh_count * 7 * sizeof(float)) ||
+    const int stride = s.mesh_stride;
+    const UINT meshBytes = UINT(stride * sizeof(float));
+    if (!p->meshes.write(device, ctx, s.meshes, s.mesh_count * meshBytes) ||
         !p->billboards.write(device, ctx, s.billboards, s.billboard_count * 9 * sizeof(float)))
         return false;
 
@@ -561,7 +578,8 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
                   {std::cos(elevation), std::sin(elevation)},
                   {2 * c[5] / s.width, 2 * c[5] / s.height},
                   {atlas ? atlas->width : 0, atlas ? atlas->height : 0},
-                  {s.u0, s.v0, s.u1, s.v1}};
+                  {s.u0, s.v0, s.u1, s.v1},
+                  static_cast<UINT>(s.prelit), {}};
     auto *sample = s.profile && s.timing ? p->profile(s) : nullptr;
     UINT draws = 0;
     // No SDL calls or early exits while the scene owns the immediate context.
@@ -584,18 +602,18 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
     }
     ctx->ClearDepthStencilView(target->depth.Get(), D3D11_CLEAR_DEPTH, 1, 0);
     if (s.mesh_count) {
-        p->mesh.bind(ctx);
+        (stride == STASIS_ROTATED_MESH_WORDS ? p->rotatedMesh : p->mesh).bind(ctx);
         ID3D11Buffer *buffers[] = {geometry->vertices.Get(), p->meshes.buffer.Get()};
-        const UINT strides[] = {24, 28}, offsets[] = {0, 0};
+        const UINT strides[] = {24, meshBytes}, offsets[] = {0, 0};
         ctx->IASetVertexBuffers(0, 2, buffers, strides, offsets);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         if (geometry->indices)
             ctx->IASetIndexBuffer(geometry->indices.Get(), DXGI_FORMAT_R32_UINT, 0);
         for (int i = 0; i < s.mesh_count;) {
-            const float *mesh = s.meshes + 7 * i;
+            const float *mesh = s.meshes + stride * i;
             int end = i + 1;
-            while (end < s.mesh_count && s.meshes[7 * end] == mesh[0] &&
-                   s.meshes[7 * end + 1] == mesh[1])
+            while (end < s.mesh_count && s.meshes[stride * end] == mesh[0] &&
+                   s.meshes[stride * end + 1] == mesh[1])
                 ++end;
             if (geometry->indices)
                 ctx->DrawIndexedInstanced(UINT(mesh[1]), UINT(end - i), UINT(mesh[0]), 0, UINT(i));
@@ -627,7 +645,7 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
     ctx->ClearState();
     ctx->SwapDeviceContextState(saved.Get(), nullptr);
     if (s.stats) {
-        s.stats[2] += float(s.mesh_count * 28 + s.billboard_count * 36);
+        s.stats[2] += float(s.mesh_count * meshBytes + s.billboard_count * 36);
         s.stats[3] = float(draws);
     }
     return true;

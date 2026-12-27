@@ -1,0 +1,114 @@
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "../main.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/picking3d.stasis";
+
+test `five stars share geometry and can be picked independently`(): bool {
+    if (!build_garden()) {
+        return false;
+    }
+    let source: i32 = stars[0].actor;
+    let copy: i32 = stars[1].actor;
+    if (garden.scene.vertex_count != garden.nodes[0].mesh.count + garden.nodes[source].mesh.count) {
+        return false;
+    }
+    garden.show_actor(source, false);
+    return garden.pick_mesh(413.0, 189.0, WIDTH, HEIGHT) == copy && garden.pick_mesh(67.0, 189.0, WIDTH, HEIGHT) != source;
+}
+
+test `one star awards one point even on repeated taps`(): bool {
+    if (!build_garden()) {
+        return false;
+    }
+    restart();
+    tap(240.0, 320.0);
+    if (score != 0) {
+        return false;
+    }
+    tap(67.0, 189.0);
+    tap(67.0, 189.0);
+    return score == 1 && !garden.actor_visible(stars[0].actor);
+}
+
+test `five taps finish a round and the next tap restores all stars`(): bool {
+    if (!build_garden()) {
+        return false;
+    }
+    restart();
+    tap(240.0, 358.0);
+    tap(142.0, 302.0);
+    tap(338.0, 302.0);
+    tap(413.0, 189.0);
+    tap(67.0, 189.0);
+    if (score != 5) {
+        return false;
+    }
+    tap(240.0, 575.0);
+    if (score != 0) {
+        return false;
+    }
+    for (let i: i32 = 0; i < STARS; i += 1) {
+        if (!garden.actor_visible(stars[i].actor)) {
+            return false;
+        }
+    }
+    tap(240.0, 358.0);
+    return score == 1 && !garden.actor_visible(stars[4].actor);
+}
+
+global projected_star: ScreenPoint3D;
+
+test `full orbit at maximum zoom keeps bobbing stars below score and above controls`(): bool {
+    if (!build_garden()) {
+        return false;
+    }
+    restart();
+    tap(312.0, 601.0);
+    for (let angle: i32 = 0; angle < 360; angle += 10) {
+        garden.camera.yaw = i32_to_f32(angle);
+        for (let tilt: i32 = 15; tilt <= 50; tilt += 5) {
+            garden.camera.elevation = i32_to_f32(tilt);
+            frame_garden();
+            for (let i: i32 = 0; i < STARS; i += 1) {
+                if (!projected_star.project_point(garden.camera, stars[i].x, stars[i].y, stars[i].z, WIDTH, HEIGHT)) {
+                    return false;
+                }
+                let margin: f32 = 0.67 * garden.camera.pixels_per_unit;
+                if (projected_star.y - margin < 103.0 || projected_star.y + margin > 530.0) {
+                    return false;
+                }
+            }
+        }
+    }
+    tap(240.0, 601.0);
+    return garden.camera.yaw == 0.0 && garden.camera.elevation == 28.0 && garden.camera.pixels_per_unit == 52.0 && score == 0;
+}
+
+test `every star rocks independently without rebuilding shared vertices`(): bool {
+    if (!build_garden()) {
+        return false;
+    }
+    restart();
+    let count: i32 = garden.scene.vertex_count;
+    garden.scene.dirty = false;
+    phase = 20.0;
+    animate_stars();
+    let first: i32 = stars[0].actor;
+    let second: i32 = stars[1].actor;
+    if (
+        garden.nodes[first].pitch == 0.0
+        || garden.nodes[first].roll == 0.0
+        || garden.nodes[first].yaw == 0.0
+        || garden.nodes[first].roll == garden.nodes[second].roll
+    ) {
+        return false;
+    }
+    phase = 110.0;
+    animate_stars();
+    return garden.baked && !garden.scene.dirty && garden.scene.vertex_count == count && garden.nodes[first].roll < 0.0 && garden.nodes[first].mesh.first == garden.nodes[second].mesh.first && garden.pick_mesh(
+        67.0,
+        189.0,
+        WIDTH,
+        HEIGHT
+    ) == first;
+}

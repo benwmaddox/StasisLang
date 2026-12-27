@@ -2325,12 +2325,21 @@ test("PNG sheet crops stay in logical source coordinates at physical density", a
 
 function installSceneGl(gl) {
   const stats = { framebuffers: 0, released: 0, invalidations: 0, staticUploads: 0,
-    indexed: [], cull: [], distances: [], buffers: [], deleted: 0 };
+    indexed: [], cull: [], distances: [], prelit: [], buffers: [], deleted: 0, transforms: [], poses: [] };
   Object.assign(gl, {
     TRIANGLES: 27, FRAMEBUFFER: 28, RENDERBUFFER: 29, FRAMEBUFFER_COMPLETE: 30,
     DEPTH_COMPONENT24: 31, DEPTH_TEST: 32, DEPTH_BUFFER_BIT: 64, DEPTH_ATTACHMENT: 34,
     COLOR_ATTACHMENT0: 35, RGBA8: 36, ELEMENT_ARRAY_BUFFER: 37, UNSIGNED_INT: 38,
     FRONT: 39, BACK: 40, CULL_FACE: 41, DEPTH: 42,
+    getUniformLocation(_program, name) { return name; },
+    disableVertexAttribArray(id) { if (id === 2 || id === 3) stats.transforms.push(["off", id]); },
+    enableVertexAttribArray(id) { if (id === 2 || id === 3) stats.transforms.push(["on", id]); },
+    vertexAttrib4f(...args) { stats.transforms.push(args); },
+    uniform3fv(loc, data, start, length) {
+      assert.equal(loc, "poses[0]");
+      stats.poses.push([...data.subarray(start, start+length)]);
+    },
+    uniform1i(loc, value) { if (loc === "prelit") stats.prelit.push(value); },
     uniform1f(_loc, value) { stats.distances.push(value); },
     cullFace(face) { stats.cull.push(face); },
     drawElementsInstanced(...args) { stats.indexed.push(args); },
@@ -2455,7 +2464,7 @@ test("scene GPU timers are opt-in, nonblocking, tagged and discarded on disjoint
 });
 
 
-async function sharedSceneFixture() {
+async function sharedSceneFixture(version = 3) {
   const runtime = await loadRuntime({ sprites: 1, spriteHandles: [3], spriteUv: [0,0,1,1],
     fullscreenSprite: true, renderContractVersion: 8, renderFlags: 2 });
   const { env, gl, memory } = runtime;
@@ -2464,12 +2473,15 @@ async function sharedSceneFixture() {
   const a = [0,0,0,1,0,0], b = [1,0,0,0,1,0], c = [0,1,0,0,0,1];
   // Same position as A but a different color must remain a separate vertex.
   verts.set([...a,...b,...c,...c,...b,0,0,0,0,1,0]);
-  const frame = new Float32Array(memory.buffer, 944000, 37);
+  const frame = new Float32Array(memory.buffer, 944000, version === 5 ? 41 : 37);
   const publish = (target, size = [640,360], vn = 1, fn = frame.length) =>
     env.stasis_jit_scene3d(target, 0, verts.byteOffset, vn, 0,0, frame.byteOffset, fn, 0,0, ...size);
   frame.set([4, 0,0,0, 0,0,1, 0,0,6,1]);
   assert.equal(publish(0, [1,1], verts.length, 22), 0);
   assert.equal(publish(0, [2,1], verts.length), 0);
+  frame[11] = 8;
+  assert.equal(publish(0, [1,1], verts.length), 0, "geometry uploads have no lighting mode");
+  frame[11] = 0;
   const asset = publish(0, [1,1], verts.length);
   assert.equal(asset, 2);
   assert.deepEqual([...frame.slice(13,15)], [asset,0]);
@@ -2477,16 +2489,37 @@ async function sharedSceneFixture() {
   assert.equal(gpu.framebuffers, 0);
   assert.deepEqual([...gpu.buffers[1]], [0,1,2,2,1,3]);
   frame.fill(0);
-  frame.set([3, 0,0,0, 0,30,10, 2,0,6,0, 3,3, 0,0,0,0,1, 3,3, 1,0,0,0,1, 2,4,asset,0]);
+  const first = version === 5 ? [30,-15] : [], second = version === 5 ? [-60,45] : [];
+  frame.set([version, 0,0,0, 0,30,10, 2,0,6,0,
+    3,3, 0,0,0,0,1,...first, 3,3, 1,0,0,0,1,...second, 2,4,asset,0]);
   return { runtime, gpu, asset, frame, publish };
 }
+
+test("3D singleton runs preserve transforms and switch back to instanced arrays", async () => {
+  const { gpu, frame, publish } = await sharedSceneFixture();
+  frame.set([0,3, 2,-3,4,45,0.5], 11);
+  const target = publish(0);
+  assert.equal(target, 3);
+  const singles = [
+    ["off",2], ["off",3], [2,2,-3,4,1], [3,45,0.5,0,1],
+    ["off",2], ["off",3], [2,1,0,0,1], [3,0,1,0,1],
+  ];
+  assert.deepEqual(gpu.transforms.splice(0), singles);
+  frame[11] = 3;
+  assert.equal(publish(target), target);
+  assert.deepEqual(gpu.transforms.splice(0), [["on",2], ["on",3]]);
+  frame[11] = 0;
+  assert.equal(publish(target), target);
+  assert.deepEqual(gpu.transforms, singles);
+  assert.deepEqual(gpu.indexed.map(call => call[4]), [1,1,2,1,1]);
+});
 
 test("3D indexed geometry is shared across scene targets and reports instance-only updates", async () => {
   const { runtime, gpu, asset, frame, publish } = await sharedSceneFixture();
   const { gl, env } = runtime;
   assert.equal(publish(asset), 0);
   assert.equal(publish(0, undefined, 1, 36), 0);
-  for (const [index, invalid] of [[9,9],[10,1],[25,8],[26,0.001],[26,NaN],[27,65536],[28,1]]) {
+  for (const [index, invalid] of [[9,9],[10,1],[25,16],[25,8.5],[26,0.001],[26,NaN],[27,65536],[28,1]]) {
     const value = frame[index];
     frame[index] = invalid;
     assert.equal(publish(0), 0);
@@ -2511,8 +2544,75 @@ test("3D indexed geometry is shared across scene targets and reports instance-on
   assert.equal(publish(first), 0);
 });
 
-test("direct 3D defers fullscreen replay, copies active inputs and skips color targets", async () => {
-  const { runtime, gpu, frame, publish } = await sharedSceneFixture();
+test("3D prelit shading belongs to the view and resets without another geometry upload", async () => {
+  const { gpu, frame, publish } = await sharedSceneFixture();
+  const target = publish(0);
+  assert.equal(target, 3);
+  frame[25] = 8;
+  assert.equal(publish(target), target);
+  frame[25] = 0;
+  assert.equal(publish(target), target);
+  assert.deepEqual(gpu.prelit, [0,1,0]);
+  assert.equal(gpu.staticUploads, 2);
+});
+
+test("v5 validates pitch and roll, batches shared instances and locates trailing billboards", async () => {
+  const { runtime, gpu, asset, frame: shared } = await sharedSceneFixture(5);
+  const { env, gl, memory, stats } = runtime;
+  const frame = new Float32Array(memory.buffer, shared.byteOffset, 59);
+  const records = [
+    0,3, 1,2,3,30,0.5,45,-15,
+    3,3, 4,5,6,60,2,-30,10,
+    3,3, 7,8,9,90,1,15,20,
+    0,1,2, 3,4, 0,0,1,1,
+  ];
+  frame.set([5, 0,0,0, 0,30,10, 3,1,6,0, ...records, 8,4,asset,0]);
+  const publish = (target, n = frame.length) => env.stasis_jit_scene3d(
+    target, 1, 940000, 1, 0,0, frame.byteOffset, n, 0,0, 640,360);
+  assert.equal(publish(0, frame.length - 1), 0);
+  for (const [index, value] of [[0,6], [18,NaN], [19,Infinity], [35,0], [37,-Infinity], [42,0], [47,16]]) {
+    const previous = frame[index];
+    frame[index] = value;
+    assert.equal(publish(0), 0);
+    frame[index] = previous;
+  }
+  assert.equal(gpu.framebuffers, 0);
+  const pointers = [];
+  gl.vertexAttribPointer = (id, size, type, normalized, stride, offset) => pointers.push([id,size,stride,offset]);
+  assert.equal(publish(0), 3);
+  assert.deepEqual(stats.uploads.at(-1), records.slice(27));
+  assert.deepEqual(gpu.poses, [records.slice(0,9),records.slice(9,27)]);
+  assert.deepEqual(pointers.slice(2,5), [[0,3,36,0],[1,2,36,12],[2,4,36,20]]);
+  assert.deepEqual(gpu.indexed.map(call => call[4]), [1,2]);
+  assert.equal(stats.instances.at(-1), 1);
+  assert.deepEqual([...frame.slice(55)], [4,120,144,3]);
+  assert.equal(gpu.staticUploads, 2);
+});
+
+test("v5 switches between uniform poses, large instance buffers and singleton draws", async () => {
+  const { runtime, gpu, asset, frame: shared } = await sharedSceneFixture(5);
+  const { env, gl, memory } = runtime;
+  const frame = new Float32Array(memory.buffer, shared.byteOffset, 23 + 65*9);
+  const pointers = [];
+  gl.vertexAttribPointer = (id, size, type, normalized, stride, offset) => pointers.push([id,size,stride,offset]);
+  let target = 0;
+  for (const n of [64,65,1,2]) {
+    frame.set([5, 0,0,0, 0,30,10, n,0,6,0]);
+    for (let i = 0; i < n; i++) frame.set([0,3, i,2,3,30,0.5,45,-15],11+i*9);
+    frame.set([8,4,asset,0],11+n*9);
+    target = env.stasis_jit_scene3d(target, 0, 940000,1,0,0,frame.byteOffset,23+n*9,0,0,640,360);
+    assert.equal(target,3);
+    assert.equal(gpu.indexed.at(-1)[4], n);
+    assert.equal(frame[21+n*9],36*n);
+  }
+  assert.deepEqual(gpu.poses.map(run => run.length),[576,18]);
+  assert.deepEqual(pointers.filter(p => p[0] >= 2),[[2,3,36,8],[3,4,36,20]]);
+  assert.ok(gpu.transforms.some(t => t[0] === 3 && t[3] === 45 && t[4] === -15));
+});
+
+for (const version of [3,5]) test(`direct 3D v${version} defers fullscreen replay, copies active inputs and skips color targets`, async () => {
+  const { runtime, gpu, frame, publish } = await sharedSceneFixture(version);
+  const end = frame.length - 12;
   const { gl } = runtime;
   const original = gl.getParameter.bind(gl);
   Object.assign(gl, {
@@ -2523,33 +2623,37 @@ test("direct 3D defers fullscreen replay, copies active inputs and skips color t
     beginQuery() {}, endQuery() {}, deleteQuery() {},
     getQueryParameter: (_q, key) => key === gl.QUERY_RESULT_AVAILABLE ? true : 1250000
   });
-  frame[25] = 7;
+  frame[end] = 15;
   const snapshot = frame.slice();
   assert.equal(publish(0, [320,180]), 0);
   const target = publish(0);
   assert.equal(target, 3);
   assert.equal(gpu.framebuffers, 0);
   assert.equal(gpu.indexed.length, 0);
-  assert.equal(frame[29], -1);
-  assert.deepEqual([...frame.slice(33)], [0,0,0,0]);
-  frame[25] = 2;
+  assert.equal(frame[end+4], -1);
+  assert.deepEqual([...frame.slice(end+8)], [0,0,0,0]);
+  frame[end] = 2;
   assert.equal(publish(target), 0);
   frame.fill(0);
   runtime.frame();
   assert.deepEqual(gpu.indexed, [[gl.TRIANGLES,3,gl.UNSIGNED_INT,12,2]]);
+  const uploads = version === 5 ? gpu.poses : runtime.stats.uploads;
+  assert.ok(uploads.some(upload =>
+    upload.length === end - 11 && upload.every((v,i) => v === snapshot[i+11])));
   assert.equal(gpu.cull[0], gl.BACK);
+  assert.deepEqual(gpu.prelit, [1]);
   assert.deepEqual(gpu.distances, [4]);
   assert.equal(gpu.invalidations, 1);
   assert.equal(gpu.bound, null);
   frame.set(snapshot);
   assert.equal(publish(target), target);
-  assert.deepEqual([...frame.slice(33)], [4,120,56,1]);
-  assert.equal(frame[29], -1);
+  assert.deepEqual([...frame.slice(end+8)], [4,120,version === 5 ? 72 : 56,1]);
+  assert.equal(frame[end+4], -1);
   runtime.frame();
   assert.equal(publish(target), target);
-  assert.deepEqual([...frame.slice(29,33)], [1.25,-1,2,0]);
+  assert.deepEqual([...frame.slice(end+4,end+8)], [1.25,-1,2,0]);
   assert.equal(publish(target), target);
-  assert.deepEqual([...frame.slice(33)], [0,0,0,0]);
+  assert.deepEqual([...frame.slice(end+8)], [0,0,0,0]);
 });
 
 test("3D geometry uses Uint32 index ranges above the original vertex limit", async () => {

@@ -1,0 +1,178 @@
+import "graphics3d.stasis";
+import "math.stasis";
+import "stdlib.stasis";
+
+// Orthographic depth is measured toward the sun, in local mesh units.
+struct ShadowMap3D {
+    depth: f32[262144];
+    // For globes centered on the origin, fade out on the unlit hemisphere.
+    radial_fade: bool;
+    right: f32[3];
+    up: f32[3];
+    sun: f32[3];
+    corners: ShadowPoint3D[3];
+}
+
+struct ShadowPoint3D {
+    u: f32;
+    v: f32;
+    z: f32;
+}
+
+function shadow_project(self: ShadowMap3D, p: ShadowPoint3D, x: f32, y: f32, z: f32): bool {
+    p.u = self.right[0] * x + self.right[1] * y + self.right[2] * z + 255.5;
+    p.v = self.up[0] * x + self.up[1] * y + self.up[2] * z + 255.5;
+    p.z = self.sun[0] * x + self.sun[1] * y + self.sun[2] * z;
+    // Reject non-finite projections and keep edge products within range.
+    return math_abs(p.u) <= 1000000000.0 && math_abs(p.v) <= 1000000000.0 && math_abs(p.z) <= 1000000000.0;
+}
+
+function shadow_raster(self: ShadowMap3D, a: ShadowPoint3D, b: ShadowPoint3D, c: ShadowPoint3D): void {
+    let bu: f32 = b.u - a.u;
+    let bv: f32 = b.v - a.v;
+    let cu: f32 = c.u - a.u;
+    let cv: f32 = c.v - a.v;
+    let area: f32 = bu * cv - bv * cu;
+    if (math_abs(area) < 0.000001) {
+        return;
+    }
+    let x0: i32 = f32_to_i32(math_max(0.0, math_ceil(math_min(a.u, math_min(b.u, c.u)))));
+    let x1: i32 = f32_to_i32(math_min(511.0, math_floor(math_max(a.u, math_max(b.u, c.u)))));
+    let y0: i32 = f32_to_i32(math_max(0.0, math_ceil(math_min(a.v, math_min(b.v, c.v)))));
+    let y1: i32 = f32_to_i32(math_min(511.0, math_floor(math_max(a.v, math_max(b.v, c.v)))));
+    if (x0 > x1 || y0 > y1) {
+        return;
+    }
+    // Two-sided casters. Barycentric coordinates work for either winding.
+    let inv: f32 = 1.0 / area;
+    for (let y: i32 = y0; y <= y1; y += 1) {
+        let dy: f32 = i32_to_f32(y) - a.v;
+        for (let x: i32 = x0; x <= x1; x += 1) {
+            let dx: f32 = i32_to_f32(x) - a.u;
+            let s: f32 =(dx * cv - dy * cu) * inv;
+            let t: f32 =(dy * bu - dx * bv) * inv;
+            if (s >= -0.000001 && t >= -0.000001 && s + t <= 1.000001) {
+                let at: i32 = y * 512 + x;
+                let depth: f32 = a.z + s *(b.z - a.z) + t *(c.z - a.z);
+                if (depth > self.depth[at]) {
+                    self.depth[at] = depth;
+                }
+            }
+        }
+    }
+}
+
+// Samples outside the square stay lit. Compare before averaging.
+function shadow_coverage(self: ShadowMap3D, p: ShadowPoint3D, bias: f32): f32 {
+    if (p.u < -0.5 || p.u >= 511.5 || p.v < -0.5 || p.v >= 511.5) {
+        return 0.0;
+    }
+    let cx: i32 = f32_to_i32(p.u + 0.5);
+    let cy: i32 = f32_to_i32(p.v + 0.5);
+    let covered: i32 = 0;
+    for (let y: i32 = cy - 1; y <= cy + 1; y += 1) {
+        for (let x: i32 = cx - 1; x <= cx + 1; x += 1) {
+            if (x >= 0 && x < 512 && y >= 0 && y < 512 && self.depth[y * 512 + x] > p.z + bias) {
+                covered += 1;
+            }
+        }
+    }
+    return i32_to_f32(covered) / 9.0;
+}
+
+// Bake once into the selected mesh's existing colors before publishing.
+// extent is the half-width about the origin. Bias uses local mesh units.
+function bake_shadows(
+    self: Scene3D<T,
+    M,
+    B>,
+    map: ShadowMap3D,
+    mesh: Mesh3D,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    extent: f32,
+    bias: f32,
+    strength: f32
+): bool {
+    if (
+        self.pending
+        || mesh.first < 0
+        || mesh.first % 3 != 0
+        || mesh.count <= 0
+        || mesh.count % 3 != 0
+        || self.vertex_count < mesh.count
+        || self.vertex_count > T * 3
+        || mesh.first > self.vertex_count - mesh.count
+    ) {
+        return false;
+    }
+    let length: f32 = math_sqrt(dx * dx + dy * dy + dz * dz);
+    if (
+        !(
+            length > 0.0
+            && length <= 1000000000.0
+            && extent > 0.0
+            && extent <= 1000000000.0
+            && bias >= 0.0
+            && bias <= 1000000000.0
+            && strength >= 0.0
+            && strength <= 1.0
+        )
+    ) {
+        return false;
+    }
+    let scale: f32 = 256.0 / extent;
+    map.sun[0] = dx / length;
+    map.sun[1] = dy / length;
+    map.sun[2] = dz / length;
+    let horizontal: f32 = math_sqrt(map.sun[0] * map.sun[0] + map.sun[2] * map.sun[2]);
+    let rx: f32 = 1.0;
+    let rz: f32 = 0.0;
+    if (horizontal > 0.0) {
+        rx = map.sun[2] / horizontal;
+        rz = -map.sun[0] / horizontal;
+    }
+    map.right[0] = rx * scale;
+    map.right[1] = 0.0;
+    map.right[2] = rz * scale;
+    map.up[0] = map.sun[1] * rz * scale;
+    map.up[1] =(map.sun[2] * rx - map.sun[0] * rz) * scale;
+    map.up[2] = -map.sun[1] * rx * scale;
+    for (let j: i32 = 0; j < 262144; j += 1) {
+        map.depth[j] = -2000000000.0;
+    }
+    let a: ShadowPoint3D = map.corners[0];
+    let b: ShadowPoint3D = map.corners[1];
+    let c: ShadowPoint3D = map.corners[2];
+    let end: i32 =(mesh.first + mesh.count) * 6;
+    for (let i: i32 = mesh.first * 6; i < end; i += 18) {
+        if (
+            !map.shadow_project(a, self.vertices[i], self.vertices[i + 1], self.vertices[i + 2])
+            || !map.shadow_project(b, self.vertices[i + 6], self.vertices[i + 7], self.vertices[i + 8])
+            || !map.shadow_project(c, self.vertices[i + 12], self.vertices[i + 13], self.vertices[i + 14])
+        ) {
+            return false;
+        }
+        map.shadow_raster(a, b, c);
+    }
+    for (let i: i32 = mesh.first * 6; i < end; i += 6) {
+        let x: f32 = self.vertices[i];
+        let y: f32 = self.vertices[i + 1];
+        let z: f32 = self.vertices[i + 2];
+        map.shadow_project(a, x, y, z);
+        let weight: f32 = strength;
+        if (map.radial_fade) {
+            let radius: f32 = math_sqrt(x * x + y * y + z * z);
+            weight *= math_clamp(2.0 * a.z / math_max(radius, 0.000001), 0.0, 1.0);
+        }
+        if (weight > 0.0) {
+            let light: f32 = 1.0 - weight * map.shadow_coverage(a, bias);
+            self.vertices[i + 3] *= light;
+            self.vertices[i + 4] *= light;
+            self.vertices[i + 5] *= light;
+        }
+    }
+    self.dirty = true;
+    return true;
+}

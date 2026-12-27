@@ -1,0 +1,80 @@
+import "../../src/stdlib/camera3d.stasis";
+import "../../src/stdlib/model3d.stasis";
+import "../../src/stdlib/graphics3d.stasis";
+import "../../src/stdlib/host_frame.stasis";
+import "../../src/stdlib/math.stasis";
+
+global orbit_camera: Camera3D;
+global orbit_frame: HostFrame;
+global controls: OrbitControls3D;
+global chase: Model3D<12, 4>;
+
+test `orbit wraps heading and limits pitch and lens zoom`(): bool {
+    orbit_camera.yaw = 170.0;
+    orbit_camera.elevation = 60.0;
+    orbit_camera.distance = 10.0;
+    orbit_camera.pixels_per_unit = 50.0;
+    if (!orbit_camera.orbit(25.0, 40.0, 5.0, 75.0) || orbit_camera.yaw != -165.0 || orbit_camera.elevation != 75.0) {
+        return false;
+    }
+    if (orbit_camera.orbit(10.0, 5.0, 40.0, 30.0) || orbit_camera.yaw != -165.0) {
+        return false;
+    }
+    orbit_camera.zoom(2.0, 32.0, 70.0);
+    if (orbit_camera.pixels_per_unit != 70.0 || orbit_camera.zoom(-1.0, 32.0, 70.0)) {
+        return false;
+    }
+    orbit_camera.zoom(0.1, 32.0, 70.0);
+    return orbit_camera.pixels_per_unit == 32.0 && orbit_camera.distance == 10.0;
+}
+
+test `smooth follow halves the gap in one half-life across tick rates`(): bool {
+    chase.reset_model();
+    let source: i32 = chase.add_actor(0.0, 0.0, 0.0);
+    let id: i32 = chase.add_instance(source, 8.0, -6.0, 4.0);
+    chase.camera.focus_on(0.0, 0.0, 0.0);
+    if (!chase.follow_actor(id, 0.2, 0.2) || math_abs(chase.camera.x - 4.0) > 0.001) {
+        return false;
+    }
+    chase.camera.focus_on(0.0, 0.0, 0.0);
+    for (let i: i32 = 0; i < 10; i += 1) {
+        chase.follow_actor(id, 0.02, 0.2);
+    }
+    if (math_abs(chase.camera.y + 3.0) > 0.001 || chase.follow_actor(0, 1.0, 1.0)) {
+        return false;
+    }
+    chase.move_actor(id, 1.0, 2.0, 3.0, 0.0, 1.0);
+    return chase.follow_actor(id, 0.1, 0.0) && chase.camera.z == 3.0;
+}
+
+function orbit_event(x: f32, down: bool, press: bool, release: bool): bool {
+    orbit_frame.pointer_count = 1;
+    orbit_frame.pointers[0].is_down = down;
+    orbit_frame.pointers[0].went_down = press;
+    orbit_frame.pointers[0].went_up = release;
+    orbit_frame.pointers[0].x_logical = x;
+    return controls.update_orbit(orbit_camera, orbit_frame);
+}
+
+test `drag cannot become a tap after returning to its origin or losing capture`(): bool {
+    controls.cancel_orbit();
+    orbit_camera.yaw = 0.0;
+    if (
+        orbit_event(1.0, true, true, false)
+        || orbit_event(41.0, true, false, false)
+        || !controls.dragging
+        || math_abs(orbit_camera.yaw + 14.0) > 0.01
+    ) {
+        return false;
+    }
+    if (orbit_event(1.0, false, false, true) || controls.active) {
+        return false;
+    }
+    orbit_event(20.0, true, true, false);
+    orbit_frame.pointer_count = 0;
+    if (controls.update_orbit(orbit_camera, orbit_frame) || orbit_event(20.0, false, false, true)) {
+        return false;
+    }
+    orbit_event(5.0, true, true, false);
+    return orbit_event(7.0, false, false, true) && orbit_event(10.0, false, true, true) && !controls.active;
+}
