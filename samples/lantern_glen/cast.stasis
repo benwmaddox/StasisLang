@@ -1,0 +1,120 @@
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+
+global cast: Model3D<8192, 128>;
+global hero: i32;
+global lantern: i32;
+global left_boot: i32;
+global right_boot: i32;
+
+function fox_detail(parent: i32, color: i32, x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32): i32 {
+    let part: i32 = cast.add_ball(parent, color, x, y, z, rx, ry, rz);
+    cast.detail(part, 9, 6);
+    return part;
+}
+
+function fox_side(head: i32, side: f32): void {
+    let ink: i32 = rgb3(50, 28, 44);
+    let ear: i32 = cast.add_group(head, side * 0.315, 0.35, -0.04);
+    cast.turn_z(ear, side * -19.0);
+    cast.add_cylinder(ear, rgb3(145, 56, 38), 0.0, 0.0, 0.0, 0.215, 0.024, 0.45);
+    cast.add_cylinder(ear, rgb3(255, 154, 96), 0.0, -0.03, 0.07, 0.137, 0.012, 0.32);
+    cast.add_ball(head, rgb3(255, 234, 184), side * 0.225, -0.132, 0.241, 0.26, 0.151, 0.154);
+    fox_detail(head, ink, side * 0.204, 0.025, 0.382, 0.06, 0.087, 0.043);
+    fox_detail(head, rgb3(255, 255, 237), side * 0.204 - 0.012, 0.052, 0.421, 0.019, 0.022, 0.013);
+    fox_detail(head, rgb3(255, 142, 99), side * 0.316, -0.08, 0.383, 0.061, 0.031, 0.016);
+    let arm: i32 = fox_detail(hero, rgb3(217, 78, 31), side * 0.318, 0.49, 0.024, 0.106, 0.203, 0.12);
+    cast.turn_z(arm, side * 16.0);
+    fox_detail(hero, rgb3(99, 43, 38), side * 0.354, 0.362, 0.082, 0.095, 0.098, 0.114);
+}
+
+function fox_boot(side: f32): i32 {
+    let foot: i32 = cast.add_actor(0.0, 0.0, 0.0);
+    fox_detail(foot, rgb3(83, 43, 47), side * 0.16, 0.128, 0.056, 0.14, 0.132, 0.18);
+    return foot;
+}
+
+function build_fox(): void {
+    left_boot = fox_boot(-1.0);
+    right_boot = fox_boot(1.0);
+    hero = cast.add_actor(0.0, 0.0, 0.0);
+    let fur: i32 = rgb3(255, 115, 32);
+    let cream: i32 = rgb3(255, 238, 196);
+    let tail: i32 = cast.add_group(hero, -0.11, 0.312, -0.198);
+    cast.turn_y(tail, -37.0);
+    cast.turn_x(tail, -64.0);
+    cast.add_ball(tail, fur, 0.0, 0.326, 0.0, 0.199, 0.39, 0.182);
+    cast.add_ball(tail, cream, 0.0, 0.655, 0.0, 0.157, 0.213, 0.154);
+
+    cast.add_ball(hero, fur, 0.0, 0.47, 0.0, 0.343, 0.362, 0.289);
+    cast.add_ball(hero, cream, 0.0, 0.442, 0.173, 0.227, 0.234, 0.141);
+    cast.add_box(hero, rgb3(114, 53, 36), 0.0, 0.521, -0.289, 0.437, 0.369, 0.212);
+    cast.add_box(hero, rgb3(203, 102, 43), 0.0, 0.606, -0.381, 0.457, 0.17, 0.09);
+    fox_detail(hero, rgb3(255, 205, 74), 0.0, 0.532, -0.427, 0.049, 0.055, 0.021);
+    cast.add_ball(hero, rgb3(10, 158, 157), 0.0, 0.706, 0.013, 0.407, 0.158, 0.381);
+    let scarf: i32 = cast.add_group(hero, 0.305, 0.633, 0.268);
+    cast.turn_z(scarf, 29.0);
+    cast.add_box(scarf, rgb3(12, 185, 170), 0.0, -0.097, 0.0, 0.143, 0.326, 0.072);
+    cast.add_box(scarf, rgb3(129, 246, 211), 0.0, -0.204, 0.0, 0.145, 0.04, 0.074);
+    fox_detail(hero, rgb3(255, 212, 68), 0.0, 0.636, 0.36, 0.069, 0.07, 0.05);
+
+    let head: i32 = cast.add_group(hero, 0.0, 1.069, 0.056);
+    cast.turn_x(head, -24.0);
+    cast.add_ball(head, fur, 0.0, 0.0, 0.0, 0.53, 0.406, 0.417);
+    fox_side(head, -1.0);
+    fox_side(head, 1.0);
+    cast.add_ball(head, cream, 0.0, -0.104, 0.39, 0.173, 0.117, 0.136);
+    fox_detail(head, rgb3(53, 29, 43), 0.0, -0.054, 0.516, 0.079, 0.05, 0.042);
+}
+
+function build_lantern(): void {
+    lantern = cast.add_actor(0.0, 0.0, 0.0);
+    let bronze: i32 = rgb3(133, 55, 31);
+    let gold: i32 = rgb3(255, 165, 38);
+    let enamel: i32 = rgb3(40, 65, 83);
+    cast.add_cylinder(lantern, bronze, 0.0, 0.076, 0.0, 0.19, 0.297, 0.137);
+    cast.add_cylinder(lantern, gold, 0.0, 0.15, 0.0, 0.307, 0.307, 0.053);
+    cast.add_ball(lantern, rgb3(255, 211, 50), 0.0, 0.41, 0.0, 0.313, 0.33, 0.313);
+    cast.add_ball(lantern, rgb3(255, 252, 165), 0.0, 0.414, 0.193, 0.19, 0.251, 0.15);
+    for (let i: i32 = 0; i < 4; i += 1) {
+        let post: i32 = cast.add_group(lantern, 0.0, 0.411, 0.0);
+        let angle: f32 = 48.0 + i32_to_f32(i) * 90.0;
+        cast.turn_y(post, angle);
+        cast.add_cylinder(post, bronze, 0.0, 0.0, 0.288, 0.026, 0.026, 0.538);
+    }
+    cast.add_cylinder(lantern, gold, 0.0, 0.666, 0.0, 0.341, 0.341, 0.052);
+    cast.add_cylinder(lantern, enamel, 0.0, 0.748, 0.0, 0.359, 0.102, 0.143);
+    cast.add_cylinder(lantern, gold, 0.0, 0.823, 0.0, 0.11, 0.089, 0.074);
+    cast.add_ring(lantern, gold, 0.0, 0.948, 0.0, 0.111, 0.029);
+}
+
+function build_cast(): bool {
+    cast.reset_model();
+    cast.camera.y = 0.0;
+    cast.camera.yaw = 0.0;
+    cast.camera.elevation = 38.0;
+    cast.camera.pixels_per_unit = 52.0;
+    build_fox();
+    build_lantern();
+    if (!cast.bake()) {
+        return false;
+    }
+    return cast.show_actor(lantern, false);
+}
+
+function pose_hero(x: f32, z: f32, yaw: f32, phase: f32, walking: bool): void {
+    let stride: f32 = 0.0;
+    let lift: f32 = 0.013 * math_sin_degrees(phase);
+    if (walking) {
+        stride = math_sin_degrees(phase);
+        lift = stride * stride * 0.062;
+    }
+    cast.pose_actor(hero, x, lift, z, 0.0, yaw, stride * 3.5, 1.0);
+    let dx: f32 = -math_sin_degrees(yaw) * stride * 0.147;
+    let dz: f32 = math_cos_degrees(yaw) * stride * 0.147;
+    let left: f32 = math_clamp(stride, 0.0, 1.0) * 0.115;
+    let right: f32 = math_clamp(-stride, 0.0, 1.0) * 0.115;
+    cast.pose_actor(left_boot, x + dx, left, z + dz, 0.0, yaw, 0.0, 1.0);
+    cast.pose_actor(right_boot, x - dx, right, z - dz, 0.0, yaw, 0.0, 1.0);
+}

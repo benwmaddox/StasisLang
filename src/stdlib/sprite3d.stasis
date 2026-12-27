@@ -1,0 +1,153 @@
+import "graphics.stasis";
+import "graphics3d.stasis";
+import "surface_cache.stasis";
+
+// A fixed pool of transparent render targets. Geometry stays in a shared
+// MeshAsset. Each slot stores just one instance packet and a sprite handle.
+struct SpriteView3D {
+    scene: Scene3D<0, 1, 0>;
+    first: i32;
+    count: i32;
+    pitch: f32;
+    yaw: f32;
+    roll: f32;
+}
+
+struct SpriteCache3D<N: i32> {
+    budget: SurfaceCache<N>;
+    views: SpriteView3D[N];
+    prelit: bool;
+    cull_backfaces: bool;
+}
+
+// Call once before drawing each frame. A borrowed slot is pinned until then.
+function begin_sprites(self: SpriteCache3D<N>, builds: i32, pixels: i32): void {
+    let generation: i32 = published_sprite_generation();
+    self.budget.start_pass(generation, builds, pixels);
+}
+
+function matches_view(
+    self: SpriteView3D,
+    asset: MeshAsset,
+    mesh: Mesh3D,
+    camera: Camera3D,
+    width: i32,
+    height: i32,
+    pitch: f32,
+    yaw: f32,
+    roll: f32,
+    prelit: bool,
+    cull: bool
+): bool {
+    if (self.scene.asset_low != asset.low || self.scene.asset_high != asset.high || self.first != mesh.first || self.count != mesh.count) {
+        return false;
+    }
+    if (self.scene.view_width != width || self.scene.view_height != height || self.pitch != pitch || self.yaw != yaw || self.roll != roll) {
+        return false;
+    }
+    if (self.scene.prelit != prelit || self.scene.cull_backfaces != cull || self.scene.distance != camera.distance) {
+        return false;
+    }
+    if (self.scene.frame[1] != camera.x || self.scene.frame[2] != camera.y || self.scene.frame[3] != camera.z) {
+        return false;
+    }
+    return self.scene.frame[4] == camera.yaw && self.scene.frame[5] == camera.elevation && self.scene.frame[6] == camera.pixels_per_unit;
+}
+
+function find_sprite_view(
+    self: SpriteCache3D<N>,
+    key: i32,
+    asset: MeshAsset,
+    mesh: Mesh3D,
+    camera: Camera3D,
+    width: i32,
+    height: i32,
+    pitch: f32,
+    yaw: f32,
+    roll: f32
+): i32 {
+    for (let i: i32 = 0; i < N; i += 1) {
+        if (self.budget.slots[i].valid && self.budget.slots[i].key == key) {
+            if (self.views[i].matches_view(asset, mesh, camera, width, height, pitch, yaw, roll, self.prelit, self.cull_backfaces)) {
+                self.budget.surface_touch(i);
+                self.budget.hits += 1;
+                return i;
+            }
+            self.budget.invalidate(key);
+        }
+    }
+    self.budget.misses += 1;
+    return -1;
+}
+
+// Use a distinct key for each pose that should remain resident. Changing a
+// key's view invalidates its mapping, never its already queued draws.
+function capture(
+    self: SpriteCache3D<N>,
+    key: i32,
+    asset: MeshAsset,
+    mesh: Mesh3D,
+    camera: Camera3D,
+    width: i32,
+    height: i32,
+    pitch: f32,
+    yaw: f32,
+    roll: f32
+): i32 {
+    if (!asset.valid() || width <= 0 || height <= 0) {
+        return -1;
+    }
+    if (width > 2147483647 / height) {
+        return -1;
+    }
+    let slot: i32 = self.find_sprite_view(key, asset, mesh, camera, width, height, pitch, yaw, roll);
+    if (slot >= 0) {
+        return slot;
+    }
+    slot = self.budget.reserve(key, width * height);
+    if (slot < 0) {
+        return -1;
+    }
+    let view: SpriteView3D = self.views[slot];
+    view.scene.prelit = self.prelit;
+    view.scene.cull_backfaces = self.cull_backfaces;
+    let ok: bool = view.scene.begin_view(camera, asset, width, height);
+    if (ok) {
+        ok = view.scene.draw_rotated_mesh(mesh, 0.0, 0.0, 0.0, pitch, yaw, roll, 1.0);
+    }
+    if (ok && view.scene.meshes == 1) {
+        ok = view.scene.end_scene(width, height);
+    } else {
+        ok = false;
+    }
+    self.budget.finish(ok);
+    if (!ok) {
+        // The packet no longer describes the old image.
+        if (self.budget.slots[slot].valid) {
+            self.budget.invalidate(self.budget.slots[slot].key);
+        }
+        return -1;
+    }
+    view.first = mesh.first;
+    view.count = mesh.count;
+    view.pitch = pitch;
+    view.yaw = yaw;
+    view.roll = roll;
+    return slot;
+}
+
+function draw_cached(self: SpriteCache3D<N>, slot: i32, x: f32, y: f32): bool {
+    if (slot < 0 || slot >= N || !self.budget.slots[slot].valid || !self.budget.slots[slot].pinned) {
+        return false;
+    }
+    self.views[slot].scene.image.draw(x, y, 255, 0);
+    return true;
+}
+
+function release_sprites(self: SpriteCache3D<N>): void {
+    for (let i: i32 = 0; i < N; i += 1) {
+        let view: SpriteView3D = self.views[i];
+        view.scene.release_scene();
+        self.budget.slots[i].valid = false;
+    }
+}

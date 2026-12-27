@@ -28,6 +28,7 @@ layer of a game and keep the rest of your drawing in 2D.
 | A fixed or tilted view where animated sprites pass behind scenery | [2.5D walkthrough](docs/graphics2_5d.md) with an orthographic camera and depth-tested billboards |
 | A first 3D game | [Star Garden](samples/star_garden/README.md) uses [Model3D](docs/graphics3d.md#make-a-game-with-model3d) for grouped shapes, animated collectibles and pointer picking |
 | Animated characters | The optional [Stasis Animation extension](https://github.com/benwmaddox/StasisAnimation) imports FBX, glTF and GLB animations. Tick-based playback requires a Stasis build with Rig3D. |
+| A woodland adventure | [Lantern Glen](samples/lantern_glen/README.md) combines [cached 3D scenery](docs/graphics3d.md#cache-a-mesh-as-a-sprite), an animated fox and tap-to-walk movement |
 | A rotating model or many copies of a mesh | [3D scenes](docs/graphics3d.md) with shared geometry, instancing and optional perspective |
 
 Try [Beacon Island and Rail Works](samples/hybrid_island/README.md). Press Space

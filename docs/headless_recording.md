@@ -5,6 +5,26 @@ surface. It never opens or focuses a visible window. The requested `--width` and
 `--height` are physical output pixels; the guest's `init_window` remains the
 logical canvas and uses the same fit/letterbox presentation as desktop play.
 
+## Recording 3D scenes
+
+The desktop recorder uses a CPU depth buffer for [Scene3D](graphics3d.md).
+It accepts the same retained geometry, shared mesh assets, actor rotations,
+flat or prelit colors and cutout billboards as a live scene. A direct pass
+becomes a transparent sprite at its logical place in the draw order. Cached
+views remain available across frames. Recording does not require a live
+reload hook.
+
+For example, run these commands from the repository root.
+
+```text
+stasis --workspace samples/lantern_glen prepare
+stasis --workspace samples/lantern_glen record --output glen.png --width 640 --height 720 --fps 60 --frames 3
+```
+
+GPU timer samples are unavailable in software. Check gameplay and composition
+with these captures and measure performance on the target hardware. Pixels
+near triangle edges may vary between CPU and GPU rasterizers.
+
 ## Single screenshot
 
 Use a `.png` output to save the final rendered frame directly:

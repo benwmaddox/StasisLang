@@ -1,0 +1,249 @@
+import "/.stasis_cache/toolchain/src/stdlib/sunlight3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/mesh3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stage3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/graphics3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/graphics.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/host_frame.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/sprite3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/picking3d.stasis";
+import "cast.stasis";
+import "scenery.stasis";
+import "hud.stasis";
+
+struct Light {
+    x: f32;
+    z: f32;
+    taken: bool;
+    screen: ScreenPoint3D;
+}
+
+global live: Scene3D<0, 3, 3>;
+global lamp_detail: Detail3D;
+global fox_cast: CastShadow3D<3>;
+global feet: ScreenPoint3D;
+global casters: i32[3];
+global light_basis: Pose3D;
+global afternoon: bool;
+global light_key: bool;
+global changed_light: bool;
+global lights: Light[3];
+global input: HostFrame;
+global ground: GroundPoint3D;
+global destination: ScreenPoint3D;
+global forest: MeshAsset;
+global actors_asset: MeshAsset;
+global sprites: SpriteCache3D<2>;
+global portrait: Camera3D;
+global player_x: f32;
+global player_z: f32;
+global goal_x: f32;
+global goal_z: f32;
+global facing: f32;
+global phase: f32;
+global walking: bool;
+global collected: i32;
+global home: bool;
+
+function place_light(i: i32, x: f32, z: f32): void {
+    lights[i].x = x;
+    lights[i].z = z;
+    lights[i].taken = false;
+    lights[i].screen.project_point(cast.camera, x, 0.5, z, 640, 720);
+}
+
+function restart(): void {
+    place_light(0, -3.5, 1.0);
+    place_light(1, 3.2, 2.6);
+    place_light(2, -1.4, 6.4);
+    collected = 0;
+    home = false;
+    player_x = 0.0;
+    player_z = 3.6;
+    facing = -14.0;
+    walking = false;
+    pose_hero(player_x, player_z, facing, phase, false);
+}
+
+function walk_to(x: f32, z: f32): void {
+    goal_x = x;
+    goal_z = z;
+    walking = true;
+    facing = math_atan2_degrees(player_x - x, z - player_z);
+    destination.project_point(cast.camera, x, 0.0, z, 640, 720);
+}
+
+function tap(x: f32, y: f32): void {
+    if (home) {
+        restart();
+        return;
+    }
+    for (let i: i32 = 0; i < 3; i += 1) {
+        let dx: f32 = x - lights[i].screen.x;
+        let dy: f32 = y - lights[i].screen.y;
+        if (!lights[i].taken && dx * dx + dy * dy <= 1600.0) {
+            walk_to(lights[i].x, lights[i].z);
+            return;
+        }
+    }
+    if (collected == 3 && x >= 240.0 && x <= 400.0 && y < 312.0) {
+        walk_to(0.0, -2.5);
+    } else if (ground.pick_ground(cast.camera, x, y, 0.0, 640, 720)) {
+        walk_to(math_clamp(ground.x, -4.7, 4.7), math_clamp(ground.z, -2.5, 7.6));
+    }
+}
+
+function advance(): void {
+    if (walking) {
+        let dx: f32 = goal_x - player_x;
+        let dz: f32 = goal_z - player_z;
+        let distance: f32 = math_sqrt(dx * dx + dz * dz);
+        if (distance <= 0.09) {
+            player_x = goal_x;
+            player_z = goal_z;
+            walking = false;
+            facing = -12.0;
+        } else {
+            player_x += 0.09 * dx / distance;
+            player_z += 0.09 * dz / distance;
+        }
+        for (let i: i32 = 0; i < 3; i += 1) {
+            let x: f32 = player_x - lights[i].x;
+            let z: f32 = player_z - lights[i].z;
+            if (!lights[i].taken && x * x + z * z < 0.42) {
+                lights[i].taken = true;
+                collected += 1;
+            }
+        }
+        home = collected == 3 && player_z < -2.2 && player_x * player_x < 0.56;
+        if (home) {
+            walking = false;
+            facing = 0.0;
+        }
+    }
+    phase += 3.0;
+    if (phase >= 360.0) {
+        phase -= 360.0;
+    }
+    pose_hero(player_x, player_z, facing, phase, walking);
+}
+
+function main(): i32 {
+    init_window(640, 720, "Lantern Glen");
+    prepare_hud();
+    if (!build_village() || !build_cast()) {
+        return 1;
+    }
+    casters[0] = hero;
+    casters[1] = left_boot;
+    casters[2] = right_boot;
+    if (!fox_cast.shadow_basis(cast.camera, cast.builder.sun)) {
+        return 1;
+    }
+    live.prelit = true;
+    sprites.prelit = true;
+    portrait.y = 0.5;
+    portrait.elevation = 38.0;
+    portrait.pixels_per_unit = 52.0;
+    restart();
+    return 0;
+}
+
+function tick(): i32 {
+    input.refresh();
+    if (input.quit_requested) {
+        return 1;
+    }
+    for (let i: i32 = 0; i < input.pointer_count; i += 1) {
+        if (input.pointers[i].went_down) {
+            tap(input.pointers[i].x_logical, input.pointers[i].y_logical);
+        }
+    }
+    // A changed sun invalidates only the views that use its lighting.
+    if (input.keys[15] != 0 && !light_key) {
+        afternoon = !afternoon;
+        let dx: f32 = -5.0;
+        if (afternoon) {
+            dx = 7.0;
+        }
+        cast.builder.sun.direction(dx, 9.0, 5.0);
+        village.builder.sun.direction(dx, 9.0, 5.0);
+        if (!cast.relight(light_basis) || !fox_cast.shadow_basis(cast.camera, cast.builder.sun)) {
+            return 1;
+        }
+        if (!village.bake_with_shadows(village_shadows, 14.0, 0.018, 0.32)) {
+            return 1;
+        }
+        // Release GPU handles during render.
+        changed_light = true;
+    }
+    light_key = input.keys[15] != 0;
+    advance();
+    return 0;
+}
+
+function draw_lamp(i: i32, slot: i32): void {
+    let light: Light = lights[i];
+    let angle: f32 = phase + i32_to_f32(i) * 120.0;
+    let x: f32 = light.screen.x;
+    let y: f32 = light.screen.y - 6.0 + 3.0 * math_sin_degrees(angle);
+    glow(x, y, angle);
+    let lift: f32 =(light.screen.y - y) / 52.0;
+    live.draw_cached_billboard(sprites.views[slot], cast.camera, light.x, 0.5, light.z, 80.0 / 52.0, 80.0 / 52.0, lift);
+}
+
+function render(): i32 {
+    clear(0.12, 0.16, 0.25, 1.0);
+    if (changed_light) {
+        forest.release_meshes();
+        actors_asset.release_meshes();
+        sprites.release_sprites();
+        changed_light = false;
+    }
+    if (!forest.valid() && !village.scene.publish_meshes(forest)) {
+        return 1;
+    }
+    let previous: i32 = lamp_detail.level;
+    lamp_detail.choose_detail(80.0, input.display.content_scale, 256);
+    if (previous != lamp_detail.level) {
+        if (!cast.detail_actor(lantern, lamp_detail) || !cast.bake()) {
+            return 1;
+        }
+        actors_asset.release_meshes();
+    }
+    if (!actors_asset.valid() && !cast.scene.publish_meshes(actors_asset)) {
+        return 1;
+    }
+    sprites.begin_sprites(2, 460800 + lamp_detail.pixels * lamp_detail.pixels);
+    let backdrop: i32 = sprites.capture(0, forest, village.nodes[0].mesh, cast.camera, 640, 720, 0.0, 0.0, 0.0);
+    let lamp: i32 = sprites.capture_icon(1, actors_asset, cast.nodes[lantern].mesh, portrait, lamp_detail, 80.0 / 52.0, 0.0);
+    if (!sprites.draw_cached(backdrop, 0.0, 0.0) || lamp < 0) {
+        return 1;
+    }
+    if (walking) {
+        sparkle(destination.x, destination.y, 6.0);
+    }
+    if (fox_cast.cast_shadow(actors_asset, cast.nodes, casters, 3, player_x, 0.0, player_z, 4.0, 192)) {
+        feet.project_point(cast.camera, player_x, 0.0, player_z, 640, 720);
+        fox_cast.draw_shadow(feet.x, feet.y, 208.0, 86);
+    }
+    if (!live.begin_view(cast.camera, actors_asset, 640, 720)) {
+        return 1;
+    }
+    for (let i: i32 = 0; i < 3; i += 1) {
+        let p: ModelNode3D = cast.nodes[casters[i]];
+        live.draw_rotated_mesh(p.mesh, p.x, p.y, p.z, p.pitch, p.yaw, p.roll, p.size);
+    }
+    for (let i: i32 = 0; i < 3; i += 1) {
+        if (!lights[i].taken) {
+            draw_lamp(i, lamp);
+        }
+    }
+    if (!live.end_view()) {
+        return 1;
+    }
+    draw_hud(collected, home, phase);
+    return 0;
+}

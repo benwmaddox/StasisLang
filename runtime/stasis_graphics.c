@@ -8787,6 +8787,12 @@ static SpriteEntry* sprite_fallback_get(void) {
 int stasis_scene3d_prepare(StasisScene3D *s, int target, int atlas) {
     if (!g_renderer || !g_window) return 0;
     s->renderer = g_renderer;
+#ifdef STASIS_SCENE3D_SOFTWARE
+    s->software = g_renderer_is_software != 0;
+    // Replay direct passes as ordinary full-size sprites at the same position
+    // in the command stream. A software renderer has no hardware depth target.
+    if (s->software) s->direct = 0;
+#endif
     const int kind = s->geometry_only ? -2 : s->direct ? -3 : -1;
     if (s->asset) {
         SpriteEntry *owner = sprite_get(s->asset);

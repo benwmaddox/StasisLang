@@ -533,6 +533,70 @@ fn every_supported_windows_game_launch_path_loads_assets_and_renders() {
 }
 
 #[test]
+fn recording_composites_a_cached_scene_without_a_reload_hook() {
+    let root = repository_root();
+    if !std::env::var_os("STASIS_RUNTIME_DLL_PATH")
+        .as_deref()
+        .is_some_and(|path| Path::new(path).is_file())
+        && !root
+            .join("runtime/build/bin/Release/stasis_graphics.dll")
+            .is_file()
+    {
+        eprintln!("Scene3D integration skipped: graphics runtime is unavailable");
+        return;
+    }
+    let test_tree = TestTree(temp_dir("scene_recording"));
+    let project = test_tree.0.join("project");
+    copy_tree(&root.join("samples/windows_launch_smoke"), &project);
+    materialize_toolchain_stdlib(&project);
+    fs::write(
+        project.join("main.stasis"),
+        r#"import "/.stasis_cache/toolchain/src/stdlib/graphics.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/graphics3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+global scene: Scene3D<1, 1, 0>;
+global mesh: Mesh3D;
+global camera: Camera3D;
+function main(): i32 {
+    init_window(320, 180, "Scene recording");
+    camera.pixels_per_unit = 32.0;
+    scene.prelit = true;
+    scene.start_mesh(mesh);
+    scene.triangle(mesh, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+    return 0;
+}
+function tick(): i32 { return 0; }
+function render(): i32 {
+    clear(0.0, 0.0, 1.0, 1.0);
+    if (!scene.image.valid()) {
+        scene.begin_scene(camera);
+        scene.draw_mesh(mesh, 0.0, 0.0, 0.0, 0.0, 1.0);
+        if (!scene.end_scene(80, 80)) { return 1; }
+    }
+    scene.image.draw(120.0, 50.0, 255, 0);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let screenshot = test_tree.0.join("scene.png");
+    let mut command = stasis_command(&project);
+    command.args(["record", "main.stasis", "--output"]);
+    command.arg(&screenshot).args([
+        "--width", "320", "--height", "180", "--fps", "60", "--frames", "3",
+    ]);
+    let result = launch(command, "Scene3D recording");
+    assert!(
+        result.status.success(),
+        "scene recording failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let image = image::open(screenshot).unwrap().to_rgba8();
+    assert_eq!(image.get_pixel(160, 90).0, [255, 0, 0, 255]);
+    assert_eq!(image.get_pixel(124, 54).0, [0, 0, 255, 255]);
+}
+
+#[test]
 fn recording_single_png_matches_final_frame_and_preserves_existing_output() {
     let root = repository_root();
     if !std::env::var_os("STASIS_RUNTIME_DLL_PATH")

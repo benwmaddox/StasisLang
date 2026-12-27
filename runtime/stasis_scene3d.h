@@ -18,6 +18,7 @@ typedef struct StasisScene3D {
     SDL_Texture *geometry_target; // independent owner for immutable mesh buffers
     const uint32_t *indices;
     int unique_count, geometry_only, cull, direct, asset, prelit;
+    bool software;
     float distance; // camera distance, zero for orthographic
     float *stats; // unique vertices, geometry bytes, upload bytes, draw calls
     const float *vertices; // xyz rgb, linear 0..1, CCW outward, Y up
@@ -46,6 +47,7 @@ typedef struct StasisScene3D {
 extern "C" {
 #endif
 bool stasis_scene3d_render(const StasisScene3D *scene);
+bool stasis_scene3d_software(const StasisScene3D *scene);
 #ifdef __cplusplus
 }
 #endif

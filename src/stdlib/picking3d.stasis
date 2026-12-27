@@ -3,6 +3,57 @@ import "graphics3d.stasis";
 import "math.stasis";
 import "stdlib.stasis";
 
+struct GroundPoint3D {
+    x: f32;
+    y: f32;
+    z: f32;
+}
+
+function valid_pick_pixel(camera: Camera3D, px: f32, py: f32, width: i32, height: i32): bool {
+    return px >= 0.0 && py >= 0.0 && px < i32_to_f32(width) && py < i32_to_f32(height) && camera.pixels_per_unit > 0.0 &&(
+        camera.distance == 0.0
+        || camera.distance >= 0.01
+    );
+}
+
+// Intersect the pixel ray with a horizontal world plane, even if the scenery
+// is a cached sprite. A miss leaves the previous destination unchanged.
+function pick_ground(self: GroundPoint3D, camera: Camera3D, px: f32, py: f32, ground_y: f32, width: i32, height: i32): bool {
+    if (!valid_pick_pixel(camera, px, py, width, height)) {
+        return false;
+    }
+    let across: f32 =(px - i32_to_f32(width) * 0.5) / camera.pixels_per_unit;
+    let up: f32 =(i32_to_f32(height) * 0.5 - py) / camera.pixels_per_unit;
+    let ce: f32 = math_cos_degrees(camera.elevation);
+    let se: f32 = math_sin_degrees(camera.elevation);
+    // At shader depth d the vertical offset is ce * up * (1 - d / distance) + se * d.
+    let slope: f32 = se;
+    if (camera.distance > 0.0) {
+        slope -= ce * up / camera.distance;
+    }
+    if (math_abs(slope) < 0.000001) {
+        return false;
+    }
+    let depth: f32 =(ground_y - camera.y - ce * up) / slope;
+    if (camera.distance > 0.0) {
+        let w: f32 = 1.0 - depth / camera.distance;
+        if (w < 0.01) {
+            return false;
+        }
+        across *= w;
+        up *= w;
+    } else if (math_abs(depth) > 4096.0) {
+        return false;
+    }
+    let along: f32 = ce * depth - se * up;
+    let cy: f32 = math_cos_degrees(camera.yaw);
+    let sy: f32 = math_sin_degrees(camera.yaw);
+    self.x = camera.x + cy * across + sy * along;
+    self.y = ground_y;
+    self.z = camera.z - sy * across + cy * along;
+    return true;
+}
+
 // The ray starts on the camera target plane. Its parameter t is negative
 // shader depth, so smaller t wins even when actors use different scales.
 function pick_node_depth(
@@ -110,13 +161,13 @@ function pick_node_depth(
 // Return the closest visible actor, 0 for static scenery, or -1 for a miss.
 // Coordinates and dimensions are logical pixels in the untransformed view.
 function pick_mesh(self: Model3D<T, N>, px: f32, py: f32, width: i32, height: i32): i32 {
+    if (!self.baked || !valid_pick_pixel(self.camera, px, py, width, height)) {
+        return -1;
+    }
     let w: f32 = i32_to_f32(width);
     let h: f32 = i32_to_f32(height);
     let ppu: f32 = self.camera.pixels_per_unit;
     let distance: f32 = self.camera.distance;
-    if (!self.baked || px < 0.0 || py < 0.0 || px >= w || py >= h || ppu <= 0.0 ||(distance != 0.0 && distance < 0.01)) {
-        return -1;
-    }
 
     let cy: f32 = math_cos_degrees(self.camera.yaw);
     let sy: f32 = math_sin_degrees(self.camera.yaw);
