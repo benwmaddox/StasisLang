@@ -1,5 +1,7 @@
 # Public graphics API
 
+For an optional GPU scene drawn as a sprite, see [Mixing 2D and 3D](graphics3d.md).
+
 Application Stasis code imports `stdlib/graphics.stasis`. The supported frame path is:
 
 Public receiver APIs use the action name directly: resource methods are

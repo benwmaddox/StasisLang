@@ -1,0 +1,834 @@
+import "train.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/graphics3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/sdl_scancodes.stasis";
+
+struct FoxPath {
+    x: f32;
+    z: f32;
+    dx: f32;
+    dz: f32;
+}
+
+global paths: FoxPath[500];
+global island: Scene3D<1500, 48, 500>;
+global camera: Camera3D;
+global terrain: Mesh3D;
+global fir: Mesh3D;
+global person: Mesh3D;
+global shoe: Mesh3D;
+global crate: Mesh3D;
+global shade: Mesh3D;
+global current: Mesh3D;
+global casting: bool;
+global overflow: bool;
+global fox: Sprite;
+global ink: i32[768];
+global water: Sprite;
+global sea: i32[32400];
+global input: HostFrame;
+global age: i32;
+global revision: i32;
+global drawn: i32;
+global generation: i32;
+global crowd: bool;
+global space_down: bool;
+global train_mode: bool;
+global fleet: Scene3D<0, 1024, 1024>;
+global train_asset: MeshAsset;
+global selected_train: Mesh3D;
+global adaptive: bool;
+global direct_view: bool;
+global perspective: bool;
+global last_l: bool;
+global last_v: bool;
+global last_p: bool;
+global hud_cost: ascii[64];
+global hud_mode: ascii[48];
+global train_ready: bool;
+global train_side: i32;
+global last_train_key: bool;
+global last_more: bool;
+global last_less: bool;
+global last_bench: bool;
+global sweep: bool;
+global sweep_frame: i32;
+global hud_time: ascii[48];
+global hud_load: ascii[48];
+global average_ms: f32;
+global measured: bool;
+global title_font: i32;
+global label_font: i32;
+
+// Bake sun silhouettes into the retained mesh once. Keep the winding
+// consistent so every projected face receives the same flat light.
+function triangle3d(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cx: f32, cy: f32, cz: f32, r: f32, g: f32, b: f32): void {
+    if (!island.triangle(current, ax, ay, az, bx, by, bz, cx, cy, cz, r, g, b)) {
+        overflow = true;
+    }
+    if (!casting) {
+        return;
+    }
+    let x: f32 = ax + ay * 0.53;
+    let z: f32 = az - ay * 0.27;
+    let u: f32 = bx + by * 0.53;
+    let v: f32 = bz - by * 0.27;
+    let p: f32 = cx + cy * 0.53;
+    let q: f32 = cz - cy * 0.27;
+    if ((v - z) *(p - x) >(u - x) *(q - z)) {
+        if (!island.triangle(current, x, 0.012, z, u, 0.012, v, p, 0.012, q, 0.19, 0.49, 0.34)) {
+            overflow = true;
+        }
+    }
+}
+
+// A pair of polygon rings spans a prism, a tapered trunk, or a roof.
+function solid(x: f32, y: f32, z: f32, base: f32, top: f32, height: f32, sides: i32, angle: f32, r: f32, g: f32, b: f32): void {
+    let h: f32 = y + height;
+    let u: f32 = math_cos_degrees(angle);
+    let v: f32 = math_sin_degrees(angle);
+    for (let k: i32 = 1; k <= sides; k += 1) {
+        let t: f32 = angle + i32_to_f32(k) * 360.0 / i32_to_f32(sides);
+        let p: f32 = math_cos_degrees(t);
+        let q: f32 = math_sin_degrees(t);
+        let ax: f32 = x + u * base;
+        let az: f32 = z + v * base;
+        let bx: f32 = x + p * base;
+        let bz: f32 = z + q * base;
+        let cx: f32 = x + p * top;
+        let cz: f32 = z + q * top;
+        let dx: f32 = x + u * top;
+        let dz: f32 = z + v * top;
+        triangle3d(ax, y, az, dx, h, dz, bx, y, bz, r, g, b);
+        if (top > 0.0) {
+            triangle3d(bx, y, bz, dx, h, dz, cx, h, cz, r, g, b);
+            triangle3d(x, h, z, cx, h, cz, dx, h, dz, r, g, b);
+        }
+        u = p;
+        v = q;
+    }
+}
+
+function pine(x: f32, z: f32, s: f32): void {
+    solid(x, 0.0, z, 0.12, 0.09, s * 0.85, 5, 0.0, 0.54, 0.31, 0.21);
+    solid(x, s * 0.35, z, s * 0.57, 0.0, s * 1.15, 7, 0.0, 0.05, 0.47, 0.38);
+    solid(x, s * 0.86, z, s * 0.42, 0.0, s * 1.04, 7, 0.0, 0.14, 0.67, 0.48);
+}
+
+function cottage(x: f32, z: f32): void {
+    solid(x, 0.0, z, 0.95, 0.95, 0.98, 4, 45.0, 1.0, 0.84, 0.56);
+    solid(x, 0.97, z, 1.19, 0.0, 0.90, 4, 45.0, 0.97, 0.28, 0.16);
+    solid(x + 0.38, 1.18, z - 0.32, 0.17, 0.17, 0.65, 4, 45.0, 0.42, 0.30, 0.32);
+    solid(x, 0.0, z + 0.67, 0.24, 0.24, 0.67, 4, 45.0, 0.16, 0.24, 0.31);
+    solid(x + 0.67, 0.38, z, 0.21, 0.21, 0.31, 4, 45.0, 0.12, 0.42, 0.50);
+}
+
+function beacon(x: f32, z: f32): void {
+    for (let i: i32 = 0; i < 5; i += 1) {
+        let n: f32 = i32_to_f32(i);
+        let stripe: f32 = i32_to_f32(i % 2);
+        solid(x, n * 0.55, z, 0.67 - n * 0.057, 0.613 - n * 0.057, 0.55, 12, 0.0, 1.0, 0.94 - stripe * 0.70, 0.79 - stripe * 0.62);
+    }
+    solid(x, 2.75, z, 0.61, 0.61, 0.17, 12, 0.0, 0.18, 0.26, 0.34);
+    solid(x, 2.92, z, 0.36, 0.36, 0.49, 8, 0.0, 1.0, 0.81, 0.19);
+    solid(x, 3.41, z, 0.58, 0.0, 0.54, 8, 0.0, 0.97, 0.24, 0.15);
+}
+
+// Only the exposed shoreline needs walls. The soil under grass has no visible lid.
+function shore(ax: f32, az: f32, bx: f32, bz: f32, tone: f32): void {
+    triangle3d(ax, -0.74, az, ax, -0.14, az, bx, -0.74, bz, 0.90, 0.66, 0.40);
+    triangle3d(bx, -0.74, bz, ax, -0.14, az, bx, -0.14, bz, 0.90, 0.66, 0.40);
+    triangle3d(ax, -0.14, az, ax, 0.0, az, bx, -0.14, bz, 0.47 + tone, 0.77 + tone, 0.39 + tone);
+    triangle3d(bx, -0.14, bz, ax, 0.0, az, bx, 0.0, bz, 0.47 + tone, 0.77 + tone, 0.39 + tone);
+}
+
+function land(i: i32, j: i32): bool {
+    return i * i + j * j <= 22;
+}
+
+function ground(): void {
+    for (let i: i32 = -4; i <= 4; i += 1) {
+        for (let j: i32 = -4; j <= 4; j += 1) {
+            if (land(i, j)) {
+                let x: f32 = i32_to_f32(i);
+                let z: f32 = i32_to_f32(j);
+                let tone: f32 = i32_to_f32((i * 13 + j * 17 + 200) % 5) * 0.017;
+                let l: f32 = x - 0.5;
+                let r: f32 = x + 0.5;
+                let n: f32 = z - 0.5;
+                let f: f32 = z + 0.5;
+                triangle3d(l, 0.0, n, l, 0.0, f, r, 0.0, n, 0.47 + tone, 0.77 + tone, 0.39 + tone);
+                triangle3d(r, 0.0, n, l, 0.0, f, r, 0.0, f, 0.47 + tone, 0.77 + tone, 0.39 + tone);
+                if (!land(i + 1, j)) {
+                    shore(r, n, r, f, tone);
+                }
+                if (!land(i - 1, j)) {
+                    shore(l, f, l, n, tone);
+                }
+                if (!land(i, j + 1)) {
+                    shore(r, f, l, f, tone);
+                }
+                if (!land(i, j - 1)) {
+                    shore(l, n, r, n, tone);
+                }
+            }
+        }
+    }
+}
+
+function boot(px: f32, pz: f32): void {
+    solid(px, 0.02, pz, 0.13, 0.13, 0.29, 4, 45.0, 0.1, 0.16, 0.29);
+}
+
+function body(px: f32, pz: f32): void {
+    solid(px, 0.22, pz, 0.32, 0.23, 0.49, 8, 0.0, 0.09, 0.36, 0.95);
+    solid(px, 0.71, pz, 0.25, 0.25, 0.34, 8, 0.0, 1.0, 0.75, 0.48);
+    solid(px, 0.98, pz, 0.36, 0.31, 0.12, 8, 0.0, 1.0, 0.66, 0.05);
+    solid(px, 1.10, pz, 0.27, 0.20, 0.18, 8, 0.0, 1.0, 0.77, 0.09);
+}
+
+struct GameState {
+    yaw: f32;
+    elevation: f32;
+    x: f32;
+    z: f32;
+    spin: f32;
+    stride: f32;
+}
+
+global game: GameState;
+
+function reset_view(): void {
+    game.yaw = 12.0;
+    game.elevation = 26.0;
+    game.x = 0.85;
+    game.spin = 0.0;
+    game.z = 2.0;
+}
+
+function walk(dx: f32, dz: f32): void {
+    let co: f32 = math_cos_degrees(game.yaw);
+    let si: f32 = math_sin_degrees(game.yaw);
+    let x: f32 = game.x + dx * co + dz * si;
+    let z: f32 = game.z + dz * co - dx * si;
+    if (x * x + z * z <= 16.0) {
+        game.x = x;
+        game.z = z;
+    }
+    game.stride = 0.0;
+    if (dx != 0.0 || dz != 0.0) {
+        game.stride = 0.12 * math_sin_degrees(game.spin * 6.0);
+    }
+}
+
+// Raised pixel inlays on all four faces of the turning crate.
+function build_crate(): void {
+    solid(0.0, 0.0, 0.0, 0.55, 0.55, 0.78, 4, 45.0, 1.0, 0.57, 0.12);
+    for (let face: i32 = 0; face < 4; face += 1) {
+        let a: f32 = i32_to_f32(face) * 90.0;
+        let c: f32 = math_cos_degrees(a);
+        let d: f32 = math_sin_degrees(a);
+        for (let j: i32 = 0; j < 8; j += 1) {
+            for (let i: i32 = 0; i < 8; i += 1) {
+                let edge: bool = i == 0 || j == 0 || i == 7 || j == 7;
+                if (edge || i == j || i + j == 7) {
+                    let x: f32 =(i32_to_f32(i) - 4.0) * 0.0975;
+                    let y: f32 = i32_to_f32(j) * 0.0975;
+                    let u: f32 = x * c - 0.397 * d;
+                    let v: f32 = x * d + 0.397 * c;
+                    let p: f32 = u + 0.0975 * c;
+                    let q: f32 = v + 0.0975 * d;
+                    let h: f32 = y + 0.0975;
+                    let r: f32 = 1.0;
+                    let g: f32 = 0.91;
+                    let b: f32 = 0.45;
+                    if (edge) {
+                        r = 0.64;
+                        g = 0.28;
+                        b = 0.08;
+                    }
+                    triangle3d(u, y, v, p, y, q, u, h, v, r, g, b);
+                    triangle3d(p, y, q, p, h, q, u, h, v, r, g, b);
+                }
+            }
+        }
+    }
+}
+
+function build_island(): bool {
+    overflow = false;
+    island.clear_meshes();
+    casting = false;
+    island.start_mesh(current);
+    ground();
+    casting = true;
+    cottage(-1.7, 0.7);
+    cottage(2.0, -0.8);
+    beacon(-0.95, -2.55);
+    solid(0.0, 0.0, 0.0, 0.56, 0.0, 0.95, 4, 45.0, 0.125, 0.75, 0.625);
+    terrain = current;
+    island.start_mesh(current);
+    pine(0.0, 0.0, 1.0);
+    fir = current;
+    island.start_mesh(current);
+    body(0.0, 0.0);
+    person = current;
+    casting = false;
+    island.start_mesh(current);
+    boot(0.0, 0.0);
+    shoe = current;
+    island.start_mesh(current);
+    build_crate();
+    crate = current;
+    island.start_mesh(current);
+    triangle3d(-0.39, 0.015, -0.39, -0.39, 0.015, 0.39, 0.39, 0.015, -0.39, 0.19, 0.49, 0.34);
+    triangle3d(0.39, 0.015, -0.39, -0.39, 0.015, 0.39, 0.39, 0.015, 0.39, 0.19, 0.49, 0.34);
+    shade = current;
+    return !overflow;
+}
+
+function prepare_crowd(): void {
+    for (let k: i32 = 0; k < 500; k += 1) {
+        let a: f32 = i32_to_f32((k * 13751) % 36000) * 0.01;
+        let radius: f32 = 4.25 * math_sqrt(i32_to_f32((k * 313 + 51) % 503) / 503.0);
+        let c: f32 = math_cos_degrees(a);
+        let d: f32 = math_sin_degrees(a);
+        paths[k].x = radius * c;
+        paths[k].z = radius * d;
+        paths[k].dx = 0.13 * c;
+        paths[k].dz = 0.13 * d;
+    }
+}
+
+// The atlas contains two 24 by 16 poses. Shift the paws and tail for the second pose.
+function fox_row(y: i32, row: string): void {
+    for (let x: i32 = 0; x < 24; x += 1) {
+        let color: i32 = 0;
+        if (row[x] == 107) {
+            color = sprite_tint(64, 34, 54, 255);
+        }
+        if (row[x] == 111) {
+            color = sprite_tint(255, 112, 41, 255);
+        }
+        if (row[x] == 114) {
+            color = sprite_tint(203, 56, 38, 255);
+        }
+        if (row[x] == 121) {
+            color = sprite_tint(255, 175, 70, 255);
+        }
+        if (row[x] == 119) {
+            color = sprite_tint(255, 243, 206, 255);
+        }
+        if (color != 0) {
+            ink[y * 48 + x] = color;
+            let dx: i32 = 0;
+            let dy: i32 = 0;
+            if (y >= 13) {
+                dx = 1;
+                if (x < 11) {
+                    dx = 2;
+                }
+            }
+            if (x < 6 && y < 10) {
+                dy = -1;
+            }
+            ink[(y + dy) * 48 + 24 + x + dx] = color;
+        }
+    }
+}
+
+function publish_art(): bool {
+    for (let i: i32 = 0; i < 768; i += 1) {
+        ink[i] = 0;
+    }
+    fox_row(0, ".............k.....k....");
+    fox_row(1, ".............kk...kk....");
+    fox_row(2, "............kork.kork...");
+    fox_row(3, "............kooooorok...");
+    fox_row(4, "..kk........koooooook...");
+    fox_row(5, ".kwwk......kooyoooyook..");
+    fox_row(6, ".kwwwkk....kooykoookok..");
+    fox_row(7, ".kwwyookkkkkoowkoowwkkk.");
+    fox_row(8, "..kyooooooookwwwwwwwkk..");
+    fox_row(9, "...krooyyyyyowwwwwwk....");
+    fox_row(10, "....kkroooooyywwwkk.....");
+    fox_row(11, "......kroorooowwk.......");
+    fox_row(12, ".......krkkkkkrk........");
+    fox_row(13, ".......kk....kk.........");
+    fox_row(14, "......kk.....kk.........");
+    fox_row(15, "........................");
+
+    if (!fox.publish_rgba(ink, 0, 48, 16)) {
+        return false;
+    }
+    for (let y: i32 = 0; y < 135; y += 1) {
+        let color: i32 = sprite_tint(12, 51 + y * 71 / 135, 82 + y * 69 / 135, 255);
+        for (let x: i32 = 0; x < 240; x += 1) {
+            sea[y * 240 + x] = color;
+        }
+    }
+    for (let i: i32 = 0; i < 115; i += 1) {
+        let u: i32 =(i * 173 + 7) % 235;
+        let v: i32 = 20 +(i * 79 + 31) % 102;
+        for (let j: i32 = 0; j < 2 + i % 4; j += 1) {
+            sea[v * 240 + u + j] = sprite_tint(38, 87 + v * 71 / 135, 117 + v * 69 / 135, 255);
+        }
+    }
+    if (!water.publish_rgba(sea, 0, 240, 135)) {
+        return false;
+    }
+    generation = published_sprite_generation();
+    return true;
+}
+
+function main(): i32 {
+    init_window(960, 540, "Beacon Island");
+    title_font = load_font("assets/ui.ttf", 28);
+    label_font = load_font("assets/ui.ttf", 16);
+    reset_view();
+    prepare_crowd();
+    revision = 1;
+    train_side = 1;
+    island.profile = true;
+    fleet.profile = true;
+    adaptive = true;
+    direct_view = false;
+    sweep = false;
+    reset_meter();
+    if (!build_island()) {
+        return 1;
+    }
+    return 0;
+}
+
+function on_code_swap(): void {
+    train_ready = false;
+    reset_meter();
+    build_island();
+    prepare_crowd();
+    generation = -1;
+    revision += 1;
+}
+
+function tick(): i32 {
+    input.refresh_without_input();
+    if (input.quit_requested || host_key_is_down(SCANCODE.ESCAPE)) {
+        return 1;
+    }
+    let bench: bool = host_key_is_down(SCANCODE.B);
+    if (bench && !last_bench) {
+        sweep = !sweep;
+        sweep_frame = 0;
+        age = 0;
+        reset_view();
+        reset_meter();
+    }
+    last_bench = bench;
+    if (sweep) {
+        return 0;
+    }
+    let l: bool = host_key_is_down(SCANCODE.L);
+    let v: bool = host_key_is_down(SCANCODE.V);
+    let p: bool = host_key_is_down(SCANCODE.P);
+    if (train_mode &&((l && !last_l) ||(v && !last_v) ||(p && !last_p))) {
+        if (l && !last_l) {
+            adaptive = !adaptive;
+        }
+        if (v && !last_v) {
+            direct_view = !direct_view;
+        }
+        if (p && !last_p) {
+            perspective = !perspective;
+        }
+        age = 0;
+        reset_meter();
+    }
+    last_l = l;
+    last_v = v;
+    last_p = p;
+    let train_key: bool = host_key_is_down(SCANCODE.T);
+    let more: bool = host_key_is_down(SCANCODE.E);
+    let less: bool = host_key_is_down(SCANCODE.Q);
+    if (train_key && !last_train_key) {
+        train_mode = !train_mode;
+        age = 0;
+        reset_meter();
+    }
+    if (train_mode &&((more && !last_more) ||(less && !last_less))) {
+        if (more && train_side < 32) {
+            train_side *= 2;
+            if (train_side > 32) {
+                train_side = 32;
+            }
+        }
+        if (less && train_side > 1) {
+            train_side /= 2;
+        }
+        age = 0;
+        reset_meter();
+    }
+    last_train_key = train_key;
+    last_more = more;
+    last_less = less;
+    let before: f32 = game.yaw;
+    let tilt: f32 = game.elevation;
+    let dx: f32 = 0.0;
+    let dz: f32 = 0.0;
+    if (host_key_is_down(SCANCODE.LEFT)) {
+        game.yaw -= 1.3;
+    }
+    if (host_key_is_down(SCANCODE.RIGHT) || host_pointer_is_down(0)) {
+        game.yaw += 1.3;
+    }
+    if (host_key_is_down(SCANCODE.UP)) {
+        game.elevation += 0.7;
+    }
+    if (host_key_is_down(SCANCODE.DOWN)) {
+        game.elevation -= 0.7;
+    }
+    game.elevation = math_clamp(game.elevation, 18.0, 54.0);
+    game.yaw = math_wrap_degrees(game.yaw);
+    if (host_key_is_down(SCANCODE.A)) {
+        dx -= 0.058;
+    }
+    if (host_key_is_down(SCANCODE.D)) {
+        dx += 0.058;
+    }
+    if (host_key_is_down(SCANCODE.W)) {
+        dz -= 0.058;
+    }
+    if (host_key_is_down(SCANCODE.S)) {
+        dz += 0.058;
+    }
+
+    let space: bool = host_key_is_down(SCANCODE.SPACE);
+    if (space && !space_down && !train_mode) {
+        reset_meter();
+        crowd = !crowd;
+        age = 0;
+    }
+    space_down = space;
+    if (dx != 0.0 || dz != 0.0 || before != game.yaw || tilt != game.elevation) {
+        age = 0;
+    }
+    if (host_key_is_down(SCANCODE.R)) {
+        reset_view();
+        train_side = 1;
+        reset_meter();
+        age = 0;
+    }
+    walk(dx, dz);
+    if (age < 180) {
+        game.spin = math_wrap_degrees(game.spin + 1.7);
+        if (age < 30 || age % 2 == 0) {
+            revision += 1;
+        }
+        age += 1;
+    }
+    return 0;
+}
+
+function draw_fox(source: Sprite, x: f32, z: f32, size: f32, pose: i32, left: bool): bool {
+    let u: f32 = i32_to_f32(pose % 2) * 0.5;
+    let v: f32 = u + 0.5;
+    if (left) {
+        v = u;
+        u += 0.5;
+    }
+    let sheet: SpriteRef = source.reference();
+    let height: f32 = size * 0.6667;
+    return island.draw_billboard(sheet, x, 0.035, z, size, height, u, 0.0, v, 1.0);
+}
+
+function update_scene(): bool {
+    camera.yaw = game.yaw;
+    camera.elevation = game.elevation;
+    camera.distance = 0.0;
+    camera.y = 0.63;
+    camera.pixels_per_unit = math_clamp(213.0 /(5.16 * math_sin_degrees(game.elevation) + 1.37 * math_cos_degrees(game.elevation)), 36.0, 57.0);
+    island.begin_scene(camera);
+    island.draw_mesh(terrain, 0.0, 0.0, 0.0, 0.0, 1.0);
+    island.draw_mesh(fir, -3.0, 0.0, -1.4, 0.0, 1.12);
+    island.draw_mesh(fir, -3.6, 0.0, 0.1, 0.0, 0.86);
+    island.draw_mesh(fir, -2.7, 0.0, 2.5, 0.0, 0.76);
+    island.draw_mesh(fir, 2.32, 0.0, -2.72, 0.0, 1.02);
+    island.draw_mesh(fir, 3.18, 0.0, 0.5, 0.0, 1.27);
+    island.draw_mesh(fir, 1.84, 0.0, 3.44, 0.0, 0.77);
+
+    let lift: f32 = 0.66 + 0.13 * math_sin_degrees(game.spin);
+    island.draw_mesh(shade, 2.4 + lift * 0.53, 0.0, 1.8 - lift * 0.27, game.spin + 24.0, 1.0);
+    island.draw_mesh(crate, 2.4, lift, 1.8, game.spin + 24.0, 1.0);
+    island.draw_mesh(person, game.x, 0.0, game.z, 0.0, 1.0);
+    island.draw_mesh(shoe, game.x - 0.13, 0.0, game.z + game.stride, 0.0, 1.0);
+    island.draw_mesh(shoe, game.x + 0.13, 0.0, game.z - game.stride, 0.0, 1.0);
+
+    if (crowd) {
+        let c: f32 = math_cos_degrees(game.spin);
+        let d: f32 = math_sin_degrees(game.spin);
+        for (let k: i32 = 0; k < 500; k += 1) {
+            let x: f32 = paths[k].x + c * paths[k].dx - d * paths[k].dz;
+            let z: f32 = paths[k].z + d * paths[k].dx + c * paths[k].dz;
+            if (!draw_fox(fox, x, z, 0.34, revision / 6 + k, k % 3 == 0)) {
+                return false;
+            }
+        }
+    } else {
+        let x: f32 = -1.25 + 0.82 * math_sin_degrees(game.spin);
+        let z: f32 = 2.32 + 0.23 * math_cos_degrees(game.spin);
+        let left: bool = math_cos_degrees(game.spin) * math_cos_degrees(game.yaw) < 0.0;
+        if (!draw_fox(fox, x, z, 1.08, revision / 6, left)) {
+            return false;
+        }
+    }
+    return island.end_scene(960, 540);
+}
+
+function reset_meter(): void {
+    measured = false;
+    clear(hud_time);
+    append(hud_time, "GPU -- ms");
+}
+
+function meter(ms: f32): void {
+    if (!measured) {
+        average_ms = ms;
+        measured = true;
+    } else {
+        average_ms += 0.125 *(ms - average_ms);
+    }
+    clear(hud_time);
+    append(hud_time, "GPU ");
+    append_f32_fixed(hud_time, average_ms, 3);
+    append(hud_time, " ms");
+}
+
+// Drive the same camera path by submission index, independent of tick rate.
+// The first 20 submissions of each 120-frame stage are warm-up.
+function benchmark_step(): void {
+    let stage: i32 = sweep_frame / 120;
+    let frame: i32 = sweep_frame % 120;
+    if (stage >= 14) {
+        if (direct_view) {
+            revision += 1;
+        }
+        sweep = false;
+        age = 180;
+        return;
+    }
+    if (frame == 0) {
+        reset_meter();
+        train_mode = stage >= 2;
+        crowd = stage == 1;
+        train_side = 1;
+        if (stage == 3) {
+            train_side = 2;
+        }
+        if (stage == 4) {
+            train_side = 4;
+        }
+        if (stage == 5) {
+            train_side = 5;
+        }
+        if (stage == 6) {
+            train_side = 8;
+        }
+        if (stage == 7) {
+            train_side = 12;
+        }
+        if (stage == 8) {
+            train_side = 16;
+        }
+        if (stage == 9) {
+            train_side = 24;
+        }
+        if (stage == 10) {
+            train_side = 28;
+        }
+        if (stage == 11) {
+            train_side = 30;
+        }
+        if (stage == 12) {
+            train_side = 31;
+        }
+        if (stage == 13) {
+            train_side = 32;
+        }
+    }
+    game.spin = i32_to_f32(frame) * 3.0;
+    game.yaw = 12.0 + 16.0 * math_sin_degrees(game.spin);
+    game.elevation = 26.0;
+    revision += 1;
+    sweep_frame += 1;
+}
+
+// At a fixed orthographic scale the whole grid can share a single range.
+// Pick one per group so adjacent instances stay in one draw.
+function train_detail(pixels: f32): i32 {
+    if (pixels >= 300.0) {
+        return 0;
+    }
+    if (pixels >= 100.0) {
+        return 1;
+    }
+    if (pixels >= 40.0) {
+        return 2;
+    }
+    return 3;
+}
+
+function update_trains(): bool {
+    if (!train_ready || !train_asset.valid()) {
+        if (!train_ready && !build_train()) {
+            return false;
+        }
+        if (!train_scene.publish_meshes(train_asset)) {
+            return false;
+        }
+        train_ready = true;
+    }
+    let side: f32 = i32_to_f32(train_side);
+    camera.x = 0.0;
+    camera.y = 1.17;
+    camera.z = 0.0;
+    camera.yaw = game.yaw + 15.0;
+    camera.elevation = game.elevation - 7.0;
+    camera.pixels_per_unit = 118.0;
+    camera.distance = 0.0;
+    if (perspective && !sweep) {
+        camera.distance = 10.0 * side;
+    }
+    if (train_side > 1) {
+        camera.pixels_per_unit = 140.0 / side;
+        camera.elevation = game.elevation + 5.0;
+    }
+    fleet.cull_backfaces = true;
+    if (!fleet.begin_view(camera, train_asset, 960, 540)) {
+        return false;
+    }
+    selected_train = train_model;
+    if (adaptive) {
+        let level: i32 = train_detail(4.2 * camera.pixels_per_unit);
+        if (level == 1) {
+            selected_train = train_medium;
+        }
+        if (level == 2) {
+            selected_train = train_low;
+        }
+        if (level == 3) {
+            selected_train = train_tiny;
+        }
+    }
+    for (let i: i32 = 0; i < train_side * train_side; i += 1) {
+        let x: f32 =(i32_to_f32(i % train_side) -(side - 1.0) * 0.5) * 4.65;
+        let z: f32 =(i32_to_f32(i / train_side) -(side - 1.0) * 0.5) * 3.4;
+        if (!fleet.draw_mesh(selected_train, x, 0.0, z, 0.0, 1.0)) {
+            return false;
+        }
+    }
+    // Revert to a reusable texture when interaction slows.
+    if (direct_view &&(sweep || age < 30)) {
+        if (!fleet.end_view()) {
+            return false;
+        }
+    } else {
+        if (!fleet.end_scene(960, 540)) {
+            return false;
+        }
+    }
+    if (fleet.sample_ready && fleet.sampled_triangles == fleet.triangles) {
+        meter(fleet.gpu_ms);
+    }
+    clear(hud_load);
+    append_i32(hud_load, fleet.triangles);
+    append(hud_load, " TRI");
+    clear(hud_cost);
+    append_i32(hud_cost, fleet.draw_calls);
+    append(hud_cost, " DRAW  ");
+    append_i32(hud_cost, fleet.uploaded_bytes);
+    append(hud_cost, " B  ");
+    append_i32(hud_cost, fleet.culled);
+    append(hud_cost, " CULLED");
+    clear(hud_mode);
+    if (adaptive) {
+        append(hud_mode, "AUTO");
+    } else {
+        append(hud_mode, "FULL");
+    }
+    if (fleet.was_direct) {
+        append(hud_mode, " / VIEW");
+    } else {
+        append(hud_mode, " / CACHE");
+    }
+    return true;
+}
+
+function render(): i32 {
+    if (sweep) {
+        benchmark_step();
+    }
+    clear(0.04, 0.18, 0.30, 1.0);
+    if (!fox.valid() || generation != published_sprite_generation()) {
+        if (!publish_art()) {
+            return 1;
+        }
+        drawn = -1;
+    }
+    let updating: bool = drawn != revision;
+    if (train_mode) {
+        // A quiet drafting grid keeps small details legible at the default scale.
+        for (let k: i32 = 0; k < 24; k += 1) {
+            let pos: f32 = i32_to_f32(k) * 40.0;
+            fill_rect(pos, 0.0, 1.0, 488.0, 0.08, 0.24, 0.36, 1.0);
+            if (k < 13) {
+                fill_rect(0.0, pos, 960.0, 1.0, 0.08, 0.24, 0.36, 1.0);
+            }
+        }
+    }
+    if (updating) {
+        if (train_mode) {
+            if (!update_trains()) {
+                return 1;
+            }
+        } else {
+            if (!update_scene()) {
+                return 1;
+            }
+            if (island.sample_ready && island.sampled_billboards == island.billboards) {
+                meter(island.gpu_ms);
+            }
+            clear(hud_load);
+            if (crowd) {
+                append(hud_load, "500 FOXES");
+            } else {
+                append(hud_load, "1 FOX");
+            }
+        }
+        drawn = revision;
+    }
+    if (train_mode) {
+        if (!fleet.was_direct || !updating) {
+            fleet.image.draw(0.0, 0.0, 255, 0);
+        }
+        draw_text(label_font, hud_cost, 30.0, 455.0, 0.54, 0.90, 0.92, 1.0);
+        draw_text(title_font, "Rail Works", 47.0, 21.0, 1.0, 0.98, 0.88, 1.0);
+        draw_text(label_font, hud_mode, 48.0, 55.0, 0.54, 0.90, 0.92, 1.0);
+    } else {
+        water.draw_styled(0.0, 0.0, 960.0, 540.0, 0.0, false, false, -1);
+        island.image.draw(0.0, 0.0, 255, 0);
+        draw_text(title_font, "Beacon Island", 47.0, 21.0, 1.0, 0.98, 0.88, 1.0);
+        draw_text(label_font, "STASIS   /   3D", 48.0, 55.0, 0.54, 0.90, 0.92, 1.0);
+    }
+    fill_rect(30.0, 28.0, 5.0, 47.0, 1.0, 0.69, 0.20, 1.0);
+    draw_text(label_font, hud_time, 692.0, 21.0, 0.54, 0.90, 0.92, 1.0);
+    draw_text(label_font, hud_load, 692.0, 55.0, 1.0, 0.78, 0.35, 1.0);
+    fill_rect(0.0, 488.0, 960.0, 52.0, 0.04, 0.15, 0.23, 1.0);
+    if (sweep) {
+        draw_text(label_font, "GPU SWEEP    /    B Stop", 28.0, 503.0, 1.0, 0.97, 0.84, 1.0);
+    } else if (train_mode) {
+        draw_text(label_font, "Q/E Load  L Detail  V View  P Lens  T Island  B Sweep", 28.0, 503.0, 1.0, 0.97, 0.84, 1.0);
+    } else {
+        draw_text(label_font, "WASD Move  Arrows Orbit  Space Crowd  T Train  B Sweep", 28.0, 503.0, 1.0, 0.97, 0.84, 1.0);
+    }
+    return 0;
+}

@@ -2274,7 +2274,13 @@ impl Expansion {
             return Ok(true);
         }
 
-        Ok(same_type_name(pattern, actual))
+        // Caller paths can already carry a module-owned struct's generated name.
+        // Resolve the parameter in the template's module before comparing it.
+        Ok(same_type_name(pattern, actual)
+            || same_type_name(
+                &self.materialize_type_readonly(pattern, environment)?,
+                actual,
+            ))
     }
 
     fn source_without_templates(&self, file_index: usize, source: &str) -> Result<String, String> {
@@ -3895,12 +3901,23 @@ impl Expansion {
                     visible.contains(&self.files[*candidate_file].path)
                 }
             })
-            .any(|(_, _, parameter_types)| {
+            .any(|(candidate_file, _, parameter_types)| {
                 parameter_types.len() == actual_types.len()
                     && parameter_types
                         .iter()
                         .zip(actual_types)
-                        .all(|(parameter, actual)| ordinary_types_compatible(parameter, actual))
+                        .all(|(parameter, actual)| {
+                            ordinary_types_compatible(parameter, actual)
+                                || (actual.starts_with("__module_type_")
+                                    && self
+                                        .materialize_type_readonly(
+                                            parameter,
+                                            &self.environment_for_file(*candidate_file),
+                                        )
+                                        .is_ok_and(|resolved| {
+                                            ordinary_types_compatible(&resolved, actual)
+                                        }))
+                        })
             })
     }
 }

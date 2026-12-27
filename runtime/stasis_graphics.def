@@ -1,5 +1,6 @@
 LIBRARY stasis_graphics
 EXPORTS
+    stasis_jit_scene3d
     stasis_graphics_runtime_abi_version
     stasis_graphics_release_id
     stasis_graphics_build_fingerprint

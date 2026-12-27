@@ -283,6 +283,13 @@ endif()
 
 function(configure_stasis_target target is_static)
     target_sources(${target} PRIVATE stasis_graphics.c stasis_image_writer.c stasis_audio_assets.c stasis_platform_services.c stasis_svg.cpp cJSON.c)
+    # Isolated objects: static 2D packages never reference the scene entry.
+    target_sources(${target} PRIVATE stasis_scene3d.c)
+    if(WIN32)
+        target_sources(${target} PRIVATE stasis_scene3d_d3d11.cpp)
+    elseif(ANDROID)
+        target_sources(${target} PRIVATE stasis_scene3d_gles.c)
+    endif()
     target_compile_definitions(${target} PRIVATE STASIS_RELEASE_ID="${STASIS_RELEASE_ID}")
     target_compile_definitions(${target} PRIVATE STASIS_BUILD_FINGERPRINT="${STASIS_BUILD_FINGERPRINT}")
     if(STASIS_TEST_PRESENTATION_POISON)

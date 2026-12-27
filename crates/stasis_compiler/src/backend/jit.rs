@@ -3641,6 +3641,7 @@ fn builtin_host_symbol_address(symbol: &str) -> Option<usize> {
         "stasis_jit_sprite_from_indexed" => {
             function_address(stasis_dynload::stasis_jit_sprite_from_indexed as *const ())
         }
+        "stasis_jit_scene3d" => function_address(stasis_dynload::stasis_jit_scene3d as *const ()),
         "stasis_jit_sprite_from_rgba" => {
             function_address(stasis_dynload::stasis_jit_sprite_from_rgba as *const ())
         }
@@ -4367,6 +4368,16 @@ mod tests {
         );
         assert!(process.program_snapshot().is_none());
         assert!(process.artifacts().is_empty());
+    }
+
+    #[test]
+    fn scene3d_resolves_to_lazy_graphics_bridge() {
+        assert_eq!(
+            builtin_host_symbol_address("stasis_jit_scene3d"),
+            Some(function_address(
+                stasis_dynload::stasis_jit_scene3d as *const ()
+            ))
+        );
     }
 
     #[test]
@@ -11281,6 +11292,30 @@ function main(): i32 { return read(0); }
             .execute_i32_noarg_by_name("main")
             .expect("execute main");
         assert_eq!(value, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jit_host_reads_and_writes_fixed_array_fields_in_place() {
+        let mut process = JitProcess::new();
+        process.upsert_file(
+            "sample.stasis",
+            r#"
+extern function sys_memcpy_i32(dst: i32[], dst_index: i32, src: i32[], src_index: i32, count: i32): void;
+struct Packet { src: i32[3]; dst: i32[2]; }
+global packets: Packet[2];
+function copy(self: Packet): void {
+    self.src[2] = 37;
+    sys_memcpy_i32(self.dst, 1, self.src, 2, 1);
+}
+function main(): i32 {
+    packets[1].copy();
+    return packets[1].dst[1] - packets[0].dst[1];
+}
+"#,
+        );
+        process.compile().expect("compile fixed field arguments");
+        assert_eq!(process.execute_i32_noarg_by_name("main").expect("run"), 37);
     }
 
     #[cfg(windows)]

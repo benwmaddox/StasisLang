@@ -45,6 +45,7 @@ pub(crate) const AOT_RUNTIME_EXPORT_SYMBOLS: &[&str] = &[
     "stasis_jit_sprite_load_path",
     "stasis_jit_sprite_from_indexed",
     "stasis_jit_sprite_from_rgba",
+    "stasis_jit_scene3d",
     "stasis_jit_text_run_load",
     "stasis_jit_text_run_replace",
     "stasis_jit_gfx_poll_reload",
@@ -114,6 +115,7 @@ mod tests {
     #[test]
     fn aot_runtime_export_contract_requires_exact_symbol_matches() {
         assert!(is_aot_runtime_export_symbol("stasis_jit_gfx_load_sprite"));
+        assert!(is_aot_runtime_export_symbol("stasis_jit_scene3d"));
         assert!(is_aot_runtime_export_symbol("stasis_jit_storage_load_i32"));
         assert!(is_aot_runtime_export_symbol(
             "stasis_jit_clipboard_load_ascii"

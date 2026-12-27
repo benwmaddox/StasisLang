@@ -4555,6 +4555,19 @@ pub(crate) fn emit_simple_statements(
                             arg_types.push(struct_view.type_id);
                             continue;
                         }
+                        if let Some((words, type_id)) = try_emit_host_array_field(
+                            builder,
+                            arg,
+                            values_by_name,
+                            runtime_call_refs,
+                            type_table,
+                            named_struct_field_types,
+                            || only_host_candidates(call_signatures, target, args.len()),
+                        )? {
+                            arg_values.extend(words.values());
+                            arg_types.push(type_id);
+                            continue;
+                        }
                         if let Some((words, type_id)) = try_emit_struct_collection_value(
                             builder,
                             arg,
@@ -6059,6 +6072,79 @@ fn try_emit_view_struct_array(
     let element = checked_view_element(builder, view);
     let base = emit_block_address(builder, view.base, element, start, count * size)?;
     Ok(Some((base, collection_type, count)))
+}
+
+fn only_host_candidates(signatures: &CallSignatureMap, target: &str, arity: usize) -> bool {
+    signatures.get(target).is_some_and(|candidates| {
+        candidates
+            .iter()
+            .filter(|s| s.params.len() == arity)
+            .all(|s| s.extern_symbol.is_some())
+    })
+}
+
+/// A fixed numeric array inside a struct has contiguous storage but no mutable
+/// length cells. Only a host extern accepts null metadata for numeric arrays.
+#[allow(clippy::too_many_arguments)]
+fn try_emit_host_array_field(
+    builder: &mut FunctionBuilder<'_>,
+    expression: &SimpleExpr,
+    values_by_name: &BTreeMap<String, LocalBinding>,
+    runtime_call_refs: &RuntimeCallRefs,
+    type_table: &TypeTable,
+    named_struct_field_types: &NamedStructFieldTypeMap,
+    host_only: impl FnOnce() -> bool,
+) -> Result<Option<(ArrayViewWords, TypeId)>, String> {
+    let SimpleExpr::Identifier(name) = expression else {
+        return Ok(None);
+    };
+    let Some((root, field)) = name.split_once('.') else {
+        return Ok(None);
+    };
+    let Some(local) = values_by_name.get(root) else {
+        return Ok(None);
+    };
+    let Some(view) = local.struct_view else {
+        return Ok(None);
+    };
+    let Some(&array_type) = named_struct_field_types
+        .get(&local.type_id)
+        .and_then(|fields| fields.get(field))
+    else {
+        return Ok(None);
+    };
+    if !is_address_array_type(array_type, type_table)
+        || is_text_type(array_type, type_table)
+        || !host_only()
+    {
+        return Ok(None);
+    }
+    let place = struct_view_storage(runtime_call_refs)?
+        .blocks
+        .place(local.type_id, field)?;
+    let capacity = type_table
+        .fixed_collection_len(array_type)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| format!("field '{name}' requires a fixed array capacity"))?;
+    if place.array_len != u64::try_from(capacity).ok()
+        || Some(place.kind_element) != type_table.indexed_element_type_id(array_type)
+    {
+        return Err(format!("incompatible array layout for field '{name}'"));
+    }
+    let base = builder.use_var(local.var);
+    let element = emit_view_element(builder, view);
+    let data = emit_block_address(builder, base, element, place.scale, place.row)?;
+    let len = builder.ins().iconst(types::I32, i64::from(capacity));
+    let null = builder.ins().iconst(types::I64, 0);
+    Ok(Some((
+        ArrayViewWords {
+            data,
+            len,
+            length: null,
+            char_length: null,
+        },
+        array_type,
+    )))
 }
 
 /// An array of structs used as a value (a call argument): its base and length.
@@ -12792,6 +12878,19 @@ fn emit_resolved_call(
             arg_types.push(struct_view.type_id);
             continue;
         }
+        if let Some((words, type_id)) = try_emit_host_array_field(
+            builder,
+            arg,
+            values_by_name,
+            runtime_call_refs,
+            type_table,
+            named_struct_field_types,
+            || signature.extern_symbol.is_some(),
+        )? {
+            arg_values.extend(words.values());
+            arg_types.push(type_id);
+            continue;
+        }
         if let Some((words, type_id)) = try_emit_struct_collection_value(
             builder,
             arg,
@@ -13585,6 +13684,19 @@ pub(crate) fn emit_simple_expression(
                     arg_values.push(struct_view.index);
                     arg_values.push(struct_view.len);
                     arg_types.push(struct_view.type_id);
+                    continue;
+                }
+                if let Some((words, type_id)) = try_emit_host_array_field(
+                    builder,
+                    arg,
+                    values_by_name,
+                    runtime_call_refs,
+                    type_table,
+                    named_struct_field_types,
+                    || only_host_candidates(call_signatures, target, args.len()),
+                )? {
+                    arg_values.extend(words.values());
+                    arg_types.push(type_id);
                     continue;
                 }
                 if let Some((words, type_id)) = try_emit_struct_collection_value(

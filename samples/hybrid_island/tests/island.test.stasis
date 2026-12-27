@@ -1,0 +1,122 @@
+import "../main.stasis";
+
+test `island geometry is rebuilt without appending duplicate triangles`(): bool {
+    if (!build_island()) {
+        return false;
+    }
+    let count: i32 = island.vertex_count;
+    return build_island() && island.vertex_count == count && terrain.first == 0 && terrain.count > 1500 && fir.first == terrain.count && crate.count > 0 && shade.first + shade.count == count;
+}
+
+test `mesh overflow cancels the frame and the next begin resets it`(): bool {
+    if (!build_island()) {
+        return false;
+    }
+    camera.pixels_per_unit = 32.0;
+    island.begin_scene(camera);
+    for (let i: i32 = 0; i < 48; i += 1) {
+        if (!island.draw_mesh(fir, 0.0, 0.0, 0.0, 0.0, 1.0)) {
+            return false;
+        }
+    }
+    if (island.draw_mesh(fir, 0.0, 0.0, 0.0, 0.0, 1.0) || island.end_scene(64, 64)) {
+        return false;
+    }
+    island.begin_scene(camera);
+    return island.meshes == 0 && island.draw_mesh(terrain, 0.0, 0.0, 0.0, 0.0, 1.0);
+}
+
+test `invalid camera and missing billboard source reject publication`(): bool {
+    camera.pixels_per_unit = 0.0;
+    island.begin_scene(camera);
+    if (island.end_scene(64, 64)) {
+        return false;
+    }
+    camera.pixels_per_unit = 32.0;
+    island.begin_scene(camera);
+    let missing: SpriteRef = fox.reference();
+    if (island.draw_billboard(missing, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0)) {
+        return false;
+    }
+    return !island.end_scene(64, 64) && !island.pending && island.billboards == 0;
+}
+
+test `animation settles and stops requesting scene updates`(): bool {
+    reset_view();
+    age = 0;
+    revision = 0;
+    for (let i: i32 = 0; i < 180; i += 1) {
+        tick();
+    }
+    let angle: f32 = game.spin;
+    tick();
+    return age == 180 && revision == 105 && game.spin == angle;
+}
+
+test `locomotive fits the resident buffer and instancing stays in bounds`(): bool {
+    if (!build_train() || train_model.count != 46188 || train_scene.vertex_count != train_tiny.first + train_tiny.count) {
+        return false;
+    }
+    sweep_frame = 13 * 120;
+    benchmark_step();
+    if (!train_mode || train_side != 32) {
+        return false;
+    }
+    camera.pixels_per_unit = 4.0;
+    train_scene.begin_scene(camera);
+    for (let i: i32 = 0; i < 1024; i += 1) {
+        if (!train_scene.draw_mesh(train_model, 0.0, 0.0, 0.0, 0.0, 1.0)) {
+            return false;
+        }
+    }
+    return train_scene.meshes == 1024 && train_model.count / 3 * train_scene.meshes == 15765504;
+}
+
+test `timing sweep compares the same camera pose and stops at the cap`(): bool {
+    sweep_frame = 0;
+    benchmark_step();
+    sweep_frame = 42;
+    benchmark_step();
+    let angle: f32 = game.yaw;
+    let spin: f32 = game.spin;
+    if (crowd || train_mode) {
+        return false;
+    }
+    sweep_frame = 120;
+    benchmark_step();
+    sweep_frame = 162;
+    benchmark_step();
+    if (!crowd || train_mode || game.yaw != angle || game.spin != spin) {
+        return false;
+    }
+    sweep = true;
+    sweep_frame = 1680;
+    benchmark_step();
+    return !sweep && age == 180;
+}
+
+test `train detail follows projected size and uses contiguous ranges`(): bool {
+    return build_train() && train_detail(300.0) == 0 && train_detail(100.0) == 1 && train_detail(40.0) == 2 && train_detail(39.0) == 3 && train_medium.first == train_model.first + train_model.count && train_low.first == train_medium.first + train_medium.count && train_tiny.first == train_low.first + train_low.count && train_tiny.count == 456;
+}
+
+test `culling preserves edge intersections and skips hidden instances before batching`(): bool {
+    camera.pixels_per_unit = 10.0;
+    fleet.begin_scene(camera);
+    fleet.view_width = 100;
+    fleet.view_height = 100;
+    fleet.cos_yaw = 1.0;
+    fleet.cos_tilt = 1.0;
+    fleet.available = 3;
+    selected_train.count = 3;
+    selected_train.radius_squared = 1.0;
+    if (!fleet.draw_mesh(selected_train, 7.0, 0.0, 0.0, 0.0, 1.0) || !fleet.draw_mesh(selected_train, 6.0, 0.0, 0.0, 0.0, 1.0)) {
+        return false;
+    }
+    fleet.distance = 10.0;
+    return fleet.culled == 1 && fleet.meshes == 1 && fleet.triangles == 1 && !fleet.visible_sphere(0.0, 0.0, 12.0, 1.0) && fleet.visible_sphere(
+        9.0,
+        0.0,
+        -10.0,
+        1.0
+    );
+}

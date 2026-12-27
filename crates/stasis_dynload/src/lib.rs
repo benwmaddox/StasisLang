@@ -8432,6 +8432,77 @@ pub unsafe extern "C" fn stasis_jit_sprite_from_rgba(
     publish_sprite_rgba(rgba, width, height)
 }
 
+/// # Safety
+/// Both borrowed f32 arrays must satisfy docs/host_extern_arrays.md for
+/// the duration of this call. Only the native renderer owns the target.
+pub unsafe extern "C" fn stasis_jit_scene3d(
+    target: i32,
+    atlas: i32,
+    vertices: *const f32,
+    vertex_capacity: i32,
+    vertex_length: *const i32,
+    vertex_chars: *const i32,
+    frame: *mut f32,
+    frame_capacity: i32,
+    frame_length: *const i32,
+    frame_chars: *const i32,
+    width: i32,
+    height: i32,
+) -> i32 {
+    if embedded_graphics_host().is_some() {
+        // Never hand embedded sprite IDs to an unrelated desktop renderer.
+        return 0;
+    }
+    type Publish = unsafe extern "C" fn(
+        i32,
+        i32,
+        *const f32,
+        i32,
+        *const i32,
+        *const i32,
+        *mut f32,
+        i32,
+        *const i32,
+        *const i32,
+        i32,
+        i32,
+    ) -> i32;
+    // Only a reachable, executed scene pays for optional symbol resolution.
+    static PUBLISH: OnceLock<Option<Publish>> = OnceLock::new();
+    let Some(publish) = PUBLISH.get_or_init(|| {
+        match stasis_graphics_assets_api()
+            .and_then(|api| api._lib.symbol_address("stasis_jit_scene3d"))
+        {
+            // SAFETY: the graphics API and its library live for the process;
+            // the exported C function uses the same borrowed-array ABI.
+            Ok(address) => Some(unsafe { std::mem::transmute::<usize, Publish>(address) }),
+            Err(error) => {
+                eprintln!("scene3d unavailable: {error}");
+                None
+            }
+        }
+    }) else {
+        return 0;
+    };
+    // SAFETY: forward both arrays unchanged under the caller's contract.
+    unsafe {
+        publish(
+            target,
+            atlas,
+            vertices,
+            vertex_capacity,
+            vertex_length,
+            vertex_chars,
+            frame,
+            frame_capacity,
+            frame_length,
+            frame_chars,
+            width,
+            height,
+        )
+    }
+}
+
 /// A TextRun's field cells, in the host ABI's field-name order
 /// (`docs/host_extern_arrays.md`).
 struct TextRunCells {

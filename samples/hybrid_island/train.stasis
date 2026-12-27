@@ -1,0 +1,456 @@
+import "/.stasis_cache/toolchain/src/stdlib/graphics3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+
+// Four resident detail levels, in the navy, vermilion and brass of Toy Railway.
+// The engine faces +X. Local Y is up and both sides are finished for orbiting.
+global train_scene: Scene3D<20000, 1100, 500>;
+global train_model: Mesh3D;
+global train_medium: Mesh3D;
+global train_low: Mesh3D;
+global train_tiny: Mesh3D;
+global train_part: Mesh3D;
+global train_overflow: bool;
+
+const TRAIN_NAVY: i32 = 1;
+const TRAIN_BLUE: i32 = 2;
+const TRAIN_INK: i32 = 3;
+const TRAIN_RED: i32 = 4;
+const TRAIN_SCARLET: i32 = 5;
+const TRAIN_OXBLOOD: i32 = 6;
+const TRAIN_GOLD: i32 = 7;
+const TRAIN_LIGHT: i32 = 8;
+const TRAIN_BRONZE: i32 = 9;
+const TRAIN_STEEL: i32 = 10;
+const TRAIN_GLASS: i32 = 11;
+const TRAIN_SKY: i32 = 12;
+const TRAIN_IVORY: i32 = 13;
+const TRAIN_AXLE: i32 = 0;
+const TRAIN_UP: i32 = 1;
+const TRAIN_LENGTH: i32 = 2;
+
+struct TrainFinish {
+    r: f32;
+    g: f32;
+    b: f32;
+}
+
+global enamel: TrainFinish;
+
+function train_rgb(r: f32, g: f32, b: f32): void {
+    enamel.r = r;
+    enamel.g = g;
+    enamel.b = b;
+}
+
+function train_paint(color: i32): void {
+    if (color == TRAIN_NAVY) {
+        train_rgb(0.10, 0.18, 0.28);
+    }
+    if (color == TRAIN_BLUE) {
+        train_rgb(0.22, 0.34, 0.46);
+    }
+    if (color == TRAIN_INK) {
+        train_rgb(0.055, 0.095, 0.15);
+    }
+    if (color == TRAIN_RED) {
+        train_rgb(0.83, 0.16, 0.14);
+    }
+    if (color == TRAIN_SCARLET) {
+        train_rgb(1.0, 0.32, 0.22);
+    }
+    if (color == TRAIN_OXBLOOD) {
+        train_rgb(0.54, 0.10, 0.13);
+    }
+    if (color == TRAIN_GOLD) {
+        train_rgb(0.98, 0.69, 0.25);
+    }
+    if (color == TRAIN_LIGHT) {
+        train_rgb(1.0, 0.88, 0.52);
+    }
+    if (color == TRAIN_BRONZE) {
+        train_rgb(0.69, 0.39, 0.13);
+    }
+    if (color == TRAIN_STEEL) {
+        train_rgb(0.45, 0.54, 0.58);
+    }
+    if (color == TRAIN_GLASS) {
+        train_rgb(0.07, 0.27, 0.34);
+    }
+    if (color == TRAIN_SKY) {
+        train_rgb(0.48, 0.86, 0.91);
+    }
+    if (color == TRAIN_IVORY) {
+        train_rgb(1.0, 0.98, 0.78);
+    }
+}
+
+// Build in the UV plane, extrude along W. Cyclic permutations preserve winding.
+function train_face(axis: i32, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32): void {
+    if (axis == TRAIN_LENGTH) {
+        if (!train_scene.triangle(train_part, c, a, b, f, d, e, i, g, h, enamel.r, enamel.g, enamel.b)) {
+            train_overflow = true;
+        }
+    } else if (axis == TRAIN_UP) {
+        if (!train_scene.triangle(train_part, b, c, a, e, f, d, h, i, g, enamel.r, enamel.g, enamel.b)) {
+            train_overflow = true;
+        }
+    } else {
+        if (!train_scene.triangle(train_part, a, b, c, d, e, f, g, h, i, enamel.r, enamel.g, enamel.b)) {
+            train_overflow = true;
+        }
+    }
+}
+
+function train_tube(axis: i32, x: f32, y: f32, z: f32, radius: f32, end_radius: f32, length: f32, sides: i32, color: i32): void {
+    train_paint(color);
+    let u: f32 = x;
+    let v: f32 = y;
+    let w: f32 = z;
+    if (axis == TRAIN_LENGTH) {
+        u = y;
+        v = z;
+        w = x;
+    }
+    if (axis == TRAIN_UP) {
+        u = z;
+        v = x;
+        w = y;
+    }
+    let lo: f32 = w - length * 0.5;
+    let hi: f32 = w + length * 0.5;
+    let a: f32 = u + radius;
+    let b: f32 = v;
+    let c: f32 = u + end_radius;
+    let d: f32 = v;
+    for (let i: i32 = 1; i <= sides; i += 1) {
+        let angle: f32 = 360.0 * i32_to_f32(i) / i32_to_f32(sides);
+        let co: f32 = math_cos_degrees(angle);
+        let si: f32 = math_sin_degrees(angle);
+        let p: f32 = u + radius * co;
+        let q: f32 = v + radius * si;
+        let r: f32 = u + end_radius * co;
+        let s: f32 = v + end_radius * si;
+        train_face(axis, a, b, lo, p, q, lo, c, d, hi);
+        train_face(axis, c, d, hi, p, q, lo, r, s, hi);
+        train_face(axis, u, v, lo, p, q, lo, a, b, lo);
+        train_face(axis, u, v, hi, c, d, hi, r, s, hi);
+        a = p;
+        b = q;
+        c = r;
+        d = s;
+    }
+}
+
+function train_cylinder(axis: i32, x: f32, y: f32, z: f32, radius: f32, length: f32, sides: i32, color: i32): void {
+    train_tube(axis, x, y, z, radius, radius, length, sides, color);
+}
+
+// An oriented box for rods, wheel spokes and the frame.
+function train_bar(x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, angle: f32, color: i32): void {
+    train_paint(color);
+    let co: f32 = math_cos_degrees(angle) * 0.5;
+    let si: f32 = math_sin_degrees(angle) * 0.5;
+    let a: f32 = x - dx * co + dy * si;
+    let b: f32 = y - dx * si - dy * co;
+    let c: f32 = x + dx * co + dy * si;
+    let d: f32 = y + dx * si - dy * co;
+    let e: f32 = x + dx * co - dy * si;
+    let f: f32 = y + dx * si + dy * co;
+    let g: f32 = x - dx * co - dy * si;
+    let h: f32 = y - dx * si + dy * co;
+    let l: f32 = z - dz * 0.5;
+    let r: f32 = z + dz * 0.5;
+    train_face(0, a, b, r, c, d, r, e, f, r);
+    train_face(0, a, b, r, e, f, r, g, h, r);
+    train_face(0, a, b, l, e, f, l, c, d, l);
+    train_face(0, a, b, l, g, h, l, e, f, l);
+    train_face(0, a, b, l, c, d, l, c, d, r);
+    train_face(0, a, b, l, c, d, r, a, b, r);
+    train_face(0, c, d, l, e, f, l, e, f, r);
+    train_face(0, c, d, l, e, f, r, c, d, r);
+    train_face(0, e, f, l, g, h, l, g, h, r);
+    train_face(0, e, f, l, g, h, r, e, f, r);
+    train_face(0, g, h, l, a, b, l, a, b, r);
+    train_face(0, g, h, l, a, b, r, g, h, r);
+}
+
+function train_box(x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, color: i32): void {
+    train_bar(x, y, z, dx, dy, dz, 0.0, color);
+}
+
+function train_wheel(x: f32, side: f32, radius: f32, spokes: i32): void {
+    train_cylinder(TRAIN_AXLE, x, radius, side * 0.535, radius, 0.15, 40, TRAIN_INK);
+    train_cylinder(TRAIN_AXLE, x, radius, side * 0.61, radius * 0.94, 0.035, 40, TRAIN_STEEL);
+    train_cylinder(TRAIN_AXLE, x, radius, side * 0.632, radius * 0.88, 0.025, 40, TRAIN_RED);
+    train_cylinder(TRAIN_AXLE, x, radius, side * 0.648, radius * 0.74, 0.014, 40, TRAIN_NAVY);
+    for (let i: i32 = 0; i < spokes; i += 1) {
+        let angle: f32 = 360.0 * i32_to_f32(i) / i32_to_f32(spokes);
+        let u: f32 = x + radius * 0.45 * math_cos_degrees(angle);
+        let v: f32 = radius + radius * 0.45 * math_sin_degrees(angle);
+        train_bar(u, v, side * 0.658, radius * 0.72, radius * 0.10, 0.029, angle, TRAIN_SCARLET);
+    }
+    train_cylinder(TRAIN_AXLE, x, radius, side * 0.675, radius * 0.27, 0.048, 20, TRAIN_GOLD);
+    train_cylinder(TRAIN_AXLE, x, radius, side * 0.704, radius * 0.13, 0.024, 12, TRAIN_LIGHT);
+}
+
+function train_chassis(): void {
+    train_box(-0.08, 0.57, 0.0, 3.43, 0.27, 0.85, TRAIN_INK);
+    train_box(-0.06, 0.79, 0.0, 3.72, 0.17, 1.37, TRAIN_RED);
+    train_box(-0.06, 0.895, 0.0, 3.74, 0.05, 1.40, TRAIN_LIGHT);
+    train_box(-0.06, 0.94, 0.0, 3.70, 0.05, 1.36, TRAIN_NAVY);
+    for (let s: i32 = -1; s <= 1; s += 2) {
+        let side: f32 = i32_to_f32(s);
+        for (let i: i32 = 0; i < 3; i += 1) {
+            let x: f32 = -1.26 + 0.78 * i32_to_f32(i);
+            train_wheel(x, side, 0.365, 12);
+            train_cylinder(TRAIN_AXLE, x + 0.08, 0.24, side * 0.728, 0.063, 0.076, 16, TRAIN_BRONZE);
+            train_cylinder(TRAIN_AXLE, x + 0.08, 0.24, side * 0.776, 0.037, 0.028, 12, TRAIN_LIGHT);
+        }
+        train_box(-0.40, 0.24, side * 0.737, 1.60, 0.057, 0.035, TRAIN_GOLD);
+        train_bar(0.765, 0.378, side * 0.723, 0.85, 0.075, 0.044, 19.0, TRAIN_STEEL);
+        train_wheel(1.36, side, 0.25, 8);
+        train_cylinder(TRAIN_LENGTH, 1.18, 0.617, side * 0.55, 0.157, 0.45, 24, TRAIN_BLUE);
+        train_cylinder(TRAIN_LENGTH, 1.405, 0.617, side * 0.55, 0.137, 0.04, 24, TRAIN_GOLD);
+        train_cylinder(TRAIN_LENGTH, 1.91, 0.73, side * 0.49, 0.097, 0.28, 20, TRAIN_BRONZE);
+        train_cylinder(TRAIN_LENGTH, 2.04, 0.73, side * 0.49, 0.137, 0.068, 24, TRAIN_INK);
+    }
+    train_box(1.79, 0.72, 0.0, 0.15, 0.28, 1.49, TRAIN_SCARLET);
+    for (let i: i32 = -4; i <= 4; i += 1) {
+        train_bar(1.91, 0.423, i32_to_f32(i) * 0.14, 0.46, 0.075, 0.065, -56.0, TRAIN_RED);
+    }
+    train_box(2.04, 0.239, 0.0, 0.075, 0.065, 1.31, TRAIN_GOLD);
+}
+
+function train_boiler(): void {
+    train_box(-0.47, 1.33, 0.0, 0.72, 0.77, 1.0, TRAIN_NAVY);
+    train_cylinder(TRAIN_LENGTH, 0.36, 1.45, 0.0, 0.50, 2.30, 56, TRAIN_NAVY);
+    train_cylinder(TRAIN_LENGTH, 1.365, 1.45, 0.0, 0.518, 0.39, 56, TRAIN_INK);
+    train_cylinder(TRAIN_LENGTH, 1.582, 1.45, 0.0, 0.46, 0.068, 56, TRAIN_BLUE);
+    train_cylinder(TRAIN_LENGTH, 1.621, 1.45, 0.0, 0.365, 0.05, 56, TRAIN_INK);
+    for (let i: i32 = 0; i < 5; i += 1) {
+        let x: f32 = -0.66 + i32_to_f32(i) * 0.46;
+        train_cylinder(TRAIN_LENGTH, x, 1.45, 0.0, 0.524, 0.052, 48, TRAIN_GOLD);
+        train_cylinder(TRAIN_LENGTH, x + 0.023, 1.45, 0.0, 0.528, 0.012, 48, TRAIN_LIGHT);
+    }
+    for (let i: i32 = 0; i < 12; i += 1) {
+        let angle: f32 = i32_to_f32(i) * 30.0;
+        train_cylinder(
+            TRAIN_LENGTH,
+            1.629,
+            1.45 + 0.408 * math_cos_degrees(angle),
+            0.408 * math_sin_degrees(angle),
+            0.022,
+            0.035,
+            8,
+            TRAIN_LIGHT
+        );
+    }
+    // Headlamp with an inset lens, visor and brass bezel.
+    train_cylinder(TRAIN_LENGTH, 1.69, 1.45, 0.0, 0.175, 0.141, 32, TRAIN_BRONZE);
+    train_cylinder(TRAIN_LENGTH, 1.76, 1.45, 0.0, 0.18, 0.048, 32, TRAIN_GOLD);
+    train_cylinder(TRAIN_LENGTH, 1.792, 1.45, 0.0, 0.142, 0.034, 32, TRAIN_IVORY);
+    train_box(1.74, 1.642, 0.0, 0.24, 0.029, 0.37, TRAIN_GOLD);
+    for (let s: i32 = -1; s <= 1; s += 2) {
+        let side: f32 = i32_to_f32(s);
+        train_cylinder(TRAIN_LENGTH, 0.26, 1.37, side * 0.589, 0.023, 1.95, 12, TRAIN_GOLD);
+        for (let k: i32 = 0; k < 4; k += 1) {
+            train_cylinder(TRAIN_AXLE, -0.63 + 0.61 * i32_to_f32(k), 1.37, side * 0.55, 0.034, 0.121, 12, TRAIN_LIGHT);
+        }
+        train_box(0.033, 1.55, side * 0.515, 0.55, 0.18, 0.044, TRAIN_GOLD);
+        train_box(0.033, 1.55, side * 0.544, 0.48, 0.127, 0.02, TRAIN_RED);
+        train_box(0.033, 1.55, side * 0.56, 0.34, 0.023, 0.016, TRAIN_IVORY);
+    }
+    // Flared smokestack and steam dome.
+    train_cylinder(TRAIN_UP, 0.97, 1.944, 0.0, 0.24, 0.118, 36, TRAIN_BLUE);
+    train_tube(TRAIN_UP, 0.97, 2.142, 0.0, 0.125, 0.158, 0.31, 36, TRAIN_NAVY);
+    train_tube(TRAIN_UP, 0.97, 2.355, 0.0, 0.174, 0.263, 0.151, 36, TRAIN_INK);
+    train_cylinder(TRAIN_UP, 0.97, 2.442, 0.0, 0.267, 0.051, 36, TRAIN_GOLD);
+    train_cylinder(TRAIN_UP, 0.97, 2.47, 0.0, 0.221, 0.015, 36, TRAIN_INK);
+    train_cylinder(TRAIN_UP, -0.39, 1.978, 0.0, 0.18, 0.134, 32, TRAIN_GOLD);
+    train_tube(TRAIN_UP, -0.39, 2.065, 0.0, 0.18, 0.15, 0.07, 32, TRAIN_GOLD);
+    train_tube(TRAIN_UP, -0.39, 2.122, 0.0, 0.15, 0.087, 0.044, 32, TRAIN_LIGHT);
+    train_cylinder(TRAIN_UP, -0.39, 2.18, 0.0, 0.038, 0.088, 16, TRAIN_BRONZE);
+}
+
+function train_cab(): void {
+    train_box(-1.323, 1.561, 0.0, 1.05, 1.218, 1.32, TRAIN_RED);
+    train_box(-1.323, 1.102, 0.0, 1.07, 0.057, 1.356, TRAIN_GOLD);
+    train_box(-1.323, 1.514, 0.0, 1.09, 0.068, 1.399, TRAIN_SCARLET);
+    train_box(-1.323, 2.179, 0.0, 1.18, 0.122, 1.477, TRAIN_OXBLOOD);
+    train_box(-1.323, 2.255, 0.0, 1.24, 0.069, 1.54, TRAIN_GOLD);
+    for (let i: i32 = -1; i <= 1; i += 1) {
+        let x: f32 = -1.323 + i32_to_f32(i) * 0.323;
+        train_box(x, 2.292, 0.0, 0.017, 0.02, 1.49, TRAIN_BRONZE);
+        train_cylinder(TRAIN_UP, x, 2.303, -0.684, 0.029, 0.026, 12, TRAIN_LIGHT);
+        train_cylinder(TRAIN_UP, x, 2.303, 0.684, 0.029, 0.026, 12, TRAIN_LIGHT);
+    }
+    for (let s: i32 = -1; s <= 1; s += 2) {
+        let side: f32 = i32_to_f32(s);
+        train_box(-1.323, 2.286, side * 0.739, 1.23, 0.038, 0.034, TRAIN_LIGHT);
+        train_box(-1.323, 1.305, side * 0.669, 0.847, 0.265, 0.033, TRAIN_OXBLOOD);
+        train_box(-1.323, 1.305, side * 0.69, 0.788, 0.21, 0.02, TRAIN_RED);
+        train_cylinder(TRAIN_AXLE, -1.323, 1.305, side * 0.715, 0.093, 0.039, 24, TRAIN_LIGHT);
+        train_cylinder(TRAIN_AXLE, -1.323, 1.305, side * 0.74, 0.063, 0.024, 16, TRAIN_GOLD);
+        train_cylinder(TRAIN_UP, -1.81, 1.827, side * 0.68, 0.027, 0.592, 12, TRAIN_GOLD);
+        train_cylinder(TRAIN_UP, -0.834, 1.827, side * 0.68, 0.027, 0.592, 12, TRAIN_GOLD);
+        for (let i: i32 = 0; i < 2; i += 1) {
+            let x: f32 = -1.55 + i32_to_f32(i) * 0.455;
+            train_box(x, 1.828, side * 0.668, 0.403, 0.503, 0.063, TRAIN_LIGHT);
+            train_box(x, 1.828, side * 0.704, 0.335, 0.439, 0.024, TRAIN_GLASS);
+            train_box(x - 0.089, 1.855, side * 0.718, 0.043, 0.314, 0.011, TRAIN_SKY);
+            train_box(x, 1.958, side * 0.733, 0.34, 0.024, 0.023, TRAIN_GOLD);
+        }
+        let end: f32 = -1.323 + side * 0.528;
+        train_box(end, 1.829, 0.0, 0.047, 0.519, 1.212, TRAIN_LIGHT);
+        train_box(end + side * 0.03, 1.829, 0.0, 0.034, 0.437, 1.124, TRAIN_GLASS);
+        train_box(end + side * 0.05, 1.829, 0.0, 0.028, 0.495, 0.046, TRAIN_GOLD);
+    }
+}
+
+// The axles hide the inner faces. A single outward-facing disk is enough
+// for each colored rim and hub. Reverse the winding on the far side.
+function train_disk(x: f32, y: f32, z: f32, radius: f32, sides: i32, color: i32): void {
+    train_paint(color);
+    let u: f32 = x + radius;
+    let v: f32 = y;
+    let step: f32 = 360.0 / i32_to_f32(sides);
+    if (z < 0.0) {
+        step = -step;
+    }
+    for (let i: i32 = 1; i <= sides; i += 1) {
+        let angle: f32 = step * i32_to_f32(i);
+        let a: f32 = x + radius * math_cos_degrees(angle);
+        let b: f32 = y + radius * math_sin_degrees(angle);
+        train_face(TRAIN_AXLE, x, y, z, u, v, z, a, b, z);
+        u = a;
+        v = b;
+    }
+}
+
+function train_drivers(medium: bool): void {
+    let segments: i32 = 8;
+    if (medium) {
+        segments = 16;
+    }
+    for (let i: i32 = 0; i < 4; i += 1) {
+        let x: f32 = -1.26 + 0.78 * i32_to_f32(i);
+        let radius: f32 = 0.365;
+        if (i == 3) {
+            x = 1.36;
+            radius = 0.25;
+        }
+        if (!medium) {
+            train_cylinder(TRAIN_AXLE, x, radius, 0.0, radius, 1.22, segments, TRAIN_INK);
+        }
+        for (let s: i32 = -1; s <= 1; s += 2) {
+            let side: f32 = i32_to_f32(s);
+            if (medium) {
+                train_cylinder(TRAIN_AXLE, x, radius, side * 0.535, radius, 0.15, segments, TRAIN_INK);
+                train_disk(x, radius, side * 0.627, radius * 0.94, segments, TRAIN_STEEL);
+                train_disk(x, radius, side * 0.643, radius * 0.88, segments, TRAIN_RED);
+                train_disk(x, radius, side * 0.654, radius * 0.74, segments, TRAIN_NAVY);
+                for (let spoke: i32 = 0; spoke < 4; spoke += 1) {
+                    train_bar(x, radius, side * 0.66, radius * 1.57, radius * 0.12, 0.025, i32_to_f32(spoke) * 45.0, TRAIN_SCARLET);
+                }
+                train_disk(x, radius, side * 0.698, radius * 0.27, 8, TRAIN_GOLD);
+                if (i < 3) {
+                    train_disk(x + 0.08, 0.24, side * 0.78, 0.055, 8, TRAIN_LIGHT);
+                }
+            } else {
+                train_disk(x, radius, side * 0.642, radius * 0.84, segments, TRAIN_RED);
+                train_disk(x, radius, side * 0.675, radius * 0.31, 4, TRAIN_GOLD);
+            }
+        }
+    }
+}
+
+function train_reduced(medium: bool): void {
+    let segments: i32 = 8;
+    if (medium) {
+        segments = 16;
+    }
+    train_drivers(medium);
+    train_box(-0.06, 0.79, 0.0, 3.72, 0.22, 1.37, TRAIN_RED);
+    train_box(-0.06, 0.91, 0.0, 3.74, 0.066, 1.4, TRAIN_LIGHT);
+    train_box(1.79, 0.72, 0.0, 0.15, 0.28, 1.49, TRAIN_SCARLET);
+    train_bar(1.91, 0.423, 0.0, 0.46, 0.075, 1.18, -56.0, TRAIN_RED);
+    train_box(-1.323, 1.561, 0.0, 1.05, 1.218, 1.32, TRAIN_RED);
+    train_box(-1.323, 2.225, 0.0, 1.24, 0.144, 1.54, TRAIN_GOLD);
+    train_cylinder(TRAIN_LENGTH, 0.36, 1.45, 0.0, 0.50, 2.30, segments, TRAIN_NAVY);
+    train_cylinder(TRAIN_LENGTH, 1.395, 1.45, 0.0, 0.518, 0.49, segments, TRAIN_INK);
+    train_cylinder(TRAIN_LENGTH, 1.722, 1.45, 0.0, 0.166, 0.174, segments, TRAIN_IVORY);
+    train_tube(TRAIN_UP, 0.97, 2.16, 0.0, 0.115, 0.238, 0.51, segments, TRAIN_INK);
+    train_cylinder(TRAIN_UP, 0.97, 2.442, 0.0, 0.267, 0.051, segments, TRAIN_GOLD);
+    train_cylinder(TRAIN_UP, -0.39, 2.016, 0.0, 0.178, 0.23, segments, TRAIN_GOLD);
+    for (let s: i32 = -1; s <= 1; s += 2) {
+        let side: f32 = i32_to_f32(s);
+        train_box(-0.40, 0.24, side * 0.737, 1.60, 0.067, 0.035, TRAIN_GOLD);
+        train_bar(0.765, 0.378, side * 0.723, 0.85, 0.075, 0.044, 19.0, TRAIN_STEEL);
+        train_box(-1.323, 1.829, side * 0.675, 0.86, 0.51, 0.063, TRAIN_LIGHT);
+        train_box(-1.323, 1.829, side * 0.71, 0.755, 0.422, 0.025, TRAIN_GLASS);
+        train_box(-1.323, 1.829, side * 0.73, 0.065, 0.448, 0.025, TRAIN_GOLD);
+        if (medium) {
+            train_cylinder(TRAIN_LENGTH, 1.18, 0.617, side * 0.55, 0.157, 0.45, 10, TRAIN_BLUE);
+            train_cylinder(TRAIN_LENGTH, 1.405, 0.617, side * 0.55, 0.137, 0.04, 10, TRAIN_GOLD);
+            train_cylinder(TRAIN_LENGTH, 1.91, 0.73, side * 0.49, 0.097, 0.28, 8, TRAIN_BRONZE);
+            train_cylinder(TRAIN_LENGTH, 2.04, 0.73, side * 0.49, 0.137, 0.068, 8, TRAIN_INK);
+            train_box(0.26, 1.37, side * 0.589, 1.95, 0.046, 0.046, TRAIN_GOLD);
+            train_box(0.033, 1.55, side * 0.515, 0.55, 0.18, 0.044, TRAIN_GOLD);
+            train_box(0.033, 1.55, side * 0.544, 0.48, 0.127, 0.02, TRAIN_RED);
+            train_disk(-1.323, 1.305, side * 0.715, 0.093, 10, TRAIN_GOLD);
+            train_box(-1.323 + side * 0.528, 1.829, 0.0, 0.047, 0.519, 1.212, TRAIN_LIGHT);
+            train_box(-1.323 + side * 0.558, 1.829, 0.0, 0.034, 0.437, 1.124, TRAIN_GLASS);
+        }
+    }
+    if (medium) {
+        train_box(-0.08, 0.57, 0.0, 3.43, 0.27, 0.85, TRAIN_INK);
+        train_box(2.04, 0.239, 0.0, 0.075, 0.065, 1.31, TRAIN_GOLD);
+        train_box(-1.323, 2.179, 0.0, 1.18, 0.122, 1.477, TRAIN_OXBLOOD);
+        train_box(-1.323, 1.514, 0.0, 1.09, 0.068, 1.399, TRAIN_SCARLET);
+        train_cylinder(TRAIN_LENGTH, 1.582, 1.45, 0.0, 0.46, 0.14, 16, TRAIN_BLUE);
+        train_cylinder(TRAIN_LENGTH, 1.69, 1.45, 0.0, 0.19, 0.15, 12, TRAIN_GOLD);
+        train_cylinder(TRAIN_UP, 0.97, 2.47, 0.0, 0.221, 0.015, 12, TRAIN_INK);
+        for (let i: i32 = 0; i < 5; i += 1) {
+            train_cylinder(TRAIN_LENGTH, -0.66 + i32_to_f32(i) * 0.46, 1.45, 0.0, 0.524, 0.052, 16, TRAIN_GOLD);
+        }
+    } else {
+        train_cylinder(TRAIN_LENGTH, 0.26, 1.45, 0.0, 0.524, 0.075, 8, TRAIN_GOLD);
+    }
+}
+
+// At icon size retain the cab, roof, wheels, boiler and stack silhouette.
+function train_icon(): void {
+    train_box(-0.06, 0.79, 0.0, 3.86, 0.30, 1.37, TRAIN_RED);
+    train_box(-1.323, 1.561, 0.0, 1.05, 1.218, 1.32, TRAIN_RED);
+    train_box(-1.323, 2.215, 0.0, 1.24, 0.17, 1.54, TRAIN_GOLD);
+    train_box(-1.323, 1.829, 0.0, 0.77, 0.46, 1.41, TRAIN_GLASS);
+    train_cylinder(TRAIN_LENGTH, 0.41, 1.45, 0.0, 0.52, 2.48, 6, TRAIN_NAVY);
+    train_tube(TRAIN_UP, 0.97, 2.16, 0.0, 0.12, 0.29, 0.60, 4, TRAIN_INK);
+    for (let i: i32 = 0; i < 4; i += 1) {
+        let x: f32 = -1.26 + 0.78 * i32_to_f32(i);
+        if (i == 3) {
+            x = 1.36;
+        }
+        train_cylinder(TRAIN_AXLE, x, 0.35, 0.0, 0.35, 1.26, 4, TRAIN_OXBLOOD);
+    }
+}
+
+function build_train(): bool {
+    train_overflow = false;
+    train_scene.clear_meshes();
+    train_scene.start_mesh(train_part);
+    train_chassis();
+    train_boiler();
+    train_cab();
+    train_model = train_part;
+    train_scene.start_mesh(train_part);
+    train_reduced(true);
+    train_medium = train_part;
+    train_scene.start_mesh(train_part);
+    train_reduced(false);
+    train_low = train_part;
+    train_scene.start_mesh(train_part);
+    train_icon();
+    train_tiny = train_part;
+    return !train_overflow;
+}
