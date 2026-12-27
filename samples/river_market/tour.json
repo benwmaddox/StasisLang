@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "frames": [
+    {
+      "frame": 12,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": true,
+          "wentDown": true,
+          "wentUp": false,
+          "x": 480,
+          "y": 195
+        }
+      ]
+    },
+    {
+      "frame": 13,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": false,
+          "wentDown": false,
+          "wentUp": true,
+          "x": 480,
+          "y": 195
+        }
+      ]
+    },
+    {
+      "frame": 111,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": true,
+          "wentDown": true,
+          "wentUp": false,
+          "x": 900,
+          "y": 36
+        }
+      ]
+    },
+    {
+      "frame": 112,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": false,
+          "wentDown": false,
+          "wentUp": true,
+          "x": 900,
+          "y": 36
+        }
+      ]
+    },
+    {
+      "frame": 142,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": true,
+          "wentDown": true,
+          "wentUp": false,
+          "x": 312,
+          "y": 428
+        }
+      ]
+    },
+    {
+      "frame": 143,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": false,
+          "wentDown": false,
+          "wentUp": true,
+          "x": 312,
+          "y": 428
+        }
+      ]
+    },
+    {
+      "frame": 292,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": true,
+          "wentDown": true,
+          "wentUp": false,
+          "x": 900,
+          "y": 36
+        }
+      ]
+    },
+    {
+      "frame": 293,
+      "pointers": [
+        {
+          "id": 0,
+          "isDown": false,
+          "wentDown": false,
+          "wentUp": true,
+          "x": 900,
+          "y": 36
+        }
+      ]
+    }
+  ]
+}

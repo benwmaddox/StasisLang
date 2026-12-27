@@ -1,0 +1,107 @@
+// Cell IDs are z * width + x. Read path[0..count) after a search. The count
+// includes both endpoints and drops to zero on failure or a changed wall.
+// During a search path doubles as the FIFO. Each cell enters it at most once.
+struct NavGrid<K: i32> {
+    width: i32;
+    height: i32;
+    count: i32;
+    path: i32[K];
+    parent: i32[K];
+}
+
+// Parent -2 is a wall, -1 is open and unvisited. An invalid reset closes
+// the grid. Test the capacity before multiplying dimensions.
+function reset_grid(self: NavGrid<K>, width: i32, height: i32): bool {
+    self.width = 0;
+    self.height = 0;
+    self.count = 0;
+    if (width <= 0 || height <= 0 || width > K / height) {
+        return false;
+    }
+    self.width = width;
+    self.height = height;
+    for (let i: i32 = 0; i < width * height; i += 1) {
+        self.parent[i] = -1;
+    }
+    return true;
+}
+
+function inside_grid(self: NavGrid<K>, x: i32, z: i32): bool {
+    return x >= 0 && x < self.width && z >= 0 && z < self.height;
+}
+
+function walkable(self: NavGrid<K>, x: i32, z: i32): bool {
+    return self.inside_grid(x, z) && self.parent[z * self.width + x] != -2;
+}
+
+function block_cell(self: NavGrid<K>, x: i32, z: i32, blocked: bool): bool {
+    if (!self.inside_grid(x, z)) {
+        return false;
+    }
+    let id: i32 = z * self.width + x;
+    if ((self.parent[id] == -2) != blocked) {
+        self.count = 0;
+        self.parent[id] = -1;
+        if (blocked) {
+            self.parent[id] = -2;
+        }
+    }
+    return true;
+}
+
+function visit_cell(self: NavGrid<K>, from: i32, id: i32, tail: i32): i32 {
+    if (self.parent[id] != -1) {
+        return tail;
+    }
+    self.parent[id] = from;
+    self.path[tail] = id;
+    return tail + 1;
+}
+
+// Uniform cost, four neighbours. Prefer +X, +Z, -X, -Z in that order.
+function find_path(self: NavGrid<K>, sx: i32, sz: i32, gx: i32, gz: i32): bool {
+    self.count = 0;
+    if (!self.walkable(sx, sz) || !self.walkable(gx, gz)) {
+        return false;
+    }
+    let start: i32 = sz * self.width + sx;
+    let goal: i32 = gz * self.width + gx;
+    let cells: i32 = self.width * self.height;
+    for (let i: i32 = 0; i < cells; i += 1) {
+        if (self.parent[i] >= 0) {
+            self.parent[i] = -1;
+        }
+    }
+    self.parent[start] = start;
+    self.path[0] = start;
+    let tail: i32 = 1;
+    for (let head: i32 = 0; head < tail && self.parent[goal] < 0; head += 1) {
+        let id: i32 = self.path[head];
+        let x: i32 = id % self.width;
+        if (x + 1 < self.width) {
+            tail = self.visit_cell(id, id + 1, tail);
+        }
+        if (id < cells - self.width) {
+            tail = self.visit_cell(id, id + self.width, tail);
+        }
+        if (x > 0) {
+            tail = self.visit_cell(id, id - 1, tail);
+        }
+        if (id >= self.width) {
+            tail = self.visit_cell(id, id - self.width, tail);
+        }
+    }
+    if (self.parent[goal] < 0) {
+        return false;
+    }
+    self.count = 1;
+    for (let cell: i32 = goal; cell != start; cell = self.parent[cell]) {
+        self.count += 1;
+    }
+    let step: i32 = goal;
+    for (let i: i32 = self.count - 1; i >= 0; i -= 1) {
+        self.path[i] = step;
+        step = self.parent[step];
+    }
+    return true;
+}

@@ -1,0 +1,101 @@
+import "../../src/stdlib/collision3d.stasis";
+
+global building: Box3D;
+global crate: Box3D;
+global empty_box: Box3D;
+
+test `invalid extents keep the previous bounds and uninitialized boxes miss`(): bool {
+    if (!building.set_box(-2.0, 3.0, 1.0, 2.0, 1.0, 0.5)) {
+        return false;
+    }
+    let infinity: f32 = 1.0 / 0.0;
+    if (building.set_box(0.0, 0.0, 0.0, 0.0, 1.0, 1.0)) {
+        return false;
+    }
+    if (building.set_box(0.0, 0.0, 0.0, 1.0, -1.0, 1.0)) {
+        return false;
+    }
+    if (building.set_box(0.0, 0.0, 0.0, 1.0, 1.0, infinity)) {
+        return false;
+    }
+    if (building.min_x != -4.0 || building.max_y != 4.0 || building.max_z != 1.5) {
+        return false;
+    }
+    return !empty_box.touches_sphere(0.0, 0.0, 0.0, 1.0) && empty_box.segment_hit(-1.0, 0.0, 0.0, 1.0, 0.0, 0.0) == -1.0;
+}
+
+test `box contacts include shared corners but never bridge a vertical gap`(): bool {
+    building.set_box(-4.0, -2.0, -1.0, 2.0, 1.0, 0.5);
+    crate.set_box(-1.0, 0.0, 0.5, 1.0, 1.0, 1.0);
+    if (!building.overlaps(crate) || !crate.overlaps(building) || building.overlaps(empty_box)) {
+        return false;
+    }
+    crate.set_box(-1.0, 0.01, 0.5, 1.0, 1.0, 1.0);
+    return !building.overlaps(crate) && !crate.overlaps(building);
+}
+
+test `sphere distance uses the nearest face edge or corner`(): bool {
+    building.set_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (!building.touches_sphere(-2.0, 0.0, 0.0, 1.0)) {
+        return false;
+    }
+    if (!building.touches_sphere(4.0, 5.0, 0.0, 5.0)) {
+        return false;
+    }
+    if (building.touches_sphere(4.0, 5.0, 1.5, 5.0)) {
+        return false;
+    }
+    return building.touches_sphere(1.0, 1.0, 1.0, 0.0) && !building.touches_sphere(0.0, 0.0, 0.0, -1.0);
+}
+
+test `a segment is finite and reports first contact in either direction`(): bool {
+    building.set_box(-2.0, 3.0, 1.0, 2.0, 1.0, 0.5);
+    if (building.segment_hit(-6.0, 3.0, 1.0, 2.0, 3.0, 1.0) != 0.25) {
+        return false;
+    }
+    if (building.segment_hit(4.0, 3.0, 1.0, -4.0, 3.0, 1.0) != 0.5) {
+        return false;
+    }
+    if (building.segment_hit(-6.0, 3.0, 1.0, -5.0, 3.0, 1.0) != -1.0) {
+        return false;
+    }
+    return building.segment_hit(-6.0, 3.0, 1.0, -4.0, 3.0, 1.0) == 1.0 && building.segment_hit(-2.0, 3.0, 1.0, -2.0, 3.0, 5.0) == 0.0;
+}
+
+test `parallel and stationary segments respect closed faces`(): bool {
+    building.set_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (building.segment_hit(1.0, 1.0, -2.0, 1.0, 1.0, 2.0) != 0.25) {
+        return false;
+    }
+    if (building.segment_hit(1.01, 1.0, -2.0, 1.01, 1.0, 2.0) != -1.0) {
+        return false;
+    }
+    if (building.segment_hit(0.0, 0.0, 0.0, 0.0, 0.0, 0.0) != 0.0) {
+        return false;
+    }
+    return building.segment_hit(1.0, 1.0, 1.0, 1.0, 1.0, 1.0) == 0.0 && building.segment_hit(0.0, 0.0, 2.0, 0.0, 0.0, 2.0) == -1.0;
+}
+
+test `diagonal slabs must overlap at the same fraction`(): bool {
+    building.set_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (building.segment_hit(-3.0, 1.0, 0.0, 1.0, -3.0, 0.0) != 0.5) {
+        return false;
+    }
+    return building.segment_hit(-3.0, 0.9, 0.0, 1.0, -3.1, 0.0) == -1.0 && building.segment_hit(0.0, 2.0, 5.0, 0.0, -2.0, -3.0) == 0.5;
+}
+
+test `nonfinite queries miss and large opposite endpoints retain their crossing`(): bool {
+    building.set_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let infinity: f32 = 1.0 / 0.0;
+    let large: f32 = 2.0;
+    for (let i: i32 = 0; i < 126; i += 1) {
+        large *= 2.0;
+    }
+    if (building.segment_hit(-large, 0.0, 0.0, large, 0.0, 0.0) != 0.5) {
+        return false;
+    }
+    if (building.segment_hit(0.0, 0.0, 0.0, 0.0, infinity, 0.0) != -1.0) {
+        return false;
+    }
+    return !building.touches_sphere(0.0, 0.0, 0.0, infinity) && !building.touches_sphere(large, large, 0.0, large);
+}

@@ -1,0 +1,291 @@
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/shadow3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/prefab3d.stasis";
+
+global town: Model3D<68000, 3900>;
+global town_shadows: ShadowMap3D;
+global house_count: i32;
+global tree_count: i32;
+global orchard: i32[4];
+
+function market_ball(parent: i32, color: i32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32): void {
+    let id: i32 = town.add_ball(parent, color, x, y, z, w, h, d);
+    if (w > 0.42) {
+        town.detail(id, 8, 5);
+    } else {
+        town.detail(id, 5, 3);
+    }
+}
+
+function autumn_tree(leaves: i32, tips: i32): i32 {
+    let tree: i32 = town.define_prefab();
+    town.set_material(tree, MATERIAL_FOLIAGE);
+    let stem: i32 = town.add_cylinder(tree, rgb3(109, 57, 43), 0.0, 0.7, 0.0, 0.18, 0.1, 1.4);
+    town.detail(stem, 6, 3);
+    if (leaves == 0) {
+        for (let i: i32 = 0; i < 3; i += 1) {
+            let tier: f32 = i32_to_f32(i);
+            let bough: i32 = town.add_cylinder(
+                tree,
+                rgb3(22 + 15 * i, 93 + 16 * i, 79 + 12 * i),
+                0.0,
+                1.12 + tier * 0.64,
+                0.0,
+                0.96 - tier * 0.18,
+                0.01,
+                1.57
+            );
+            town.detail(bough, 8, 3);
+        }
+    } else {
+        market_ball(tree, leaves, -0.34, 1.55, 0.12, 0.73, 0.86, 0.74);
+        market_ball(tree, leaves, 0.43, 1.69, 0.05, 0.63, 0.76, 0.68);
+        market_ball(tree, tips, 0.06, 2.16, -0.16, 0.82, 0.89, 0.86);
+    }
+    return tree;
+}
+
+function plant_market_tree(x: f32, z: f32, size: f32): void {
+    let seed: i32 = tree_count * 137 + 11;
+    let kind: i32 =(seed / 7 + seed * 7) % 4;
+    let source: i32 = orchard[kind];
+    let yaw: f32 = i32_to_f32(seed % 360);
+    if (town.stamp_prefab(source, 0, x, 0.0, z, yaw, size) >= 0) {
+        tree_count += 1;
+    }
+}
+
+function market_forest(): void {
+    orchard[0] = autumn_tree(0, 0);
+    orchard[1] = autumn_tree(rgb3(206, 64, 34), rgb3(244, 104, 32));
+    orchard[2] = autumn_tree(rgb3(236, 139, 23), rgb3(255, 193, 34));
+    orchard[3] = autumn_tree(rgb3(131, 154, 47), rgb3(182, 187, 50));
+    for (let border: i32 = 0; border < 2; border += 1) {
+        let side: f32 = i32_to_f32(border * 2 - 1);
+        for (let i: i32 = 0; i < 32; i += 1) {
+            let row: f32 = i32_to_f32(i / 16);
+            let jitter: f32 = math_sin_degrees(i32_to_f32(211 * i + 97 * border));
+            let x: f32 = -15.85 + i32_to_f32(i % 16) * 2.02 + row * 0.97 + 0.3 * jitter;
+            let z: f32 = side *(12.48 + row * 1.94 + 0.52 * jitter);
+            plant_market_tree(x, z, 1.02 + row * 0.18 + 0.25 * jitter);
+        }
+        for (let i: i32 = 0; i < 13; i += 1) {
+            let z: f32 = -11.08 + i32_to_f32(i) * 1.68;
+            if (i >= 6) {
+                z += 2.29;
+            }
+            let jitter: f32 = math_cos_degrees(i32_to_f32(i * 109 + border * 41));
+            plant_market_tree(side *(15.35 + 0.68 * jitter), z, 0.96 + 0.2 * jitter);
+        }
+    }
+}
+
+function cabin_window(home: i32, side: f32, trim: i32, bloom: i32): void {
+    let x: f32 = side * 0.94;
+    let dark: i32 = rgb3(82, 43, 49);
+    town.add_box(home, dark, x, 0.92, 0.93, 0.73, 0.85, 0.09);
+    let pane: i32 = town.add_box(home, rgb3(255, 217, 98), x, 0.92, 0.982, 0.56, 0.7, 0.05);
+    town.set_material(pane, MATERIAL_EMISSIVE);
+    town.add_box(home, dark, x, 0.94, 1.019, 0.053, 0.74, 0.04);
+    town.add_box(home, dark, x, 1.01, 1.021, 0.57, 0.055, 0.04);
+    town.add_box(home, trim, x, 0.46, 1.01, 0.79, 0.19, 0.26);
+    market_ball(home, rgb3(45, 123, 73), x, 0.57, 1.04, 0.39, 0.116, 0.14);
+    for (let i: i32 = 0; i < 3; i += 1) {
+        market_ball(home, bloom, x - 0.24 + i32_to_f32(i) * 0.24, 0.65, 1.09, 0.081, 0.078, 0.07);
+    }
+}
+
+function market_cabin(x: f32, z: f32, style: i32): void {
+    let roof: i32 = rgb3(183, 42, 42);
+    let tile: i32 = rgb3(218, 65, 44);
+    let trim: i32 = rgb3(149, 68, 42);
+    let wall: i32 = rgb3(255, 210, 132);
+    let dark: i32 = rgb3(94, 45, 43);
+    let bloom: i32 = rgb3(255, 98, 77);
+    let fabric: i32 = rgb3(32, 149, 137);
+    if (style == 1 || style == 5) {
+        roof = rgb3(21, 102, 109);
+        tile = rgb3(33, 139, 138);
+        wall = rgb3(255, 229, 166);
+        fabric = rgb3(230, 69, 45);
+    } else if (style == 2) {
+        roof = rgb3(65, 71, 116);
+        tile = rgb3(87, 101, 142);
+        wall = rgb3(255, 171, 103);
+        fabric = rgb3(255, 157, 32);
+    } else if (style == 3) {
+        roof = rgb3(191, 72, 24);
+        tile = rgb3(237, 102, 29);
+        wall = rgb3(255, 225, 158);
+    } else if (style == 4) {
+        roof = rgb3(141, 41, 65);
+        tile = rgb3(185, 62, 73);
+        wall = rgb3(248, 174, 108);
+        trim = rgb3(120, 63, 61);
+    }
+    let home: i32 = town.add_group(0, x, 0.0, z);
+    town.set_material(home, MATERIAL_WOOD);
+    if (style % 2 == 1) {
+        bloom = rgb3(255, 198, 41);
+    }
+    let ridge: f32 = 1.54 + i32_to_f32(style % 3) * 0.12;
+    town.add_box(home, dark, 0.0, 0.13, 0.0, 2.92, 0.26, 1.87);
+    town.add_box(home, wall, 0.0, (ridge + 0.19) * 0.5, 0.0, 2.84, ridge - 0.19, 1.8);
+    let gable: i32 = town.add_box(home, wall, 0.0, ridge, 0.0, 2.0, 2.0, 1.79);
+    town.turn_z(gable, 45.0);
+    town.add_box(home, trim, 0.0, ridge, 0.927, 2.92, 0.13, 0.11);
+    for (let i: i32 = 0; i < 2; i += 1) {
+        let side: f32 = i32_to_f32(i * 2 - 1);
+        let slope: i32 = town.add_group(home, side * 0.77, ridge + 0.655, 0.0);
+        town.turn_z(slope, -45.0 * side);
+        town.add_box(slope, dark, 0.0, 0.0, 0.0, 2.23, 0.14, 2.16);
+        for (let j: i32 = 0; j < 5; j += 1) {
+            let shingle: i32 = roof;
+            if (j % 2 == 0) {
+                shingle = tile;
+            }
+            let tile_x: f32 = side *(0.85 - 0.425 * i32_to_f32(j));
+            town.add_box(slope, shingle, tile_x, 0.106, 0.0, 0.43, 0.11, 2.2);
+        }
+        // Overlapping eaves and staggered shingle seams break up broad slopes.
+        for (let line: i32 = 0; line < 3; line += 1) {
+            let offset: f32 = i32_to_f32(line - 1);
+            let seam_z: f32 = offset * 0.57 + 0.13 * side;
+            let seam_x: f32 = side *(offset * 0.44 + 0.22);
+            town.add_box(slope, roof, seam_x, 0.167, seam_z, 0.88, 0.021, 0.049);
+        }
+        town.add_box(slope, trim, 0.0, 0.042, 1.106, 2.19, 0.2, 0.068);
+        town.add_box(home, dark, side * 1.35, ridge * 0.5, 0.915, 0.118, ridge, 0.106);
+        cabin_window(home, side, trim, bloom);
+    }
+    town.add_box(home, tile, 0.0, ridge + 1.56, 0.0, 0.24, 0.16, 2.28);
+    town.add_box(home, dark, 0.0, 0.63, 0.942, 0.85, 1.26, 0.13);
+    town.add_box(home, trim, 0.0, 0.585, 1.025, 0.68, 1.17, 0.08);
+    market_ball(home, rgb3(255, 196, 54), 0.218, 0.63, 1.081, 0.064, 0.064, 0.049);
+    market_ball(home, dark, 0.0, ridge + 0.49, 0.916, 0.346, 0.346, 0.044);
+    market_ball(home, rgb3(255, 217, 92), 0.0, ridge + 0.49, 0.96, 0.253, 0.253, 0.05);
+    town.add_box(home, trim, 0.0, ridge + 0.49, 1.008, 0.5, 0.052, 0.048);
+    town.add_box(home, trim, 0.0, ridge + 0.49, 1.008, 0.053, 0.5, 0.05);
+    let flue: f32 = i32_to_f32((style % 2) * 2 - 1) * 0.93;
+    town.add_box(home, trim, flue, ridge + 0.91, -0.48, 0.37, 1.25, 0.42);
+    town.add_box(home, dark, flue, ridge + 1.55, -0.48, 0.48, 0.15, 0.53);
+    town.add_box(home, rgb3(48, 36, 47), flue, ridge + 1.636, -0.48, 0.25, 0.025, 0.27);
+    if (style == 0 || style == 2 || style == 5) {
+        let dormer: f32 = -flue;
+        town.add_box(home, dark, dormer, ridge + 0.801, 0.146, 0.498, 0.604, 0.491);
+        let skylight: i32 = town.add_box(home, rgb3(255, 214, 87), dormer, ridge + 0.837, 0.407, 0.333, 0.308, 0.061);
+        town.set_material(skylight, MATERIAL_EMISSIVE);
+        town.add_box(home, trim, dormer, ridge + 0.837, 0.452, 0.046, 0.31, 0.034);
+        town.add_box(home, tile, dormer, ridge + 1.145, 0.171, 0.64, 0.105, 0.645);
+    }
+    if (style < 4) {
+        for (let i: i32 = 0; i < 5; i += 1) {
+            let stripe: i32 = fabric;
+            if (i % 2 == 1) {
+                stripe = rgb3(255, 237, 181);
+            }
+            let stripe_x: f32 = 0.22 * i32_to_f32(i - 2);
+            let awning: i32 = town.add_box(home, stripe, stripe_x, 1.38, 1.016, 0.22, 0.118, 0.24);
+            town.turn_x(awning, 18.0);
+        }
+        town.add_box(home, dark, 0.0, 1.135, 1.072, 0.47, 0.241, 0.054);
+        town.add_box(home, rgb3(255, 199, 56), 0.0, 1.139, 1.111, 0.33, 0.106, 0.03);
+    }
+    town.add_box(home, rgb3(184, 126, 80), 0.0, 0.06, 1.047, 0.97, 0.12, 0.2);
+    town.add_box(home, rgb3(206, 156, 97), 0.0, 0.004, 1.34, 0.93, 0.044, 0.68);
+    house_count += 1;
+}
+
+function market_bridge(x: f32): void {
+    let bridge: i32 = town.add_group(0, x, 0.0, -1.5);
+    town.set_material(bridge, MATERIAL_WOOD);
+    for (let i: i32 = 0; i < 11; i += 1) {
+        let plank: i32 = rgb3(194, 115, 55);
+        if (i % 2 == 0) {
+            plank = rgb3(222, 147, 74);
+        }
+        let deck_z: f32 = i32_to_f32(i - 5) * 0.213;
+        town.add_box(bridge, plank, 0.0, 0.038, deck_z, 1.68, 0.124, 0.202);
+    }
+    for (let i: i32 = 0; i < 2; i += 1) {
+        let side: f32 = i32_to_f32(i * 2 - 1) * 0.77;
+        town.add_box(bridge, rgb3(133, 57, 36), side, 0.434, 0.0, 0.096, 0.124, 2.22);
+        for (let j: i32 = -1; j <= 1; j += 1) {
+            let z: f32 = i32_to_f32(j) * 0.99;
+            town.add_box(bridge, rgb3(99, 47, 42), side, 0.298, z, 0.145, 0.605, 0.145);
+            town.add_box(bridge, rgb3(246, 180, 61), side, 0.615, z, 0.182, 0.08, 0.182);
+        }
+    }
+}
+
+// The one-unit ground tiles distribute vertices for the shadow map.
+function river_banks(): void {
+    for (let row: i32 = -15; row <= 15; row += 1) {
+        let z: f32 = i32_to_f32(row);
+        let lane: bool = row == -8 || row == -3 || row == 3 || row == 8;
+        for (let col: i32 = -17; col <= 17; col += 1) {
+            let x: f32 = i32_to_f32(col);
+            let seed: i32 =(col + 18) * 67 +(row + 16) * 37 + col * row;
+            let variation: i32 = seed % 9;
+            let vertical: bool =(col == -9 || col == -3 || col == 3 || col == 9) && row >= -10 && row <= 9;
+            if (row == -2 || row == -1) {
+                let water: i32 = town.add_box(0, rgb3(23, 137 + variation, 164 + variation), x, -0.11, z, 1.0, 0.3, 1.0);
+                town.set_material(water, MATERIAL_WATER);
+                if (!vertical) {
+                    let offset: f32 = i32_to_f32(2 * row + 3);
+                    market_ball(0, rgb3(77, 183, 184), x + 0.12, 0.047, z + 0.406 * offset, 0.4, 0.016, 0.074);
+                }
+            } else if ((lane && col >= -14 && col <= 14) || vertical) {
+                town.add_box(0, rgb3(208 + variation, 157 + variation, 92 + variation), x, -0.1, z, 1.0, 0.2, 1.0);
+                let jitter: f32 = 0.062 * i32_to_f32(variation - 4);
+                market_ball(0, rgb3(236, 188, 119), x + jitter, 0.004, z - jitter, 0.158, 0.012, 0.089);
+            } else {
+                town.add_box(0, rgb3(107 + variation, 158 + variation, 74 + variation), x, -0.1, z, 1.0, 0.2, 1.0);
+                if (row >= -11 && row <= 11 && col >= -14 && col <= 14 && seed % 3 == 1) {
+                    let jitter: f32 = i32_to_f32(variation - 4) * 0.05;
+                    let paint: i32 = rgb3(161, 187, 64);
+                    if (seed % 5 == 0) {
+                        paint = rgb3(255, 197, 48);
+                    }
+                    market_ball(0, rgb3(65, 126, 69), x + jitter, 0.056, z, 0.148, 0.142, 0.109);
+                    market_ball(0, paint, x + jitter + 0.12, 0.1, z + 0.07, 0.092, 0.092, 0.094);
+                }
+            }
+        }
+    }
+    for (let i: i32 = 0; i < 4; i += 1) {
+        market_bridge(i32_to_f32(i * 6 - 9));
+    }
+    for (let i: i32 = -16; i <= 16; i += 1) {
+        if ((i + 21) % 6 != 0) {
+            let x: f32 = i32_to_f32(i);
+            market_ball(0, rgb3(150, 134, 105), x - 0.15, 0.06, -0.48, 0.39, 0.18, 0.185);
+            market_ball(0, rgb3(126, 119, 93), x + 0.24, 0.042, -2.49, 0.28, 0.12, 0.12);
+        }
+    }
+}
+
+function layout_town(): bool {
+    town.reset_model();
+    house_count = 0;
+    tree_count = 0;
+    market_forest();
+    for (let i: i32 = 0; i < 20; i += 1) {
+        let row: i32 = i / 5;
+        let x: f32 = i32_to_f32(i % 5 * 6 - 12);
+        let z: f32 = i32_to_f32(row * 5 + row / 2 - 10);
+        market_cabin(x, z, (i * 5 + row * 2 + i / 3) % 6);
+        if (i % 2 == 0) {
+            let side: f32 = i32_to_f32(i % 4 - 1);
+            plant_market_tree(x + 2.047 * side, z + 0.19, 0.61);
+        }
+    }
+    river_banks();
+    return !town.failed && house_count == 20 && tree_count == 100;
+}
+
+function build_town(): bool {
+    return layout_town() && town.bake_with_shadows(town_shadows, 24.0, 0.02, 0.34);
+}

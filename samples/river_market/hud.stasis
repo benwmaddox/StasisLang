@@ -1,0 +1,181 @@
+import "/.stasis_cache/toolchain/src/stdlib/graphics.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+
+// Six rows of five bits, most significant row first.
+global market_letters: i32[128];
+
+function prepare_hud(): void {
+    market_letters[48] = 488162862; // 0
+    market_letters[49] = 146935950; // 1
+    market_letters[50] = 487657759; // 2
+    market_letters[51] = 1008141374; // 3
+    market_letters[52] = 73747426; // 4
+    market_letters[53] = 1057948734; // 5
+    market_letters[54] = 487540270; // 6
+    market_letters[55] = 1041305864; // 7
+    market_letters[56] = 488064558; // 8
+    market_letters[57] = 488160302; // 9
+    market_letters[65] = 488177201; // A
+    market_letters[66] = 1025459774; // B
+    market_letters[67] = 520634895; // C
+    market_letters[68] = 1025033790; // D
+    market_letters[69] = 1057964575; // E
+    market_letters[70] = 1057964560; // F
+    market_letters[71] = 520637999; // G
+    market_letters[72] = 589284913; // H
+    market_letters[73] = 474091662; // I
+    market_letters[75] = 590238289; // K
+    market_letters[76] = 554189343; // L
+    market_letters[77] = 599442993; // M
+    market_letters[78] = 597350001; // N
+    market_letters[79] = 488162862; // O
+    market_letters[80] = 1025047056; // P
+    market_letters[82] = 1025047121; // R
+    market_letters[83] = 520553534; // S
+    market_letters[84] = 1044516996; // T
+    market_letters[85] = 588826158; // U
+    market_letters[86] = 588825924; // V
+    market_letters[87] = 588830378; // W
+    market_letters[89] = 588583044; // Y
+    market_letters[47] = 35787024; // /
+}
+
+// Merge touching pixels into one rectangle per horizontal run.
+function market_letter(code: i32, x: f32, y: f32, size: f32): void {
+    let bits: i32 = market_letters[code];
+    for (let row: i32 = 0; row < 6; row += 1) {
+        let start: i32 = -1;
+        let mask: i32 =(bits >> (25 - row * 5)) & 31;
+        for (let col: i32 = 0; col <= 5; col += 1) {
+            if ((mask & (32 >> (col + 1))) != 0) {
+                if (start < 0) {
+                    start = col;
+                }
+            } else if (start >= 0) {
+                fill_rect(
+                    x + size * i32_to_f32(start),
+                    y + size * i32_to_f32(row),
+                    size * i32_to_f32(col - start),
+                    size,
+                    1.0,
+                    0.94,
+                    0.76,
+                    1.0
+                );
+                start = -1;
+            }
+        }
+    }
+}
+
+function market_text(word: ascii[], x: f32, y: f32, size: f32): void {
+    for (let i: i32 = 0; i < length(word); i += 1) {
+        market_letter(to_i32(word[i]), x + i32_to_f32(i) * 6.0 * size, y, size);
+    }
+}
+
+function market_tile(x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32): void {
+    fill_rect(x + 7.0, y, w - 14.0, h, r, g, b, 1.0);
+    fill_rect(x + 3.0, y + 3.0, w - 6.0, h - 6.0, r, g, b, 1.0);
+    fill_rect(x, y + 7.0, w, h - 14.0, r, g, b, 1.0);
+}
+
+function market_panel(x: f32, y: f32, w: f32, h: f32): void {
+    market_tile(x, y + 3.0, w, h, 0.15, 0.08, 0.11);
+    market_tile(x, y, w, h, 0.21, 0.12, 0.16);
+    market_tile(x + 2.0, y + 2.0, w - 4.0, h - 4.0, 0.87, 0.57, 0.29);
+    market_tile(x + 4.0, y + 4.0, w - 8.0, h - 8.0, 0.16, 0.14, 0.22);
+    fill_rect(x + 9.0, y + 2.0, w - 18.0, 2.0, 1.0, 0.83, 0.49, 1.0);
+    fill_rect(x + 11.0, y + 5.0, w - 22.0, 2.0, 0.34, 0.23, 0.28, 1.0);
+}
+
+function market_star(x: f32, y: f32): void {
+    fill_rect(x - 1.0, y - 6.0, 2.0, 12.0, 1.0, 0.72, 0.24, 1.0);
+    fill_rect(x - 5.0, y - 1.0, 10.0, 2.0, 1.0, 0.72, 0.24, 1.0);
+    fill_rect(x - 2.0, y - 2.0, 4.0, 4.0, 1.0, 0.91, 0.54, 1.0);
+}
+
+function market_shop(): void {
+    fill_rect(29.0, 34.0, 24.0, 15.0, 0.93, 0.58, 0.27, 1.0);
+    fill_rect(32.0, 36.0, 18.0, 7.0, 0.28, 0.14, 0.21, 1.0);
+    fill_rect(27.0, 43.0, 28.0, 3.0, 1.0, 0.85, 0.51, 1.0);
+    fill_rect(30.0, 23.0, 22.0, 4.0, 1.0, 0.74, 0.39, 1.0);
+    for (let i: i32 = 0; i < 5; i += 1) {
+        let x: f32 = 26.0 + 6.0 * i32_to_f32(i);
+        let g: f32 = 0.31;
+        let b: f32 = 0.22;
+        if (i % 2 == 1) {
+            g = 0.91;
+            b = 0.63;
+        }
+        fill_rect(x, 27.0, 6.0, 7.0, 1.0, g, b, 1.0);
+        fill_rect(x + 1.0, 34.0, 4.0, 2.0, 0.85, g * 0.78, b * 0.78, 1.0);
+    }
+}
+
+function market_apple(x: f32, y: f32): void {
+    fill_rect(x + 9.0, y + 1.0, 3.0, 9.0, 0.77, 0.46, 0.2, 1.0);
+    fill_rect(x + 12.0, y + 2.0, 7.0, 4.0, 0.61, 0.81, 0.25, 1.0);
+    fill_rect(x + 15.0, y, 6.0, 4.0, 0.73, 0.9, 0.29, 1.0);
+    fill_rect(x + 3.0, y + 9.0, 16.0, 15.0, 0.8, 0.16, 0.19, 1.0);
+    fill_rect(x, y + 11.0, 22.0, 9.0, 0.88, 0.17, 0.16, 1.0);
+    fill_rect(x + 2.0, y + 10.0, 16.0, 9.0, 1.0, 0.32, 0.2, 1.0);
+    fill_rect(x + 3.0, y + 8.0, 6.0, 4.0, 1.0, 0.32, 0.2, 1.0);
+    fill_rect(x + 12.0, y + 8.0, 7.0, 4.0, 1.0, 0.32, 0.2, 1.0);
+    fill_rect(x + 4.0, y + 11.0, 4.0, 4.0, 1.0, 0.84, 0.57, 1.0);
+}
+
+function market_clock(night: bool): void {
+    market_panel(830.0, 14.0, 116.0, 44.0);
+    if (night) {
+        fill_rect(846.0, 30.0, 16.0, 12.0, 1.0, 0.73, 0.2, 1.0);
+        fill_rect(848.0, 28.0, 12.0, 16.0, 1.0, 0.8, 0.29, 1.0);
+        fill_rect(851.0, 31.0, 6.0, 6.0, 1.0, 0.95, 0.55, 1.0);
+        for (let i: i32 = -1; i <= 1; i += 2) {
+            let d: f32 = 11.0 * i32_to_f32(i);
+            fill_rect(853.0, 34.0 + d, 2.0, 4.0, 1.0, 0.8, 0.29, 1.0);
+            fill_rect(852.0 + d, 35.0, 4.0, 2.0, 1.0, 0.8, 0.29, 1.0);
+        }
+        market_text("DAY", 885.0, 30.0, 2.0);
+    } else {
+        market_tile(844.0, 25.0, 22.0, 22.0, 0.83, 0.89, 1.0);
+        market_tile(850.0, 21.0, 22.0, 21.0, 0.16, 0.14, 0.22);
+        market_star(862.0, 31.0);
+        market_text("NIGHT", 874.0, 30.0, 2.0);
+    }
+}
+
+function market_prompt(word: ascii[]): void {
+    let half: f32 = i32_to_f32(length(word)) * 6.0 - 1.0;
+    market_panel(446.0 - half, 580.0, 68.0 + 2.0 * half, 42.0);
+    market_star(464.0 - half, 601.0);
+    market_star(496.0 + half, 601.0);
+    market_text(word, 480.0 - half, 595.0, 2.0);
+}
+
+function market_hud(collected: i32, night: bool, walking: bool, message: i32): void {
+    market_panel(14.0, 14.0, 276.0, 44.0);
+    market_shop();
+    market_text("RIVER MARKET", 65.0, 27.0, 3.0);
+    market_panel(696.0, 14.0, 124.0, 44.0);
+    market_apple(711.0, 23.0);
+    if (collected >= 10) {
+        market_letter(48 + collected / 10, 746.0, 30.0, 2.0);
+    }
+    market_letter(48 + collected % 10, 758.0, 30.0, 2.0);
+    market_text("/20", 770.0, 30.0, 2.0);
+    market_clock(night);
+    if (collected >= 20) {
+        market_prompt("MARKET COMPLETE   TAP TO REPLAY");
+    } else if (walking) {
+        market_prompt("ON THE WAY");
+    } else if (message == 1) {
+        market_prompt("THANK YOU FOR THE APPLES");
+    } else if (message == 2) {
+        market_prompt("ALREADY VISITED");
+    } else if (message == 3) {
+        market_prompt("ROUTE BLOCKED");
+    } else {
+        market_prompt("TAP A HOUSE TO TRADE");
+    }
+}

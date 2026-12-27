@@ -1,0 +1,46 @@
+import "../../src/stdlib/model3d.stasis";
+import "../../src/stdlib/math.stasis";
+
+global paint: Model3D<36, 10>;
+
+test `a child overrides a group finish and the next part uses the original light`(): bool {
+    paint.reset_model();
+    paint.builder.sun.ambient = 0.25;
+    paint.builder.sun.diffuse = 0.0;
+    let room: i32 = paint.add_group(0, 0.0, 0.0, 0.0);
+    let window: i32 = paint.add_group(room, 0.0, 0.0, 0.0);
+    let white: i32 = rgb3(255, 255, 255);
+    paint.add_box(window, white, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let door: i32 = paint.add_box(room, white, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    paint.add_box(0, white, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (!paint.set_material(room, MATERIAL_EMISSIVE) || !paint.set_material(door, MATERIAL_STONE) || !paint.bake()) {
+        return false;
+    }
+    return paint.scene.vertices[3] == 1.0 && math_abs(paint.scene.vertices[219] - 0.225) < 0.001 && paint.scene.vertices[435] == 0.25 && paint.builder.sun.ambient == 0.25;
+}
+
+test `editing a shared material invalidates only on source changes`(): bool {
+    paint.reset_model();
+    let source: i32 = paint.add_actor(0.0, 0.0, 0.0);
+    paint.add_box(source, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let copy: i32 = paint.add_instance(source, 2.0, 0.0, 0.0);
+    if (!paint.set_material(source, MATERIAL_METAL) || !paint.bake()) {
+        return false;
+    }
+    if (paint.set_material(copy, MATERIAL_WOOD) || !paint.set_material(source, MATERIAL_METAL) || !paint.baked) {
+        return false;
+    }
+    return paint.set_material(source, MATERIAL_WATER) && !paint.baked && paint.bake() && paint.scene.vertex_count == 36 && paint.nodes[copy].mesh.first == paint.nodes[source].mesh.first;
+}
+
+test `overflow restores the scene light and resetting clears old materials`(): bool {
+    paint.reset_model();
+    paint.builder.sun.gloss = 0.2;
+    let id: i32 = paint.add_sphere(0, 255, 0.0, 0.0, 0.0, 1.0);
+    if (!paint.set_material(id, MATERIAL_FOLIAGE) || paint.bake() || paint.builder.sun.gloss != 0.2) {
+        return false;
+    }
+    paint.reset_model();
+    let next: i32 = paint.add_group(0, 0.0, 0.0, 0.0);
+    return paint.nodes[next].material == MATERIAL_INHERIT;
+}

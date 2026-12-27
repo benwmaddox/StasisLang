@@ -36,6 +36,38 @@ fn camera3d_stasis_tests() {
 }
 
 #[test]
+fn material3d_stasis_tests() {
+    run_surface_tests(
+        "tests/stasis/material3d.test.stasis",
+        include_str!("../../../tests/stasis/material3d.test.stasis"),
+    );
+}
+
+#[test]
+fn prefab3d_stasis_tests() {
+    run_surface_tests(
+        "tests/stasis/prefab3d.test.stasis",
+        include_str!("../../../tests/stasis/prefab3d.test.stasis"),
+    );
+}
+
+#[test]
+fn navigation_stasis_tests() {
+    run_surface_tests(
+        "tests/stasis/navigation.test.stasis",
+        include_str!("../../../tests/stasis/navigation.test.stasis"),
+    );
+}
+
+#[test]
+fn collision3d_stasis_tests() {
+    run_surface_tests(
+        "tests/stasis/collision3d.test.stasis",
+        include_str!("../../../tests/stasis/collision3d.test.stasis"),
+    );
+}
+
+#[test]
 fn rig3d_stasis_tests() {
     run_surface_tests(
         "tests/stasis/rig3d.test.stasis",

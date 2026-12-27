@@ -1,0 +1,83 @@
+import "../../src/stdlib/navigation.stasis";
+
+global streets: NavGrid<15>;
+global lane: NavGrid<4>;
+global village: NavGrid<1024>;
+
+test `shortest detour prefers positive z and repeated searches start clean`(): bool {
+    if (!streets.reset_grid(5, 3) || !streets.block_cell(2, 1, true) || !streets.find_path(0, 1, 4, 1)) {
+        return false;
+    }
+    if (
+        streets.count != 7
+        || streets.path[0] != 5
+        || streets.path[1] != 6
+        || streets.path[2] != 11
+        || streets.path[3] != 12
+        || streets.path[4] != 13
+        || streets.path[5] != 14
+        || streets.path[6] != 9
+    ) {
+        return false;
+    }
+    if (!streets.find_path(4, 1, 0, 1) || streets.count != 7 || streets.path[6] != 5 || streets.walkable(2, 1)) {
+        return false;
+    }
+    return streets.block_cell(2, 1, false) && streets.count == 0 && streets.find_path(0, 1, 4, 1) && streets.count == 5 && streets.path[2] == 7;
+}
+
+test `no row wrapping or diagonal shortcuts and no stale paths after failure`(): bool {
+    lane.reset_grid(2, 2);
+    lane.block_cell(0, 0, true);
+    lane.block_cell(1, 1, true);
+    if (!lane.find_path(1, 0, 1, 0) || lane.count != 1 || lane.path[0] != 1) {
+        return false;
+    }
+    if (lane.find_path(1, 0, 0, 1) || lane.count != 0 || lane.find_path(1, 0, 1, 1) || lane.find_path(0, 0, 0, 1)) {
+        return false;
+    }
+    return lane.block_cell(1, 1, false) && lane.find_path(1, 0, 0, 1) && lane.count == 3 && lane.path[1] == 3;
+}
+
+test `invalid dimensions close the grid and bounds never alias another cell`(): bool {
+    if (lane.reset_grid(1, 0) || lane.reset_grid(-1, 2) || lane.reset_grid(2147483647, 2) || lane.reset_grid(2, 3)) {
+        return false;
+    }
+    if (lane.walkable(0, 0) || lane.find_path(0, 0, 0, 0) || !lane.reset_grid(2, 2)) {
+        return false;
+    }
+    if (lane.block_cell(2, 0, true) || lane.block_cell(-1, 1, true) || lane.walkable(0, -1) || lane.walkable(0, 2)) {
+        return false;
+    }
+    return lane.walkable(0, 1) && lane.walkable(1, 0) && !lane.find_path(-1, 0, 1, 1) && !lane.find_path(0, 0, 0, 2);
+}
+
+test `one cell wide lanes can use every path slot and reset clears walls`(): bool {
+    lane.reset_grid(1, 4);
+    if (
+        !lane.find_path(0, 3, 0, 0)
+        || lane.count != 4
+        || lane.path[0] != 3
+        || lane.path[1] != 2
+        || lane.path[2] != 1
+        || lane.path[3] != 0
+    ) {
+        return false;
+    }
+    lane.block_cell(0, 1, true);
+    return lane.count == 0 && !lane.find_path(0, 3, 0, 0) && lane.reset_grid(4, 1) && lane.find_path(0, 0, 3, 0) && lane.count == 4;
+}
+
+test `a village route reaches the only gate and fails once it closes`(): bool {
+    if (!village.reset_grid(32, 32)) {
+        return false;
+    }
+    for (let z: i32 = 0; z < 31; z += 1) {
+        village.block_cell(16, z, true);
+    }
+    if (!village.find_path(0, 0, 31, 0) || village.count != 94 || village.path[47] != 1008) {
+        return false;
+    }
+    village.block_cell(16, 31, true);
+    return !village.find_path(0, 0, 31, 0) && village.count == 0;
+}

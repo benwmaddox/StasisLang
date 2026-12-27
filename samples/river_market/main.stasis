@@ -1,0 +1,171 @@
+import "/.stasis_cache/toolchain/src/stdlib/math.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/stdlib.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/graphics.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/graphics3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/mesh3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/shadow3d.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/host_frame.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/navigation.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/picking3d.stasis";
+import "scenery.stasis";
+import "people.stasis";
+import "delivery.stasis";
+import "hud.stasis";
+
+global input: HostFrame;
+global daylight: MeshAsset;
+global moonlight: MeshAsset;
+global changed: bool;
+global hero_pixel: ScreenPoint3D;
+global light_key: bool;
+
+function light_market(night: bool): bool {
+    let sun: Sun3D = town.builder.sun;
+    if (night) {
+        sun.direction(5.0, 6.0, -3.0);
+        sun.ambient = 0.38;
+        sun.diffuse = 0.24;
+        sun.warmth = -0.25;
+        sun.rim = 0.07;
+    } else {
+        sun.direction(-5.0, 9.0, 4.0);
+        sun.ambient = 0.72;
+        sun.diffuse = 0.42;
+        sun.warmth = 0.04;
+        sun.rim = 0.04;
+    }
+    return town.bake_with_shadows(town_shadows, 24.0, 0.02, 0.34);
+}
+
+function build_market(): bool {
+    changed = true;
+    town.scene.profile = true;
+    town.camera.elevation = 53.0;
+    town.camera.z = -0.6;
+    town.camera.pixels_per_unit = 28.0;
+    if (!start_market() || !layout_town() || !build_people() || !light_market(false)) {
+        return false;
+    }
+    for (let i: i32 = 0; i < 20; i += 1) {
+        shops[i].marker.project_point(town.camera, i32_to_f32(shops[i].x), 1.25, i32_to_f32(shops[i].z), 960, 640);
+    }
+    animate_market();
+    return true;
+}
+
+function tap_market(x: f32, y: f32): bool {
+    if (x >= 830.0 && y <= 66.0) {
+        dark = !dark;
+        return true;
+    }
+    if (delivered == 20) {
+        return start_market();
+    }
+    for (let i: i32 = 19; i >= 0; i -= 1) {
+        let p: ScreenPoint3D = shops[i].marker;
+        if (math_abs(p.x - x) < 49.0 && math_abs(p.y - y) < 43.0) {
+            send_to_shop(i);
+            return true;
+        }
+    }
+    if (ground.pick_ground(town.camera, x, y, 0.0, 960, 640)) {
+        route_to(f32_to_i32(math_round(ground.x)), f32_to_i32(math_round(ground.z)), -1);
+    }
+    return true;
+}
+
+function main(): i32 {
+    init_window(960, 640, "River Market");
+    prepare_hud();
+    if (!build_market()) {
+        return 1;
+    }
+    return 0;
+}
+
+function on_code_swap(): void {
+    prepare_hud();
+    build_market();
+}
+
+function tick(): i32 {
+    input.refresh();
+    if (input.quit_requested) {
+        return 1;
+    }
+    for (let i: i32 = 0; i < input.pointer_count; i += 1) {
+        if (input.pointers[i].went_down && !tap_market(input.pointers[i].x_logical, input.pointers[i].y_logical)) {
+            return 1;
+        }
+    }
+    if (input.keys[15] != 0 && !light_key) {
+        dark = !dark;
+    }
+    light_key = input.keys[15] != 0;
+    advance_order();
+    tick_number =(tick_number + 1) % 5280;
+    animate_market();
+    return 0;
+}
+
+function show_market_markers(): void {
+    for (let i: i32 = 0; i < 20; i += 1) {
+        let p: ScreenPoint3D = shops[i].marker;
+        if (dark) {
+            for (let side: i32 = -1; side <= 1; side += 2) {
+                let cx: f32 = p.x + 26.0 * i32_to_f32(side);
+                for (let j: i32 = 0; j < 4; j += 1) {
+                    let size: f32 = 8.0 + 4.0 * i32_to_f32(j);
+                    fill_rect(cx - size, p.y + 28.0 - size * 0.75, 2.0 * size, 1.5 * size, 1.0, 0.61, 0.13, 0.063);
+                }
+            }
+        }
+        if (shops[i].visited) {
+            market_star(p.x, p.y - 18.0);
+        }
+        if (target_shop == i) {
+            market_apple(p.x - 12.0, p.y - 35.0);
+        }
+    }
+    hero_pixel.project_point(town.camera, courier_x, 2.15, courier_z, 960, 640);
+    let y: f32 = hero_pixel.y - 2.0 * math_sin_degrees(i32_to_f32(tick_number % 60) * 6.0);
+    for (let j: i32 = 0; j < 6; j += 1) {
+        let w: f32 = 7.0 - i32_to_f32(j);
+        let row: f32 = y + i32_to_f32(j) * 1.6;
+        fill_rect(hero_pixel.x - w - 2.0, row + 1.0, w * 2.0 + 4.0, 4.0, 0.19, 0.1, 0.16, 1.0);
+        fill_rect(hero_pixel.x - w, row, w * 2.0, 2.0, 1.0, 0.89, 0.36, 1.0);
+    }
+}
+
+// Both bakes have identical mesh ranges. Only colors and shadows differ.
+// Keep one CPU scene and retain the two immutable renderer assets.
+function prepare_lighting(): bool {
+    if (!changed && daylight.valid() && moonlight.valid()) {
+        return true;
+    }
+    daylight.release_meshes();
+    moonlight.release_meshes();
+    if (!changed && !light_market(false)) {
+        return false;
+    }
+    changed = false;
+    return town.scene.publish_meshes(daylight) && light_market(true) && town.scene.publish_meshes(moonlight);
+}
+
+function render(): i32 {
+    clear(0.13, 0.26, 0.21, 1.0);
+    if (!prepare_lighting()) {
+        return 1;
+    }
+    if (dark) {
+        if (!town.present_shared(moonlight, 960, 640)) {
+            return 1;
+        }
+    } else if (!town.present_shared(daylight, 960, 640)) {
+        return 1;
+    }
+    show_market_markers();
+    market_hud(delivered, dark, walking, message);
+    return 0;
+}

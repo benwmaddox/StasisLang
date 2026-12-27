@@ -1,0 +1,119 @@
+import "math.stasis";
+
+// World-space axis-aligned bounds. All faces are closed, as in collision.stasis.
+struct Box3D {
+    min_x: f32;
+    min_y: f32;
+    min_z: f32;
+    max_x: f32;
+    max_y: f32;
+    max_z: f32;
+}
+
+function @inline box_finite(value: f32): bool {
+    return value - value == 0.0;
+}
+
+function @inline box_extent(center: f32, half: f32): bool {
+    let lower: f32 = center - half;
+    let upper: f32 = center + half;
+    return lower < upper && box_finite(lower) && box_finite(upper);
+}
+
+// Reject invalid or unrepresentable bounds without moving the previous collider.
+function set_box(self: Box3D, x: f32, y: f32, z: f32, half_width: f32, half_height: f32, half_depth: f32): bool {
+    if (!box_extent(x, half_width) || !box_extent(y, half_height) || !box_extent(z, half_depth)) {
+        return false;
+    }
+    self.min_x = x - half_width;
+    self.min_y = y - half_height;
+    self.min_z = z - half_depth;
+    self.max_x = x + half_width;
+    self.max_y = y + half_height;
+    self.max_z = z + half_depth;
+    return true;
+}
+
+function @inline valid_box(self: Box3D): bool {
+    return self.min_x < self.max_x && self.min_y < self.max_y && self.min_z < self.max_z;
+}
+
+function overlaps(self: Box3D, other: Box3D): bool {
+    return self.valid_box() && other.valid_box() && self.min_x <= other.max_x && self.max_x >= other.min_x && self.min_y <= other.max_y && self.max_y >= other.min_y && self.min_z <= other.max_z && self.max_z >= other.min_z;
+}
+
+function touches_sphere(self: Box3D, x: f32, y: f32, z: f32, radius: f32): bool {
+    if (!self.valid_box() || radius < 0.0 || !box_finite(radius)) {
+        return false;
+    }
+    let dx: f32 = x - math_clamp(x, self.min_x, self.max_x);
+    let dy: f32 = y - math_clamp(y, self.min_y, self.max_y);
+    let dz: f32 = z - math_clamp(z, self.min_z, self.max_z);
+    if (radius == 0.0) {
+        return dx == 0.0 && dy == 0.0 && dz == 0.0;
+    }
+    // Normalize before squaring so large and tiny radii stay representable.
+    dx /= radius;
+    dy /= radius;
+    dz /= radius;
+    return dx * dx + dy * dy + dz * dz <= 1.0;
+}
+
+// Return the first contact fraction on A + t * (B - A), or -1 for a miss.
+// Starting inside or on a face returns zero, including a stationary segment.
+function segment_hit(self: Box3D, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32): f32 {
+    if (!self.valid_box()) {
+        return -1.0;
+    }
+    let enter: f32 = 0.0;
+    let leave: f32 = 1.0;
+    for (let axis: i32 = 0; axis < 3; axis += 1) {
+        let a: f32 = ax;
+        let b: f32 = bx;
+        let lower: f32 = self.min_x;
+        let upper: f32 = self.max_x;
+        if (axis == 1) {
+            a = ay;
+            b = by;
+            lower = self.min_y;
+            upper = self.max_y;
+        } else if (axis == 2) {
+            a = az;
+            b = bz;
+            lower = self.min_z;
+            upper = self.max_z;
+        }
+        if (!box_finite(a) || !box_finite(b)) {
+            return -1.0;
+        }
+        // Orient the slab along travel. Only divide at crossed boundaries,
+        // so parallel segments require no epsilon or reciprocal.
+        if (a > b) {
+            a = -a;
+            b = -b;
+            let old_lower: f32 = lower;
+            lower = -upper;
+            upper = -old_lower;
+        }
+        if (a > upper || b < lower) {
+            return -1.0;
+        }
+        // Opposite finite endpoints can have an infinite difference.
+        if (!box_finite(b - a)) {
+            a *= 0.5;
+            b *= 0.5;
+            lower *= 0.5;
+            upper *= 0.5;
+        }
+        if (a < lower) {
+            enter = math_max(enter, (lower - a) /(b - a));
+        }
+        if (b > upper) {
+            leave = math_min(leave, (upper - a) /(b - a));
+        }
+        if (enter > leave) {
+            return -1.0;
+        }
+    }
+    return enter;
+}

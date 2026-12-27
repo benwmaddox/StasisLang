@@ -13,11 +13,22 @@ enum ModelShape3D {
     Box,
 }
 
+// Vertex lighting presets. Inherit walks up the group tree to the actor.
+const MATERIAL_INHERIT: i32 = 0;
+const MATERIAL_MATTE: i32 = 1;
+const MATERIAL_WOOD: i32 = 2;
+const MATERIAL_STONE: i32 = 3;
+const MATERIAL_FOLIAGE: i32 = 4;
+const MATERIAL_METAL: i32 = 5;
+const MATERIAL_WATER: i32 = 6;
+const MATERIAL_EMISSIVE: i32 = 7;
+
 struct ModelNode3D {
     parent: i32;
     local: Pose3D;
     world: Pose3D;
     shape: ModelShape3D;
+    material: i32;
     rgb: i32;
     a: f32;
     b: f32;
@@ -69,6 +80,7 @@ function init_node(self: ModelNode3D, parent: i32, owner: i32, x: f32, y: f32, z
     self.local.y = y;
     self.local.z = z;
     self.shape = ModelShape3D.Group;
+    self.material = MATERIAL_INHERIT;
     self.next_part = -1;
     self.first_part = -1;
     self.last_part = -1;
@@ -334,7 +346,90 @@ function compose_model_pose(self: ModelNode3D, parent: Pose3D): void {
     }
 }
 
+// Instances share a source mesh, so only the source can change its finish.
+function set_material(self: Model3D<T, N>, id: i32, material: i32): bool {
+    if (
+        material < MATERIAL_INHERIT
+        || material > MATERIAL_EMISSIVE
+        || id < 0
+        || id >= self.count
+        || self.nodes[id].source != self.nodes[id].owner
+        || self.scene.pending
+    ) {
+        return false;
+    }
+    if (self.nodes[id].material != material) {
+        self.nodes[id].material = material;
+        self.baked = false;
+    }
+    return true;
+}
+
+function shade_material(self: Sun3D, material: i32): void {
+    if (material == MATERIAL_EMISSIVE) {
+        self.ambient = 1.0;
+        self.diffuse = 0.0;
+        self.rim = 0.0;
+        self.warmth = 0.0;
+        self.gloss = 0.0;
+    } else if (material == MATERIAL_METAL) {
+        self.ambient *= 0.68;
+        self.rim += 0.22;
+        self.gloss += 0.42;
+    } else if (material == MATERIAL_WATER) {
+        self.rim += 0.21;
+        self.gloss += 0.18;
+        self.diffuse *= 0.65;
+    } else if (material == MATERIAL_FOLIAGE) {
+        self.diffuse *= 1.22;
+        self.rim += 0.14;
+        self.gloss *= 0.2;
+    } else if (material == MATERIAL_WOOD) {
+        self.warmth += 0.06;
+        self.gloss *= 0.3;
+    } else if (material == MATERIAL_STONE) {
+        self.ambient *= 0.9;
+        self.diffuse *= 1.12;
+        self.gloss = 0.0;
+    } else if (material == MATERIAL_MATTE) {
+        self.gloss = 0.0;
+    }
+}
+
+function part_material(self: Model3D<T, N>, p: ModelNode3D): i32 {
+    if (p.material != MATERIAL_INHERIT) {
+        return p.material;
+    }
+    for (let parent: i32 = p.parent; parent > p.owner; parent = self.nodes[parent].parent) {
+        if (self.nodes[parent].material != MATERIAL_INHERIT) {
+            return self.nodes[parent].material;
+        }
+    }
+    return self.nodes[p.owner].material;
+}
+
 function emit_model_part(self: Model3D<T, N>, mesh: Mesh3D, p: ModelNode3D): bool {
+    let finish: i32 = self.part_material(p);
+    if (finish == MATERIAL_INHERIT) {
+        return self.emit_solid(mesh, p);
+    }
+    let sun: Sun3D = self.builder.sun;
+    let ambient: f32 = sun.ambient;
+    let diffuse: f32 = sun.diffuse;
+    let gloss: f32 = sun.gloss;
+    let warmth: f32 = sun.warmth;
+    let rim: f32 = sun.rim;
+    sun.shade_material(finish);
+    let ok: bool = self.emit_solid(mesh, p);
+    sun.ambient = ambient;
+    sun.diffuse = diffuse;
+    sun.gloss = gloss;
+    sun.warmth = warmth;
+    sun.rim = rim;
+    return ok;
+}
+
+function emit_solid(self: Model3D<T, N>, mesh: Mesh3D, p: ModelNode3D): bool {
     if (p.shape == ModelShape3D.Ball) {
         return self.scene.ellipsoid(self.builder, mesh, p.world, p.rgb, p.a, p.b, p.c, p.sides, p.bands);
     }

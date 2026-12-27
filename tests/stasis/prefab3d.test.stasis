@@ -1,0 +1,96 @@
+import "../../src/stdlib/prefab3d.stasis";
+import "../../src/stdlib/model3d.stasis";
+import "../../src/stdlib/math.stasis";
+
+global grove: Model3D<256, 20>;
+global planter: Model3D<24, 5>;
+
+test `hidden prototypes share their mesh before and after bake`(): bool {
+    grove.reset_model();
+    let source: i32 = grove.define_prefab();
+    grove.add_box(source, 255, 1.0, 0.0, 0.0, 1.0, 2.0, 1.0);
+    let first: i32 = grove.add_prefab(source, 3.0, 4.0, 5.0, 90.0, 2.0);
+    if (grove.actor_visible(source) || !grove.actor_visible(first) || !grove.bake()) {
+        return false;
+    }
+    let next: i32 = grove.add_prefab(source, 10.0, 0.0, 2.0, 20.0, 0.5);
+    if (!grove.baked || !grove.actor_visible(next) || grove.scene.vertex_count != 36 || grove.solids != 1) {
+        return false;
+    }
+    grove.show_actor(first, false);
+    return grove.actor_visible(next) && grove.nodes[first].size == 2.0 && grove.nodes[first].yaw == 90.0 && grove.nodes[next].mesh.first == grove.nodes[source].mesh.first && grove.nodes[next].mesh.count == 36 && grove.nodes[next].x == 10.0;
+}
+
+test `static stamps preserve interleaved hierarchy, detail, orientation and materials`(): bool {
+    grove.reset_model();
+    let source: i32 = grove.define_prefab();
+    grove.set_material(source, MATERIAL_WOOD);
+    grove.turn_z(source, 90.0);
+    let other: i32 = grove.add_actor(0.0, 0.0, 0.0);
+    let branch: i32 = grove.add_group(source, 1.0, 0.0, 0.0);
+    grove.turn_z(branch, -90.0);
+    grove.resize_node(branch, 0.5);
+    grove.add_box(other, 1, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let leaf: i32 = grove.add_sphere(branch, 512, 1.0, 0.0, 0.0, 0.5);
+    grove.detail(leaf, 3, 3);
+    grove.set_material(leaf, MATERIAL_FOLIAGE);
+    let parent: i32 = grove.add_group(0, 0.0, 0.0, 2.0);
+    let stamp: i32 = grove.stamp_prefab(source, parent, 4.0, 0.0, 0.0, 90.0, 2.0);
+    if (stamp < 0 || grove.count != stamp + 3 || grove.solids != 3 || !grove.bake()) {
+        return false;
+    }
+    let copy: ModelNode3D = grove.nodes[stamp + 2];
+    if (copy.owner != 0 || copy.parent != stamp + 1 || grove.nodes[stamp + 1].parent != stamp || grove.nodes[0].mesh.count != 36) {
+        return false;
+    }
+    if (
+        copy.rgb != 512
+        || copy.sides != 3
+        || copy.bands != 3
+        || copy.material != MATERIAL_FOLIAGE
+        || grove.nodes[stamp].material != MATERIAL_WOOD
+    ) {
+        return false;
+    }
+    if (!grove.set_material(stamp, MATERIAL_STONE) || grove.nodes[source].material != MATERIAL_WOOD) {
+        return false;
+    }
+    return math_abs(copy.world.x - 4.0) < 0.001 && math_abs(copy.world.y - 2.0) < 0.001 && math_abs(copy.world.z - 3.0) < 0.001;
+}
+
+test `invalid placement and insufficient capacity leave no partial nodes`(): bool {
+    planter.reset_model();
+    let source: i32 = planter.define_prefab();
+    let group: i32 = planter.add_group(source, 0.0, 0.0, 0.0);
+    planter.add_box(group, 1, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let infinity: f32 = 0.0;
+    infinity.from_f64(math_positive_infinity_f64());
+    if (
+        planter.stamp_prefab(source, 0, 0.0, 0.0, 0.0, 0.0, 1.0) != -1
+        || planter.add_prefab(source, 0.0, 0.0, 0.0, 0.0, 0.0) != -1
+        || planter.add_prefab(source, infinity, 0.0, 0.0, 0.0, 1.0) != -1
+        || planter.add_prefab(group, 0.0, 0.0, 0.0, 0.0, 1.0) != -1
+    ) {
+        return false;
+    }
+    if (planter.count != 4 || planter.solids != 1 || !planter.bake()) {
+        return false;
+    }
+    let live: i32 = planter.add_prefab(source, 1.0, 0.0, 0.0, 0.0, 1.0);
+    return live == 4 && planter.add_prefab(source, 2.0, 0.0, 0.0, 0.0, 1.0) == -1 && planter.baked && !planter.failed && planter.scene.vertex_count == 36;
+}
+
+test `stamps reject nonstatic parents and invalid ancestry before adding groups`(): bool {
+    grove.reset_model();
+    let source: i32 = grove.define_prefab();
+    let part: i32 = grove.add_box(source, 255, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if (grove.stamp_prefab(source, source, 0.0, 0.0, 0.0, 0.0, 1.0) != -1) {
+        return false;
+    }
+    grove.nodes[part].parent = part;
+    if (grove.stamp_prefab(source, 0, 0.0, 0.0, 0.0, 0.0, 1.0) != -1 || grove.count != 3) {
+        return false;
+    }
+    grove.nodes[part].parent = source;
+    return grove.bake() && grove.stamp_prefab(source, 0, 0.0, 0.0, 0.0, 0.0, 1.0) == -1 && grove.baked;
+}
