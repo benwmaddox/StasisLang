@@ -35,10 +35,12 @@ The downloadable source bundle includes a setup script for this step.
   a world unit per tick along the shortest four-way route. A new order
   returns to the nearest cell center before turning.
 - [Main](main.stasis) submits the scene in one depth-tested view.
-  Buildings hide passing characters. The sun toggle rebakes vertex
-  colors and static shadows, then replaces the upload on the next render.
-  The day and night presets are manual. Lighting changes can cost more
-  than an ordinary frame.
+  Buildings hide passing characters. The first frame prepares both day and
+  night using one CPU mesh buffer and two immutable renderer assets.
+  Each bake must keep the same mesh ranges. Switching selects a handle
+  without rebuilding geometry. This costs an extra bake at startup and
+  roughly 2.4 MB of extra geometry. Reloading the scene or losing the
+  renderer resources rebuilds both assets.
 - [HUD](hud.stasis) draws the apple counter, delivery dialogue and controls
   from rectangles. All in-game art is procedural.
 

@@ -53,10 +53,18 @@ test `a populated town keeps mesh counts stable through movement and relighting`
         return false;
     }
     let vertices: i32 = town.scene.vertex_count;
+    let day_red: f32 = town.scene.vertices[3];
     let x: f32 = town.nodes[crowd[19].body].x;
     tick_number += 13;
     animate_market();
     if (town.nodes[crowd[19].body].x == x || !tap_market(880.0, 24.0) || !dark) {
+        return false;
+    }
+    if (town.scene.vertices[3] != day_red || !light_market(true) || town.scene.vertices[3] == day_red) {
+        return false;
+    }
+    let night_red: f32 = town.scene.vertices[3];
+    if (!tap_market(880.0, 24.0) || dark || town.scene.vertices[3] != night_red) {
         return false;
     }
     return vertices == town.scene.vertex_count && tap_market(shops[0].marker.x, shops[0].marker.y) && target_shop == 0;
