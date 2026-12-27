@@ -1,8 +1,15 @@
 # Public graphics API
 
-For an optional GPU scene drawn as a sprite, see [Mixing 2D and 3D](graphics3d.md).
+**2D is the most mature path.** Import `graphics.stasis` for sprites, shapes,
+text and UI. Use draw order when it is enough to decide which object covers
+another. A 2D game can keep using this API without creating a scene, uploading
+meshes or allocating a scene depth buffer.
 
-Application Stasis code imports `stdlib/graphics.stasis`. The supported frame path is:
+For [2.5D characters and scenery](graphics2_5d.md) or [3D meshes](graphics3d.md),
+import `graphics3d.stasis` instead. It includes the 2D API. Objects in one
+scene share depth. An ordinary sprite drawn after that scene covers it,
+which is useful for labels and HUDs. To hide a character behind part of a
+mesh, submit the character as a billboard inside the same scene.
 
 Public receiver APIs use the action name directly: resource methods are
 `ImageAsset.load(path, ...)` and `AudioAsset.load(path)`, sprites and sprite

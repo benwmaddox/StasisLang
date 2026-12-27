@@ -7,6 +7,13 @@ Import `/vendor/stasis/stdlib/graphics.stasis` for drawing and
 [display](examples/src/display_spaces.stasis) and
 [loading](examples/src/loading_screen.stasis) examples.
 
+The most mature option is [2D drawing](../public_graphics_api.md). If an
+animated sprite needs to pass behind 3D scenery, see the
+[2.5D walkthrough](../graphics2_5d.md). For a movable camera or shared mesh
+assets, see [3D scenes and platform limits](../graphics3d.md). Both use the
+optional `graphics3d.stasis` module. The embedded Workshop host cannot
+publish these scenes.
+
 ## Drawing
 
 The host resets, validates, and publishes each `render()` construction. Draw
