@@ -1339,7 +1339,7 @@ pub(crate) fn prepare_target_assets(
         return prepare_asset_bundle(resolved, destination_root, cache_root);
     };
     let encoder = if plan.uses_webp() {
-        Some(ensure_webp_encoder(cache_root)?)
+        Some(ensure_webp_encoder(&project_dir.join(".stasis_cache"))?)
     } else {
         None
     };
