@@ -7,6 +7,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+python3 "${repo_root}/tools/ci/test_ios_local_play.py"
 workspace="${1:-${repo_root}/samples/generics_collections}"
 workspace="$(cd "${workspace}" && pwd)"
 package_output="${2:-dist/ios-ci}"

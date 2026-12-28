@@ -108,7 +108,7 @@ diagnostics report the release/development label, tag, commit, and renderer ABI.
 Install JDK 17, Android SDK 35, NDK, CMake 3.22.1, Ninja, and Gradle 8.9. Keep
 Official arm64 release packages use the authenticated prebuilt Android runtime
 shipped in the same Stasis release. The runtime kit contains SDL3 3.4.10,
-SDL3_image 3.4.4, ThorVG, and separate offline, network-host, and network-client
+SDL3_image 3.4.4, ThorVG, and separate offline, host, client, and dual-role
 Stasis runtime archives. `package-mobile` verifies the release/source identity,
 NDK 27.0.12077973, `arm64-v8a` ABI, API 26 floor, runtime/graphics ABI versions,
 source hashes, and every staged file before generating a project. CMake hashes
@@ -237,13 +237,13 @@ provisioning profile.
 iOS opens the immutable app-bundle asset tree as ordinary files. The Android
 package verification is not part of the shared iOS runtime contract.
 
-When the project declares the optional `network` capability, packaging also
+When the iOS target selects either network role, packaging also
 requires a macOS host with Xcode and the `aarch64-apple-ios` Rust target. The
 toolchain builds `stasis_network` as a release static library, stages it under
 `ios/network/`, links it through the generated `StasisMobile.xcconfig`, and
-places the signed/static `network_guest.bundle` in the iOS asset root. The
-generated package metadata uses iOS paths and defines `STASIS_NETWORK_ENABLED=1`;
-non-network packages contain none of those references.
+defines `STASIS_NETWORK_ENABLED=1` for hosts and `STASIS_NETWORK_CLIENT_ENABLED=1`
+for clients. Host builds include the packaged `network_guest.bundle`. Offline
+builds omit both roles and the library.
 
 Official toolchain archives resolve network libraries relative to the installed
 executable from `mobile/network/<target>/libstasis_network_v1.so` on Android (iOS keeps its
@@ -264,12 +264,10 @@ the object only when host or client networking is enabled, forbids it offline, p
 the ELF machine matches the sole packaged ABI, verifies every `PT_LOAD` segment for
 16 KiB alignment, and verifies the stored APK entry begins at a 16 KiB boundary.
 
-The network shell requests `NSLocalNetworkUsageDescription` with a clear nearby
-friends explanation. v1 uses direct TCP/unicast and does not request Bonjour,
-multicast, or discovery entitlements. After host startup, the native UIKit shell
-offers a Copy URL / Dismiss alert. The pairing URL is copied through bounded
-native memory only and is never placed in Stasis state, snapshots, logs, or
-guest data. See Apple's [Local Network
+Network builds declare `NSLocalNetworkUsageDescription`. Host-only packages
+retain the Copy URL prompt. Client and dual-role packages declare the
+`_stasis._tcp` Bonjour service. See [local multiplayer](local_multiplayer.md)
+for the private pairing step and offline device checks. See Apple's [Local Network
 Privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
 and [`NSLocalNetworkUsageDescription`](https://developer.apple.com/documentation/BundleResources/Information-Property-List/NSLocalNetworkUsageDescription)
 guidance. Physical iOS signing, installation, and device pairing remain release

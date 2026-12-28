@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -156,6 +159,24 @@ int32_t stasis_mobile_network_copy_join_card(char *out, size_t capacity);
 int32_t stasis_mobile_network_copy_join_url(char *out, size_t capacity);
 int32_t stasis_mobile_network_publish_supervision_join_url(void);
 void stasis_mobile_network_stop(void);
+
+/* Android client-only packages use trusted Intent provisioning. iOS clients
+ * and mobile packages with both capabilities select a role in the shell. */
+#if defined(STASIS_NETWORK_CLIENT_ENABLED) && !defined(STASIS_DESKTOP_MONOLITH) && \
+    ((defined(__APPLE__) && TARGET_OS_IOS) || (defined(__ANDROID__) && defined(STASIS_NETWORK_ENABLED)))
+#define STASIS_MOBILE_LAN_CHOOSER 1
+#endif
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+enum { STASIS_LAN_OFFLINE = 0, STASIS_LAN_HOST = 1, STASIS_LAN_JOIN = 2 };
+/* Only request is callable from UI threads. A zero return queues the change.
+ * The shell must copy any private URL before the result callback returns. */
+int32_t stasis_mobile_lan_request(int32_t role, const char *url, size_t length);
+void stasis_mobile_lan_begin(void);
+void stasis_mobile_lan_pump(void);
+void stasis_mobile_lan_end(void);
+void stasis_mobile_lan_present(void);
+void stasis_mobile_lan_result(int32_t role, int32_t status, const char *join_url);
+#endif
 int32_t stasis_mobile_network_client_provision(const char *join_url, size_t length);
 int32_t stasis_mobile_network_client_connect(void);
 int32_t stasis_mobile_network_client_set_background(int32_t background);

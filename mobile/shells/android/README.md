@@ -173,3 +173,29 @@ is the execution evidence.
 stdlib across three fresh Android processes. The lane checks the exact scoped
 file through `run-as`, corrupts only that file, requires the guest fallback on
 the next launch, and proves unrelated scope/key and traversal paths are absent.
+
+## Local play on trusted Wi-Fi
+
+Games packaged with both host and client capabilities start offline. Choose
+**Host**, **Join another host**, or cancel at launch. The **Local play**
+button reopens these controls, including **Stop local play**. Starting a
+different role ends the previous session. Client-only packages retain the
+signature-protected provisioning alias.
+
+1. Put both devices on the same private Wi-Fi network. Internet access and
+   an external matchmaking service are unnecessary.
+2. Host on one device. Give the other player the private invite using
+   **Copy invite**, or show them the private key in person. Copying puts the
+   invite on the Android clipboard. Share it only with the intended player.
+3. Join on the other device. Choose the matching Stasis name, verify the
+   displayed IPv4 address and port with the host, then enter the key or paste
+   the full invite. If discovery is blocked, **Enter invite** accepts the full
+   URL directly. The router must allow device-to-device connections.
+
+Android NSD publishes a random service name and port under
+`_stasis._tcp` while hosting in the foreground. No key is advertised.
+The UI accepts only private RFC 1918 IPv4 endpoints and a 64-hex-character
+key. It rejects full invites with a different address or port from the
+selected service. The connection is unencrypted. Backgrounding hides private
+dialogs and stops discovery and advertising, but does not end a host session.
+Stop local play to close the listener.

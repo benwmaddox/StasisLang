@@ -9150,7 +9150,7 @@ fn package_mobile_workspace(
     if matches!(
         target,
         PackageTarget::IosArm64 | PackageTarget::IosSimulatorArm64
-    ) && network_enabled
+    ) && (network_enabled || network_client_enabled)
         && !cfg!(target_os = "macos")
     {
         return Err(
@@ -10327,26 +10327,30 @@ fn assemble_mobile_shell(
         .unwrap_or("1.0");
     let jni_package = package_id.replace('.', "_");
     let native_network_enabled = network_enabled || network_client_enabled;
-    let local_network_usage = if network_enabled
+    let local_network_usage = if native_network_enabled
         && matches!(
             target,
             PackageTarget::IosArm64 | PackageTarget::IosSimulatorArm64
         ) {
+        let discovery = if network_client_enabled {
+            "    <key>NSBonjourServices</key><array><string>_stasis._tcp</string></array>\n"
+        } else {
+            ""
+        };
         format!(
-            "    <key>NSLocalNetworkUsageDescription</key><string>{} uses your local network so nearby friends can join games hosted on this device.</string>\n",
-            app_name
+            "    <key>NSLocalNetworkUsageDescription</key><string>{app_name} uses your local network to play with nearby friends.</string>\n{discovery}"
         )
     } else {
         String::new()
     };
-    let client_permission = if network_client_enabled {
+    let client_permission = if network_client_enabled && !network_enabled {
         format!(
             "    <permission android:name=\"{package_id}.permission.PROVISION_NETWORK_CLIENT\" android:protectionLevel=\"signature\" />"
         )
     } else {
         String::new()
     };
-    let client_alias = if network_client_enabled {
+    let client_alias = if network_client_enabled && !network_enabled {
         format!(
             "        <activity-alias android:name=\".NetworkJoin\" android:targetActivity=\".MainActivity\" android:exported=\"true\" android:permission=\"{package_id}.permission.PROVISION_NETWORK_CLIENT\" />"
         )
@@ -10459,6 +10463,7 @@ fn assemble_mobile_shell(
             aot_root,
             &staging_root.join("ios/StasisMobile.xcconfig"),
             network_enabled,
+            network_client_enabled,
             target,
         )?;
     }
@@ -10652,7 +10657,8 @@ fn validate_android_runtime_kit(
         || manifest["dependencies"]["sdl3_image"] != "3.4.4"
         || manifest["compile_contract"]["build_type"] != "Release"
         || manifest["compile_contract"]["position_independent_code"] != true
-        || manifest["compile_contract"]["runtime_variants"] != json!(["offline", "host", "client"])
+        || manifest["compile_contract"]["runtime_variants"]
+            != json!(["offline", "host", "client", "dual"])
         || manifest["compile_contract"]["system_libraries"]
             != json!([
                 "m",
@@ -11281,6 +11287,7 @@ fn write_ios_object_config(
     aot_root: &Path,
     output: &Path,
     network_enabled: bool,
+    network_client_enabled: bool,
     target: PackageTarget,
 ) -> Result<(), String> {
     let mut objects = Vec::new();
@@ -11308,17 +11315,20 @@ fn write_ios_object_config(
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let network_flags = if network_enabled {
-        " STASIS_NETWORK_ENABLED=1"
-    } else {
-        ""
+    let network_flags = match (network_enabled, network_client_enabled) {
+        (true, true) => {
+            " STASIS_NETWORK_ENABLED=1 STASIS_NETWORK_CLIENT_ENABLED=1 STASIS_MOBILE_LAN_CHOOSER=1"
+        }
+        (true, false) => " STASIS_NETWORK_ENABLED=1",
+        (false, true) => " STASIS_NETWORK_CLIENT_ENABLED=1 STASIS_MOBILE_LAN_CHOOSER=1",
+        (false, false) => "",
     };
-    let network_headers = if network_enabled {
+    let network_headers = if network_enabled || network_client_enabled {
         " $(PROJECT_DIR)/network/include"
     } else {
         ""
     };
-    let network_library = if network_enabled {
+    let network_library = if network_enabled || network_client_enabled {
         " $(PROJECT_DIR)/network/libstasis_network.a"
     } else {
         ""
@@ -17156,7 +17166,7 @@ mod tests {
             "compile_contract": {
                 "build_type": "Release",
                 "position_independent_code": true,
-                "runtime_variants": ["offline", "host", "client"],
+                "runtime_variants": ["offline", "host", "client", "dual"],
                 "system_libraries": ["m", "dl", "OpenSLES", "log", "android", "GLESv1_CM", "GLESv2"],
             },
             "source_hashes": {
@@ -17759,6 +17769,102 @@ mod tests {
             .expect("read network iOS Info.plist");
         assert!(network_info.contains("NSLocalNetworkUsageDescription"));
         assert!(network_info.contains("mobile_smoke uses your local network"));
+        assert!(!network_info.contains("NSBonjourServices"));
+        for host in [false, true] {
+            let mut local = network_workspace.clone();
+            local.manifest.manifest_version = 3;
+            local.manifest.capabilities = Some(ProjectCapabilities {
+                network: host,
+                network_client: true,
+                ..ProjectCapabilities::default()
+            });
+            let features = if host {
+                vec!["host", "client"]
+            } else {
+                vec!["client"]
+            };
+            local.manifest.libraries = Some(
+                serde_json::from_value(json!({
+                    "selections": {"stasis.network": {"features": features}}
+                }))
+                .expect("local play libraries"),
+            );
+            let local = local
+                .resolve_for(CanonicalTarget::IosArm64)
+                .expect("resolve iOS roles");
+            let mut receipt = ios_network_provenance.clone();
+            receipt["project_configuration"] = project_settings::provenance_summary(
+                local.project_configuration().expect("local play config"),
+            );
+            let stage = root.join(if host { "dual-ios" } else { "client-ios" });
+            fs::create_dir_all(stage.join("ios/network/include")).unwrap();
+            for path in [
+                "ios/network/libstasis_network.a",
+                "ios/network/include/stasis_network.h",
+            ] {
+                fs::copy(ios_network.join(path), stage.join(path)).unwrap();
+            }
+            assemble_mobile_shell(
+                &local,
+                PackageTarget::IosArm64,
+                &aot,
+                &stage,
+                &receipt,
+                host.then_some(guest_bundle.as_path()),
+                Some(&mobile_network_artifact_fixture()),
+            )
+            .expect("assemble local play iOS");
+            let config = fs::read_to_string(stage.join("ios/StasisMobile.xcconfig")).unwrap();
+            assert_eq!(config.contains("STASIS_NETWORK_ENABLED=1"), host);
+            assert!(config.contains("STASIS_NETWORK_CLIENT_ENABLED=1"));
+            assert!(config.contains("libstasis_network.a"));
+            let info = fs::read_to_string(stage.join("ios/StasisMobile/Info.plist")).unwrap();
+            assert!(info.contains("NSLocalNetworkUsageDescription"));
+            assert!(info.contains("_stasis._tcp"));
+
+            let android = local
+                .resolve_for(CanonicalTarget::AndroidArm64)
+                .expect("resolve Android roles");
+            receipt["project_configuration"] = project_settings::provenance_summary(
+                android
+                    .project_configuration()
+                    .expect("Android local play config"),
+            );
+            let stage = root.join(if host {
+                "dual-android"
+            } else {
+                "client-android"
+            });
+            let cpp = stage.join("android/app/src/main/cpp");
+            fs::create_dir_all(cpp.join("network/include")).unwrap();
+            fs::write(cpp.join("network/libstasis_network_v1.so"), b"fixture").unwrap();
+            fs::write(cpp.join("network/include/stasis_network.h"), b"fixture").unwrap();
+            assemble_mobile_shell(
+                &android,
+                PackageTarget::AndroidArm64,
+                &aot,
+                &stage,
+                &receipt,
+                host.then_some(guest_bundle.as_path()),
+                Some(&mobile_network_artifact_fixture()),
+            )
+            .expect("assemble local play Android");
+            let manifest =
+                fs::read_to_string(stage.join("android/app/src/main/AndroidManifest.xml")).unwrap();
+            assert_eq!(manifest.contains("PROVISION_NETWORK_CLIENT"), !host);
+            assert_eq!(manifest.contains(".NetworkJoin"), !host);
+            let cmake = fs::read_to_string(cpp.join("CMakeLists.txt")).unwrap();
+            assert!(cmake.contains("STASIS_NETWORK_CLIENT_ENABLED 1"));
+            assert_eq!(cmake.contains("STASIS_NETWORK_ENABLED 1"), host);
+            let package: Value = serde_json::from_str(
+                &fs::read_to_string(stage.join("stasis_mobile_package.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                package["android_runtime"]["variant"],
+                if host { "dual" } else { "client" }
+            );
+        }
         let network_receipt: Value = serde_json::from_str(
             &fs::read_to_string(ios_network.join("stasis_mobile_package.json"))
                 .expect("read network iOS package receipt"),

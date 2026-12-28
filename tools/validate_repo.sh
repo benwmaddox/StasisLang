@@ -75,6 +75,7 @@ fi
 "$PYTHON" -m unittest tools.ci.test_pr_ci_cargo_policy
 "$PYTHON" -m unittest tools.ci.test_unsafe_boundaries
 "$PYTHON" -m unittest tools.ci.test_desktop_network_diagnostics
+"$PYTHON" -m unittest tools.ci.test_android_local_play tools.ci.test_ios_local_play
 "$PYTHON" -m unittest tools.ci.test_nightly_network_support
 "$PYTHON" -m unittest tools.ci.test_build_android_runtime
 "$PYTHON" -m unittest tools.ci.test_android_emulator_seams tools.ci.test_materialize_android_test_signing tools.ci.test_verify_android_test_signer

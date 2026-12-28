@@ -57,7 +57,7 @@ option(
 )
 set(
     STASIS_MOBILE_RUNTIME_NETWORK_MODE ""
-    CACHE STRING "Mobile runtime network mode: empty, host, or client"
+    CACHE STRING "Mobile runtime network mode: empty, host, client, or dual"
 )
 set(
     STASIS_MOBILE_RUNTIME_NETWORK_INCLUDE_DIR ""
@@ -65,7 +65,7 @@ set(
 )
 option(
     STASIS_BUILD_MOBILE_RUNTIME_VARIANTS
-    "Build offline, host, and client mobile runtime archives in one build"
+    "Build offline, host, client, and dual mobile runtime archives in one build"
     OFF
 )
 option(STASIS_MOBILE_RUNTIME_BUILD_TESTS "Build mobile runtime lifecycle tests" OFF)
@@ -426,12 +426,15 @@ if(STASIS_BUILD_MOBILE_RUNTIME)
         if(mode)
             target_include_directories(
                 ${target} PRIVATE "${STASIS_MOBILE_RUNTIME_NETWORK_INCLUDE_DIR}")
-            if(mode STREQUAL "host")
+            if(mode STREQUAL "dual")
+                target_compile_definitions(${target} PRIVATE
+                    STASIS_NETWORK_ENABLED=1 STASIS_NETWORK_CLIENT_ENABLED=1)
+            elseif(mode STREQUAL "host")
                 target_compile_definitions(${target} PRIVATE STASIS_NETWORK_ENABLED=1)
             elseif(mode STREQUAL "client")
                 target_compile_definitions(${target} PRIVATE STASIS_NETWORK_CLIENT_ENABLED=1)
             else()
-                message(FATAL_ERROR "mobile runtime mode must be empty, host, or client")
+                message(FATAL_ERROR "mobile runtime mode must be empty, host, client, or dual")
             endif()
         endif()
     endfunction()
@@ -455,6 +458,7 @@ if(STASIS_BUILD_MOBILE_RUNTIME)
         add_stasis_mobile_runtime(stasis_mobile_runtime_offline "")
         add_stasis_mobile_runtime(stasis_mobile_runtime_host "host")
         add_stasis_mobile_runtime(stasis_mobile_runtime_client "client")
+        add_stasis_mobile_runtime(stasis_mobile_runtime_dual "dual")
     else()
         add_stasis_mobile_runtime(
             stasis_mobile_runtime "${STASIS_MOBILE_RUNTIME_NETWORK_MODE}")
@@ -987,29 +991,38 @@ if(STASIS_MOBILE_RUNTIME_BUILD_TESTS)
         target_link_libraries(stasis_mobile_aot_runtime_test PRIVATE m)
     endif()
     add_test(NAME stasis_mobile_aot_runtime_contract COMMAND stasis_mobile_aot_runtime_test)
-    add_executable(
-        stasis_mobile_aot_runtime_client_test
-        tests/stasis_mobile_aot_runtime_test.c
-        stasis_mobile_aot_runtime.c
-        stasis_platform_services.c
-    )
-    set_property(TARGET stasis_mobile_aot_runtime_client_test PROPERTY C_STANDARD 11)
-    set_property(TARGET stasis_mobile_aot_runtime_client_test PROPERTY C_STANDARD_REQUIRED ON)
-    target_compile_definitions(
-        stasis_mobile_aot_runtime_client_test PRIVATE STASIS_NETWORK_CLIENT_ENABLED=1)
-    target_include_directories(
-        stasis_mobile_aot_runtime_client_test PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../crates/stasis_network/include"
-    )
-    if(MSVC)
-        target_compile_options(stasis_mobile_aot_runtime_client_test PRIVATE /experimental:c11atomics)
-    else()
-        target_link_libraries(stasis_mobile_aot_runtime_client_test PRIVATE m)
-    endif()
-    add_test(
-        NAME stasis_mobile_aot_runtime_client_contract
-        COMMAND stasis_mobile_aot_runtime_client_test)
+    function(add_mobile_network_contract target)
+        add_executable(
+            ${target}
+            tests/stasis_mobile_aot_runtime_test.c
+            stasis_mobile_aot_runtime.c
+            stasis_platform_services.c
+        )
+        set_property(TARGET ${target} PROPERTY C_STANDARD 11)
+        set_property(TARGET ${target} PROPERTY C_STANDARD_REQUIRED ON)
+        target_compile_definitions(
+            ${target} PRIVATE STASIS_NETWORK_CLIENT_ENABLED=1 ${ARGN})
+        target_include_directories(
+            ${target} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../crates/stasis_network/include"
+        )
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /experimental:c11atomics)
+        else()
+            target_link_libraries(${target} PRIVATE m)
+        endif()
+    endfunction()
+    add_mobile_network_contract(stasis_mobile_aot_runtime_client_test)
+    add_test(NAME stasis_mobile_aot_runtime_client_contract COMMAND stasis_mobile_aot_runtime_client_test)
+    add_mobile_network_contract(stasis_mobile_aot_runtime_guest_test STASIS_MOBILE_LAN_CHOOSER=1)
+    add_test(NAME stasis_mobile_aot_runtime_guest_contract COMMAND stasis_mobile_aot_runtime_guest_test)
+    add_mobile_network_contract(stasis_mobile_aot_runtime_dual_test
+        STASIS_NETWORK_ENABLED=1 STASIS_MOBILE_LAN_CHOOSER=1)
+    add_test(NAME stasis_mobile_aot_runtime_dual_contract COMMAND stasis_mobile_aot_runtime_dual_test)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lan-test/network_guest.bundle" "network lifecycle fixture")
+    set_tests_properties(stasis_mobile_aot_runtime_dual_contract PROPERTIES
+        ENVIRONMENT "STASIS_ASSET_ROOT=${CMAKE_CURRENT_BINARY_DIR}/lan-test")
     add_executable(
         stasis_platform_services_test
         tests/stasis_platform_services_test.c

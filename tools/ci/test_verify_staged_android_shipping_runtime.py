@@ -20,6 +20,7 @@ VARIANTS = {
     "offline": "lib/libstasis_mobile_runtime_offline.a",
     "host": "lib/libstasis_mobile_runtime_host.a",
     "client": "lib/libstasis_mobile_runtime_client.a",
+    "dual": "lib/libstasis_mobile_runtime_dual.a",
 }
 SOURCE_HASHES = {
     "stasis_runtime": "1" * 64,
@@ -35,7 +36,7 @@ COMPILE_CONTRACT = {
         "power", "sensor", "tray", "vulkan",
     ],
     "sdl_image_decoders": ["png-stb"],
-    "runtime_variants": ["offline", "host", "client"],
+    "runtime_variants": ["offline", "host", "client", "dual"],
     "system_libraries": [
         "m", "dl", "OpenSLES", "log", "android", "GLESv1_CM", "GLESv2",
     ],
@@ -75,6 +76,7 @@ class StagedAndroidShippingRuntimeTests(unittest.TestCase):
             VARIANTS["offline"]: b"offline runtime",
             VARIANTS["host"]: b"host runtime",
             VARIANTS["client"]: b"client runtime",
+            VARIANTS["dual"]: b"dual runtime",
         }
         for relative, payload in payloads.items():
             path = self.archive_kit / relative
@@ -180,7 +182,7 @@ class StagedAndroidShippingRuntimeTests(unittest.TestCase):
         self.assertEqual(RELEASE_ID, result["release_id"])
         self.assertEqual(SOURCE_COMMIT, result["source_commit"])
         self.assertEqual(FINGERPRINT, result["build_fingerprint"])
-        self.assertEqual(12, result["runtime_file_count"])
+        self.assertEqual(13, result["runtime_file_count"])
 
     def test_workflow_runs_archive_identity_gate_after_provenance_verification(self) -> None:
         workflow = (Path(__file__).resolve().parents[2]
@@ -314,9 +316,17 @@ class StagedAndroidShippingRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(verifier.VerificationError, "differ from release provenance hashes"):
             self.verify()
 
+    def test_accepts_dual_runtime_from_exact_archive(self) -> None:
+        mobile = self.load_mobile_manifest()
+        runtime = mobile["android_runtime"]
+        runtime["variant"] = "dual"
+        runtime["identity"].update(variant="dual", runtime_library=VARIANTS["dual"])
+        self.save_mobile_manifest(mobile)
+        self.assertEqual("dual", self.verify()["variant"])
+
     def test_rejects_unsupported_runtime_variant(self) -> None:
         mobile = self.load_mobile_manifest()
-        mobile["android_runtime"]["variant"] = "dual"
+        mobile["android_runtime"]["variant"] = "invalid"
         self.save_mobile_manifest(mobile)
         with self.assertRaisesRegex(verifier.VerificationError, "unsupported runtime variant"):
             self.verify()

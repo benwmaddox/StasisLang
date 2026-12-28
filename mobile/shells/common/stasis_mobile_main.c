@@ -1049,7 +1049,12 @@ int SDL_main(int argc, char **argv) {
             }
         }
 #endif
-#if defined(STASIS_NETWORK_CLIENT_ENABLED)
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+        if (status == STASIS_MOBILE_RUNTIME_OK && replay_bytes == NULL) {
+            stasis_mobile_lan_begin();
+            stasis_mobile_lan_present();
+        }
+#elif defined(STASIS_NETWORK_CLIENT_ENABLED)
         if (status == STASIS_MOBILE_RUNTIME_OK && stasis_web_network_supported()) {
             (void)stasis_mobile_network_client_connect();
         }
@@ -1064,7 +1069,7 @@ int SDL_main(int argc, char **argv) {
                 stasis_desktop_network_present_join_card();
             }
         }
-#elif defined(__APPLE__) && !defined(__ANDROID__) && defined(STASIS_NETWORK_ENABLED)
+#elif defined(__APPLE__) && !defined(__ANDROID__) && defined(STASIS_NETWORK_ENABLED) && !defined(STASIS_MOBILE_LAN_CHOOSER)
         if (status == STASIS_MOBILE_RUNTIME_OK) {
             stasis_mobile_network_present_join_url();
         }
@@ -1311,7 +1316,9 @@ int SDL_main(int argc, char **argv) {
         desktop_adapter_initialized = 0;
     }
 #endif
+#if !defined(STASIS_MOBILE_LAN_CHOOSER)
     stasis_mobile_network_client_shutdown();
+#endif
     stasis_mobile_runtime_shutdown();
     free(replay_bytes);
     if (game_result != 0) {
