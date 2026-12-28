@@ -1923,6 +1923,16 @@ class AndroidReleaseShellSeamTests(unittest.TestCase):
             (810, 1740),
         )
 
+    def test_touch_drag_holds_down_before_moving_on_a_busy_emulator(self):
+        self.assertEqual(
+            seam.touch_gesture_command((1133, 270), (1403, 810), 2000),
+            ("shell", "input", "touchscreen", "draganddrop", "1133", "270", "1403", "810", "2000"),
+        )
+        self.assertEqual(
+            seam.touch_gesture_command((499, 540), (499, 540), 400),
+            ("shell", "input", "touchscreen", "swipe", "499", "540", "499", "540", "400"),
+        )
+
     def test_touch_injection_uses_reported_non_fullscreen_native_viewport(self):
         marker = {
             "schema": seam.SCHEMA,
