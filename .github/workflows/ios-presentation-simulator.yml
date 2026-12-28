@@ -107,6 +107,7 @@ jobs:
           test -s "$STASIS_RUNTIME_LIBRARY_PATH"
 
       - name: Build fresh host package compiler
+        id: compiler
         timeout-minutes: 15
         run: |
           set -o pipefail
@@ -198,6 +199,7 @@ jobs:
           PY
 
       - name: Check River Market Scene3D on the iOS simulator
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         timeout-minutes: 15
         env:
           STASIS_IOS_SIMULATOR_ACCEPTANCE: scene3d
