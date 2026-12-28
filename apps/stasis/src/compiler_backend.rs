@@ -22,6 +22,7 @@ use stasis_runner::swap::pipeline::CompilerBackend;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2774,6 +2775,15 @@ pub fn build_aot_direct_storage_source(
     layout: &StateLayout,
     defaults: Option<&ProgramSnapshot>,
 ) -> Result<String, String> {
+    build_storage_source(layout, defaults, None)
+}
+
+// Only packaged shells guarantee a binding step before any state is read or restored.
+pub(crate) fn build_storage_source(
+    layout: &StateLayout,
+    defaults: Option<&ProgramSnapshot>,
+    startup: Option<&mut String>,
+) -> Result<String, String> {
     let mut source = String::from(
         "#ifndef STASIS_EXPORT\n\
 #if defined(_WIN32)\n\
@@ -2789,7 +2799,7 @@ pub fn build_aot_direct_storage_source(
         Some(snapshot) => snapshot.state_blocks()?,
         None => Vec::new(),
     };
-    let covered = append_state_block_definitions(&mut source, &blocks);
+    let covered = append_state_block_definitions(&mut source, &blocks, startup);
     append_runtime_fields_with_blocks(
         &mut source,
         &state_layout_runtime_fields(layout, true, defaults)?,
@@ -2805,6 +2815,7 @@ pub(crate) type StateBlockPlaces = BTreeMap<(String, String), (String, usize)>;
 fn append_state_block_definitions(
     source: &mut String,
     blocks: &[stasis_compiler::backend::program_snapshot::StateBlockExport],
+    startup: Option<&mut String>,
 ) -> StateBlockPlaces {
     if !blocks.is_empty() {
         source.push_str(
@@ -2817,18 +2828,55 @@ fn append_state_block_definitions(
 #endif\n",
         );
     }
+    let mut patches = String::new();
     for block in blocks {
-        let bytes = block
-            .bytes
-            .iter()
-            .map(|byte| byte.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        source.push_str(&format!(
-            "STASIS_EXPORT STASIS_ALIGN8 uint8_t {}[{}] = {{{bytes}}};\n",
-            block.symbol,
-            block.bytes.len().max(1),
-        ));
+        let symbol = &block.symbol;
+        let size = block.bytes.len().max(1);
+        write!(
+            source,
+            "STASIS_EXPORT STASIS_ALIGN8 uint8_t {symbol}[{size}] = {{"
+        )
+        .unwrap();
+        // A single nonzero default otherwise puts the entire block in .data.
+        // Each offset/value pair costs at most eight bytes. Keep small and
+        // dense blocks static, and require at least a 2x saving on the table.
+        let nonzero = block.bytes.iter().filter(|&&byte| byte != 0).count();
+        if nonzero == 0 {
+            source.push('0');
+        } else if startup.is_some()
+            && size >= 4096
+            && size <= u32::MAX as usize
+            && nonzero <= size / 16
+        {
+            source.push('0');
+            patches.push_str(
+                "        {\n            static const struct { uint32_t offset; uint8_t value; } defaults[] = {\n",
+            );
+            for (offset, byte) in block.bytes.iter().enumerate() {
+                if *byte != 0 {
+                    writeln!(patches, "                {{{offset}, {byte}}},").unwrap();
+                }
+            }
+            writeln!(
+                patches,
+                "            }};\n            for (uint32_t i = 0; i < {nonzero}; ++i)\n                {symbol}[defaults[i].offset] = defaults[i].value;\n        }}"
+            )
+            .unwrap();
+        } else {
+            for (offset, byte) in block.bytes.iter().enumerate() {
+                if offset != 0 {
+                    source.push_str(", ");
+                }
+                write!(source, "{byte}").unwrap();
+            }
+        }
+        source.push_str("};\n");
+    }
+    if let Some(startup) = startup.filter(|_| !patches.is_empty()) {
+        // Rebinding must not reset game state or a restored replay.
+        startup.push_str("    static int defaults_applied;\n    if (!defaults_applied) {\n");
+        startup.push_str(&patches);
+        startup.push_str("        defaults_applied = 1;\n    }\n");
     }
     state_block_places(blocks)
 }
@@ -3623,7 +3671,7 @@ typedef unsigned long long uintptr_t;\n\
 #define STASIS_EXPORT __attribute__((visibility(\"default\")))\n\
 #endif\n",
     );
-    let covered = append_state_block_definitions(&mut source, state_blocks);
+    let covered = append_state_block_definitions(&mut source, state_blocks, None);
     if let Some(snapshot) =
         replay_state_snapshot.filter(|snapshot| replay_snapshot_bridge_can_emit(snapshot))
     {
@@ -7521,6 +7569,47 @@ mod tests {
         .into_iter()
         .map(RemovedEnvironmentVariable::new)
         .collect()
+    }
+
+    #[test]
+    fn packaged_storage_compacts_only_sparse_blocks_with_startup() {
+        use stasis_compiler::backend::program_snapshot::StateBlockExport;
+        let block = |name: &str, bytes| StateBlockExport {
+            symbol: name.into(),
+            bytes,
+            fields: vec![],
+        };
+        let mut sparse = vec![0; 4096];
+        sparse[0] = 17;
+        sparse[4095] = 255;
+        let blocks = [
+            block("first", sparse.clone()),
+            block("second", sparse),
+            block("empty", vec![0; 8192]),
+            block("small", vec![0, 4]),
+            block("dense", vec![3; 4096]),
+        ];
+        let mut source = String::new();
+        let mut startup = String::new();
+        append_state_block_definitions(&mut source, &blocks, Some(&mut startup));
+        for name in ["first", "second"] {
+            assert!(source.contains(&format!("{name}[4096] = {{0}};")));
+            assert!(startup.contains(&format!("{name}[defaults[i].offset] = defaults[i].value;")));
+        }
+        assert_eq!(startup.matches("{0, 17},").count(), 2);
+        assert_eq!(startup.matches("{4095, 255},").count(), 2);
+        assert_eq!(startup.matches("if (!defaults_applied)").count(), 1);
+        assert!(startup.ends_with("defaults_applied = 1;\n    }\n"));
+        assert!(startup.len() < 1024);
+        assert!(source.contains("empty[8192] = {0};"));
+        assert!(source.contains("small[2] = {0, 4};"));
+        assert!(source.contains("dense[4096] = {3, 3, 3,"));
+
+        // A hot-reload host can restore migrated state before binding.
+        let mut dynamic = String::new();
+        append_state_block_definitions(&mut dynamic, &blocks[..1], None);
+        assert!(dynamic.contains("first[4096] = {17, 0,"));
+        assert!(dynamic.contains(", 255};"));
     }
 
     #[test]

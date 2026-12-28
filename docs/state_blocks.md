@@ -67,6 +67,10 @@ field by name. Only compiled guest code changes.
   block lane never grows in place, and a layout change gives a new block and re-lowers every
   function. A global outside any struct is not in a block and still goes through its slot.
 - **AOT:** one data object per instance, initialized with the defaults at their offsets.
+  Mobile and monolithic desktop packages reserve zero-filled storage for large, sparse
+  blocks and apply the nonzero bytes once at the first runtime binding, before game
+  startup or replay restore. Rebinding preserves live state. Hot-reload libraries keep
+  static initializers because migration can write state before the first binding.
 - **Hot swap:** a layout change allocates new blocks and copies values field by field, as
   migration does now. Every function that bakes an offset or a block address depends on the layout
   digest, so the swap re-lowers it.
