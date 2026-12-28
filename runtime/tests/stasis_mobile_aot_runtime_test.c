@@ -96,10 +96,15 @@ static void test_lan_selection(void) {
     CHECK(stasis_mobile_lan_request(STASIS_LAN_OFFLINE, invite, 1) == -1);
 #if defined(STASIS_NETWORK_ENABLED)
     CHECK(stasis_jit_network_host_start(BYTES(invite, sizeof(invite)), 1) == -4);
-    CHECK(stasis_mobile_lan_request(STASIS_LAN_HOST, NULL, 0) == 0);
+    CHECK(stasis_mobile_lan_request_host(0) == -1);
+    CHECK(stasis_mobile_lan_request_host(0xac200001) == -1);
+    CHECK(stasis_mobile_lan_request_host(0x7f000001) == -1);
+    expected_bind_ipv4 = 0xc0a80102;
+    CHECK(stasis_mobile_lan_request_host(expected_bind_ipv4) == 0);
     CHECK(stasis_mobile_lan_request(STASIS_LAN_OFFLINE, NULL, 0) == -2);
     CHECK(network_start_calls == 0);
     stasis_mobile_lan_pump();
+    expected_bind_ipv4 = 0;
     CHECK(lan_results == 1 && last_role == STASIS_LAN_HOST && last_status == 0);
     CHECK(stasis_jit_network_supported() && !stasis_web_network_supported());
     CHECK(stasis_jit_network_host_port() == 4312);

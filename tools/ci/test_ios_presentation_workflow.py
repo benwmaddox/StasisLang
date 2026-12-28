@@ -19,6 +19,16 @@ class IosPresentationWorkflowContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
+    def test_graphics_startup_preserves_ios_unified_logging(self) -> None:
+        source = (Path(__file__).resolve().parents[2] / "runtime/stasis_graphics.c").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "#if !defined(SDL_PLATFORM_IOS)\n"
+            "    SDL_SetLogOutputFunction(stasis_sdl_log_output, NULL);\n"
+            "#endif", source
+        )
+
     def test_workflow_uses_real_shared_fixture_and_fresh_toolchain(self) -> None:
         for marker in (
             "samples/presentation_baseline",
@@ -80,7 +90,7 @@ class IosPresentationWorkflowContractTests(unittest.TestCase):
             phase.index('xcrun simctl terminate'),
         )
         self.assertEqual(ordered, tuple(sorted(ordered)))
-        self.assertIn("for _ in $(seq 1 40); do", phase)
+        self.assertIn("for _ in $(seq 1 160); do", phase)
         self.assertIn("sleep 0.25", phase)
         self.assertIn("capture_release_consumed=1", phase)
         self.assertIn("presentation capture barrier did not consume", phase)
@@ -91,7 +101,7 @@ class IosPresentationWorkflowContractTests(unittest.TestCase):
         barrier_end = self.mobile.index("\n}\n#endif", barrier_start) + 2
         barrier = self.mobile[barrier_start:barrier_end]
         self.assertIn("stasis_mobile_poll_events()", barrier)
-        self.assertIn("60000000000ULL", barrier)
+        self.assertIn("180000000000ULL", barrier)
         self.assertNotIn("stasis_mobile_runtime_step", barrier)
         guard = self.mobile[max(0, barrier_start - 80) : barrier_start]
         self.assertIn(

@@ -386,6 +386,15 @@ void stasis_mobile_lan_result(int32_t role, int32_t status, const char *join_url
 }
 
 JNIEXPORT jint JNICALL
+Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeRequestLocalHost(
+    JNIEnv *env, jclass activity, jint bind_ipv4
+) {
+    (void)env;
+    (void)activity;
+    return stasis_mobile_lan_request_host((uint32_t)bind_ipv4);
+}
+
+JNIEXPORT jint JNICALL
 Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeRequestLocalPlay(
     JNIEnv *env, jclass activity, jint role, jstring invite
 ) {

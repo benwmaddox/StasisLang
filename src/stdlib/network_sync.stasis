@@ -1,0 +1,210 @@
+import "stdlib.stasis";
+
+// One host and one guest per stream. The game owns the buffers and payload.
+// Bytes 0..3 are SS, wire version, kind. Five little-endian nonnegative
+// i32 fields follow: application protocol, epoch, revision, input, payload size.
+const SYNC_HEADER_BYTES: i32 = 24;
+const SYNC_MAX_BYTES: i32 = 65536;
+const SYNC_SNAPSHOT: i32 = 1;
+const SYNC_INPUT: i32 = 2;
+
+struct SyncHost {
+    protocol: i32;
+    connection: i32;
+    epoch: i32;
+    revision: i32;
+    applied: i32;
+    consumed_revision: i32;
+    prepared: bool;
+}
+
+struct SyncGuest {
+    protocol: i32;
+    epoch: i32;
+    revision: i32;
+    sent: i32;
+    acknowledged: i32;
+    prepared: bool;
+}
+
+function @internal sync_put(packet: u8[], offset: i32, value: i32): void {
+    packet[offset] = to_u8_trunc(value);
+    packet[offset + 1] = to_u8_trunc(value / 256);
+    packet[offset + 2] = to_u8_trunc(value / 65536);
+    packet[offset + 3] = to_u8_trunc(value / 16777216);
+}
+
+function @internal sync_get(packet: u8[], offset: i32): i32 {
+    if (to_i32(packet[offset + 3]) > 127) {
+        return -1;
+    }
+    return to_i32(packet[offset]) + to_i32(packet[offset + 1]) * 256 + to_i32(packet[offset + 2]) * 65536 + to_i32(packet[offset + 3]) * 16777216;
+}
+
+function @internal sync_write(packet: u8[], kind: i32, protocol: i32, epoch: i32, revision: i32, sequence: i32, payload_bytes: i32): i32 {
+    if (payload_bytes < 0 || payload_bytes > SYNC_MAX_BYTES - SYNC_HEADER_BYTES || packet.max_length < SYNC_HEADER_BYTES + payload_bytes) {
+        return 0;
+    }
+    packet[0] = 83;
+    packet[1] = 83;
+    packet[2] = 1;
+    packet[3] = to_u8_trunc(kind);
+    sync_put(packet, 4, protocol);
+    sync_put(packet, 8, epoch);
+    sync_put(packet, 12, revision);
+    sync_put(packet, 16, sequence);
+    sync_put(packet, 20, payload_bytes);
+    return SYNC_HEADER_BYTES + payload_bytes;
+}
+
+function @internal sync_valid(packet: u8[], size: i32, kind: i32, protocol: i32): bool {
+    if (protocol <= 0 || size < SYNC_HEADER_BYTES || size > SYNC_MAX_BYTES || size > packet.max_length) {
+        return false;
+    }
+    return packet[0] == 83 && packet[1] == 83 && packet[2] == 1 && to_i32(packet[3]) == kind && sync_get(packet, 4) == protocol && sync_get(packet, 20) == size - SYNC_HEADER_BYTES;
+}
+
+// Issue a fresh epoch for each accepted connection, including reconnects.
+function begin_session(self: SyncHost, protocol: i32, connection: i32, epoch: i32): bool {
+    if (protocol <= 0 || connection <= 0 || epoch <= self.epoch) {
+        return false;
+    }
+    self.protocol = protocol;
+    self.connection = connection;
+    self.epoch = epoch;
+    self.revision = 0;
+    self.applied = 0;
+    self.consumed_revision = 0;
+    self.prepared = false;
+    return true;
+}
+
+function write_snapshot(self: SyncHost, packet: u8[], payload_bytes: i32): i32 {
+    self.prepared = false;
+    if (self.epoch <= 0 || self.revision == 2147483647) {
+        return 0;
+    }
+    let size: i32 = sync_write(packet, SYNC_SNAPSHOT, self.protocol, self.epoch, self.revision + 1, self.applied, payload_bytes);
+    self.prepared = size > 0;
+    return size;
+}
+
+// Publish sequence changes only after the transport accepts the send.
+function snapshot_sent(self: SyncHost): bool {
+    if (!self.prepared) {
+        return false;
+    }
+    self.prepared = false;
+    self.revision += 1;
+    return true;
+}
+
+// Validate the game payload first. Apply it exactly once on true.
+function accept_input(self: SyncHost, connection: i32, packet: u8[], size: i32): bool {
+    if (connection != self.connection || !sync_valid(packet, size, SYNC_INPUT, self.protocol)) {
+        return false;
+    }
+    let base: i32 = sync_get(packet, 12);
+    if (
+        sync_get(packet, 8) != self.epoch
+        || base <= self.consumed_revision
+        || base > self.revision
+        || self.applied == 2147483647
+        || sync_get(packet, 16) != self.applied + 1
+    ) {
+        return false;
+    }
+    // The next input must be based on a snapshot published after this one.
+    self.consumed_revision = self.revision;
+    self.applied += 1;
+    self.prepared = false;
+    return true;
+}
+
+// Start a new authority relationship. For a retry on the same authority,
+// retain the guest and accept a snapshot with a newer epoch instead.
+function begin_join(self: SyncGuest, protocol: i32): bool {
+    if (protocol <= 0) {
+        return false;
+    }
+    self.protocol = protocol;
+    self.epoch = 0;
+    self.revision = 0;
+    self.sent = 0;
+    self.acknowledged = 0;
+    self.prepared = false;
+    return true;
+}
+
+function accept_snapshot(self: SyncGuest, packet: u8[], size: i32): bool {
+    if (!sync_valid(packet, size, SYNC_SNAPSHOT, self.protocol)) {
+        return false;
+    }
+    let epoch: i32 = sync_get(packet, 8);
+    let revision: i32 = sync_get(packet, 12);
+    let ack: i32 = sync_get(packet, 16);
+    if (epoch <= 0 || epoch < self.epoch || revision <= 0 || ack < 0) {
+        return false;
+    }
+    if (epoch == self.epoch) {
+        if (revision <= self.revision || ack < self.acknowledged || ack > self.sent) {
+            return false;
+        }
+    } else {
+        if (ack != 0) {
+            return false;
+        }
+        self.sent = 0;
+    }
+    self.epoch = epoch;
+    self.revision = revision;
+    self.acknowledged = ack;
+    self.prepared = false;
+    return true;
+}
+
+// One unacknowledged action per stream. No speculative replay after reconnect.
+function write_input(self: SyncGuest, packet: u8[], payload_bytes: i32): i32 {
+    self.prepared = false;
+    if (self.revision <= 0 || self.acknowledged != self.sent || self.sent == 2147483647) {
+        return 0;
+    }
+    let size: i32 = sync_write(packet, SYNC_INPUT, self.protocol, self.epoch, self.revision, self.sent + 1, payload_bytes);
+    self.prepared = size > 0;
+    return size;
+}
+
+function input_sent(self: SyncGuest): bool {
+    if (!self.prepared) {
+        return false;
+    }
+    self.prepared = false;
+    self.sent += 1;
+    return true;
+}
+
+// The native host uses one i32 per wire byte. No partial output on rejection.
+function sync_from_host_words(words: i32[], packet: u8[], size: i32): bool {
+    if (size < SYNC_HEADER_BYTES || size > SYNC_MAX_BYTES || size > words.max_length || size > packet.max_length) {
+        return false;
+    }
+    for (let i: i32 = 0; i < size; i += 1) {
+        if (words[i] < 0 || words[i] > 255) {
+            return false;
+        }
+    }
+    for (let i: i32 = 0; i < size; i += 1) {
+        packet[i] = to_u8_trunc(words[i]);
+    }
+    return true;
+}
+
+function sync_to_host_words(packet: u8[], words: i32[], size: i32): bool {
+    if (size < SYNC_HEADER_BYTES || size > SYNC_MAX_BYTES || size > words.max_length || size > packet.max_length) {
+        return false;
+    }
+    for (let i: i32 = 0; i < size; i += 1) {
+        words[i] = to_i32(packet[i]);
+    }
+    return true;
+}

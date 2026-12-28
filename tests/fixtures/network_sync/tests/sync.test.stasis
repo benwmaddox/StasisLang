@@ -1,0 +1,144 @@
+import "/.stasis_cache/toolchain/src/stdlib/network_sync.stasis";
+
+global hosts: SyncHost[4];
+global guests: SyncGuest[4];
+global state_packet: u8[65536];
+global action_packet: u8[32];
+global wire_words: i32[65536];
+
+test `new world accepts one input then publishes its acknowledgement`(): bool {
+    let host: SyncHost = hosts[0];
+    let guest: SyncGuest = guests[0];
+    if (!host.begin_session(391, 42, 1) || !guest.begin_join(391) || guest.write_input(action_packet, 1) != 0) {
+        return false;
+    }
+    state_packet[24] = 7;
+    if (host.write_snapshot(state_packet, 1) != 25 || host.revision != 0 || !host.snapshot_sent() || host.snapshot_sent()) {
+        return false;
+    }
+    if (!guest.accept_snapshot(state_packet, 25) || guest.accept_snapshot(state_packet, 25) || guest.revision != 1) {
+        return false;
+    }
+    action_packet[24] = 3;
+    if (
+        guest.write_input(action_packet, 1) != 25
+        || !guest.input_sent()
+        || guest.input_sent()
+        || guest.write_input(action_packet, 1) != 0
+    ) {
+        return false;
+    }
+    if (
+        host.accept_input(99, action_packet, 25)
+        || !host.accept_input(42, action_packet, 25)
+        || host.accept_input(42, action_packet, 25)
+    ) {
+        return false;
+    }
+    // Even the next sequence cannot reuse the pre-acknowledgement snapshot.
+    action_packet[16] = 2;
+    if (host.accept_input(42, action_packet, 25)) {
+        return false;
+    }
+    state_packet[24] = 10;
+    if (host.write_snapshot(state_packet, 1) != 25 || !host.snapshot_sent() || !guest.accept_snapshot(state_packet, 25)) {
+        return false;
+    }
+    return guest.acknowledged == 1 && guest.revision == 2 && guest.write_input(action_packet, 1) == 25 && host.accept_input(42, action_packet, 25);
+}
+
+test `reconnect discards a pending action and rejects old packets even on a reused connection`(): bool {
+    let host: SyncHost = hosts[1];
+    let guest: SyncGuest = guests[1];
+    if (
+        !host.begin_session(7, 9, 256)
+        || !guest.begin_join(7)
+        || host.write_snapshot(state_packet, 0) != 24
+        || !host.snapshot_sent()
+        || !guest.accept_snapshot(state_packet, 24)
+    ) {
+        return false;
+    }
+    if (
+        guest.write_input(action_packet, 0) != 24
+        || !guest.input_sent()
+        || host.begin_session(7, 9, 256)
+        || !host.begin_session(7, 9, 257)
+    ) {
+        return false;
+    }
+    if (
+        host.write_snapshot(state_packet, 0) != 24
+        || !host.snapshot_sent()
+        || host.accept_input(9, action_packet, 24)
+        || !guest.accept_snapshot(state_packet, 24)
+    ) {
+        return false;
+    }
+    state_packet[8] = 0;
+    state_packet[12] = 5;
+    return !guest.accept_snapshot(state_packet, 24) && guest.epoch == 257 && guest.sent == 0 && guest.write_input(action_packet, 0) == 24;
+}
+
+test `malformed and incompatible messages cannot advance the world`(): string {
+    let host: SyncHost = hosts[2];
+    let guest: SyncGuest = guests[2];
+    if (
+        !host.begin_session(256, 1, 1)
+        || !guest.begin_join(257)
+        || host.write_snapshot(state_packet, 1) != 25
+        || !host.snapshot_sent()
+    ) {
+        return "could not establish baseline";
+    }
+    if (
+        guest.accept_snapshot(state_packet, 25)
+        || !guest.begin_join(256)
+        || guest.accept_snapshot(state_packet, 23)
+        || guest.accept_snapshot(state_packet, 24)
+        || guest.accept_snapshot(state_packet, 26)
+    ) {
+        return "accepted invalid protocol or length";
+    }
+    state_packet[2] = 2;
+    if (guest.accept_snapshot(state_packet, 25)) {
+        return "accepted wrong version";
+    }
+    state_packet[2] = 1;
+    state_packet[16] = 1;
+    if (guest.accept_snapshot(state_packet, 25)) {
+        return "accepted unissued acknowledgement";
+    }
+    state_packet[16] = 0;
+    state_packet[15] = 128;
+    if (guest.accept_snapshot(state_packet, 25) || guest.revision != 0) {
+        return "accepted invalid revision";
+    }
+    state_packet[15] = 0;
+    if (!guest.accept_snapshot(state_packet, 25) || host.accept_input(1, state_packet, 25)) {
+        return "failed to recover";
+    }
+    return "";
+}
+
+test `full mailbox round trip preserves byte boundaries and rejects partial writes`(): bool {
+    let host: SyncHost = hosts[3];
+    let guest: SyncGuest = guests[3];
+    if (!host.begin_session(2147483647, 1, 123456789) || !guest.begin_join(2147483647)) {
+        return false;
+    }
+    state_packet[65535] = 255;
+    if (host.write_snapshot(state_packet, 65512) != 65536 || !sync_to_host_words(state_packet, wire_words, 65536) || wire_words[65535] != 255) {
+        return false;
+    }
+    state_packet[0] = 0;
+    wire_words[65535] = 256;
+    if (sync_from_host_words(wire_words, state_packet, 65536) || state_packet[0] != 0) {
+        return false;
+    }
+    wire_words[65535] = 255;
+    if (!sync_from_host_words(wire_words, state_packet, 65536) || !guest.accept_snapshot(state_packet, 65536) || guest.epoch != 123456789) {
+        return false;
+    }
+    return host.write_snapshot(state_packet, 65513) == 0 && !host.snapshot_sent() && guest.write_input(action_packet, 9) == 0 && !guest.input_sent();
+}

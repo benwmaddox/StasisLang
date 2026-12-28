@@ -2,6 +2,14 @@ name: iOS Presentation Simulator
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard Apple Silicon runner image
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
 
 permissions:
   contents: read
@@ -12,7 +20,7 @@ concurrency:
 
 jobs:
   ios-presentation-simulator:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
@@ -39,6 +47,9 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
+
+      - name: Validate LAN roles with the iOS SDK and native invite handling
+        run: python -m unittest tools.ci.test_ios_local_play
 
       - name: Verify exact source and available ARM64 simulator
         timeout-minutes: 15
@@ -96,6 +107,7 @@ jobs:
           test -s "$STASIS_RUNTIME_LIBRARY_PATH"
 
       - name: Build fresh host package compiler
+        id: compiler
         timeout-minutes: 15
         run: |
           set -o pipefail
@@ -185,6 +197,20 @@ jobs:
           if manifest.get("development_build") is not True:
               raise SystemExit("simulator package is not marked as a development build")
           PY
+
+      - name: Check River Market Scene3D on the iOS simulator
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          STASIS_IOS_SIMULATOR_ACCEPTANCE: scene3d
+        run: |
+          set -o pipefail
+          export STASIS_IOS_BUILD_ROOT="$STASIS_IOS_BUILD_ROOT/scene3d"
+          mkdir -p "$STASIS_IOS_BUILD_ROOT"
+          bash tools/ci/build_ios_package.sh samples/river_market "dist/ios-scene3d-${GITHUB_RUN_ID}" \
+            2>&1 | tee "$STASIS_IOS_BUILD_ROOT/helper.log"
+          test -s "$STASIS_IOS_BUILD_ROOT/scene3d-result.json"
+          cat "$STASIS_IOS_BUILD_ROOT/scene3d-result.json" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload simulator evidence and package manifests
         if: always()

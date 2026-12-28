@@ -192,7 +192,11 @@ signature-protected provisioning alias.
 
 1. Put both devices on the same private Wi-Fi network. Internet access and
    an external matchmaking service are unnecessary.
-2. Host on one device. Give the other player the private invite using
+2. Host on one device. If several private IPv4 addresses are available,
+   choose the one on the Wi-Fi network you share. Each address shows its
+   interface name. A single address is used automatically. **Show my invite**
+   keeps the current listener and key. To change addresses, stop local play
+   and host again. Give the other player the private invite using
    **Copy invite**, or show them the private key in person. Copying puts the
    invite on the Android clipboard. Share it only with the intended player.
 3. Join on the other device. Choose the matching Stasis name, verify the

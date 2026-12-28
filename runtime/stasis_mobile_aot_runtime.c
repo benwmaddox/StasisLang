@@ -1112,7 +1112,7 @@ void stasis_jit_network_host_stop(void) {
 #endif
 }
 
-int32_t stasis_mobile_network_start_from_asset_root(void) {
+static int32_t stasis_mobile_network_start_on_address(uint32_t bind_ipv4) {
 #if defined(STASIS_NETWORK_ENABLED)
     if (stasis_network_handle != NULL) return -2;
     const char *root = getenv("STASIS_ASSET_ROOT");
@@ -1124,14 +1124,19 @@ int32_t stasis_mobile_network_start_from_asset_root(void) {
     unsigned char *bundle = stasis_asset_read_all(path, 32U * 1024U * 1024U, &size);
     if (bundle == NULL || size == 0) { free(bundle); return -1; }
     uint16_t port = 0;
-    stasis_network_host *host = stasis_network_host_start_bind(0, 0, bundle, (size_t)size, &port);
+    stasis_network_host *host = stasis_network_host_start_bind(0, bind_ipv4, bundle, (size_t)size, &port);
     free(bundle);
     if (host == NULL) return -3;
     stasis_network_handle = host;
     return (int32_t)port;
 #else
+    (void)bind_ipv4;
     return -4;
 #endif
+}
+
+int32_t stasis_mobile_network_start_from_asset_root(void) {
+    return stasis_mobile_network_start_on_address(0);
 }
 
 int32_t stasis_mobile_network_copy_join_url(char *out, size_t capacity) {
@@ -1265,6 +1270,7 @@ void stasis_mobile_network_client_shutdown(void) {
  * thread exclusively owns the handles and delivers the result. */
 typedef struct {
     int32_t role;
+    uint32_t bind_ipv4;
     size_t length;
     char url[513];
 } StasisLanRequest;
@@ -1280,7 +1286,7 @@ void stasis_mobile_lan_begin(void) {
     atomic_store(&lan_state, LAN_READY);
 }
 
-int32_t stasis_mobile_lan_request(int32_t role, const char *url, size_t length) {
+static int32_t stasis_lan_queue_request(int32_t role, const char *url, size_t length, uint32_t bind_ipv4) {
     if (role == STASIS_LAN_JOIN) {
         if (url == NULL || length == 0 || length >= sizeof(lan_request.url) ||
                 memchr(url, 0, length) != NULL) return -1;
@@ -1292,10 +1298,21 @@ int32_t stasis_mobile_lan_request(int32_t role, const char *url, size_t length) 
     int expected = LAN_READY;
     if (!atomic_compare_exchange_strong(&lan_state, &expected, LAN_BUSY)) return -2;
     lan_request.role = role;
+    lan_request.bind_ipv4 = bind_ipv4;
     lan_request.length = length;
     if (length != 0) memcpy(lan_request.url, url, length);
     atomic_store(&lan_state, LAN_PENDING);
     return 0;
+}
+
+int32_t stasis_mobile_lan_request(int32_t role, const char *url, size_t length) {
+    return stasis_lan_queue_request(role, url, length, 0);
+}
+
+int32_t stasis_mobile_lan_request_host(uint32_t bind_ipv4) {
+    if ((bind_ipv4 >> 24) != 10 && (bind_ipv4 >> 20) != 0xac1 &&
+            (bind_ipv4 >> 16) != 0xc0a8) return -1;
+    return stasis_lan_queue_request(STASIS_LAN_HOST, NULL, 0, bind_ipv4);
 }
 
 void stasis_mobile_lan_pump(void) {
@@ -1311,7 +1328,7 @@ void stasis_mobile_lan_pump(void) {
     stasis_mobile_network_client_shutdown();
     if (role == STASIS_LAN_HOST) {
         status = stasis_jit_network_host_port();
-        if (status == 0) status = stasis_mobile_network_start_from_asset_root();
+        if (status == 0) status = stasis_mobile_network_start_on_address(lan_request.bind_ipv4);
         if (status > 0) {
             status = stasis_mobile_network_copy_join_url(host_url, sizeof(host_url));
         }

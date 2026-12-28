@@ -135,6 +135,27 @@ static NSString *stasis_invite(NSString *input, NSString *endpoint) {
 
 static NSString *const StasisService = @"_stasis._tcp.";
 
+#if defined(STASIS_NETWORK_ENABLED)
+#import <ifaddrs.h>
+#import <net/if.h>
+
+static uint32_t stasis_host_ipv4(const struct ifaddrs *entry) {
+    if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET ||
+        (entry->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) != (IFF_UP | IFF_RUNNING)) return 0;
+    struct in_addr ip = ((const struct sockaddr_in *)entry->ifa_addr)->sin_addr;
+    return stasis_private_address(ip) ? ntohl(ip.s_addr) : 0;
+}
+
+static NSArray<NSNumber *> *stasis_host_addresses(const struct ifaddrs *interfaces) {
+    NSMutableSet<NSNumber *> *addresses = [NSMutableSet set];
+    for (const struct ifaddrs *entry = interfaces; entry; entry = entry->ifa_next) {
+        uint32_t address = stasis_host_ipv4(entry);
+        if (address) [addresses addObject:@(address)];
+    }
+    return [addresses.allObjects sortedArrayUsingSelector:@selector(compare:)];
+}
+#endif
+
 @interface StasisLocalPlay : NSObject <NSNetServiceBrowserDelegate, NSNetServiceDelegate>
 @property(nonatomic, strong) UIButton *button;
 @property(nonatomic, weak) UIAlertController *dialog;
@@ -253,9 +274,7 @@ static NSString *const StasisService = @"_stasis._tcp.";
     [self show:alert];
 }
 
-- (void)request:(int32_t)role invite:(NSString *)url {
-    if (self.pending) return;
-    int32_t status = stasis_mobile_lan_request(role, url.UTF8String, [url lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+- (void)requestStatus:(int32_t)status {
     if (status != 0) {
         [self notice:@"The session is busy. Try again."];
         return;
@@ -263,6 +282,50 @@ static NSString *const StasisService = @"_stasis._tcp.";
     self.pending = YES;
     self.button.enabled = NO;
 }
+
+- (void)request:(int32_t)role invite:(NSString *)url {
+    if (self.pending) return;
+    [self requestStatus:stasis_mobile_lan_request(role, url.UTF8String,
+        [url lengthOfBytesUsingEncoding:NSUTF8StringEncoding])];
+}
+
+#if defined(STASIS_NETWORK_ENABLED)
+- (void)hostAt:(uint32_t)address {
+    if (!self.pending) [self requestStatus:stasis_mobile_lan_request_host(address)];
+}
+
+- (void)chooseHostAddress {
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces) != 0) {
+        [self notice:@"Could not read network addresses. Check Wi-Fi and try again."];
+        return;
+    }
+    NSArray<NSNumber *> *addresses = stasis_host_addresses(interfaces);
+    freeifaddrs(interfaces);
+    if (!addresses.count) {
+        [self notice:@"Hosting requires a private IPv4 Wi-Fi network."];
+        return;
+    }
+    if (addresses.count == 1) {
+        [self hostAt:addresses.firstObject.unsignedIntValue];
+        return;
+    }
+    UIAlertController *alert = [self alert:@"Choose host address"
+        message:@"Select this device’s IP address on the Wi-Fi network you share with your partner. You can check it in Settings → Wi-Fi."];
+    for (NSNumber *number in addresses) {
+        uint32_t address = number.unsignedIntValue;
+        struct in_addr ip = {.s_addr = htonl(address)};
+        char label[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &ip, label, sizeof(label))) continue;
+        [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithUTF8String:label]
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [self hostAt:address];
+            }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self show:alert];
+}
+#endif
 
 - (void)enterInvite:(NSString *)endpoint {
     NSString *hint = endpoint ?
@@ -301,7 +364,8 @@ static NSString *const StasisService = @"_stasis._tcp.";
     if (self.role != STASIS_LAN_JOIN) {
         [alert addAction:[UIAlertAction actionWithTitle:self.role == STASIS_LAN_HOST ? @"Share invite" : @"Host game"
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                [self request:STASIS_LAN_HOST invite:nil];
+                if (self.role == STASIS_LAN_HOST) [self request:STASIS_LAN_HOST invite:nil];
+                else [self chooseHostAddress];
             }]];
     }
 #endif

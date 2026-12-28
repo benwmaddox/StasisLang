@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "network_sync",
+  "entry": "src/main.stasis",
+  "tests": "tests",
+  "output": "build",
+  "stdlib": "toolchain",
+  "capabilities": {
+    "network": true,
+    "network_client": true
+  },
+  "libraries": {
+    "selections": {
+      "stasis.network": { "features": ["host", "client"] }
+    }
+  },
+  "web": { "entry": "src/web.stasis" }
+}

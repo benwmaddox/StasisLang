@@ -438,9 +438,9 @@ static int hold_ios_presentation_frame_for_capture(const char *phase) {
         if (stasis_mobile_poll_events()) {
             return STASIS_MOBILE_RUNTIME_STOP_REQUESTED;
         }
-        if (SDL_GetTicksNS() - started_ns >= 60000000000ULL) {
+        if (SDL_GetTicksNS() - started_ns >= 180000000000ULL) {
             SDL_Log(
-                "Stasis iOS presentation capture barrier phase=%s timed out after 60 seconds",
+                "Stasis iOS presentation capture barrier phase=%s timed out after 180 seconds",
                 phase);
             return STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
         }

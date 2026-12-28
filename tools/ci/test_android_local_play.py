@@ -14,6 +14,48 @@ JAVA = MAIN / "java/com/stasislang"
 
 class AndroidLocalPlayTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "requires JDK")
+    def test_host_addresses_are_private_sorted_and_deduplicated(self):
+        source = """
+package com.stasislang.shell;
+import java.net.InetAddress;
+import java.util.ArrayList;
+import java.util.Arrays;
+public final class HostProbe {
+    public static void main(String[] args) throws Exception {
+        LocalHostAddresses host = new LocalHostAddresses();
+        for (String address : new String[] {"127.0.0.1", "0.0.0.0", "169.254.10.2", "8.8.8.8",
+                "172.15.0.1", "172.32.1.1", "224.0.0.1", "::1", "fd00::1"}) {
+            host.add("excluded", InetAddress.getByName(address));
+        }
+        assert host.choices.isEmpty();
+        host.add("wlan0", InetAddress.getByName("192.168.1.2"));
+        assert host.choices.firstKey() == 0xC0A80102;
+        host.add("wlan1", InetAddress.getByName("192.168.1.2"));
+        assert host.choices.size() == 1;
+        host.add("wlan0", InetAddress.getByName("10.0.2.16"));
+        host.add("eth0", InetAddress.getByName("10.0.2.15"));
+        host.add("vpn1", InetAddress.getByName("172.16.0.1"));
+        host.add("vpn0", InetAddress.getByName("172.16.0.1"));
+        assert new ArrayList<>(host.choices.keySet()).equals(Arrays.asList(
+                0x0A00020F, 0x0A000210, 0xAC100001, 0xC0A80102));
+        assert new ArrayList<>(host.choices.values()).equals(Arrays.asList(
+                "10.0.2.15 (eth0)", "10.0.2.16 (wlan0)", "172.16.0.1 (vpn0)", "192.168.1.2 (wlan0)"));
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "HostProbe.java"
+            probe.write_text(source, encoding="utf-8")
+            subprocess.run(
+                ["javac", "-d", directory, JAVA / "shell/LocalHostAddresses.java", probe],
+                check=True, timeout=30,
+            )
+            subprocess.run(
+                ["java", "-ea", "-cp", directory, "com.stasislang.shell.HostProbe"],
+                check=True, timeout=30,
+            )
+
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "requires JDK")
     def test_invite_endpoint_binding(self):
         source = """
 package com.stasislang.shell;
@@ -65,6 +107,11 @@ public final class InviteProbe {
         self.assertIn("NetworkJoinPolicy.acceptsComponent", activity)
         self.assertIn("if (localPlay != null) localPlay.pause()", activity)
         self.assertIn("stasis_mobile_lan_request(role, url", bridge)
+        self.assertIn("MainActivity::nativeRequestLocalHost", activity)
+        self.assertIn("stasis_mobile_lan_request_host((uint32_t)bind_ipv4)", bridge)
+        self.assertIn("item == 0 && hostPort == 0", picker)
+        self.assertIn("startHost(addresses.choices.firstKey())", picker)
+        self.assertIn("startHost(ips[index])", picker)
         self.assertIn('"onLocalPlayEvent", "(IILjava/lang/String;)V"', bridge)
         self.assertIn('"_stasis._tcp"', picker)
         self.assertIn("info.setPort(hostPort)", picker)

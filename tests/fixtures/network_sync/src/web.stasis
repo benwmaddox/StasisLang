@@ -1,0 +1,22 @@
+import "guest.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/network_client.stasis";
+
+function main(): i32 {
+    return network_client_connect();
+}
+
+function tick(): i32 {
+    if (network_client_status() == 0) {
+        guest_connected = false;
+        return network_client_connect();
+    }
+    return fixture_guest_tick();
+}
+
+function render(): i32 {
+    return fixture_status(guest_connected && guest_total == 10);
+}
+
+function on_code_swap(): void {
+    return;
+}

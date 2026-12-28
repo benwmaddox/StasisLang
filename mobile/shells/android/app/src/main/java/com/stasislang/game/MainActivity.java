@@ -75,6 +75,7 @@ public final class MainActivity extends SDLActivity {
     private static native int nativeSetNetworkClientBackground(boolean background);
     private static native void nativeShutdownNetworkClient();
     private static native int nativeRequestLocalPlay(int role, String invite);
+    private static native int nativeRequestLocalHost(int bindIpv4);
 
     private final Handler hudHandler = new Handler(Looper.getMainLooper());
     private final float[] nativePerformance = new float[14];
@@ -151,7 +152,8 @@ public final class MainActivity extends SDLActivity {
         }
         if (STASIS_NETWORK_CLIENT_ENABLED) nativeSetNetworkClientBackground(true);
         if (STASIS_NETWORK_ENABLED && STASIS_NETWORK_CLIENT_ENABLED) {
-            localPlay = new LocalPlay(this, MainActivity::nativeRequestLocalPlay);
+            localPlay = new LocalPlay(this, MainActivity::nativeRequestLocalPlay,
+                    MainActivity::nativeRequestLocalHost);
         }
         provisionNetworkClient(getIntent());
         String seamTestId = getIntent().getStringExtra("stasis.seam_test_id");
