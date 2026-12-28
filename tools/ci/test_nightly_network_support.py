@@ -194,7 +194,7 @@ class NightlyNetworkSupportContractTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 if path.name == "network-browser-acceptance.yml":
                     self.assertIn("apple-network-artifacts:", workflow)
-                    self.assertIn("runs-on: macos-15", workflow)
+                    self.assertIn("runs-on: ${{ github.run_attempt > 1 && 'macos-26' || 'macos-15' }}", workflow)
                     self.assertIn("aarch64-apple-ios-sim", workflow)
                     package_script = (
                         ROOT / "tools/ci/test_unix_desktop_network_package.sh"
@@ -230,7 +230,7 @@ class NightlyNetworkSupportContractTests(unittest.TestCase):
                     self.assertNotIn("workflow_call:", workflow)
                     self.assertNotIn("network-artifact", workflow)
                 elif path.name == "staged-ios-archive-acceptance.yml":
-                    self.assertIn("runs-on: macos-15", workflow)
+                    self.assertIn("runs-on: ${{ github.run_attempt > 1 && 'macos-26' || 'macos-15' }}", workflow)
                     self.assertIn("STASIS_IOS_SIMULATOR_ACCEPTANCE: generics", workflow)
                     self.assertIn("record_staged_archive_runtime.py", workflow)
                     self.assertNotIn("kind: ios", workflow)

@@ -227,7 +227,7 @@ jobs:
             archive: stasis-nightly-osx-arm64
             ext: tar.gz
             bundle_platform: macos
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-15' && github.run_attempt > 1 && 'macos-26' || matrix.os }}
     env:
       STASIS_RELEASE_ID: ${{ needs.detect.outputs.nightly_tag }}
       STASIS_SOURCE_COMMIT: ${{ github.sha }}
@@ -1226,7 +1226,7 @@ jobs:
             os: macos-15
             archive: stasis-nightly-osx-arm64
             ext: tar.gz
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-15' && github.run_attempt > 1 && 'macos-26' || matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1484,6 +1484,33 @@ jobs:
       actions: read
       contents: write
     steps:
+      - name: Require every release readiness lane before downloading artifacts
+        env:
+          REQUIRED_RESULTS: >-
+            build=${{ needs.build.result }}
+            windows_signing=${{ needs.windows_signing.result }}
+            android_prebuilt_acceptance=${{ needs.android_prebuilt_acceptance.result }}
+            vscode_extension=${{ needs.vscode_extension.result }}
+            integration_seams=${{ needs.integration_seams.result }}
+            android_device_seams=${{ needs.android_device_seams.result }}
+            performance_benchmarks=${{ needs.performance_benchmarks.result }}
+            network_browser_acceptance=${{ needs.network_browser_acceptance.result }}
+            staged_archive_desktop_acceptance=${{ needs.staged_archive_desktop_acceptance.result }}
+            staged_android_archive_acceptance=${{ needs.staged_android_archive_acceptance.result }}
+            staged_ios_archive_acceptance=${{ needs.staged_ios_archive_acceptance.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for lane in ${REQUIRED_RESULTS}; do
+            result="${lane#*=}"
+            if [[ "${result}" != "success" ]]; then
+              echo "Release readiness lane did not succeed: ${lane}" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -1519,30 +1546,10 @@ jobs:
           pattern: staged-release-receipt-*
           path: target/staged-receipts
 
-      - name: Require every release readiness lane and verify exact archive receipts
-        env:
-          REQUIRED_RESULTS: >-
-            build=${{ needs.build.result }}
-            windows_signing=${{ needs.windows_signing.result }}
-            android_prebuilt_acceptance=${{ needs.android_prebuilt_acceptance.result }}
-            vscode_extension=${{ needs.vscode_extension.result }}
-            integration_seams=${{ needs.integration_seams.result }}
-            android_device_seams=${{ needs.android_device_seams.result }}
-            performance_benchmarks=${{ needs.performance_benchmarks.result }}
-            network_browser_acceptance=${{ needs.network_browser_acceptance.result }}
-            staged_archive_desktop_acceptance=${{ needs.staged_archive_desktop_acceptance.result }}
-            staged_android_archive_acceptance=${{ needs.staged_android_archive_acceptance.result }}
-            staged_ios_archive_acceptance=${{ needs.staged_ios_archive_acceptance.result }}
+      - name: Verify exact archive receipts
         shell: bash
         run: |
           set -euo pipefail
-          for lane in ${REQUIRED_RESULTS}; do
-            result="${lane#*=}"
-            if [[ "${result}" != "success" ]]; then
-              echo "Release readiness lane did not succeed: ${lane}" >&2
-              exit 1
-            fi
-          done
           python tools/ci/verify_staged_archive_receipts.py \
             --receipts target/staged-receipts \
             --archive-dir dist \
