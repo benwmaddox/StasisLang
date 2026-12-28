@@ -48,12 +48,18 @@ class LocalPlayTests(unittest.TestCase):
         for flags in ROLES:
             with self.subTest(flags=flags):
                 output = subprocess.run([clang, "-E", "-P", "-x", "c", *flags, "-"],
-                                        input=body, text=True, capture_output=True, check=True).stdout
+                                        input=body, encoding="utf-8", capture_output=True, check=True).stdout
                 self.assertEqual("stasis_mobile_network_present_join_url" in output, flags == (HOST,))
                 self.assertEqual("stasis_mobile_lan_present" in output, CLIENT in flags)
                 self.assertEqual("stasis_mobile_lan_result" in output, CLIENT in flags)
                 self.assertEqual("searchForServicesOfType:" in output, CLIENT in flags)
                 self.assertEqual("request:STASIS_LAN_HOST" in output, len(flags) == 2)
+                self.assertEqual("getifaddrs(" in output, len(flags) == 2)
+                self.assertEqual("stasis_mobile_lan_request_host(" in output, len(flags) == 2)
+                if len(flags) == 2:
+                    self.assertIn("if (self.role == STASIS_LAN_HOST) [self request:STASIS_LAN_HOST invite:nil]", output)
+                    self.assertIn("[self hostAt:addresses.firstObject.unsignedIntValue]", output)
+                    self.assertIn("[self hostAt:address]", output)
                 self.assertEqual("[self.publisher publish]" in output, len(flags) == 2)
                 if not flags:
                     self.assertFalse(output.strip())
@@ -64,21 +70,50 @@ class LocalPlayTests(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         parser = source[source.index("static int stasis_private_address"):
                         source.index("static NSString *stasis_invite")]
+        host_filter = source[source.index("static uint32_t stasis_host_ipv4"):
+                             source.index("static NSArray<NSNumber *> *stasis_host_addresses")]
         fixture = r"""
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifndef IFF_RUNNING
+#define IFF_RUNNING 0x40
+#endif
+struct ifaddrs { struct sockaddr *ifa_addr; unsigned ifa_flags; };
 #else
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #endif
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
-""" + parser + r"""
+""" + parser + host_filter + r"""
 #define KEY "0123456789abcdefABCDEF0123456789" "0123456789abcdefABCDEF0123456789"
 #define URL(host) "http://" host "/#secret=" KEY
 #define CHECK(url, endpoint) stasis_valid_invite(url, sizeof(url) - 1, endpoint)
 int main(void) {
+    struct sockaddr_in local = {0};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(0xc0a80102u);
+    struct ifaddrs entry = {0};
+    entry.ifa_addr = (struct sockaddr *)&local;
+    entry.ifa_flags = IFF_UP | IFF_RUNNING;
+    assert(stasis_host_ipv4(&entry) == 0xc0a80102u);
+    entry.ifa_flags |= IFF_LOOPBACK;
+    assert(!stasis_host_ipv4(&entry));
+    entry.ifa_flags = IFF_UP;
+    assert(!stasis_host_ipv4(&entry));
+    entry.ifa_flags = IFF_RUNNING;
+    assert(!stasis_host_ipv4(&entry));
+    entry.ifa_flags |= IFF_UP;
+    local.sin_addr.s_addr = htonl(0x08080808u);
+    assert(!stasis_host_ipv4(&entry));
+    local.sin_addr.s_addr = htonl(0x0a000001u);
+    local.sin_family = AF_INET6;
+    assert(!stasis_host_ipv4(&entry));
+    entry.ifa_addr = NULL;
+    assert(!stasis_host_ipv4(&entry));
     assert(CHECK(URL("10.0.0.1:1"), NULL));
     assert(CHECK(URL("172.16.1.1:65535"), NULL));
     assert(CHECK(URL("172.31.0.1:443"), NULL));
@@ -127,15 +162,34 @@ int main(void) {
         source = SOURCE.read_text(encoding="utf-8")
         parser = source[source.index("static int stasis_private_address"):
                         source.index("static NSString *const StasisService")]
+        addresses = source[source.index("static uint32_t stasis_host_ipv4"):
+                           source.index("#endif", source.index("static uint32_t stasis_host_ipv4"))]
         fixture = r"""
 #import <Foundation/Foundation.h>
 #import <arpa/inet.h>
 #import <netinet/in.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 #include <assert.h>
 #include <string.h>
-""" + parser + r"""
+""" + parser + addresses + r"""
 int main(void) {
     @autoreleasepool {
+        assert(stasis_host_addresses(NULL).count == 0);
+        struct sockaddr_in ips[3] = {0};
+        struct ifaddrs list[3] = {0};
+        for (int i = 0; i < 3; ++i) {
+            ips[i].sin_family = AF_INET;
+            ips[i].sin_addr.s_addr = htonl(i == 1 ? 0x0a000002u : 0xc0a80102u);
+            list[i].ifa_flags = IFF_UP | IFF_RUNNING;
+            list[i].ifa_addr = (struct sockaddr *)&ips[i];
+            if (i) list[i-1].ifa_next = &list[i];
+        }
+        NSArray<NSNumber *> *found = stasis_host_addresses(list);
+        assert(found.count == 2);
+        assert(found[0].unsignedIntValue == 0x0a000002u);
+        assert(found[1].unsignedIntValue == 0xc0a80102u);
+        assert(stasis_host_addresses(&list[2]).count == 1);
         NSString *secret = [@"aB01" stringByPaddingToLength:64 withString:@"aB01" startingAtIndex:0];
         NSString *endpoint = @"192.168.1.2:32000";
         NSString *valid = [@"http://192.168.1.2:32000/#secret=" stringByAppendingString:secret];

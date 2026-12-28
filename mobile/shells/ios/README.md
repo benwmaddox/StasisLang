@@ -41,7 +41,11 @@ In a package with both capabilities, play begins offline. On the same trusted
 Wi-Fi network, with a private IPv4 address on each device:
 
 1. On one device, press the Wi-Fi button and **Host game**. Allow Local
-   Network access when asked. Check the displayed name, address and port.
+   Network access when asked. When multiple private addresses are available,
+   choose the one shown in Settings → Wi-Fi for your shared network. A single
+   private address is selected automatically. Check the displayed name,
+   address and port. Reopening **Share invite** keeps the original session.
+   To change the listening address, end the session and host again.
 2. On the other device, press Wi-Fi and **Find nearby games**. Choose the
    host and verify its address and port directly with your partner. Discovery
    publishes a random service name and TCP port. It cannot prove identity.

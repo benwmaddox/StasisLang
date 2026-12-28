@@ -7,6 +7,7 @@ struct stasis_network_host {
 
 static stasis_network_host network_host;
 static int network_start_result = 1;
+static uint32_t expected_bind_ipv4;
 static int network_start_calls;
 static int network_stop_calls;
 static int network_url_error;
@@ -22,7 +23,7 @@ stasis_network_host *stasis_network_host_start_bind(
 ) {
     static const unsigned char fixture[] = "network lifecycle fixture";
     CHECK(port == 0);
-    CHECK(bind_ipv4 == 0);
+    CHECK(bind_ipv4 == expected_bind_ipv4);
     CHECK(bundle != NULL && bundle_length == sizeof(fixture) - 1);
     CHECK(memcmp(bundle, fixture, sizeof(fixture) - 1) == 0);
     CHECK(out_port != NULL);

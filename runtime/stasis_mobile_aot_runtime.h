@@ -170,6 +170,8 @@ void stasis_mobile_network_stop(void);
 enum { STASIS_LAN_OFFLINE = 0, STASIS_LAN_HOST = 1, STASIS_LAN_JOIN = 2 };
 /* Only request is callable from UI threads. A zero return queues the change.
  * The shell must copy any private URL before the result callback returns. */
+/* RFC1918 IPv4 in numeric order, e.g. 0xc0a80102 for 192.168.1.2. */
+int32_t stasis_mobile_lan_request_host(uint32_t bind_ipv4);
 int32_t stasis_mobile_lan_request(int32_t role, const char *url, size_t length);
 void stasis_mobile_lan_begin(void);
 void stasis_mobile_lan_pump(void);

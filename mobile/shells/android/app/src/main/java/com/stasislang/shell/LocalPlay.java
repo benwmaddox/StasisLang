@@ -19,6 +19,7 @@ import android.widget.EditText;
 import android.widget.Toast;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.SocketException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -27,10 +28,12 @@ import java.util.UUID;
 /** Activity-scoped chooser for games which explicitly request local play. */
 public final class LocalPlay {
     public interface Request { int submit(int role, String invite); }
+    public interface HostRequest { int submit(int bindIpv4); }
     private static final int STOP = 0, HOST = 1, JOIN = 2;
     private static final String TYPE = "_stasis._tcp";
     private final Activity activity;
     private final Request request;
+    private final HostRequest hostRequest;
     private final NsdManager nsd;
     private AlertDialog dialog;
     private Browser browser;
@@ -40,9 +43,10 @@ public final class LocalPlay {
     private int hostPort;
     private String serviceName;
 
-    public LocalPlay(Activity activity, Request request) {
+    public LocalPlay(Activity activity, Request request, HostRequest hostRequest) {
         this.activity = activity;
         this.request = request;
+        this.hostRequest = hostRequest;
         nsd = activity.getSystemService(NsdManager.class);
     }
 
@@ -133,10 +137,38 @@ public final class LocalPlay {
                 .setTitle("Play together on trusted Wi-Fi")
                 .setItems(new String[] {hostPort == 0 ? "Host" : "Show my invite",
                         "Join another host", "Stop local play"}, (d, item) -> {
-                    if (item == 1) browse();
+                    if (item == 0 && hostPort == 0) chooseHostAddress();
+                    else if (item == 1) browse();
                     else submit(item == 0 ? HOST : STOP, null);
                 })
                 .setNegativeButton("Cancel", null).create());
+    }
+
+    private void chooseHostAddress() {
+        LocalHostAddresses addresses;
+        try {
+            addresses = LocalHostAddresses.available();
+        } catch (SocketException | RuntimeException unavailable) {
+            notice("Could not read local addresses. Check Wi-Fi and try again.");
+            return;
+        }
+        if (addresses.choices.isEmpty()) {
+            notice("No private IPv4 address available. Connect to Wi-Fi and try again.");
+        } else if (addresses.choices.size() == 1) {
+            startHost(addresses.choices.firstKey());
+        } else {
+            Integer[] ips = addresses.choices.keySet().toArray(new Integer[0]);
+            String[] labels = addresses.choices.values().toArray(new String[0]);
+            show(new AlertDialog.Builder(activity)
+                    .setTitle("Choose the address on your shared Wi-Fi")
+                    .setItems(labels, (dialog, index) -> startHost(ips[index]))
+                    .setNegativeButton("Cancel", null).create());
+        }
+    }
+
+    private void startHost(int bindIpv4) {
+        closeDialog();
+        if (hostRequest.submit(bindIpv4) != 0) notice("Local play is busy. Try again.");
     }
 
     private void hostCard(String endpoint, String invite) {
