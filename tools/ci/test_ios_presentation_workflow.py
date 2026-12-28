@@ -19,6 +19,16 @@ class IosPresentationWorkflowContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
+    def test_graphics_startup_preserves_ios_unified_logging(self) -> None:
+        source = (Path(__file__).resolve().parents[2] / "runtime/stasis_graphics.c").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "#if !defined(SDL_PLATFORM_IOS)\n"
+            "    SDL_SetLogOutputFunction(stasis_sdl_log_output, NULL);\n"
+            "#endif", source
+        )
+
     def test_workflow_uses_real_shared_fixture_and_fresh_toolchain(self) -> None:
         for marker in (
             "samples/presentation_baseline",

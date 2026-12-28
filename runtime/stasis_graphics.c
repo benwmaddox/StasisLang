@@ -86,6 +86,7 @@ static void stasis_render_pop_clip(void);
 #define STASIS_BUILD_FINGERPRINT ""
 #endif
 
+#if !defined(SDL_PLATFORM_IOS)
 static void stasis_sdl_log_output(void* userdata, int category, SDL_LogPriority priority, const char* message) {
     (void)userdata;
     (void)category;
@@ -98,6 +99,8 @@ static void stasis_sdl_log_output(void* userdata, int category, SDL_LogPriority 
     fflush(stderr);
 #endif
 }
+
+#endif
 
 static char g_asset_env[512] = {0};
 
@@ -4103,7 +4106,10 @@ STASIS_EXPORT int stasis_init_window(int width, int height, const char* title) {
         return 1;
     }
 
+    // Keep the SDL unified log sink on iOS so simulator captures include post-init events.
+#if !defined(SDL_PLATFORM_IOS)
     SDL_SetLogOutputFunction(stasis_sdl_log_output, NULL);
+#endif
     SDL_SetLogPriorities(SDL_LOG_PRIORITY_INFO);
     g_performance_hud_allowed = package_allows_performance_hud();
     if (!g_performance_hud_allowed) g_force_debug_overlay = false;
