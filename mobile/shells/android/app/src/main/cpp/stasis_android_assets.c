@@ -187,12 +187,17 @@ Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeReadNetworkJoinUrl(
     jclass activity
 ) {
     (void)activity;
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+    (void)env;
+    return NULL; // Dual-role invites are copied by the game thread only.
+#else
     char url[2048];
     int32_t length = stasis_mobile_network_copy_join_url(url, sizeof(url));
     if (length <= 0 || (size_t)length >= sizeof(url)) {
         return NULL;
     }
     return (*env)->NewStringUTF(env, url);
+#endif
 }
 
 JNIEXPORT jint JNICALL
@@ -202,7 +207,7 @@ Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeProvisionNetworkClient(
     jstring value
 ) {
     (void)activity;
-#if defined(STASIS_NETWORK_CLIENT_ENABLED)
+#if defined(STASIS_NETWORK_CLIENT_ENABLED) && !defined(STASIS_NETWORK_ENABLED)
     if (value == NULL) return -1;
     const char *join_url = (*env)->GetStringUTFChars(env, value, NULL);
     if (join_url == NULL) return -1;
@@ -234,7 +239,9 @@ Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeShutdownNetworkClient(
     jclass activity
 ) {
     (void)env; (void)activity;
+#if !defined(STASIS_MOBILE_LAN_CHOOSER)
     stasis_mobile_network_client_shutdown();
+#endif
 }
 
 JNIEXPORT jboolean JNICALL
@@ -347,3 +354,49 @@ Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeReadReplayReceipt(
     }
     return (*env)->NewStringUTF(env, message);
 }
+
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+#include <SDL3/SDL_system.h>
+
+/* SDL owns the game thread. Java posts each copied result onto the UI thread. */
+static void stasis_android_lan_event(int32_t role, int32_t status, const char *url) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return;
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    if (!activity) return;
+    jclass cls = (*env)->GetObjectClass(env, activity);
+    jmethodID event = cls ? (*env)->GetMethodID(
+        env, cls, "onLocalPlayEvent", "(IILjava/lang/String;)V") : NULL;
+    jstring invite = event && url ? (*env)->NewStringUTF(env, url) : NULL;
+    if (event && (!url || invite)) {
+        (*env)->CallVoidMethod(env, activity, event, (jint)role, (jint)status, invite);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (invite) (*env)->DeleteLocalRef(env, invite);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, activity);
+}
+
+void stasis_mobile_lan_present(void) {
+    stasis_android_lan_event(-1, 0, NULL);
+}
+
+void stasis_mobile_lan_result(int32_t role, int32_t status, const char *join_url) {
+    stasis_android_lan_event(role, status, join_url);
+}
+
+JNIEXPORT jint JNICALL
+Java_@STASIS_JNI_PACKAGE@_MainActivity_nativeRequestLocalPlay(
+    JNIEnv *env, jclass activity, jint role, jstring invite
+) {
+    (void)activity;
+    if (!invite) return stasis_mobile_lan_request(role, NULL, 0);
+    jsize length = (*env)->GetStringUTFLength(env, invite);
+    if (length <= 0 || length > 256) return -1;
+    const char *url = (*env)->GetStringUTFChars(env, invite, NULL);
+    if (!url) return -1;
+    int32_t result = stasis_mobile_lan_request(role, url, (size_t)length);
+    (*env)->ReleaseStringUTFChars(env, invite, url);
+    return result;
+}
+#endif

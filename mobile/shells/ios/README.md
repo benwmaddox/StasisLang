@@ -18,16 +18,41 @@ runtime from `../runtime`, and copies `StasisMobile/stasis_game` into the app
 resources. It contains no JIT, hot swap, dynamic game loader, or writable
 Stasis source.
 
-For a network-enabled package, `stasis package-mobile --target ios-arm64`
-must run on macOS with Xcode's `iphoneos` SDK and the
-`aarch64-apple-ios` Rust target. The package command builds the signed/static
-`stasis_network` library, stages it under `ios/network/`, and enables it only
-through `StasisMobile.xcconfig`; it also stages `network_guest.bundle` under
-`StasisMobile/stasis_game`. The generated `Info.plist` requests local-network
-permission for direct TCP/unicast play. This v1 transport does not use Bonjour,
-multicast, or discovery entitlements. After startup the native shell presents
-the host join URL in a bounded Copy/Dismiss alert; the URL is not passed through
-Stasis state or logs.
+## Local Wi-Fi play
+
+Package a network-enabled game on macOS with Xcode's `iphoneos` SDK and the
+`aarch64-apple-ios` Rust target. The package command stages the static
+`stasis_network` library under `ios/network/` and sets feature flags in
+`StasisMobile.xcconfig`. Hosting also requires the packaged
+`StasisMobile/stasis_game/network_guest.bundle`. The generated Info.plist
+declares local-network use and, for client-capable packages, the Bonjour
+service type `_stasis._tcp`. Offline builds have no local-play UI. Host-only
+packages retain the startup Copy/Dismiss prompt.
+
+In a package with both capabilities, play begins offline. On the same trusted
+Wi-Fi network, with a private IPv4 address on each device:
+
+1. On one device, press the Wi-Fi button and **Host game**. Allow Local
+   Network access when asked. Check the displayed name, address and port.
+2. On the other device, press Wi-Fi and **Find nearby games**. Choose the
+   host and verify its address and port directly with your partner. Discovery
+   publishes a random service name and TCP port. It cannot prove identity.
+3. Share the private invite URL or use **Show private secret** and enter
+   its 64 hexadecimal characters on the joining device. Press **Join**.
+   When discovery is unavailable, choose **Enter invite URL** and paste
+   the full URL. Share privately and keep the invite out of logs. The
+   clipboard copy is local to the device and expires after two minutes.
+4. Use Wi-Fi to reopen **Share invite** or **End session**. Browsing stops
+   on dismissal or backgrounding. Hosting resumes advertising on return
+   if the session remains open. Client-only packages omit the host choice.
+
+For device acceptance, disconnect WAN access while leaving Wi-Fi connected.
+Test both iPhone-host and Android-host directions, deny Local Network access,
+try a mismatched URL after selection, background and resume, then end a
+session and host again. Check that advertisements contain no pairing data,
+and that local play exchanges game events in both directions. Run
+`python tools/ci/test_ios_local_play.py` on macOS with Xcode for all four
+shell compile configurations and native invite validation.
 
 Pull requests run `tools/ci/build_ios_package.sh` on macOS. That check verifies
 the published DMG hashes, packages `samples/mobile_storage_link`, performs an

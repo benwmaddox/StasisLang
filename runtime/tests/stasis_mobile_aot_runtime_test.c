@@ -68,6 +68,85 @@ struct stasis_network_client {
     size_t sent_length;
 };
 static int client_destroy_count;
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+#if defined(STASIS_NETWORK_ENABLED)
+#include "stasis_mobile_network_fixture.h"
+#endif
+static int lan_results, last_role, last_status;
+void stasis_mobile_lan_result(int32_t role, int32_t status, const char *url) {
+    ++lan_results;
+    last_role = role;
+    last_status = status;
+    if (role == STASIS_LAN_HOST && status == 0) {
+        CHECK(url != NULL && strcmp(url, "http://192.0.2.20:4312/session?pair=private") == 0);
+    } else {
+        CHECK(url == NULL);
+    }
+}
+
+static void test_lan_selection(void) {
+    char invite[] = "http://192.0.2.20:4312/session?pair=private";
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_OFFLINE, NULL, 0) == -2);
+    stasis_mobile_lan_begin();
+    CHECK(!stasis_jit_network_supported() && !stasis_web_network_supported());
+    CHECK(stasis_mobile_lan_request(10, NULL, 0) == -1);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_JOIN, NULL, 1) == -1);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_JOIN, invite, sizeof(invite)) == -1);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_JOIN, invite, 513) == -1);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_OFFLINE, invite, 1) == -1);
+#if defined(STASIS_NETWORK_ENABLED)
+    CHECK(stasis_jit_network_host_start(BYTES(invite, sizeof(invite)), 1) == -4);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_HOST, NULL, 0) == 0);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_OFFLINE, NULL, 0) == -2);
+    CHECK(network_start_calls == 0);
+    stasis_mobile_lan_pump();
+    CHECK(lan_results == 1 && last_role == STASIS_LAN_HOST && last_status == 0);
+    CHECK(stasis_jit_network_supported() && !stasis_web_network_supported());
+    CHECK(stasis_jit_network_host_port() == 4312);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_HOST, NULL, 0) == 0);
+    stasis_mobile_lan_pump();
+    CHECK(network_start_calls == 1 && network_stop_calls == 0 && lan_results == 2);
+#else
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_HOST, NULL, 0) == -4);
+#endif
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_JOIN, invite, strlen(invite)) == 0);
+    invite[0] = 'X';
+    int before_background = lan_results;
+    CHECK(stasis_mobile_network_client_set_background(1) == 0);
+    stasis_mobile_lan_pump();
+    CHECK(lan_results == before_background);
+    CHECK(stasis_mobile_network_client_set_background(0) == 0);
+    stasis_mobile_lan_pump();
+    CHECK(last_role == STASIS_LAN_JOIN && last_status == 0);
+    CHECK(!stasis_jit_network_supported() && stasis_web_network_supported());
+    CHECK(stasis_web_network_status() == STASIS_NETWORK_CLIENT_STATUS_CONNECTED);
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_OFFLINE, NULL, 0) == 0);
+    stasis_mobile_lan_pump();
+    CHECK(last_role == STASIS_LAN_OFFLINE && !stasis_web_network_supported());
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_JOIN, invite, strlen(invite)) == 0);
+    stasis_mobile_lan_pump();
+    CHECK(last_role == STASIS_LAN_JOIN && last_status == -4 && !stasis_web_network_supported());
+#if defined(STASIS_NETWORK_ENABLED)
+    network_url_error = -3;
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_HOST, NULL, 0) == 0);
+    stasis_mobile_lan_pump();
+    CHECK(last_status == -3 && network_stop_calls == 2 && !network_host.active);
+    network_url_error = 0;
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_HOST, NULL, 0) == 0);
+    stasis_mobile_lan_pump();
+    CHECK(network_host.active);
+    stasis_jit_network_host_stop();
+    CHECK(last_role == STASIS_LAN_OFFLINE && !network_host.active);
+#endif
+    CHECK(stasis_mobile_lan_request(STASIS_LAN_JOIN, invite, strlen(invite)) == 0);
+    int previous = lan_results;
+    stasis_mobile_lan_end();
+    stasis_mobile_lan_begin();
+    stasis_mobile_lan_pump();
+    CHECK(previous == lan_results);
+    stasis_mobile_lan_end();
+}
+#endif
 
 uint32_t stasis_network_client_abi_version(void) { return 1; }
 stasis_network_client *stasis_network_client_create(const char *url, size_t length) {
@@ -475,7 +554,11 @@ int main(void) {
     CHECK(stasis_jit_platform_service_poll(BYTES(platform_fields, 5), 5, (uint8_t *)platform_text, (int32_t)sizeof(platform_text), &platform_text_n, &platform_text_chars, sizeof(platform_text)) == 0);
 
 #if defined(STASIS_NETWORK_CLIENT_ENABLED)
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+    CHECK(stasis_web_network_supported() == 0);
+#else
     CHECK(stasis_web_network_supported() == 1);
+#endif
     CHECK(stasis_mobile_network_client_set_background(1) == 0);
     CHECK(stasis_mobile_network_client_provision(
         "http://10.0.0.2:9000/#secret=00112233",
@@ -500,7 +583,12 @@ int main(void) {
     CHECK(stasis_web_network_status() == STASIS_NETWORK_CLIENT_STATUS_CONNECTED);
     stasis_mobile_network_client_shutdown();
     CHECK(client_destroy_count == 1);
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+    CHECK(stasis_web_network_supported() == 0);
+    test_lan_selection();
+#else
     CHECK(stasis_web_network_supported() == 1);
+#endif
 #endif
 
     CHECK(stasis_jit_load_font(TXT(font_path), 19) == 19);

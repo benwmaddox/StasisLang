@@ -801,16 +801,13 @@ def verify_mobile_shells(
         else "source"
     )
     runtime_variant = (
-        android_runtime.get("variant")
-        if isinstance(android_runtime, dict)
-        else (
-            "host" if network_enabled
-            else "client" if network_client_enabled
-            else "offline"
-        )
+        "dual" if network_enabled and network_client_enabled
+        else "host" if network_enabled
+        else "client" if network_client_enabled
+        else "offline"
     )
-    if runtime_mode not in ("source", "prebuilt") or runtime_variant not in (
-        "offline", "host", "client"
+    if runtime_mode not in ("source", "prebuilt") or (
+        isinstance(android_runtime, dict) and android_runtime.get("variant") != runtime_variant
     ):
         parser.error("mobile package Android runtime mode or variant is invalid")
     launcher_resources = receipt.get("android_launcher_resources")
@@ -851,14 +848,14 @@ def verify_mobile_shells(
         "@STASIS_NETWORK_CLIENT_PERMISSION@": (
             f'    <permission android:name="{package_id}.permission.PROVISION_NETWORK_CLIENT" '
             'android:protectionLevel="signature" />'
-            if network_client_enabled
+            if network_client_enabled and not network_enabled
             else ""
         ),
         "@STASIS_NETWORK_CLIENT_ALIAS@": (
             '        <activity-alias android:name=".NetworkJoin" '
             'android:targetActivity=".MainActivity" android:exported="true" '
             f'android:permission="{package_id}.permission.PROVISION_NETWORK_CLIENT" />'
-            if network_client_enabled
+            if network_client_enabled and not network_enabled
             else ""
         ),
         "@STASIS_NETWORK_PERMISSION@": (
@@ -867,8 +864,10 @@ def verify_mobile_shells(
             else ""
         ),
         "@STASIS_LOCAL_NETWORK_USAGE@": (
-            f"    <key>NSLocalNetworkUsageDescription</key><string>{receipt.get('app_name') or receipt['name']} uses your local network so nearby friends can join games hosted on this device.</string>\n"
-            if network_enabled and target in ("ios-arm64", "ios-simulator-arm64")
+            f"    <key>NSLocalNetworkUsageDescription</key><string>{receipt.get('app_name') or receipt['name']} uses your local network to play with nearby friends.</string>\n"
+            + ("    <key>NSBonjourServices</key><array><string>_stasis._tcp</string></array>\n"
+               if network_client_enabled else "")
+            if (network_enabled or network_client_enabled) and target in ("ios-arm64", "ios-simulator-arm64")
             else ""
         ),
     }
@@ -895,7 +894,7 @@ def verify_mobile_shells(
 
     if isinstance(android_runtime, dict) and android_runtime.get("mode") == "prebuilt":
         if target != "android-arm64" or android_runtime.get("variant") not in (
-            "offline", "host", "client"
+            "offline", "host", "client", "dual"
         ):
             parser.error("packaged prebuilt Android runtime target or variant is invalid")
         release_runtime = release_root / "mobile" / "android-runtime" / "arm64-v8a"

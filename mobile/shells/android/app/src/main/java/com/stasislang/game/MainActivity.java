@@ -24,6 +24,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -31,6 +32,7 @@ import android.widget.Toast;
 import com.stasislang.shell.StasisPackagedAssets;
 import com.stasislang.shell.StasisLoadingGate;
 import com.stasislang.shell.NetworkJoinPolicy;
+import com.stasislang.shell.LocalPlay;
 import com.stasislang.shell.StasisReplaySaf;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -72,6 +74,7 @@ public final class MainActivity extends SDLActivity {
     private static native int nativeProvisionNetworkClient(String joinUrl);
     private static native int nativeSetNetworkClientBackground(boolean background);
     private static native void nativeShutdownNetworkClient();
+    private static native int nativeRequestLocalPlay(int role, String invite);
 
     private final Handler hudHandler = new Handler(Looper.getMainLooper());
     private final float[] nativePerformance = new float[14];
@@ -85,6 +88,19 @@ public final class MainActivity extends SDLActivity {
     private TextView performanceHud;
     private TextView runtimeError;
     private TextView runtimeStatus;
+    private LocalPlay localPlay;
+    private Button localPlayButton;
+
+    // Called from the SDL game thread only for combined host/client packages.
+    public void onLocalPlayEvent(int role, int status, String invite) {
+        runOnUiThread(() -> {
+            if (localPlay != null && !isFinishing() && !isDestroyed()) {
+                if (role == -1) localPlayButton.setVisibility(View.VISIBLE);
+                localPlay.event(role, status, invite);
+            }
+        });
+    }
+
     private TextView joinUrl;
     private String joinUrlValue;
     private Runnable hudUpdater;
@@ -134,6 +150,9 @@ public final class MainActivity extends SDLActivity {
             nativeSetReplayImportError(startupReplayDiagnostic);
         }
         if (STASIS_NETWORK_CLIENT_ENABLED) nativeSetNetworkClientBackground(true);
+        if (STASIS_NETWORK_ENABLED && STASIS_NETWORK_CLIENT_ENABLED) {
+            localPlay = new LocalPlay(this, MainActivity::nativeRequestLocalPlay);
+        }
         provisionNetworkClient(getIntent());
         String seamTestId = getIntent().getStringExtra("stasis.seam_test_id");
         String assetVariant = getIntent().getStringExtra("stasis.asset_variant");
@@ -291,6 +310,7 @@ public final class MainActivity extends SDLActivity {
         super.onResume();
         if (STASIS_NETWORK_CLIENT_ENABLED) nativeSetNetworkClientBackground(false);
         externalUrlHostActive = true;
+        if (localPlay != null) localPlay.resume();
     }
 
     @Override
@@ -298,6 +318,7 @@ public final class MainActivity extends SDLActivity {
         externalUrlHostActive = false;
         if (STASIS_NETWORK_CLIENT_ENABLED) nativeSetNetworkClientBackground(true);
         showTerminalReplayResultIfAvailable();
+        if (localPlay != null) localPlay.pause();
         super.onPause();
     }
 
@@ -352,7 +373,10 @@ public final class MainActivity extends SDLActivity {
         stopReplayReceiptUpdates();
         stopPerformanceHudUpdates();
         hideLoadingPage();
-        if (STASIS_NETWORK_CLIENT_ENABLED) nativeShutdownNetworkClient();
+        if (localPlay != null) {
+            localPlay.pause();
+            localPlay = null;
+        } else if (STASIS_NETWORK_CLIENT_ENABLED) nativeShutdownNetworkClient();
         super.onDestroy();
     }
 
@@ -361,7 +385,8 @@ public final class MainActivity extends SDLActivity {
         ComponentName component = intent.getComponent();
         // Android enforces the signature permission on the NetworkJoin alias.
         // The public launcher activity must never consume provisioning extras.
-        boolean trusted = STASIS_NETWORK_CLIENT_ENABLED && component != null
+        boolean trusted = STASIS_NETWORK_CLIENT_ENABLED && !STASIS_NETWORK_ENABLED
+                && component != null
                 && NetworkJoinPolicy.acceptsComponent(getPackageName(),
                         component.getPackageName(), component.getClassName());
         String joinUrl = trusted ? intent.getStringExtra(NETWORK_JOIN_URL_EXTRA) : null;
@@ -517,7 +542,29 @@ public final class MainActivity extends SDLActivity {
                 Gravity.BOTTOM | Gravity.START);
         errorParams.setMargins(dp(8), 0, dp(8), dp(8));
         diagnosticLayer.addView(runtimeError, errorParams);
-        if (STASIS_NETWORK_ENABLED) {
+        if (localPlay != null) {
+            Button play = new Button(this);
+            localPlayButton = play;
+            // Only a live, non-replay runtime sends the chooser-ready callback.
+            play.setVisibility(View.GONE);
+            play.setText("Local play");
+            play.setAllCaps(false);
+            play.setTextSize(13);
+            play.setTextColor(Color.WHITE);
+            play.setMinHeight(dp(48));
+            play.setPadding(dp(12), 0, dp(12), 0);
+            GradientDrawable pill = new GradientDrawable();
+            pill.setColor(Color.argb(205, 20, 28, 38));
+            pill.setCornerRadius(dp(24));
+            play.setBackground(pill);
+            play.setOnClickListener(v -> localPlay.choose());
+            FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.END);
+            position.setMargins(dp(8), dp(8), dp(8), 0);
+            diagnosticLayer.addView(play, position);
+        }
+        if (STASIS_NETWORK_ENABLED && !STASIS_NETWORK_CLIENT_ENABLED) {
             joinUrl = new TextView(this);
             joinUrl.setTextColor(Color.WHITE);
             joinUrl.setTextSize(14.0f);

@@ -46,6 +46,7 @@ ARCHIVE_REQUIRED_FILES = (
     "mobile/android-runtime/arm64-v8a/lib/libstasis_mobile_runtime_offline.a",
     "mobile/android-runtime/arm64-v8a/lib/libstasis_mobile_runtime_host.a",
     "mobile/android-runtime/arm64-v8a/lib/libstasis_mobile_runtime_client.a",
+    "mobile/android-runtime/arm64-v8a/lib/libstasis_mobile_runtime_dual.a",
 )
 REQUIRED_DIRECTORIES = (
     "docs/knowledge",

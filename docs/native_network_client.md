@@ -5,7 +5,9 @@ Manifest v3 projects explicitly select `stasis.network` with the `client` featur
 compatible and mutually exclusive with legacy host selection. See
 [Target-aware included libraries](included_libraries.md) for migration and dual-role configuration.
 
-Windows and Android production packages can join an existing native host with:
+For iOS clients and Android or iOS dual-role games, use the [v3 local play configuration](local_multiplayer.md).
+
+Legacy Windows and Android guest packages use this grant.
 
 ```json
 {
@@ -16,13 +18,13 @@ Windows and Android production packages can join an existing native host with:
 The normal package entry is the guest application. Import the existing
 `network_client.stasis` standard library and use its mailbox operations. A
 client-only package links `stasis_network` without starting a listener or
-requiring `web.entry` or a browser bundle. Host `capabilities.network` and
+requiring `web.entry` or a browser bundle. In v1/v2, host `capabilities.network` and
 `network_client` are mutually exclusive. Web guests continue to use the browser
-adapter. Native client packaging currently supports Windows and Android.
+adapter.
 
 The native shell receives the host's existing private join link. On Windows,
 set `STASIS_NETWORK_JOIN_URL` in the launching process environment. Android's
-client accepts the private string Intent extra `stasis.network_join_url` only
+client-only build accepts the private string Intent extra `stasis.network_join_url` only
 through the explicit `<applicationId>.NetworkJoin` activity alias. Android
 requires `<applicationId>.permission.PROVISION_NETWORK_CLIENT`, a signature
 permission: a companion launcher must request it and use the same signing

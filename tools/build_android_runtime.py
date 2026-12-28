@@ -20,7 +20,7 @@ ANDROID_API = 26
 SDL3_VERSION = "3.4.10"
 SDL3_IMAGE_VERSION = "3.4.4"
 LIBWEBP_VERSION = "1.6.0"
-VARIANTS = ("offline", "host", "client")
+VARIANTS = ("offline", "host", "client", "dual")
 ARCHIVES = {
     "sdl3": "libSDL3.a",
     "sdl3_image": "libSDL3_image.a",
@@ -119,6 +119,7 @@ def build_runtime(
         "stasis_mobile_runtime_offline",
         "stasis_mobile_runtime_host",
         "stasis_mobile_runtime_client",
+        "stasis_mobile_runtime_dual",
         "SDL3-static",
         "SDL3_image-static",
         "stasis_thorvg",

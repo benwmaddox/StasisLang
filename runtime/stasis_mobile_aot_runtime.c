@@ -71,7 +71,7 @@ int stasis_clipboard_load_ascii(char *out, int capacity);
 int stasis_clipboard_save_ascii(const char *value, int length);
 void stasis_host_log_message(const char *message);
 
-#if defined(STASIS_NETWORK_ENABLED) && defined(STASIS_NETWORK_CLIENT_ENABLED)
+#if defined(STASIS_NETWORK_ENABLED) && defined(STASIS_NETWORK_CLIENT_ENABLED) && !defined(STASIS_MOBILE_LAN_CHOOSER)
 #error "Host and client networking capabilities are mutually exclusive"
 #endif
 #if defined(STASIS_NETWORK_ENABLED) || defined(STASIS_NETWORK_CLIENT_ENABLED)
@@ -938,6 +938,9 @@ static stasis_network_host *stasis_network_handle;
 
 int32_t stasis_jit_network_supported(void) {
 #if defined(STASIS_NETWORK_ENABLED)
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+    if (stasis_network_handle == NULL) return 0;
+#endif
     return stasis_network_supported();
 #else
     return 0;
@@ -954,7 +957,7 @@ int32_t stasis_jit_network_host_start(uint8_t *content_bytes, int32_t content_by
     return stasis_jit_network_host_start_bind(content_bytes, content_bytes_len, content_bytes_length, content_bytes_chars, content_length, 0);
 }
 static int32_t stasis_jit_network_host_start_bytes(const uint8_t *bundle, size_t length, int32_t bind_ipv4) {
-#if defined(STASIS_NETWORK_ENABLED)
+#if defined(STASIS_NETWORK_ENABLED) && !defined(STASIS_MOBILE_LAN_CHOOSER)
     if (stasis_network_handle != NULL || bundle == NULL || length == 0 || length > 32 * 1024 * 1024) return -1;
     uint16_t port = 0;
     stasis_network_host *host = stasis_network_host_start_bind(0, (uint32_t)bind_ipv4, bundle, length, &port);
@@ -966,7 +969,7 @@ static int32_t stasis_jit_network_host_start_bytes(const uint8_t *bundle, size_t
 #endif
 }
 int32_t stasis_jit_network_host_start_bind(uint8_t *content_bytes, int32_t content_bytes_len, int32_t *content_bytes_length, int32_t *content_bytes_chars, int32_t content_length, int32_t bind_ipv4) {
-#if defined(STASIS_NETWORK_ENABLED)
+#if defined(STASIS_NETWORK_ENABLED) && !defined(STASIS_MOBILE_LAN_CHOOSER)
     if (stasis_network_handle != NULL || content_length <= 0 || content_length > 32 * 1024 * 1024) return -1;
     if (content_bytes == NULL || content_length > content_bytes_len) return -1;
     uint16_t port = 0;
@@ -1090,9 +1093,22 @@ int32_t stasis_jit_network_host_send(int32_t connection, uint8_t *packet, int32_
     (void)payload_length; return -4;
 #endif
 }
-void stasis_jit_network_host_stop(void) {
+void stasis_mobile_network_stop(void) {
 #if defined(STASIS_NETWORK_ENABLED)
-    if (stasis_network_handle != NULL) { stasis_network_host_stop(stasis_network_handle); stasis_network_handle = NULL; }
+    if (stasis_network_handle != NULL) {
+        stasis_network_host_stop(stasis_network_handle);
+        stasis_network_handle = NULL;
+    }
+#endif
+}
+void stasis_jit_network_host_stop(void) {
+#if defined(STASIS_MOBILE_LAN_CHOOSER) && defined(STASIS_NETWORK_ENABLED)
+    if (stasis_network_handle == NULL) return;
+    stasis_mobile_network_stop();
+    /* A game-initiated stop must also withdraw the native advertisement. */
+    stasis_mobile_lan_result(STASIS_LAN_OFFLINE, 0, NULL);
+#else
+    stasis_mobile_network_stop();
 #endif
 }
 
@@ -1153,10 +1169,6 @@ int32_t stasis_mobile_network_copy_join_card(char *out, size_t capacity) {
     out[0] = '\0';
     return -4;
 #endif
-}
-
-void stasis_mobile_network_stop(void) {
-    stasis_jit_network_host_stop();
 }
 
 /* The shell owns provisioning and lifecycle. Only payload bytes and numeric
@@ -1248,8 +1260,104 @@ void stasis_mobile_network_client_shutdown(void) {
 #endif
 }
 
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+/* A single outstanding operation. The UI only copies a request. The game
+ * thread exclusively owns the handles and delivers the result. */
+typedef struct {
+    int32_t role;
+    size_t length;
+    char url[513];
+} StasisLanRequest;
+static StasisLanRequest lan_request;
+enum { LAN_CLOSED, LAN_READY, LAN_PENDING, LAN_BUSY };
+static atomic_int lan_state = LAN_CLOSED;
+
+static void stasis_lan_clear_url(volatile char *bytes) {
+    for (size_t i = 0; i < sizeof(lan_request.url); ++i) bytes[i] = 0;
+}
+
+void stasis_mobile_lan_begin(void) {
+    atomic_store(&lan_state, LAN_READY);
+}
+
+int32_t stasis_mobile_lan_request(int32_t role, const char *url, size_t length) {
+    if (role == STASIS_LAN_JOIN) {
+        if (url == NULL || length == 0 || length >= sizeof(lan_request.url) ||
+                memchr(url, 0, length) != NULL) return -1;
+    } else if ((role != STASIS_LAN_HOST && role != STASIS_LAN_OFFLINE) ||
+            url != NULL || length != 0) return -1;
+#if !defined(STASIS_NETWORK_ENABLED)
+    if (role == STASIS_LAN_HOST) return -4;
+#endif
+    int expected = LAN_READY;
+    if (!atomic_compare_exchange_strong(&lan_state, &expected, LAN_BUSY)) return -2;
+    lan_request.role = role;
+    lan_request.length = length;
+    if (length != 0) memcpy(lan_request.url, url, length);
+    atomic_store(&lan_state, LAN_PENDING);
+    return 0;
+}
+
+void stasis_mobile_lan_pump(void) {
+    if (atomic_load(&lan_state) != LAN_PENDING) return;
+    stasis_mobile_network_client_lock();
+    int background = stasis_network_client_background;
+    stasis_mobile_network_client_unlock();
+    if (background) return;
+    atomic_store(&lan_state, LAN_BUSY);
+    char host_url[sizeof(lan_request.url)];
+    int32_t role = lan_request.role;
+    int32_t status = 0;
+    stasis_mobile_network_client_shutdown();
+    if (role == STASIS_LAN_HOST) {
+        status = stasis_jit_network_host_port();
+        if (status == 0) status = stasis_mobile_network_start_from_asset_root();
+        if (status > 0) {
+            status = stasis_mobile_network_copy_join_url(host_url, sizeof(host_url));
+        }
+        if (status <= 0 || (size_t)status >= sizeof(host_url)) {
+            stasis_mobile_network_stop();
+            if (status >= 0) status = -3;
+        } else {
+            host_url[status] = 0;
+            status = 0;
+        }
+    } else {
+        stasis_mobile_network_stop();
+        if (role == STASIS_LAN_JOIN) {
+            status = stasis_mobile_network_client_provision(lan_request.url, lan_request.length);
+            if (status == 0) status = stasis_mobile_network_client_connect();
+            if (status != 0) stasis_mobile_network_client_shutdown();
+        }
+    }
+    stasis_lan_clear_url(lan_request.url);
+    atomic_store(&lan_state, LAN_READY);
+    stasis_mobile_lan_result(role, status,
+        role == STASIS_LAN_HOST && status == 0 ? host_url : NULL);
+    if (role == STASIS_LAN_HOST) stasis_lan_clear_url(host_url);
+}
+
+void stasis_mobile_lan_end(void) {
+    /* Only the bounded UI copy can be in progress on another thread. */
+    int state = atomic_load(&lan_state);
+    while (state == LAN_BUSY || !atomic_compare_exchange_weak(&lan_state, &state, LAN_CLOSED)) {
+        state = atomic_load(&lan_state);
+    }
+    stasis_lan_clear_url(lan_request.url);
+    stasis_mobile_network_client_shutdown();
+    stasis_mobile_network_stop();
+}
+#endif
+
 int32_t stasis_web_network_supported(void) {
-#if defined(STASIS_NETWORK_CLIENT_ENABLED)
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+    /* A dual-capability game can branch on the selected role before the
+     * connection completes. A live host instead reports a nonzero port. */
+    stasis_mobile_network_client_lock();
+    int32_t active = stasis_network_client_handle != NULL;
+    stasis_mobile_network_client_unlock();
+    return active;
+#elif defined(STASIS_NETWORK_CLIENT_ENABLED)
     return stasis_network_client_abi_version() == STASIS_NETWORK_CLIENT_ABI_VERSION;
 #else
     return 0;

@@ -61,96 +61,9 @@ static char game_string_literals[640][32];
 static int32_t overflow_binding_value;
 
 #if defined(STASIS_NETWORK_ENABLED)
-typedef struct StasisNetworkHost {
-    int active;
-} StasisNetworkHost;
-typedef struct StasisNetworkEvent {
-    uint32_t kind;
-    uint32_t connection;
-    uint32_t length;
-    unsigned char payload[64u * 1024u];
-} StasisNetworkEvent;
-
-static StasisNetworkHost network_host;
-static int network_start_result = 1;
-static int network_start_calls;
-static int network_stop_calls;
-
-int32_t stasis_network_supported(void) { return 1; }
-int32_t stasis_network_random_seed(void) { return 1234; }
-StasisNetworkHost *stasis_network_host_start_bind(
-    uint16_t port,
-    uint32_t bind_ipv4,
-    const unsigned char *bundle,
-    size_t bundle_length,
-    uint16_t *out_port
-) {
-    static const unsigned char fixture[] = "network lifecycle fixture";
-    assert(port == 0);
-    assert(bind_ipv4 == 0);
-    assert(bundle != NULL && bundle_length == sizeof(fixture) - 1);
-    assert(memcmp(bundle, fixture, sizeof(fixture) - 1) == 0);
-    assert(out_port != NULL);
-    network_start_calls += 1;
-    if (!network_start_result) return NULL;
-    *out_port = 4312;
-    network_host.active = 1;
-    return &network_host;
-}
-int32_t stasis_network_host_poll(StasisNetworkHost *host, StasisNetworkEvent *event) {
-    (void)host; (void)event; return 0;
-}
-int32_t stasis_network_host_send(
-    StasisNetworkHost *host,
-    uint32_t connection,
-    const unsigned char *payload,
-    size_t length
-) {
-    (void)host; (void)connection; (void)payload; (void)length; return 0;
-}
-int32_t stasis_network_host_status(StasisNetworkHost *host) {
-    return host != NULL && host->active;
-}
-uint32_t stasis_network_host_overflow_count(StasisNetworkHost *host) {
-    (void)host; return 0;
-}
-uint16_t stasis_network_host_port(StasisNetworkHost *host) {
-    return host != NULL && host->active ? 4312 : 0;
-}
-int32_t stasis_network_host_copy_join_card(
-    StasisNetworkHost *host,
-    char *out,
-    size_t capacity,
-    size_t *out_length
-) {
-    const char *card = "http://192.0.2.20:4312/";
-    size_t length = strlen(card);
-    if (host == NULL || !host->active || capacity <= length || out_length == NULL) return -1;
-    memcpy(out, card, length + 1);
-    *out_length = length;
-    return 0;
-}
-int32_t stasis_network_host_copy_join_url(
-    StasisNetworkHost *host,
-    char *out,
-    size_t capacity,
-    size_t *out_length
-) {
-    const char *url = "http://192.0.2.20:4312/session?pair=private";
-    size_t length = strlen(url);
-    if (host == NULL || !host->active || capacity <= length || out_length == NULL) return -1;
-    memcpy(out, url, length + 1);
-    *out_length = length;
-    return 0;
-}
-int32_t stasis_network_host_publish_supervision_join_url(StasisNetworkHost *host) {
-    return host != NULL && host->active ? 0 : -1;
-}
-void stasis_network_host_stop(StasisNetworkHost *host) {
-    assert(host == &network_host && host->active);
-    network_stop_calls += 1;
-    host->active = 0;
-}
+#define CHECK(condition) assert(condition)
+#include "stasis_mobile_network_fixture.h"
+#undef CHECK
 
 static void configure_network_fixture(void) {
     static const unsigned char fixture[] = "network lifecycle fixture";

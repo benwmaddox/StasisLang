@@ -20,6 +20,7 @@ EXPECTED_VARIANTS = {
     "offline": "lib/libstasis_mobile_runtime_offline.a",
     "host": "lib/libstasis_mobile_runtime_host.a",
     "client": "lib/libstasis_mobile_runtime_client.a",
+    "dual": "lib/libstasis_mobile_runtime_dual.a",
 }
 EXPECTED_IDENTITY_FIELDS = (
     "schema",
@@ -125,7 +126,7 @@ def validate_runtime_manifest(
     require(
         compile_contract.get("build_type") == "Release"
         and compile_contract.get("position_independent_code") is True
-        and compile_contract.get("runtime_variants") == ["offline", "host", "client"]
+        and compile_contract.get("runtime_variants") == ["offline", "host", "client", "dual"]
         and compile_contract.get("system_libraries") == EXPECTED_SYSTEM_LIBRARIES,
         "Android runtime kit compile contract differs from the supported archive contract",
     )

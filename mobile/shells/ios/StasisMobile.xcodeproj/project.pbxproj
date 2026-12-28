@@ -6,7 +6,7 @@
 	objects = {
 
 		100000000000000000000001 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001 /* main.m */; };
-		100000000000000000000009 /* stasis_ios_network.m in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000011 /* stasis_ios_network.m */; };
+		100000000000000000000009 /* stasis_ios_network.m in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000011 /* stasis_ios_network.m */; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
 		100000000000000000000014 /* stasis_ios_external_url.m in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000014 /* stasis_ios_external_url.m */; };
 		100000000000000000000002 /* stasis_mobile_main.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002 /* stasis_mobile_main.c */; };
 		100000000000000000000003 /* stasis_mobile_runtime.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* stasis_mobile_runtime.c */; };

@@ -1356,7 +1356,9 @@ fn connection_loop(mut stream: TcpStream, peer: SocketAddr, id: u32, shared: Arc
         let config = WebSocketConfig::default()
             .read_buffer_size(8 * 1024)
             .write_buffer_size(0)
-            .max_write_buffer_size(MAX_MESSAGE_BYTES + 1)
+            // Tungstenite budgets the complete frame. A 64 KiB server message
+            // uses two header bytes and an eight-byte extended length.
+            .max_write_buffer_size(MAX_MESSAGE_BYTES + 10)
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_MESSAGE_BYTES));
         let origin = shared.expected_origin.clone();
@@ -1578,7 +1580,7 @@ fn websocket_loop(
             payload: peer.to_string().into_bytes(),
         },
     );
-    loop {
+    'session: loop {
         if shared.stopped.load(Ordering::Acquire) {
             let _ = socket.close(None);
             break;
@@ -1587,7 +1589,8 @@ fn websocket_loop(
             let length = payload.len();
             if socket.send(Message::Binary(payload.into())).is_err() {
                 release(&shared, length);
-                break;
+                // Never silently drop a snapshot and continue the same session.
+                break 'session;
             }
             release(&shared, length);
         }
@@ -2515,6 +2518,153 @@ mod tests {
             },
         ])
         .expect("fixture")
+    }
+
+    #[test]
+    fn offline_mobile_abi_round_trips_chat_and_refreshes_full_snapshot_on_resume() {
+        use crate::client::*;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        // Release socket workers even if an assertion fails midway through the exchange.
+        struct Host(*mut NetworkHost);
+        impl Drop for Host {
+            fn drop(&mut self) {
+                unsafe { stasis_network_host_stop(self.0) }
+            }
+        }
+        struct Guest(*mut NetworkClient);
+        impl Drop for Guest {
+            fn drop(&mut self) {
+                unsafe { stasis_network_client_destroy(self.0) }
+            }
+        }
+
+        let bytes = fixture().encode().expect("encode");
+        let mut port = 0;
+        let host = stasis_network_host_start_bind(
+            0,
+            u32::from(Ipv4Addr::LOCALHOST),
+            bytes.as_ptr(),
+            bytes.len(),
+            &mut port,
+        );
+        assert!(!host.is_null());
+        let _host = Host(host);
+        assert_ne!(port, 0);
+        // Each handle has one owner. All calls below borrow it until final teardown.
+        unsafe {
+            let mut invite = [0u8; 512];
+            let mut len = 0;
+            assert_eq!(
+                stasis_network_host_copy_join_url(
+                    host,
+                    invite.as_mut_ptr().cast(),
+                    invite.len(),
+                    &mut len
+                ),
+                0
+            );
+            assert!(invite.starts_with(format!("http://127.0.0.1:{port}/#secret=").as_bytes()));
+            assert!(stasis_network_client_create(invite.as_ptr().cast(), len - 1).is_null());
+            let next_event = |kind: EventKind, expected: Option<&[u8]>| {
+                let deadline = Instant::now() + TIMEOUT;
+                let mut event = StasisNetworkEvent {
+                    kind: 0,
+                    connection: 0,
+                    length: 0,
+                    payload: [0; MAX_MESSAGE_BYTES],
+                };
+                while stasis_network_host_poll(host, &mut event) == 0 {
+                    assert!(Instant::now() < deadline, "missing host event {kind:?}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(event.kind, kind as u32);
+                if let Some(expected) = expected {
+                    assert!(&event.payload[..event.length as usize] == expected);
+                }
+                event.connection
+            };
+            // A syntactically valid invite with the wrong secret must never get a seat.
+            let mut wrong = invite;
+            wrong[len - 1] = if wrong[len - 1] == b'0' { b'1' } else { b'0' };
+            let rejected = Guest(stasis_network_client_create(wrong.as_ptr().cast(), len));
+            assert!(!rejected.0.is_null());
+            assert_eq!(stasis_network_client_connect(rejected.0), 0);
+            next_event(EventKind::Rejected, Some(&[]));
+            drop(rejected);
+
+            let guest = stasis_network_client_create(invite.as_ptr().cast(), len);
+            assert!(!guest.is_null());
+            let _guest = Guest(guest);
+            let wait_connected = || {
+                let deadline = Instant::now() + TIMEOUT;
+                while stasis_network_client_status(guest) != STATUS_CONNECTED {
+                    assert!(Instant::now() < deadline, "guest failed to connect");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            assert_eq!(stasis_network_client_connect(guest), 0);
+            let peer = next_event(EventKind::Connected, None);
+            wait_connected();
+            let from_guest = |message: &[u8]| {
+                assert_eq!(
+                    stasis_network_client_send(guest, message.as_ptr(), message.len()),
+                    0
+                );
+                assert_eq!(next_event(EventKind::Message, Some(message)), peer);
+            };
+            let from_host = |message: &[u8]| {
+                assert_eq!(
+                    stasis_network_host_send(host, peer, message.as_ptr(), message.len()),
+                    0
+                );
+                let mut out = vec![0; MAX_MESSAGE_BYTES];
+                let deadline = Instant::now() + TIMEOUT;
+                loop {
+                    let n = stasis_network_client_poll(guest, out.as_mut_ptr(), out.len());
+                    if n != 0 {
+                        assert_eq!(n, message.len() as i32);
+                        assert!(&out[..n as usize] == message);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "missing {}-byte host message",
+                        message.len()
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let oversized = vec![0; MAX_MESSAGE_BYTES + 1];
+            assert_eq!(
+                stasis_network_host_send(host, peer, oversized.as_ptr(), oversized.len()),
+                -1
+            );
+            assert_eq!(
+                stasis_network_client_send(guest, oversized.as_ptr(), oversized.len()),
+                -1
+            );
+            from_guest("Ready? ðŸŽ£".as_bytes());
+            from_host(b"Ready!");
+            from_guest(&[1, 0, 255, 42]);
+            from_host(&[2, 0, 255, 42]);
+            assert_eq!(stasis_network_client_checkpoint(guest, 1, 42), 0);
+            assert_eq!(stasis_network_client_set_background(guest, 1), 0);
+            assert_eq!(next_event(EventKind::Disconnected, None), peer);
+            assert_eq!(stasis_network_client_set_background(guest, 0), 0);
+            assert_eq!(next_event(EventKind::Connected, None), peer);
+            wait_connected();
+            assert_eq!(stasis_network_client_resume_seat(guest), 1);
+            assert_eq!(stasis_network_client_last_sequence(guest), 42);
+            // The game explicitly requests and applies fresh state after reconnect.
+            from_guest(&[3, 1, 42]);
+            let mut snapshot = vec![0xff; MAX_MESSAGE_BYTES];
+            snapshot[..4].copy_from_slice(&[4, 1, 0, 45]);
+            from_host(&snapshot);
+            assert_eq!(stasis_network_client_checkpoint(guest, 1, 45), 0);
+            from_guest(&[5, 1, 45]);
+            assert_eq!(stasis_network_host_overflow_count(host), 0);
+        }
     }
 
     #[test]

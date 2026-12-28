@@ -32,6 +32,7 @@ Canonical targets are `web`, `windows-x86_64`, `windows-arm64`, `linux-x86_64`,
 missing capability grants; target gaps; catalog conflicts; and unauthenticated inputs fail before
 compiler or package output. `host` requires `capabilities.network`; `client` requires
 `capabilities.network_client`. Selecting both is the explicit dual-role contract.
+See [local multiplayer](local_multiplayer.md) for mobile role selection and Wi-Fi pairing.
 The machine-readable fragment is
 [`included_libraries.schema.json`](included_libraries.schema.json); runtime validation additionally
 enforces capability grants and authenticated catalog closure.

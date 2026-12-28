@@ -160,7 +160,7 @@ int32_t stasis_mobile_runtime_initialize(
     runtime_state.initialized = 1;
     runtime_state.paused = 0;
     runtime_state.entries.bind_runtime_entry();
-#if defined(STASIS_NETWORK_ENABLED)
+#if defined(STASIS_NETWORK_ENABLED) && !defined(STASIS_MOBILE_LAN_CHOOSER)
     if (stasis_mobile_network_start_from_asset_root() < 0) {
         dispose_replay();
         stasis_shutdown();
@@ -218,6 +218,9 @@ int32_t stasis_mobile_runtime_step(void) {
     }
 
     if (!runtime_state.replay_active) {
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+        stasis_mobile_lan_pump();
+#endif
         stasis_host_get_frame(host_i32, host_f32);
     }
     apply_guest_host_requests();
@@ -336,7 +339,11 @@ void stasis_mobile_runtime_shutdown(void) {
         return;
     }
     dispose_replay();
+#if defined(STASIS_MOBILE_LAN_CHOOSER)
+    stasis_mobile_lan_end();
+#else
     stasis_mobile_network_stop();
+#endif
     stasis_shutdown();
     stasis_mobile_aot_reset();
     runtime_state = (StasisMobileRuntimeState){0};
