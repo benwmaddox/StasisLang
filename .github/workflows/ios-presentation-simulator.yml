@@ -186,6 +186,19 @@ jobs:
               raise SystemExit("simulator package is not marked as a development build")
           PY
 
+      - name: Check River Market Scene3D on the iOS simulator
+        timeout-minutes: 15
+        env:
+          STASIS_IOS_SIMULATOR_ACCEPTANCE: scene3d
+        run: |
+          set -o pipefail
+          export STASIS_IOS_BUILD_ROOT="$STASIS_IOS_BUILD_ROOT/scene3d"
+          mkdir -p "$STASIS_IOS_BUILD_ROOT"
+          bash tools/ci/build_ios_package.sh samples/river_market "dist/ios-scene3d-${GITHUB_RUN_ID}" \
+            2>&1 | tee "$STASIS_IOS_BUILD_ROOT/helper.log"
+          test -s "$STASIS_IOS_BUILD_ROOT/scene3d-result.json"
+          cat "$STASIS_IOS_BUILD_ROOT/scene3d-result.json" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload simulator evidence and package manifests
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
