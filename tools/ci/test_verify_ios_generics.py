@@ -307,7 +307,7 @@ class IosGenericsManualToolContractTest(unittest.TestCase):
         for framework in ("Metal", "QuartzCore"):
             self.assertIn(f"/* {framework}.framework in Frameworks */,", project)
         self.assertIn("-Wl,-u,_stasis_jit_scene3d", self.script)
-        self.assertIn(" T _stasis_scene3d_render$", self.script)
+        self.assertIn(" [Tt] _stasis_scene3d_render$", self.script)
         self.assertIn('verify_scene3d_link "${build_root}/device-symbols.txt"', self.script)
         self.assertEqual(
             self.script.count('verify_scene3d_link "${build_root}/simulator-symbols.txt"'), 2

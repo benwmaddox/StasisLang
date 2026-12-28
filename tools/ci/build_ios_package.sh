@@ -247,7 +247,8 @@ fi
 verify_scene3d_link() {
   local symbols="$1" libraries="$2"
   grep -Eq ' T _stasis_jit_scene3d$' "${symbols}"
-  grep -Eq ' T _stasis_scene3d_render$' "${symbols}"
+  # Xcode can localize the internal Metal backend while preserving the public entry.
+  grep -Eq ' [Tt] _stasis_scene3d_render$' "${symbols}"
   grep -Fq '/Metal.framework/Metal ' "${libraries}"
 }
 
@@ -383,7 +384,7 @@ grep -Fq 'platform IOS' "${build_root}/device-platform.txt"
 otool -L "${executable}" | tee "${build_root}/linked-libraries.txt"
 grep -Fq '@rpath/SDL3.framework/SDL3' "${build_root}/linked-libraries.txt"
 grep -Fq '@rpath/SDL3_image.framework/SDL3_image' "${build_root}/linked-libraries.txt"
-nm -gU "${executable}" | tee "${build_root}/device-symbols.txt"
+nm -U "${executable}" | tee "${build_root}/device-symbols.txt"
 verify_scene3d_link "${build_root}/device-symbols.txt" "${build_root}/linked-libraries.txt"
 if grep -Eq '_stasis_test_(poison_physical_target|presentation_poison_target_kind)$' \
     "${build_root}/device-symbols.txt"; then
@@ -489,7 +490,7 @@ PY
   otool -L "${simulator_executable}" | tee "${build_root}/simulator-linked-libraries.txt"
   grep -Fq '@rpath/SDL3.framework/SDL3' "${build_root}/simulator-linked-libraries.txt"
   grep -Fq '@rpath/SDL3_image.framework/SDL3_image' "${build_root}/simulator-linked-libraries.txt"
-  nm -gU "${simulator_executable}" | tee "${build_root}/simulator-symbols.txt"
+  nm -U "${simulator_executable}" | tee "${build_root}/simulator-symbols.txt"
   verify_scene3d_link "${build_root}/simulator-symbols.txt" "${build_root}/simulator-linked-libraries.txt"
   if [[ "${simulator_acceptance}" = "presentation" ]]; then
     grep -Eq '_stasis_test_poison_physical_target$' "${build_root}/simulator-symbols.txt"
@@ -851,7 +852,7 @@ simulator_executable="${simulator_app}/StasisMobile"
 test -f "${simulator_executable}"
 lipo "${simulator_executable}" -verify_arch arm64
 otool -L "${simulator_executable}" > "${build_root}/simulator-linked-libraries.txt"
-nm -gU "${simulator_executable}" > "${build_root}/simulator-symbols.txt"
+nm -U "${simulator_executable}" > "${build_root}/simulator-symbols.txt"
 verify_scene3d_link "${build_root}/simulator-symbols.txt" "${build_root}/simulator-linked-libraries.txt"
 for framework in SDL3 SDL3_image; do
   codesign --force --sign - "${simulator_app}/Frameworks/${framework}.framework"
