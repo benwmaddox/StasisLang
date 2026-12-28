@@ -1,0 +1,89 @@
+import "/.stasis_cache/toolchain/src/stdlib/binary.stasis";
+
+global cursor: ByteCursor;
+global bytes: u8[32];
+global label: u8[256];
+global decoded: u8[4];
+
+test `signed fields and length-prefixed bytes round trip at a nonzero offset`(): bool {
+    label[0] = 0;
+    label[1] = 255;
+    bytes[2] = 99;
+    if (
+        !cursor.open_region(bytes, 3, 16)
+        || !cursor.write_byte(bytes, 255)
+        || !cursor.write_i32(bytes, -2147483647 - 1)
+        || !cursor.write_i32(bytes, 2147483647)
+        || !cursor.write_bytes(bytes, label, 2)
+        || !cursor.complete()
+    ) {
+        return false;
+    }
+    if (bytes[2] != 99 || bytes[7] != 128 || bytes[11] != 127 || !cursor.open_region(bytes, 3, 16)) {
+        return false;
+    }
+    return cursor.read_byte(bytes) == 255 && cursor.read_i32(bytes) == -2147483647 - 1 && cursor.read_i32(bytes) == 2147483647 && cursor.read_bytes(
+        bytes,
+        decoded
+    ) == 2 && decoded[0] == 0 && decoded[1] == 255 && cursor.complete();
+}
+
+test `invalid ranges and failed writes never partially modify a field`(): bool {
+    bytes[3] = 86;
+    if (cursor.open_region(bytes, -1, 3) || cursor.open_region(bytes, 8, 7) || cursor.open_region(bytes, 0, 33)) {
+        return false;
+    }
+    if (
+        !cursor.open_region(bytes, 3, 6)
+        || cursor.write_i32(bytes, 0)
+        || cursor.write_byte(bytes, 1)
+        || cursor.position != 3
+        || bytes[3] != 86
+    ) {
+        return false;
+    }
+    if (!cursor.open_region(bytes, 3, 6) || cursor.write_bytes(bytes, label, 2) || bytes[3] != 86) {
+        return false;
+    }
+    return cursor.open_region(bytes, 3, 6) && !cursor.write_byte(bytes, 256) && !cursor.valid;
+}
+
+test `reject truncated, oversized and trailing data before commit`(): bool {
+    decoded[0] = 50;
+    bytes[0] = 4;
+    bytes[1] = 0;
+    if (!cursor.open_region(bytes, 0, 5) || cursor.read_bytes(bytes, decoded) != -1 || decoded[0] != 50 || cursor.valid) {
+        return false;
+    }
+    bytes[0] = 6;
+    if (!cursor.open_region(bytes, 0, 8) || cursor.read_bytes(bytes, decoded) != -1 || decoded[0] != 50) {
+        return false;
+    }
+    bytes[0] = 0;
+    return cursor.open_region(bytes, 0, 3) && cursor.read_bytes(bytes, decoded) == 0 && !cursor.complete() && cursor.read_byte(bytes) >= 0 && cursor.complete() && cursor.read_byte(
+        bytes
+    ) == 0 && !cursor.complete();
+}
+
+test `flags have only two legal encodings and empty byte fields are valid`(): bool {
+    if (
+        !cursor.open_region(bytes, 0, 4)
+        || !cursor.write_flag(bytes, true)
+        || !cursor.write_flag(bytes, false)
+        || !cursor.write_bytes(bytes, label, 0)
+        || !cursor.complete()
+    ) {
+        return false;
+    }
+    if (
+        !cursor.open_region(bytes, 0, 4)
+        || !cursor.read_flag(bytes)
+        || cursor.read_flag(bytes)
+        || cursor.read_bytes(bytes, decoded) != 0
+        || !cursor.complete()
+    ) {
+        return false;
+    }
+    bytes[0] = 2;
+    return cursor.open_region(bytes, 0, 1) && !cursor.read_flag(bytes) && !cursor.complete();
+}

@@ -31,14 +31,14 @@ const { instance } = await WebAssembly.instantiate(wasm, {
 });
 
 function packet(kind, epoch, revision, sequence, value) {
-  const bytes = Buffer.alloc(25);
+  const bytes = Buffer.alloc(28);
   bytes.set([83, 83, 1, kind]);
-  bytes.writeUInt32LE(101, 4);
+  bytes.writeUInt32LE(102, 4);
   bytes.writeUInt32LE(epoch, 8);
   bytes.writeUInt32LE(revision, 12);
   bytes.writeUInt32LE(sequence, 16);
-  bytes.writeUInt32LE(1, 20);
-  bytes[24] = value;
+  bytes.writeUInt32LE(4, 20);
+  bytes.writeInt32LE(value, 24);
   return bytes;
 }
 
@@ -52,6 +52,13 @@ function receive(epoch, revision, ack, value) {
 assert.equal(guest.main(), 0);
 assert.equal(guest.tick(), 0);
 assert.equal(sent.length, 0);
+// Invalid payloads must not consume the revision or send a command.
+for (const bad of [packet(1, 1, 1, 0, -249), packet(1, 1, 1, 0, 7).subarray(0, 27)]) {
+  bad.writeUInt32LE(bad.length - 24, 20);
+  queue.push(bad);
+  assert.equal(guest.tick(), 61);
+  assert.equal(sent.length, 0);
+}
 receive(1, 1, 0, 7);
 assert.deepEqual(sent, [packet(2, 1, 1, 1, 3)]);
 receive(1, 1, 0, 7);

@@ -1,0 +1,112 @@
+import "stdlib.stasis";
+
+// A bounded little-endian region of a caller-owned buffer. Failure is sticky
+// until open_region. Check complete before committing any decoded state.
+struct ByteCursor {
+    position: i32;
+    limit: i32;
+    valid: bool;
+}
+
+function open_region(self: ByteCursor, data: u8[], start: i32, end: i32): bool {
+    self.valid = start >= 0 && end >= start && end <= data.max_length;
+    self.position = start;
+    self.limit = end;
+    return self.valid;
+}
+
+function complete(self: ByteCursor): bool {
+    return self.valid && self.position == self.limit;
+}
+
+function @internal binary_room(self: ByteCursor, data: u8[], count: i32): bool {
+    self.valid = self.valid && self.position >= 0 && self.position <= self.limit && self.limit <= data.max_length && count >= 0 && count <= self.limit - self.position;
+    return self.valid;
+}
+
+function write_byte(self: ByteCursor, data: u8[], value: i32): bool {
+    if (value < 0 || value > 255 || !self.binary_room(data, 1)) {
+        self.valid = false;
+        return false;
+    }
+    data[self.position] = to_u8_trunc(value);
+    self.position += 1;
+    return true;
+}
+
+function read_byte(self: ByteCursor, data: u8[]): i32 {
+    if (!self.binary_room(data, 1)) {
+        return 0;
+    }
+    let value: i32 = to_i32(data[self.position]);
+    self.position += 1;
+    return value;
+}
+
+function write_flag(self: ByteCursor, data: u8[], value: bool): bool {
+    if (value) {
+        return self.write_byte(data, 1);
+    }
+    return self.write_byte(data, 0);
+}
+
+function read_flag(self: ByteCursor, data: u8[]): bool {
+    let value: i32 = self.read_byte(data);
+    if (value > 1) {
+        self.valid = false;
+    }
+    return value == 1;
+}
+
+function write_i32(self: ByteCursor, data: u8[], value: i32): bool {
+    if (!self.binary_room(data, 4)) {
+        return false;
+    }
+    let p: i32 = self.position;
+    data[p] = to_u8_trunc(value);
+    data[p + 1] = to_u8_trunc(value >> 8);
+    data[p + 2] = to_u8_trunc(value >> 16);
+    data[p + 3] = to_u8_trunc(value >> 24);
+    self.position += 4;
+    return true;
+}
+
+function read_i32(self: ByteCursor, data: u8[]): i32 {
+    if (!self.binary_room(data, 4)) {
+        return 0;
+    }
+    let p: i32 = self.position;
+    self.position += 4;
+    return to_i32(data[p]) | (to_i32(data[p + 1]) << 8) | (to_i32(data[p + 2]) << 16) | (to_i32(data[p + 3]) << 24);
+}
+
+// Length-prefixed bytes use distinct source and destination buffers.
+function write_bytes(self: ByteCursor, data: u8[], source: u8[], count: i32): bool {
+    if (count < 0 || count > source.max_length || count > 65535 || !self.binary_room(data, count + 2)) {
+        self.valid = false;
+        return false;
+    }
+    data[self.position] = to_u8_trunc(count);
+    data[self.position + 1] = to_u8_trunc(count >> 8);
+    for (let i: i32 = 0; i < count; i += 1) {
+        data[self.position + 2 + i] = source[i];
+    }
+    self.position += count + 2;
+    return true;
+}
+
+function read_bytes(self: ByteCursor, data: u8[], destination: u8[]): i32 {
+    if (!self.binary_room(data, 2)) {
+        return -1;
+    }
+    let count: i32 = to_i32(data[self.position]) | (to_i32(data[self.position + 1]) << 8);
+    if (count > destination.max_length || !self.binary_room(data, count + 2)) {
+        self.valid = false;
+        return -1;
+    }
+    for (let i: i32 = 0; i < count; i += 1) {
+        destination[i] = data[self.position + 2 + i];
+    }
+    self.position += count + 2;
+    return count;
+}
