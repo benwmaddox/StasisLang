@@ -224,7 +224,7 @@ def verify_mobile_execution(execution: Any, label: str, target: str) -> None:
         require_sha256(entry.get("sha256"), f"{target} {label} runtime evidence hash")
 
 
-def load_receipts(receipt_root: Path) -> dict[str, dict[str, Any]]:
+def load_receipts(receipt_root: Path, *, skip_ios: bool = False) -> dict[str, dict[str, Any]]:
     receipts: dict[str, dict[str, Any]] = {}
     paths = sorted(receipt_root.rglob("staged-archive-receipt.json"))
     require(bool(paths), f"no staged archive receipts were found under {receipt_root}")
@@ -238,9 +238,12 @@ def load_receipts(receipt_root: Path) -> dict[str, dict[str, Any]]:
         require(target in TARGET_FILES, f"unknown target {target!r} in {path}")
         require(target not in receipts, f"duplicate staged archive receipt for {target}")
         receipts[target] = value
+    expected = set(TARGET_FILES)
+    if skip_ios:
+        expected.remove("ios")
     require(
-        set(receipts) == set(TARGET_FILES),
-        f"staged archive targets are {sorted(receipts)}, expected {sorted(TARGET_FILES)}",
+        set(receipts) == expected,
+        f"staged archive targets are {sorted(receipts)}, expected {sorted(expected)}",
     )
     return receipts
 
@@ -254,8 +257,9 @@ def verify_receipts(
     expected_release_id: str,
     expected_source_commit: str,
     require_signed_windows: bool = False,
+    skip_ios: bool = False,
 ) -> dict[str, str]:
-    receipts = load_receipts(receipt_root)
+    receipts = load_receipts(receipt_root, skip_ios=skip_ios)
     checked: dict[str, str] = {}
     shared_toolchains: dict[str, dict[str, Any]] = {}
     for target, receipt in receipts.items():
@@ -382,13 +386,14 @@ def verify_receipts(
         and shared_toolchains["android"]["build_fingerprint"] == shared_toolchains["linux"]["build_fingerprint"],
         "Android lane did not qualify the exact Linux archive/compiler/runtime bytes",
     )
-    require(
-        checked["ios"] == checked["macos"]
-        and shared_toolchains["ios"]["cli_sha256"] == shared_toolchains["macos"]["cli_sha256"]
-        and shared_toolchains["ios"]["runtime_sha256"] == shared_toolchains["macos"]["runtime_sha256"]
-        and shared_toolchains["ios"]["build_fingerprint"] == shared_toolchains["macos"]["build_fingerprint"],
-        "iOS lane did not qualify the exact macOS archive/compiler/runtime bytes",
-    )
+    if not skip_ios:
+        require(
+            checked["ios"] == checked["macos"]
+            and shared_toolchains["ios"]["cli_sha256"] == shared_toolchains["macos"]["cli_sha256"]
+            and shared_toolchains["ios"]["runtime_sha256"] == shared_toolchains["macos"]["runtime_sha256"]
+            and shared_toolchains["ios"]["build_fingerprint"] == shared_toolchains["macos"]["build_fingerprint"],
+            "iOS lane did not qualify the exact macOS archive/compiler/runtime bytes",
+        )
     return checked
 
 
@@ -401,6 +406,7 @@ def main() -> int:
     parser.add_argument("--release-id", required=True)
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--require-signed-windows", action="store_true")
+    parser.add_argument("--skip-ios", action="store_true", help="Expect only desktop and Android receipts")
     args = parser.parse_args()
     checked = verify_receipts(
         args.receipts,
@@ -410,6 +416,7 @@ def main() -> int:
         expected_release_id=args.release_id,
         expected_source_commit=args.source_commit,
         require_signed_windows=args.require_signed_windows,
+        skip_ios=args.skip_ios,
     )
     print(json.dumps({"result": "passed", "archives": checked}, indent=2, sort_keys=True))
     return 0

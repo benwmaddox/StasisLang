@@ -67,7 +67,12 @@ class WindowsVisualStudioGeneratorTests(unittest.TestCase):
         ]
         self.assertEqual(len(windows_producers), 1)
         self.assertEqual(windows_producers[0]["os"], "windows-2022")
-        self.assertRegex(build, r"(?m)^    runs-on: \$\{\{ matrix\.os \}\}$")
+        # Only the Apple row may move to another image on retry.
+        self.assertIn(
+            "    runs-on: ${{ matrix.os == 'macos-15' && github.run_attempt > 1 "
+            "&& 'macos-26' || matrix.os }}\n",
+            build,
+        )
         self.assertRegex(
             build,
             r"(?m)^          name: \$\{\{ matrix\.bundle_platform == 'windows' && 'stasis-nightly-win-x64-unsigned' \|\| matrix\.archive \}\}$",
