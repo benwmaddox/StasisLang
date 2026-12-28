@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   accept:
-    runs-on: macos-15
+    runs-on: ${{ github.run_attempt > 1 && 'macos-26' || 'macos-15' }}
     timeout-minutes: 120
     env:
       STASIS_RELEASE_ID: ${{ inputs.release_id }}

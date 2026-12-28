@@ -2,6 +2,14 @@ name: iOS Presentation Simulator
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard Apple Silicon runner image
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
 
 permissions:
   contents: read
@@ -12,7 +20,7 @@ concurrency:
 
 jobs:
   ios-presentation-simulator:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
@@ -99,6 +107,7 @@ jobs:
           test -s "$STASIS_RUNTIME_LIBRARY_PATH"
 
       - name: Build fresh host package compiler
+        id: compiler
         timeout-minutes: 15
         run: |
           set -o pipefail
@@ -190,6 +199,7 @@ jobs:
           PY
 
       - name: Check River Market Scene3D on the iOS simulator
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         timeout-minutes: 15
         env:
           STASIS_IOS_SIMULATOR_ACCEPTANCE: scene3d

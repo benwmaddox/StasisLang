@@ -29,6 +29,14 @@ summary requires every lane, including the platform and editor jobs, to report
 success. Contributors can run it manually; `nightly-release.yml` calls it and
 waits for success before publication.
 
+Scheduled nightlies validate Linux, Windows, macOS and Android. To include iOS,
+choose **Actions → Nightly Release → Run workflow** and check **Require iOS
+packaging, networking and simulator acceptance** (`include_ios`). That run
+also requires iOS packaging smoke tests, device and simulator network builds,
+and a staged iOS receipt matching the macOS archive. Leaving the box unchecked
+skips those checks. The separate iOS simulator workflows remain manual.
+macOS desktop packaging, networking, and staged acceptance always run.
+
 Performance benchmarks and the full network/browser acceptance workflow are
 also manual or nightly-only. Nightly release gates on both reusable workflows.
 The package-time unit contract remains in preflight, so the benchmark workflow

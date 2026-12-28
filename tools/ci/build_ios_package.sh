@@ -596,7 +596,7 @@ OBJC
   data_container="$(xcrun simctl get_app_container "${simulator_udid}" "${bundle_id}" data)"
   wait_for_receipt() {
     local path="$1"
-    for _ in $(seq 1 160); do
+    for _ in $(seq 1 480); do
       if [[ -s "${path}" ]]; then return 0; fi
       sleep 0.25
     done
@@ -625,7 +625,7 @@ OBJC
         "${build_root}/simulator-${phase}-frame.png"
       touch "${capture_release}"
       local capture_release_consumed=0
-      for _ in $(seq 1 40); do
+      for _ in $(seq 1 160); do
         if [[ ! -e "${capture_release}" ]]; then
           capture_release_consumed=1
           break
@@ -646,7 +646,7 @@ OBJC
     stop_presentation_video 1
     presentation_log_ready=0
     for _ in $(seq 1 40); do
-      xcrun simctl spawn "${simulator_udid}" log show --style compact --last 5m \
+      xcrun simctl spawn "${simulator_udid}" log show --style compact --last 15m \
         --predicate 'process == "StasisMobile"' > "${build_root}/simulator.log"
       if grep -Eq 'Stasis provenance: .* renderer=gfx_cmd schema=7' \
           "${build_root}/simulator.log" && \

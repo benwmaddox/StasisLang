@@ -192,10 +192,11 @@ class VerifyReceiptsTests(unittest.TestCase):
             }
         return receipt
 
-    def verify(self) -> dict[str, str]:
+    def verify(self, *, skip_ios: bool = False) -> dict[str, str]:
         return verifier.verify_receipts(
             self.receipts,
             self.archives,
+            skip_ios=skip_ios,
             expected_repository=REPOSITORY,
             expected_run_id=RUN_ID,
             expected_release_id=RELEASE_ID,
@@ -214,6 +215,17 @@ class VerifyReceiptsTests(unittest.TestCase):
         self.assertEqual(set(checked), set(verifier.TARGET_FILES))
         self.assertEqual(checked["linux"], checked["android"])
         self.assertEqual(checked["macos"], checked["ios"])
+
+    def test_explicit_skip_ios_still_requires_all_other_targets(self) -> None:
+        with self.assertRaisesRegex(ValueError, "staged archive targets"):
+            self.verify(skip_ios=True)
+        self.load("ios")[0].unlink()
+        with self.assertRaisesRegex(ValueError, "staged archive targets"):
+            self.verify()
+        self.assertEqual(set(self.verify(skip_ios=True)), {"linux", "windows", "macos", "android"})
+        self.load("android")[0].unlink()
+        with self.assertRaisesRegex(ValueError, "staged archive targets"):
+            self.verify(skip_ios=True)
 
     def test_rejects_missing_generated_native_consumer(self) -> None:
         path, receipt = self.load("linux")

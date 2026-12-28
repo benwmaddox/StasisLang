@@ -194,7 +194,10 @@ class NightlyNetworkSupportContractTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 if path.name == "network-browser-acceptance.yml":
                     self.assertIn("apple-network-artifacts:", workflow)
-                    self.assertIn("runs-on: macos-15", workflow)
+                    self.assertIn("Install iOS targets\n        if: inputs.include_ios", workflow)
+                    self.assertIn("Build iOS device and simulator static ABI artifacts\n        if: inputs.include_ios", workflow)
+                    self.assertIn("Test macOS dylib link and host/client lifecycle\n        timeout-minutes:", workflow)
+                    self.assertIn("runs-on: ${{ github.run_attempt > 1 && 'macos-26' || 'macos-15' }}", workflow)
                     self.assertIn("aarch64-apple-ios-sim", workflow)
                     package_script = (
                         ROOT / "tools/ci/test_unix_desktop_network_package.sh"
@@ -223,14 +226,23 @@ class NightlyNetworkSupportContractTests(unittest.TestCase):
                     self.assertNotIn("network-artifact", workflow)
                 elif path.name == "ios-presentation-simulator.yml":
                     triggers = workflow.split("on:\n", 1)[1].split("\n\n", 1)[0]
-                    self.assertEqual(triggers.strip(), "workflow_dispatch:")
-                    self.assertIn("runs-on: macos-15", workflow)
+                    events = [line for line in triggers.splitlines() if not line.startswith("    ")]
+                    self.assertEqual(events, ["  workflow_dispatch:"])
+                    self.assertIn("        default: macos-15", triggers)
+                    self.assertEqual(
+                        [line.strip() for line in triggers.splitlines() if line.strip().startswith("- ")],
+                        ["- macos-15", "- macos-26"],
+                    )
+                    self.assertIn(
+                        "runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}",
+                        workflow,
+                    )
                     self.assertIn("STASIS_IOS_SIMULATOR_ACCEPTANCE: presentation", workflow)
                     self.assertIn("tools/ci/build_ios_package.sh", workflow)
                     self.assertNotIn("workflow_call:", workflow)
                     self.assertNotIn("network-artifact", workflow)
                 elif path.name == "staged-ios-archive-acceptance.yml":
-                    self.assertIn("runs-on: macos-15", workflow)
+                    self.assertIn("runs-on: ${{ github.run_attempt > 1 && 'macos-26' || 'macos-15' }}", workflow)
                     self.assertIn("STASIS_IOS_SIMULATOR_ACCEPTANCE: generics", workflow)
                     self.assertIn("record_staged_archive_runtime.py", workflow)
                     self.assertNotIn("kind: ios", workflow)
