@@ -1,9 +1,11 @@
 import "/.stasis_cache/toolchain/src/stdlib/network_client.stasis";
 import "/.stasis_cache/toolchain/src/stdlib/network_sync.stasis";
 import "/.stasis_cache/toolchain/src/stdlib/graphics.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/binary.stasis";
 
-const FIXTURE_PROTOCOL: i32 = 101;
+const FIXTURE_PROTOCOL: i32 = 102;
 
+global guest_fields: ByteCursor;
 global replica: SyncGuest;
 global guest_packet: u8[65536];
 global guest_connected: bool;
@@ -27,18 +29,24 @@ function fixture_guest_tick(): i32 {
     if (size == 0) {
         return 0;
     }
-    if (size != SYNC_HEADER_BYTES + 1 ||(guest_packet[SYNC_HEADER_BYTES] != 7 && guest_packet[SYNC_HEADER_BYTES] != 10)) {
+    if (!guest_fields.open_region(guest_packet, SYNC_HEADER_BYTES, size)) {
+        return 61;
+    }
+    let total: i32 = guest_fields.read_i32(guest_packet);
+    if (!guest_fields.complete() ||(total != 7 && total != 10)) {
         return 61;
     }
     if (!replica.accept_snapshot(guest_packet, size)) {
         return 0;
     }
     guest_connected = true;
-    guest_total = guest_packet[SYNC_HEADER_BYTES];
+    guest_total = total;
     // A fresh baseline of 10 means the host already applied the command.
     if (guest_total == 7 && replica.sent == 0) {
-        guest_packet[SYNC_HEADER_BYTES] = 3;
-        let length: i32 = replica.write_input(guest_packet, 1);
+        if (!guest_fields.open_region(guest_packet, SYNC_HEADER_BYTES, guest_packet.max_length) || !guest_fields.write_i32(guest_packet, 3)) {
+            return 62;
+        }
+        let length: i32 = replica.write_input(guest_packet, guest_fields.position - SYNC_HEADER_BYTES);
         if (length == 0 || network_client_send(guest_packet, length) != 0 || !replica.input_sent()) {
             return 63;
         }

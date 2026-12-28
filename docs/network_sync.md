@@ -41,6 +41,36 @@ epoch clears unconfirmed actions without replaying them. A new authority must
 start a separate join. The game handles persistence and deciding who can resume
 a seat. There is no guarantee across loss of the host's saved state.
 
+## Encoding fields in Stasis
+
+Import `/.stasis_cache/toolchain/src/stdlib/binary.stasis` and use a
+`ByteCursor` with a caller-owned byte array. The cursor is independent of the
+network layer. It also works for local binary records. Start a write with
+`cursor.open_region(packet, SYNC_HEADER_BYTES, packet.max_length)`. Check
+each write, then pass `cursor.position - SYNC_HEADER_BYTES` as the payload
+size. On receive use the actual received size as the exclusive end.
+
+```stasis
+if (!cursor.open_region(packet, SYNC_HEADER_BYTES, size)) {
+    return false;
+}
+let x: i32 = cursor.read_i32(packet);
+let ready: bool = cursor.read_flag(packet);
+if (!cursor.complete() || x < -500 || x > 500) {
+    return false;
+}
+return guest.accept_snapshot(packet, size);
+```
+
+Stage decoded values until both checks pass. Bytes are unsigned, flags accept
+only 0 and 1, and signed i32 fields are little-endian. Write byte blocks with
+`write_bytes(packet, source, count)`. They have a two-byte little-endian length.
+Use distinct buffers. `read_bytes(packet, destination)` returns the number of
+bytes copied or -1. Only use that many bytes. Failed scalar reads return zero
+or false. Any failure invalidates the region until it is reopened.
+`complete()` rejects both a failed read and trailing data. Application rules,
+text validation and versioning remain explicit in the game.
+
 ## Wire format and tests
 
 Each message has a 24-byte header and up to 65,512 payload bytes. Bytes 0–3
