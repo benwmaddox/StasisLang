@@ -236,9 +236,14 @@ install_xcframework() {
   active_mount=""
 }
 
-# The acceptance games are 2D. Retain just the public 3D entry in these builds
-# so a missing dispatch to the Metal backend still fails the symbol check.
+# Retain the public 3D entry for the 2D fixtures. River Market must link it
+# through the actual AOT workload.
 scene3d_link_flags='$(inherited) -Wl,-u,_stasis_jit_scene3d'
+entry_source="${workspace}/src/main.stasis"
+if [[ "${simulator_acceptance}" = "scene3d" ]]; then
+  entry_source="${workspace}/main.stasis"
+  scene3d_link_flags='$(inherited)'
+fi
 verify_scene3d_link() {
   local symbols="$1" libraries="$2"
   grep -Eq ' T _stasis_jit_scene3d$' "${symbols}"
@@ -296,7 +301,7 @@ required = [
     "stasis_state_array__gfx_cmd_f32",
     "stasis_state_array__gfx_cmd_u8",
 ]
-if acceptance != "presentation":
+if acceptance not in ("presentation", "scene3d"):
     required.extend((
         "stasis_replay_state_snapshot_restore",
         "stasis_replay_state_snapshot_size",
@@ -409,7 +414,7 @@ if [[ -n "${compiler_payload}" ]]; then
 fi
 cmp "${package_root}/stasis_provenance.json" "${app}/stasis_game/stasis_provenance.json"
 shasum -a 256 \
-  "${workspace}/src/main.stasis" \
+  "${entry_source}" \
   "${package_root}/stasis_mobile_package.json" \
   "${package_root}/aot/mobile_aot_bundle_manifest.json" \
   "${app}/stasis_game/assets/manifest.json" \
@@ -433,7 +438,8 @@ shasum -a 256 \
 
 cat "${build_root}/evidence.txt"
 
-if [[ "${simulator_acceptance}" = "generics" || \
+if [[ "${simulator_acceptance}" = "scene3d" || \
+      "${simulator_acceptance}" = "generics" || \
       "${simulator_acceptance}" = "presentation" ]]; then
   simulator_output="${package_output}-simulator"
   cd "${repo_root}"
@@ -496,7 +502,7 @@ PY
   cmp "${simulator_package}/stasis_provenance.json" \
     "${simulator_app}/stasis_game/stasis_provenance.json"
   shasum -a 256 \
-    "${workspace}/src/main.stasis" \
+    "${entry_source}" \
     "${simulator_package}/stasis_mobile_package.json" \
     "${simulator_package}/aot/mobile_aot_bundle_manifest.json" \
     "${simulator_app}/stasis_game/assets/manifest.json" \
@@ -547,6 +553,45 @@ PY
   xcrun simctl bootstatus "${simulator_udid}" -b
   xcrun simctl install "${simulator_udid}" "${simulator_app}"
   bundle_id="$(/usr/libexec/PlistBuddy -c 'Print:CFBundleIdentifier' "${simulator_app}/Info.plist")"
+  if [[ "${simulator_acceptance}" = "scene3d" ]]; then
+    # Query the simulator itself. A failed command, shader or app launch must
+    # never be misreported as a hosted runner without Metal.
+    xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator \
+      -framework Metal -framework Foundation -x objective-c -o "${build_root}/metal-probe" - <<'OBJC'
+#import <Metal/Metal.h>
+#include <stdio.h>
+int main(void) {
+    @autoreleasepool {
+        puts(MTLCreateSystemDefaultDevice() ? "available" : "unavailable");
+    }
+    return 0;
+}
+OBJC
+    codesign --force --sign - "${build_root}/metal-probe"
+    metal_status="$(xcrun simctl spawn "${simulator_udid}" "${build_root}/metal-probe")"
+    case "${metal_status}" in
+      unavailable)
+        echo "::warning::No simulator Metal device. River Market linked but its pixels are unverified."
+        echo '{"result":"unsupported","reason":"no simulator Metal device"}' \
+          > "${build_root}/scene3d-result.json"
+        exit 0 ;;
+      available) ;;
+      *) echo "Unexpected simulator Metal probe result: ${metal_status}" >&2; exit 1 ;;
+    esac
+    xcrun simctl launch --terminate-running-process "${simulator_udid}" "${bundle_id}" \
+      | tee "${build_root}/scene3d-launch.txt"
+    sleep 6
+    xcrun simctl io "${simulator_udid}" screenshot "${build_root}/scene3d-initial.png"
+    sleep 2
+    xcrun simctl io "${simulator_udid}" screenshot "${build_root}/scene3d-retained.png"
+    xcrun simctl spawn "${simulator_udid}" log show --style compact --last 2m \
+      --predicate 'process == "StasisMobile"' > "${build_root}/scene3d.log"
+    xcrun simctl terminate "${simulator_udid}" "${bundle_id}"
+    python3 "${repo_root}/tools/ci/verify_ios_scene3d.py" \
+      "${build_root}/scene3d-initial.png" "${build_root}/scene3d-retained.png" \
+      | tee "${build_root}/scene3d-result.json"
+    exit 0
+  fi
   data_container="$(xcrun simctl get_app_container "${simulator_udid}" "${bundle_id}" data)"
   wait_for_receipt() {
     local path="$1"
