@@ -776,6 +776,7 @@ class ReleaseProvenanceTests(unittest.TestCase):
                     '        android:icon="@mipmap/ic_launcher"\n'
                     '        android:roundIcon="@mipmap/ic_launcher"',
                 )
+                expected = expected.replace("@STASIS_ANDROID_GLES_VERSION@", "0x00020000")
                 expected = expected.replace(
                     "@STASIS_ANDROID_ORIENTATION@", "sensorLandscape"
                 )
