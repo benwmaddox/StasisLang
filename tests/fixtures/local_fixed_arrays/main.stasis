@@ -115,6 +115,13 @@ function local_array_feature_score(): i32 {
 }
 
 function main(): i32 {
+    let grid: i32[3];
+    let queue: i32[1];
+    queue[0] = 2;
+    grid[queue[0]] = 7;
+    if (grid[2] != 7) {
+        return -6000;
+    }
     return local_array_score(2, 4) + local_array_score(0, 9) + local_array_feature_score() + caller_backed_view_score() + narrow_lane_score();
 }
 

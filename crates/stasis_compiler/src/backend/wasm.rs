@@ -3702,7 +3702,7 @@ fn encode_owned_fixed_array_compound_assignment(
     uleb(context.scratch_index, out);
     out.push(0x21);
     uleb(context.saved_owned_index, out);
-    encode_owned_fixed_array_load_for_index(owned, context.saved_owned_index, context, out)?;
+    encode_owned_fixed_array_load_for_index(owned, context.saved_owned_index, out)?;
     let rhs_type = encode_expr_as(expression, Some(element_type), context, out)?;
     require_same_type(
         element_type,
@@ -6063,7 +6063,7 @@ fn encode_local_collection_load(
     let element_type = encode_local_collection_index(binding, index, context, out)?;
     if let Some(owned) = binding.owned_fixed {
         debug_assert_eq!(owned.element_type, element_type);
-        encode_owned_fixed_array_load_for_index(owned, context.scratch_index, context, out)?;
+        encode_owned_fixed_array_load_for_index(owned, context.scratch_index, out)?;
         return Ok(element_type);
     }
     if !array_local(&binding, context) {
@@ -6115,7 +6115,6 @@ fn encode_owned_fixed_array_store_for_index(
 fn encode_owned_fixed_array_load_for_index(
     owned: OwnedFixedArrayBinding,
     index_local: u32,
-    context: &EncodeContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     emit_index_bounds_check(index_local, owned.len as i32, out);
@@ -6123,25 +6122,19 @@ fn encode_owned_fixed_array_load_for_index(
         encode_zero(owned.element_type, out)?;
         return Ok(());
     }
-    let value_local = scratch_local(context, owned.element_type)?;
+    // Keep the selected value on the operand stack. A surrounding store
+    // may be holding its RHS in the scratch local while computing its index.
     out.push(0x20);
     uleb(owned.element_start, out);
-    out.push(0x21);
-    uleb(value_local, out);
     for offset in 1..owned.len {
         out.push(0x20);
         uleb(owned.element_start + offset, out);
         out.push(0x20);
-        uleb(value_local, out);
-        out.push(0x20);
         uleb(index_local, out);
         out.push(0x41);
         sleb(offset as i32, out);
-        out.extend([0x46, 0x1b, 0x21]);
-        uleb(value_local, out);
+        out.extend([0x47, 0x1b]); // i32.ne, select previous value unless equal
     }
-    out.push(0x20);
-    uleb(value_local, out);
     Ok(())
 }
 
