@@ -252,15 +252,15 @@ test("web HostFrame publishes the requested keyboard scancodes", async () => {
   assert.deepEqual(await runKeyboard(), [[0, 0], [1, 1], [0, 0]]);
 });
 
-test("web HostFrame publishes the requested touch fields and zeros unavailable slots", async () => {
+test("web HostFrame publishes sparse primary and touch fields and clears inactive slots", async () => {
   assert.deepEqual(
     await runSequence([360, 640], [640, 360], {
       pointerSlots: { i32: [1, 546, 547, 548, 700], f32: [1, 6, 63] }
     }),
     [
       [99, 0, 0, 0, 99, 0, 0],
-      [99, 1, 0, 0, 99, 40, 0],
-      [99, 0, 1, 0, 99, 40, 0],
+      [99, 1, 0, 7, 99, 40, 20],
+      [99, 0, 1, 7, 99, 40, 20],
       [99, 0, 0, 0, 99, 0, 0]
     ]
   );
@@ -279,8 +279,8 @@ test("web HostFrame clears dense pointer ranges and publishes the primary touch"
     await runSequence([360, 640], [640, 360], { pointerSlots: { i32, f32 } }),
     [
       [0, 0, 0, 0, 0, 0, 0],
-      [7, 1, 0, 0, 20, 40, 0],
-      [7, 0, 1, 0, 20, 40, 0],
+      [7, 1, 0, 7, 20, 40, 20],
+      [7, 0, 1, 7, 20, 40, 20],
       [0, 0, 0, 0, 0, 0, 0]
     ]
   );

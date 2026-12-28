@@ -33,10 +33,9 @@ stasis_assets = { path = "../../crates/stasis_assets" }
 stasis_network = { path = "../../crates/stasis_network" }
 image = { workspace = true, features = ["jpeg"] }
 atomic-write-file.workspace = true
-
+object = "0.36"
 
 [dev-dependencies]
-object = "0.36"
 winit = { version = "0.29", default-features = false, features = ["rwh_06", "x11"] }
 tungstenite.workspace = true
 

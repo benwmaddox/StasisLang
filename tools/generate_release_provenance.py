@@ -45,6 +45,7 @@ RUNTIME_FILES = (
     "stasis_scene3d_software.c",
     "stasis_scene3d_d3d11.cpp",
     "stasis_scene3d_gles.c",
+    "stasis_scene3d_metal.m",
     "stasis_mixed_quad_planner.h",
     "stasis_sprite_atlas_policy.h",
     "stasis_image_writer.c",

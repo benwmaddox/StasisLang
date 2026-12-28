@@ -148,6 +148,7 @@ const MOBILE_RUNTIME_FILES: &[&str] = &[
     "stasis_scene3d_software.c",
     "stasis_scene3d_d3d11.cpp",
     "stasis_scene3d_gles.c",
+    "stasis_scene3d_metal.m",
     "stasis_mixed_quad_planner.h",
     "stasis_sprite_atlas_policy.h",
     "stasis_image_writer.c",
@@ -10221,6 +10222,28 @@ fn copy_android_launcher_resource_tree(
     Ok(())
 }
 
+// Inspect the emitted code rather than source imports. Unused graphics helpers
+// must not raise the minimum Android device requirements for a 2D game.
+fn android_requires_scene3d(aot_root: &Path) -> Result<bool, String> {
+    use object::{Object, ObjectSymbol};
+    for entry in fs::read_dir(aot_root).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("o") {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let file = object::File::parse(bytes.as_slice())
+            .map_err(|e| format!("parse Android object {}: {e}", path.display()))?;
+        if file
+            .symbols()
+            .any(|symbol| symbol.is_undefined() && symbol.name().ok() == Some("stasis_jit_scene3d"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn assemble_mobile_shell(
     workspace: &Workspace,
     target: PackageTarget,
@@ -10243,6 +10266,11 @@ fn assemble_mobile_shell(
     copy_required_dir(&mobile_assets.join("common"), &common_destination)?;
     copy_required_dir(&mobile_assets.join(platform), &platform_destination)?;
     let prebuilt_android_runtime = uses_prebuilt_android_runtime(target, provenance);
+    let android_gles_version = if target.is_android() && android_requires_scene3d(aot_root)? {
+        "0x00030000"
+    } else {
+        "0x00020000"
+    };
     let (network_enabled, network_client_enabled) = workspace.network_roles()?;
     let android_runtime_variant = if network_enabled && network_client_enabled {
         "dual"
@@ -10400,6 +10428,7 @@ fn assemble_mobile_shell(
             },
         ),
         ("@STASIS_ANDROID_RUNTIME_VARIANT@", android_runtime_variant),
+        ("@STASIS_ANDROID_GLES_VERSION@", android_gles_version),
         (
             "@STASIS_NETWORK_ENABLED@",
             if network_enabled { "1" } else { "0" },
@@ -10545,6 +10574,7 @@ fn assemble_mobile_shell(
         "android_orientation": android_orientation,
         "android_version_code": android_version_code,
         "android_version_name": android_version_name,
+        "android_gles_version": target.is_android().then_some(android_gles_version),
         "aot_manifest": "aot/mobile_aot_bundle_manifest.json",
         "provenance": PACKAGE_PROVENANCE_NAME,
         "project_configuration": provenance["project_configuration"],
@@ -17334,7 +17364,13 @@ mod tests {
             .expect("create Android AOT assets");
         fs::create_dir_all(aot.join("ios_assets/stasis_game/assets"))
             .expect("create iOS AOT assets");
-        fs::write(aot.join("game.o"), b"object").expect("write object");
+        let mut game = object::write::Object::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::Aarch64,
+            object::Endianness::Little,
+        );
+        fs::write(aot.join("game.o"), game.write().unwrap()).expect("write object");
+        assert!(!android_requires_scene3d(&aot).unwrap());
         fs::write(
             aot.join("apk_assets/stasis_game/assets/manifest.json"),
             "{\"schema\":\"stasis-assets\",\"version\":1,\"assets\":[]}",
@@ -17412,6 +17448,7 @@ mod tests {
             fs::read_to_string(android.join("android/app/src/main/AndroidManifest.xml"))
                 .expect("read Android manifest");
         assert!(android_manifest.contains("android:appCategory=\"game\""));
+        assert!(android_manifest.contains("0x00020000"));
         assert!(android_manifest.contains(
             "android:name=\"android.window.PROPERTY_COMPAT_ALLOW_ORIENTATION_OVERRIDE\""
         ));
@@ -17940,6 +17977,18 @@ mod tests {
                 .contains("stasis_ios_external_url.m in Sources")
         );
 
+        game.add_symbol(object::write::Symbol {
+            name: b"stasis_jit_scene3d".to_vec(),
+            value: 0,
+            size: 0,
+            kind: object::SymbolKind::Text,
+            scope: object::SymbolScope::Unknown,
+            weak: false,
+            section: object::write::SymbolSection::Undefined,
+            flags: object::SymbolFlags::None,
+        });
+        fs::write(aot.join("game.o"), game.write().unwrap()).unwrap();
+        assert!(android_requires_scene3d(&aot).unwrap());
         let android_network = root.join("android-network-package");
         fs::create_dir_all(android_network.join("android/app/src/main/cpp/network/include"))
             .expect("create Android network staging fixture");
@@ -17979,6 +18028,7 @@ mod tests {
             fs::read_to_string(android_network.join("android/app/src/main/AndroidManifest.xml"))
                 .expect("read network Android manifest");
         assert!(android_network_manifest.contains("android.permission.INTERNET"));
+        assert!(android_network_manifest.contains("0x00030000"));
         assert!(!android_network_manifest.contains("PROVISION_NETWORK_CLIENT"));
         let android_network_receipt: Value = serde_json::from_str(
             &fs::read_to_string(android_network.join("stasis_mobile_package.json"))
@@ -17994,6 +18044,7 @@ mod tests {
             "android_orientation",
             "android_version_code",
             "android_version_name",
+            "android_gles_version",
             "aot_manifest",
             "provenance",
             "project_configuration",

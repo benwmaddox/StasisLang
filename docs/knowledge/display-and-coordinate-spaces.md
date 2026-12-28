@@ -117,8 +117,12 @@ pointing input can be delivered as touch depending on the app's
 Apple documents that iOS 17 and later default to supporting indirect input;
 earlier iOS versions default to the compatibility behavior that can synthesize
 touches. See Apple's [property documentation](https://developer.apple.com/documentation/BundleResources/Information-Property-List/UIApplicationSupportsIndirectInputEvents).
-The current Web host publishes only slot 0, which can represent mouse or touch
-input; it does not publish multi-touch slots.
+The Web host reports mouse or pen in slot 0 and up to seven concurrent touch
+contacts in slots 1 through 7. Slot 0 can mirror the primary touch for games
+that read a single pointer. A held mouse keeps its slot when a touch arrives.
+Web pointer IDs identify the contact until release or cancellation. Cancellation
+or lost capture clears that contact without generating a release. Losing focus
+or hiding the page clears all contacts.
 
 Use `touch_pair(result)` to fill caller-owned storage with the first two down
 slots in the reported range from 1 through 7. It skips holes, copies each

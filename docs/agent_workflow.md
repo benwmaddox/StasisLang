@@ -38,8 +38,10 @@ window, graphics, or audio resource, update that resource through its normal lif
   `primary_pointer_index()` and check for `-1` before indexing `pointers`.
 - On native SDL, treat slot 0 as mouse input that may mirror mobile touch.
   Slots 1+ are SDL touch-event slots, not guaranteed physical fingers.
-- The current Web host reports only slot 0, which can represent mouse or touch
-  input; it does not publish multi-touch slots.
+- On Web, slot 0 tracks mouse or pen and can mirror the primary touch.
+  Slots 1–7 track individual touch contacts. Pointer count includes inactive
+  holes. A cancellation clears that slot without a release edge. Blur and
+  page hiding clear all held input.
 - Use `touch_pair(pair_result)` and
   `pinch(minimum_native_surface_px, pair_result, sample_result)` instead of
   assuming `pointers[0]` and `pointers[1]` are a pinch pair. Check pair and

@@ -295,8 +295,8 @@ test("render-only playground callbacks preserve pointer edges until a simulation
   await runtime.runFrame(1000 / 30);
   assert.equal(runtime.tickCount(), startingTicks + 2, "the next due callback catches up both fixed simulation steps");
   assert.deepEqual(runtime.pointerFrames().slice(-2), [
-    { pointerCount: 1, isDown: 1, wentDown: 1 },
-    { pointerCount: 1, isDown: 1, wentDown: 0 },
+    { pointerCount: 2, isDown: 1, wentDown: 1 },
+    { pointerCount: 2, isDown: 1, wentDown: 0 },
   ], "one-shot pointer edges survive rendering and are consumed by the first tick only");
 });
 

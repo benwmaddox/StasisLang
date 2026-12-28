@@ -792,6 +792,9 @@ def verify_mobile_shells(
         parser.error("mobile package shrink_unused_sprites setting is invalid")
     platform = target.split("-", 1)[0]
     package_id = receipt.get("package_id") or mobile_package_id(receipt["name"])
+    gles_version = receipt.get("android_gles_version") or "0x00020000"
+    if gles_version not in ("0x00020000", "0x00030000"):
+        parser.error("mobile package Android GLES version is invalid")
     network_enabled = receipt.get("network") is True
     network_client_enabled = receipt.get("network_client") is True
     android_runtime = receipt.get("android_runtime")
@@ -843,6 +846,7 @@ def verify_mobile_shells(
         "@STASIS_ANDROID_ABI@": "arm64-v8a" if target == "android-arm64" else "",
         "@STASIS_ANDROID_RUNTIME_MODE@": runtime_mode,
         "@STASIS_ANDROID_RUNTIME_VARIANT@": runtime_variant,
+        "@STASIS_ANDROID_GLES_VERSION@": gles_version,
         "@STASIS_NETWORK_ENABLED@": "1" if network_enabled else "0",
         "@STASIS_NETWORK_CLIENT_ENABLED@": "1" if network_client_enabled else "0",
         "@STASIS_NETWORK_CLIENT_PERMISSION@": (

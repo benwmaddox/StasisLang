@@ -6,6 +6,7 @@ import "/.stasis_cache/toolchain/src/stdlib/model3d.stasis";
 import "/.stasis_cache/toolchain/src/stdlib/mesh3d.stasis";
 import "/.stasis_cache/toolchain/src/stdlib/shadow3d.stasis";
 import "/.stasis_cache/toolchain/src/stdlib/host_frame.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/ui_pointer.stasis";
 import "/.stasis_cache/toolchain/src/stdlib/navigation.stasis";
 import "/.stasis_cache/toolchain/src/stdlib/picking3d.stasis";
 import "scenery.stasis";
@@ -94,10 +95,10 @@ function tick(): i32 {
     if (input.quit_requested) {
         return 1;
     }
-    for (let i: i32 = 0; i < input.pointer_count; i += 1) {
-        if (input.pointers[i].went_down && !tap_market(input.pointers[i].x_logical, input.pointers[i].y_logical)) {
-            return 1;
-        }
+    // A primary touch can also appear in the mouse slot.
+    let slot: i32 = input.primary_pointer_index();
+    if (slot >= 0 && input.pointers[slot].went_down && !tap_market(input.pointers[slot].x_logical, input.pointers[slot].y_logical)) {
+        return 1;
     }
     if (input.keys[15] != 0 && !light_key) {
         dark = !dark;

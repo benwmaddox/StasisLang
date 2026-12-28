@@ -236,6 +236,31 @@ install_xcframework() {
   active_mount=""
 }
 
+# The acceptance games are 2D. Retain just the public 3D entry in these builds
+# so a missing dispatch to the Metal backend still fails the symbol check.
+scene3d_link_flags='$(inherited) -Wl,-u,_stasis_jit_scene3d'
+verify_scene3d_link() {
+  local symbols="$1" libraries="$2"
+  grep -Eq ' T _stasis_jit_scene3d$' "${symbols}"
+  grep -Eq ' T _stasis_scene3d_render$' "${symbols}"
+  grep -Fq '/Metal.framework/Metal ' "${libraries}"
+}
+
+# Compile the packaged shader source even when the CI simulator lacks a GPU.
+# The game itself uses newLibraryWithSource and needs no offline compiler.
+check_scene3d_shaders() {
+  local backend="$1" shader="${build_root}/scene3d.metal"
+  {
+    printf '%s\n' '#include <metal_stdlib>'
+    sed -n '/^\/\/ MSL_BEGIN/,/^\/\/ MSL_END/p' "${backend}"
+  } > "${shader}"
+  grep -q '^// MSL_END' "${shader}"
+  if [[ "${GITHUB_ACTIONS:-}" = true ]] && ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+    xcodebuild -downloadComponent metalToolchain
+  fi
+  xcrun --sdk iphoneos metal -std=ios-metal2.4 -c "${shader}" -o "${build_root}/scene3d.air"
+}
+
 verify_ios_package_symbols() {
   local engine_manifest="$1"
   local symbols="$2"
@@ -313,6 +338,7 @@ package_root="${workspace}/${package_output}"
 project_root="${package_root}/ios"
 mkdir -p "${build_root}"
 xcodebuild -version | tee "${build_root}/xcode-version.txt"
+check_scene3d_shaders "${package_root}/runtime/stasis_scene3d_metal.m"
 set -o pipefail
 xcodebuild \
   -project "${project_root}/StasisMobile.xcodeproj" \
@@ -322,6 +348,7 @@ xcodebuild \
   -arch arm64 \
   -derivedDataPath "${derived_data}" \
   STASIS_SDL_FRAMEWORKS="${framework_root}" \
+  OTHER_LDFLAGS="${scene3d_link_flags}" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   build | tee "${build_root}/xcodebuild.log"
@@ -352,6 +379,7 @@ otool -L "${executable}" | tee "${build_root}/linked-libraries.txt"
 grep -Fq '@rpath/SDL3.framework/SDL3' "${build_root}/linked-libraries.txt"
 grep -Fq '@rpath/SDL3_image.framework/SDL3_image' "${build_root}/linked-libraries.txt"
 nm -gU "${executable}" | tee "${build_root}/device-symbols.txt"
+verify_scene3d_link "${build_root}/device-symbols.txt" "${build_root}/linked-libraries.txt"
 if grep -Eq '_stasis_test_(poison_physical_target|presentation_poison_target_kind)$' \
     "${build_root}/device-symbols.txt"; then
   echo "production iOS device binary unexpectedly exports presentation poison seams" >&2
@@ -440,6 +468,7 @@ PY
     -arch arm64 \
     -derivedDataPath "${simulator_derived_data}" \
     STASIS_SDL_FRAMEWORKS="${framework_root}" \
+    OTHER_LDFLAGS="${scene3d_link_flags}" \
     GCC_PREPROCESSOR_DEFINITIONS="${simulator_definitions}" \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
@@ -455,6 +484,7 @@ PY
   grep -Fq '@rpath/SDL3.framework/SDL3' "${build_root}/simulator-linked-libraries.txt"
   grep -Fq '@rpath/SDL3_image.framework/SDL3_image' "${build_root}/simulator-linked-libraries.txt"
   nm -gU "${simulator_executable}" | tee "${build_root}/simulator-symbols.txt"
+  verify_scene3d_link "${build_root}/simulator-symbols.txt" "${build_root}/simulator-linked-libraries.txt"
   if [[ "${simulator_acceptance}" = "presentation" ]]; then
     grep -Eq '_stasis_test_poison_physical_target$' "${build_root}/simulator-symbols.txt"
     grep -Eq '_stasis_test_presentation_poison_target_kind$' "${build_root}/simulator-symbols.txt"
@@ -769,12 +799,15 @@ while IFS= read -r object; do
   xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -c "${build_root}/simulator_placeholder.c" -o "${object}"
 done < <(find "${simulator_package}/aot" -type f -name '*.o' -print)
 
-xcodebuild -project "${simulator_project}/StasisMobile.xcodeproj" -scheme StasisMobile -configuration Debug -sdk iphonesimulator -derivedDataPath "${simulator_derived_data}" STASIS_SDL_FRAMEWORKS="${framework_root}" STASIS_SDL_PLATFORM=ios-arm64_x86_64-simulator SDKROOT=iphonesimulator SUPPORTED_PLATFORMS=iphonesimulator CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee "${build_root}/simulator-xcodebuild.log"
+xcodebuild -project "${simulator_project}/StasisMobile.xcodeproj" -scheme StasisMobile -configuration Debug -sdk iphonesimulator -derivedDataPath "${simulator_derived_data}" STASIS_SDL_FRAMEWORKS="${framework_root}" STASIS_SDL_PLATFORM=ios-arm64_x86_64-simulator SDKROOT=iphonesimulator SUPPORTED_PLATFORMS=iphonesimulator OTHER_LDFLAGS="${scene3d_link_flags}" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee "${build_root}/simulator-xcodebuild.log"
 
 simulator_app="${simulator_derived_data}/Build/Products/Debug-iphonesimulator/StasisMobile.app"
 simulator_executable="${simulator_app}/StasisMobile"
 test -f "${simulator_executable}"
 lipo "${simulator_executable}" -verify_arch arm64
+otool -L "${simulator_executable}" > "${build_root}/simulator-linked-libraries.txt"
+nm -gU "${simulator_executable}" > "${build_root}/simulator-symbols.txt"
+verify_scene3d_link "${build_root}/simulator-symbols.txt" "${build_root}/simulator-linked-libraries.txt"
 for framework in SDL3 SDL3_image; do
   codesign --force --sign - "${simulator_app}/Frameworks/${framework}.framework"
 done
