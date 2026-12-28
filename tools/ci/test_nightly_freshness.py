@@ -20,6 +20,21 @@ class NightlyFreshnessContractTests(unittest.TestCase):
             ROOT / ".github/workflows/nightly-release.yml"
         ).read_text(encoding="utf-8")
 
+    def workflow_bash(self):
+        bash = None
+        if os.name == "nt":
+            for candidate in (
+                pathlib.Path(r"C:\Program Files\Git\bin\bash.exe"),
+                pathlib.Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            ):
+                if candidate.is_file():
+                    bash = str(candidate)
+                    break
+        if bash is None:
+            bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "Bash is required to execute the workflow's exact shell checks")
+        return bash
+
     def test_independent_schedule_detects_stale_changed_main(self):
         self.assertIn("name: Nightly Publication Freshness", self.freshness)
         self.assertIn('cron: "15 15 * * *"', self.freshness)
@@ -90,18 +105,7 @@ class NightlyFreshnessContractTests(unittest.TestCase):
         start = browser.index("trim_ascii_whitespace() {")
         end = browser.index('case "$STASIS_TARGET"', start)
         functions = textwrap.dedent(browser[start:end])
-        bash = None
-        if os.name == "nt":
-            for candidate in (
-                pathlib.Path(r"C:\Program Files\Git\bin\bash.exe"),
-                pathlib.Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
-            ):
-                if candidate.is_file():
-                    bash = str(candidate)
-                    break
-        if bash is None:
-            bash = shutil.which("bash")
-        self.assertIsNotNone(bash, "Bash is required to execute the workflow's exact version helpers")
+        bash = self.workflow_bash()
 
         cases = (
             ("Google Chrome 152.0.7977.83 ", "Google Chrome 152.0.7977.83", True),
@@ -288,6 +292,40 @@ printf '%s\\n' "$actual"
         ):
             self.assertIn(f"{lane}=${{{{ needs.{lane}.result }}}}", release)
         self.assertIn("--require-signed-windows", release)
+        self.assertLess(release.index('exit "$failed"'), release.index("actions/download-artifact@"))
+        self.assertLess(release.index("verify_staged_archive_receipts.py"), release.index("gh release create"))
+        self.assertEqual(self.release.count("runs-on: ${{ matrix.os == 'macos-15' && github.run_attempt > 1 && 'macos-26' || matrix.os }}"), 2)
+
+    def test_ios_is_explicitly_enabled_for_both_validation_and_publication(self):
+        self.assertIn("include_ios:\n        description:", self.release)
+        self.assertIn("type: boolean\n        default: false", self.release)
+        self.assertIn("include_ios: ${{ inputs.include_ios == true }}", self.release)
+        self.assertIn("&& inputs.include_ios == true\n    uses: ./.github/workflows/staged-ios", self.release)
+        self.assertIn('if [[ "$INCLUDE_IOS" == false ]]; then receipt_flags+=(--skip-ios); fi', self.release)
+        self.assertIn('verify_staged_archive_receipts.py "${receipt_flags[@]}"', self.release)
+
+    def test_release_gate_reports_all_unsuccessful_jobs_before_downloads(self):
+        release = self.release.split("  release:\n", 1)[1]
+        gate = release.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
+        for results, enabled, expected in (
+            ("build=success windows_signing=success", "false", 0),
+            ("build=cancelled windows_signing=skipped android_device_seams=failure", "false", 1),
+            ("staged_ios_archive_acceptance=skipped", "false", 0),
+            ("staged_ios_archive_acceptance=skipped", "true", 1),
+            ("staged_ios_archive_acceptance=failure", "false", 1),
+            ("staged_ios_archive_acceptance=success", "true", 0),
+            ("staged_android_archive_acceptance=skipped", "false", 1),
+        ):
+            with self.subTest(results=results):
+                result = subprocess.run(
+                    [self.workflow_bash(), "-c", textwrap.dedent(gate)],
+                    env=dict(os.environ, REQUIRED_RESULTS=results, INCLUDE_IOS=enabled),
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    for lane in results.split():
+                        self.assertIn(lane, result.stderr)
 
     def test_nightly_calls_performance_and_network_validation(self):
         for job, workflow in (

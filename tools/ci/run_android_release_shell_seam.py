@@ -1437,6 +1437,16 @@ def validate_resource_diagnostics(log: str, expectations: dict) -> None:
             raise SeamError(f"Android resource lifecycle diagnostic contains forbidden {diagnostic!r}")
 
 
+def touch_gesture_command(
+    start: tuple[int, int], end: tuple[int, int], duration_ms: int
+) -> tuple[str, ...]:
+    # A swipe moves immediately. Under emulator load, the first tick can see
+    # DOWN and a later MOVE together. Android's draganddrop holds the initial
+    # contact before moving, preserving one continuous pointer throughout.
+    action = "draganddrop" if start != end else "swipe"
+    return ("shell", "input", "touchscreen", action, *map(str, (*start, *end, duration_ms)))
+
+
 def validate_touch_markers(markers: list[dict], expectations: dict) -> list[dict]:
     touch = expectations["touch"]
     probes = {
@@ -3154,22 +3164,14 @@ def main() -> int:
                         (native_width, native_height),
                         input_viewport,
                     )
-                _run(
-                    args.adb,
-                    args.serial,
-                    "shell",
-                    "input",
-                    "touchscreen",
-                    "swipe",
-                    str(start_x),
-                    str(start_y),
-                    str(end_x),
-                    str(end_y),
-                    str(gesture["duration_ms"]),
+                command = touch_gesture_command(
+                    (start_x, start_y), (end_x, end_y), gesture["duration_ms"]
                 )
+                _run(args.adb, args.serial, *command)
                 injected_gestures.append(
                     {
                         "name": gesture["name"],
+                        "input_action": command[3],
                         "start": [start_x, start_y],
                         "end": [end_x, end_y],
                         "duration_ms": gesture["duration_ms"],
