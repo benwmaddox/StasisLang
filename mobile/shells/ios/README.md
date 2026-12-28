@@ -13,10 +13,18 @@ xcodebuild -project StasisMobile.xcodeproj -scheme StasisMobile \
   DEVELOPMENT_TEAM=YOUR_TEAM_ID build
 ```
 
-The target links the AOT objects from `../aot`, compiles the shared SDL-only
+The target links the AOT objects from `../aot`, compiles the shared SDL
 runtime from `../runtime`, and copies `StasisMobile/stasis_game` into the app
 resources. It contains no JIT, hot swap, dynamic game loader, or writable
 Stasis source.
+
+Scene3D uses the shared frame decoder and an ARC Objective-C renderer backed
+by the system Metal and QuartzCore frameworks. The iOS package CI script
+retains the Scene3D entry point for its 2D fixtures and checks the device
+and simulator executables for the entry point, renderer and Metal linkage.
+CI also compiles the embedded shader source against the iOS 15 Metal language
+version. For local CI runs, install the [Xcode Metal toolchain](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
+if missing. These checks do not validate rendered pixels.
 
 ## Local Wi-Fi play
 

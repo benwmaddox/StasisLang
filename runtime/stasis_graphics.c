@@ -4232,6 +4232,20 @@ STASIS_EXPORT int stasis_init_window(int width, int height, const char* title) {
     }
 #endif
 
+    const char *requested_driver = NULL;
+#if defined(__ANDROID__)
+    if (SDL_GetHintBoolean("STASIS_ANDROID_SCENE3D", false)) {
+        if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0)) {
+            stasis_report_runtime_errorf("Scene3D requires OpenGL ES 3: %s", SDL_GetError());
+            SDL_Quit();
+            return 0;
+        }
+        window_flags |= SDL_WINDOW_OPENGL;
+        requested_driver = "opengles2"; // SDL's driver for ES 2 and 3.
+    }
+#endif
     g_window = SDL_CreateWindow(
         title ? title : "Stasis",
         native_request_width,
@@ -4262,7 +4276,7 @@ STASIS_EXPORT int stasis_init_window(int width, int height, const char* title) {
         }
     }
 
-    g_renderer = SDL_CreateRenderer(g_window, NULL);
+    g_renderer = SDL_CreateRenderer(g_window, requested_driver);
     if (!g_renderer) {
         stasis_report_runtime_errorf("Renderer creation failed: %s", SDL_GetError());
         SDL_Log("SDL_CreateRenderer failed: %s", SDL_GetError());
@@ -7102,6 +7116,14 @@ static int stasis_sprite_atlas_upload_page(
     SDL_Rect rect = {x - 1, y - 1, padded_w, padded_h};
     const int ok = SDL_UpdateTexture(page->texture, &rect, padded, padded_w * 4);
     free(padded);
+#if defined(STASIS_PLATFORM_IOS)
+    if (ok) {
+        SDL_PropertiesID properties = SDL_GetTextureProperties(page->texture);
+        Sint64 revision = SDL_GetNumberProperty(properties, "stasis.scene3d.atlas_revision", 0);
+        if (!SDL_SetNumberProperty(properties, "stasis.scene3d.atlas_revision",
+                                   revision == INT64_MAX ? 1 : revision + 1)) return 0;
+    }
+#endif
     return ok;
 }
 

@@ -295,10 +295,7 @@ static bool init_pass(const SceneGLES3 *api, ScenePass *pass, bool sprites, bool
         api->GenVertexArrays(1, &pass->vao);
         api->BindVertexArray(pass->vao);
         pass->atlas = glGetUniformLocation(program, "atlas");
-        for (GLuint i = 0; i < 3; ++i) {
-            glEnableVertexAttribArray(i);
-            api->VertexAttribDivisor(i, 1);
-        }
+        for (GLuint i = 0; i < 3; ++i) glEnableVertexAttribArray(i);
     }
     if (glGetError() == GL_NO_ERROR) return true;
     api->DeleteVertexArrays(1, &pass->vao);
@@ -461,10 +458,7 @@ static bool prepare_geometry(const StasisScene3D *s, const SceneGLES3 *api, Scen
                      s->vertices, GL_STATIC_DRAW);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), NULL);
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (const void *)(3 * sizeof(float)));
-        for (GLuint i = 0; i < 4; ++i) {
-            glEnableVertexAttribArray(i);
-            if (i >= 2) api->VertexAttribDivisor(i, 1);
-        }
+        for (GLuint i = 0; i < 4; ++i) glEnableVertexAttribArray(i);
         if (s->indices) {
             glGenBuffers(1, &g->indices);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g->indices);
@@ -586,6 +580,9 @@ bool stasis_scene3d_render(const StasisScene3D *s) {
             const int stride = s->mesh_stride;
             bind_pass(api, s, stride == STASIS_ROTATED_MESH_WORDS ? &t->rotated_meshes : &t->meshes);
             api->BindVertexArray(geometry->vao);
+            // Android's GLES translator can lose divisors across SDL draws.
+            // Restore the layout once per pass, never once per instance.
+            for (GLuint j = 0; j < 4; ++j) api->VertexAttribDivisor(j, j >= 2 ? 1 : 0);
             for (int i = 0; i < s->mesh_count;) {
                 const float *m = &s->meshes[i * stride];
                 int end = i + 1;
@@ -607,6 +604,7 @@ bool stasis_scene3d_render(const StasisScene3D *s) {
         }
         if (sprites) {
             bind_pass(api, s, &t->sprites);
+            for (GLuint j = 0; j < 3; ++j) api->VertexAttribDivisor(j, 1);
             const uintptr_t base = s->mesh_count * s->mesh_stride;
             instance_attribute(0, 3, 9, base);
             instance_attribute(1, 2, 9, base + 3);

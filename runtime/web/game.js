@@ -95,10 +95,12 @@
   };
   const keys = new Set();
   const heldScancodes = new Map();
-  const pointer = {
+  // HostFrame v4 reserves slot zero for mouse / primary touch compatibility.
+  const pointers = Array.from({ length: 8 }, () => ({
     id: 0, x: 0, y: 0, clientX: null, clientY: null,
     dx: 0, dy: 0, hover: false, down: false, wentDown: false, wentUp: false, cancelPending: false
-  };
+  }));
+  const pointer = pointers[0];
   let externalActionGeneration = 0;
   let pendingExternalActionGeneration = 0;
   const commands = [];
@@ -108,8 +110,8 @@
   let game = playgroundMetadata?.config || window.STASIS_GAME || { strings: {}, memory: {}, assets: {} };
   const hostKeyBase = 32;
   const hostKeyEnd = hostKeyBase + 512;
-  const hostPointerI32End = hostKeyEnd + 8 * 4;
-  const hostPointerF32End = 8 * 6;
+  const hostPointerI32End = hostKeyEnd + pointers.length * 4;
+  const hostPointerF32End = pointers.length * 6;
   let inputSlots = observedInputSlots(game);
   let cachedHostFrameViews = null;
   const PLAYGROUND_PURE_IMPORTS = new Set([
@@ -200,15 +202,14 @@
   let setAdAudioPauseReason = () => {};
   let adGameplayBlocked = false;
   let currentAdGesture = null;
-  const clearAdGameplayInput = () => {
+  const clearGameplayInput = () => {
     keys.clear();
     heldScancodes.clear();
-    pointer.hover = false;
-    pointer.down = false;
-    pointer.wentDown = false;
-    pointer.wentUp = false;
-    pointer.dx = 0;
-    pointer.dy = 0;
+    for (const p of pointers) {
+      p.hover = p.down = p.wentDown = p.wentUp = p.cancelPending = false;
+      p.clientX = p.clientY = null;
+      p.x = p.y = p.dx = p.dy = 0;
+    }
   };
   const isAdGameplayBlocked = () => {
     if (adGameplayBlocked) return true;
@@ -217,7 +218,7 @@
   };
   const setAdGameplayBlocked = blocked => {
     adGameplayBlocked = Boolean(blocked);
-    if (adGameplayBlocked) clearAdGameplayInput();
+    if (adGameplayBlocked) clearGameplayInput();
     if (document.body?.dataset) document.body.dataset.adGameplayBlocked = String(adGameplayBlocked);
   };
   const setAdStatus = message => {
@@ -5358,12 +5359,15 @@
     const bulkPointerI32 = integers?.filter(index => index >= hostKeyEnd && index < hostPointerI32End).length
       === hostPointerI32End - hostKeyEnd;
     const bulkPointerF32 = floats?.filter(index => index < hostPointerF32End).length === hostPointerF32End;
-    let primaryPointerFields = (integers === null ? 0x0f : 0) | (floats === null ? 0x3f0 : 0);
+    const pointerFields = new Uint16Array(pointers.length);
+    pointerFields.fill((integers === null ? 0x0f : 0) | (floats === null ? 0x3f0 : 0));
     for (const index of integers ?? []) {
-      if (index >= hostKeyEnd && index < hostKeyEnd + 4) primaryPointerFields |= 1 << (index - hostKeyEnd);
+      if (index < hostKeyEnd || index >= hostPointerI32End) continue;
+      const offset = index - hostKeyEnd;
+      pointerFields[offset >> 2] |= 1 << (offset % 4);
     }
     for (const index of floats ?? []) {
-      if (index < 6) primaryPointerFields |= 1 << (4 + index);
+      if (index < hostPointerF32End) pointerFields[Math.floor(index / 6)] |= 1 << (4 + index % 6);
     }
     // Plan the observed slots that need an explicit zero, including reserved lanes and absent pointers.
     return {
@@ -5372,7 +5376,7 @@
         || index >= (bulkPointerI32 ? hostPointerI32End : hostKeyEnd)) ?? null,
       zeroF32: floats?.filter(index => index >= 61 || (!bulkPointerF32 && index < hostPointerF32End)) ?? null,
       bulkPointerI32, bulkPointerF32,
-      primaryPointerFields
+      pointerFields
     };
   }
 
@@ -5421,7 +5425,7 @@
       return;
     }
     const { i32, f32 } = views;
-    const { keys: boundKeys, zeroI32, zeroF32, primaryPointerFields: fields } = inputSlots;
+    const { keys: boundKeys, zeroI32, zeroF32, pointerFields } = inputSlots;
     if (zeroI32 === null) {
       i32.fill(0);
     } else {
@@ -5435,21 +5439,11 @@
       for (let i = 0; i < zeroF32.length; i++) f32[zeroF32[i]] = 0;
     }
     const gameplayBlocked = WEB_PORTAL_RUNTIME && isAdGameplayBlocked();
-    if (WEB_PORTAL_RUNTIME && gameplayBlocked) clearAdGameplayInput();
-    // A held pointer stays at its browser position when the canvas is refitted.
-    // Preserve the event-time coordinates of an unconsumed press or release.
-    if ((pointer.hover || pointer.down) && !pointer.wentDown && !pointer.wentUp) {
-      const position = logicalPointerPosition(pointer.clientX, pointer.clientY, bounds);
-      pointer.x = position.x;
-      pointer.y = position.y;
-      pointer.hover = pointer.hover && position.inside;
-    }
+    if (WEB_PORTAL_RUNTIME && gameplayBlocked) clearGameplayInput();
     const elapsedMs = timestamp - startedAt;
     const focused = document.hasFocus() ? 1 : 0;
-    const pointerCount = !gameplayBlocked && !pointer.cancelPending
-      && (pointer.hover || pointer.down || pointer.wentDown || pointer.wentUp) ? 1 : 0;
     i32[0] = Math.floor(elapsedMs) | 0;
-    i32[7] = pointerCount;
+    i32[7] = 0;
     i32[8] = 0;
     i32[9] = 0;
     i32[10] = tickIndex++;
@@ -5483,17 +5477,33 @@
         i32[slot] = !gameplayBlocked && heldScancodes.has(slot) ? 1 : 0;
       }
     }
-    if (pointerCount && fields) {
-      if (fields & (1 << 0)) i32[544] = pointer.id;
-      if (fields & (1 << 1)) i32[545] = pointer.down ? 1 : 0;
-      if (fields & (1 << 2)) i32[546] = pointer.wentDown ? 1 : 0;
-      if (fields & (1 << 3)) i32[547] = pointer.wentUp ? 1 : 0;
-      if (fields & (1 << 4)) f32[0] = pointer.x;
-      if (fields & (1 << 5)) f32[1] = pointer.y;
-      if (fields & (1 << 6)) f32[2] = pointer.dx;
-      if (fields & (1 << 7)) f32[3] = pointer.dy;
-      if (fields & (1 << 8)) f32[4] = display.logicalWidth ? pointer.x / display.logicalWidth : 0;
-      if (fields & (1 << 9)) f32[5] = display.logicalHeight ? pointer.y / display.logicalHeight : 0;
+    // Slots are stable through a contact. Count spans holes up to the last
+    // active slot or unconsumed edge, as in the native SDL host.
+    for (let slot = 0; slot < pointers.length; ++slot) {
+      const p = pointers[slot];
+      if (p.cancelPending || !(p.hover || p.down || p.wentDown || p.wentUp)) continue;
+      // Refit held contacts without moving press/release coordinates.
+      if (!p.wentDown && !p.wentUp) {
+        const position = logicalPointerPosition(p.clientX, p.clientY, bounds);
+        p.x = position.x;
+        p.y = position.y;
+        p.hover = p.hover && position.inside;
+        if (!p.hover && !p.down) continue;
+      }
+      i32[7] = slot + 1;
+      const fields = pointerFields[slot];
+      const ii = hostKeyEnd + slot * 4;
+      const ff = slot * 6;
+      if (fields & (1 << 0)) i32[ii] = p.id;
+      if (fields & (1 << 1)) i32[ii + 1] = p.down ? 1 : 0;
+      if (fields & (1 << 2)) i32[ii + 2] = p.wentDown ? 1 : 0;
+      if (fields & (1 << 3)) i32[ii + 3] = p.wentUp ? 1 : 0;
+      if (fields & (1 << 4)) f32[ff] = p.x;
+      if (fields & (1 << 5)) f32[ff + 1] = p.y;
+      if (fields & (1 << 6)) f32[ff + 2] = p.dx;
+      if (fields & (1 << 7)) f32[ff + 3] = p.dy;
+      if (fields & (1 << 8)) f32[ff + 4] = display.logicalWidth ? p.x / display.logicalWidth : 0;
+      if (fields & (1 << 9)) f32[ff + 5] = display.logicalHeight ? p.y / display.logicalHeight : 0;
     }
     f32[48] = display.contentScale;
     f32[49] = display.rasterScale;
@@ -5523,16 +5533,15 @@
 
   function finishHostFrame() {
     clearExternalActionGesture();
-    // Give the guest one empty snapshot to end the canceled gesture. A new
-    // press received before that tick belongs to the following snapshot.
-    if (pointer.cancelPending) {
-      pointer.cancelPending = false;
-      return;
+    for (const p of pointers) {
+      // A cancellation must produce a gap in this slot before reusing it.
+      if (p.cancelPending) {
+        p.cancelPending = false;
+        continue;
+      }
+      p.wentDown = p.wentUp = false;
+      p.dx = p.dy = 0;
     }
-    pointer.wentDown = false;
-    pointer.wentUp = false;
-    pointer.dx = 0;
-    pointer.dy = 0;
   }
 
   function exportedI32(name) {
@@ -5820,10 +5829,11 @@
     return { x, y, inside };
   }
 
-  function updatePointer(event) {
+  function updatePointer(event, slot) {
+    const pointer = pointers[slot];
     const bounds = canvas.getBoundingClientRect();
     const position = logicalPointerPosition(event.clientX, event.clientY, bounds);
-    const fields = inputSlots.primaryPointerFields;
+    const fields = inputSlots.pointerFields[slot] | inputSlots.pointerFields[0];
     // Playground candidates may begin reading deltas at the next boundary.
     const trackX = playgroundEnabled || (fields & (1 << 6));
     const trackY = playgroundEnabled || (fields & (1 << 7));
@@ -5842,15 +5852,40 @@
     pointer.hover = event.pointerType !== "touch" && position.inside;
   }
 
+  function pointerSlot(event, press = false) {
+    const id = event.pointerId | 0;
+    if (event.pointerType !== "touch") return !pointer.down || pointer.id === id ? 0 : -1;
+    let free = -1;
+    for (let slot = 1; slot < pointers.length; ++slot) {
+      const p = pointers[slot];
+      if (p.down && p.id === id) return slot;
+      if (free < 0 && !p.down && !p.wentUp) free = slot;
+    }
+    return press ? free : -1;
+  }
+
+  function mirrorTouch(slot, event, press = false) {
+    if (!slot) return;
+    const p = pointers[slot];
+    // Never take the mouse slot away from a held pointer or retarget a
+    // secondary finger when the primary one lifts.
+    if (pointer.down) {
+      if (pointer.id !== p.id) return;
+    } else if (!press || event.isPrimary === false || pointer.wentUp) {
+      return;
+    }
+    const pending = pointer.cancelPending;
+    Object.assign(pointer, p);
+    pointer.cancelPending ||= pending;
+  }
+
   function cancelPointer(event) {
-    if (!pointer.down || (event.pointerId | 0) !== pointer.id) return;
-    pointer.hover = false;
-    pointer.down = false;
-    pointer.wentDown = false;
-    pointer.wentUp = false;
-    pointer.cancelPending = true;
-    pointer.dx = 0;
-    pointer.dy = 0;
+    for (const p of pointers) {
+      if (!p.down || (event.pointerId | 0) !== p.id) continue;
+      p.hover = p.down = p.wentDown = p.wentUp = false;
+      p.cancelPending = true;
+      p.dx = p.dy = 0;
+    }
   }
   addEventListener("keydown", event => {
     if (!event.repeat && !keys.has(event.code)) markExternalActionGesture();
@@ -5860,7 +5895,7 @@
       return;
     }
     if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) {
-      clearAdGameplayInput();
+      clearGameplayInput();
       if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(event.code)) event.preventDefault();
       return;
     }
@@ -5875,39 +5910,58 @@
   });
   addEventListener("keyup", event => {
     if (keys.delete(event.code)) updateHeldScancode(event.code, -1);
-    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) clearAdGameplayInput();
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) clearGameplayInput();
     void applyFullscreenGesture();
   });
   canvas.addEventListener("pointermove", event => {
-    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
-    if (pointer.down && (event.pointerId | 0) !== pointer.id) return;
-    updatePointer(event);
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearGameplayInput(); return; }
+    const slot = pointerSlot(event);
+    if (slot < 0) return;
+    updatePointer(event, slot);
+    mirrorTouch(slot, event);
   });
   // @stasis-feature audio begin
   addEventListener("pointerdown", () => { void enableWebAudio(true); }, { passive: true });
   // @stasis-feature audio end
   canvas.addEventListener("pointerdown", event => {
-    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
-    updatePointer(event);
-    if (!pointer.down) markExternalActionGesture();
-    pointer.down = true;
-    pointer.wentDown = true;
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearGameplayInput(); return; }
+    const slot = pointerSlot(event, true);
+    if (slot < 0) return;
+    const p = pointers[slot];
+    if (!p.down) {
+      markExternalActionGesture();
+      if (slot > 0) {
+        p.clientX = event.clientX;
+        p.clientY = event.clientY;
+      }
+    }
+    updatePointer(event, slot);
+    p.down = p.wentDown = true;
+    mirrorTouch(slot, event, true);
     canvas.setPointerCapture(event.pointerId);
     void applyFullscreenGesture();
   });
-  canvas.addEventListener("pointerleave", () => { pointer.hover = false; });
+  canvas.addEventListener("pointerleave", event => {
+    if (event.pointerType !== "touch") pointer.hover = false;
+  });
   canvas.addEventListener("pointerup", event => {
-    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearAdGameplayInput(); return; }
-    if (!pointer.down || (event.pointerId | 0) !== pointer.id) return;
-    updatePointer(event);
-    pointer.down = false;
-    pointer.wentUp = true;
+    if (WEB_PORTAL_RUNTIME && isAdGameplayBlocked()) { clearGameplayInput(); return; }
+    const slot = pointerSlot(event);
+    if (slot < 0 || !pointers[slot].down) return;
+    updatePointer(event, slot);
+    pointers[slot].down = false;
+    pointers[slot].wentUp = true;
+    mirrorTouch(slot, event);
   });
   canvas.addEventListener("pointercancel", cancelPointer);
   canvas.addEventListener("lostpointercapture", cancelPointer);
-  addEventListener("blur", clearExternalActionGesture);
+  function resetGameplayInput() {
+    clearExternalActionGesture();
+    clearGameplayInput();
+  }
+  addEventListener("blur", resetGameplayInput);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) clearExternalActionGesture();
+    if (document.hidden) resetGameplayInput();
   });
   addEventListener("resize", markResized);
   addEventListener("orientationchange", markResized);

@@ -291,9 +291,36 @@ class IosGenericsManualToolContractTest(unittest.TestCase):
 
     def test_simulator_build_preserves_required_preprocessor_definitions(self) -> None:
         self.assertIn(
-            "GCC_PREPROCESSOR_DEFINITIONS=$(inherited) TVG_STATIC=1 NOMINMAX=1 STASIS_ENABLE_SEAM_TESTS=1",
+            "simulator_definitions='$(inherited) TVG_STATIC=1 NOMINMAX=1 STASIS_ENABLE_SEAM_TESTS=1'",
             self.script,
         )
+        self.assertIn('GCC_PREPROCESSOR_DEFINITIONS="${simulator_definitions}"', self.script)
+
+    def test_ios_scene3d_sources_and_frameworks_are_linked(self) -> None:
+        project = (self.repo / "mobile/shells/ios/StasisMobile.xcodeproj/project.pbxproj").read_text(
+            encoding="utf-8"
+        )
+        for source in ("stasis_scene3d.c", "stasis_scene3d_metal.m"):
+            self.assertIn(f"path = ../runtime/{source};", project)
+            self.assertIn(f"/* {source} in Sources */,", project)
+        self.assertRegex(project, r'stasis_scene3d_metal\.m in Sources .*COMPILER_FLAGS = "-fobjc-arc"')
+        for framework in ("Metal", "QuartzCore"):
+            self.assertIn(f"/* {framework}.framework in Frameworks */,", project)
+        self.assertIn("-Wl,-u,_stasis_jit_scene3d", self.script)
+        self.assertIn(" T _stasis_scene3d_render$", self.script)
+        self.assertIn('verify_scene3d_link "${build_root}/device-symbols.txt"', self.script)
+        self.assertEqual(
+            self.script.count('verify_scene3d_link "${build_root}/simulator-symbols.txt"'), 2
+        )
+
+    def test_ios_shader_gate_checks_packaged_source(self) -> None:
+        backend = (self.repo / "runtime/stasis_scene3d_metal.m").read_text(encoding="utf-8")
+        shaders = backend.split("// MSL_BEGIN")[1].split("// MSL_END")[0]
+        for entry in ("meshVS", "meshPS", "spriteVS", "spritePS", "copyVS", "copyPS"):
+            self.assertIn(f" {entry}(", shaders)
+            self.assertIn(f'@"{entry}"', backend)
+        self.assertIn('check_scene3d_shaders "${package_root}/runtime/stasis_scene3d_metal.m"', self.script)
+        self.assertIn('xcrun --sdk iphoneos metal -std=ios-metal2.4 -c', self.script)
 
     def test_green_launch_waits_for_unified_log_provenance_marker(self) -> None:
         self.assertIn("for _ in $(seq 1 40); do", self.script)
@@ -306,7 +333,7 @@ class IosGenericsManualToolContractTest(unittest.TestCase):
         )
 
     def test_symbol_gate_uses_manifest_lifecycle_and_workload_symbols(self) -> None:
-        self.assertIn("verify_ios_generics_symbols()", self.script)
+        self.assertIn("verify_ios_package_symbols()", self.script)
         self.assertIn('for name in ("main", "tick", "render"):', self.script)
         self.assertIn(
             '"stasis_state_scalar__generics_collections_digest_value"',

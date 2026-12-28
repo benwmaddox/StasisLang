@@ -556,7 +556,7 @@ function draw_world(): bool {
 
 Call this during render between background and HUD. Use the logical screen
 size. `end_view()` queues one fullscreen draw in order on D3D11 and WebGL2.
-Android falls back to a cache at the supplied view dimensions for
+Android and iOS use a cache at the supplied view dimensions for
 `end_view()`. Prefer `end_layer()` for display-density rendering across platforms.
 For a static camera, finish with `world.end_layer()` and draw
 `world.image` as often as needed. Keep assets and views alive through replay.
@@ -609,6 +609,7 @@ reduce color and depth traffic. Android discards depth after the pass.
 | Windows | SDL Direct3D 11, feature level 11 with context-state support | Direct |
 | Web | WebGL 2 | Direct |
 | Packaged Android | SDL OpenGL ES renderer with a GLES 3 context | Cached target drawn for you |
+| Packaged iOS | SDL Metal renderer and a private depth pass | Cached target drawn for you |
 | [Desktop software recording](headless_recording.md#recording-3d-scenes) | CPU rasterization, retained meshes, depth and billboard cutouts | GPU timing unavailable |
 | Embedded Workshop and other unsupported backends | Scene publication unavailable | Provide a 2D fallback |
 
@@ -617,6 +618,29 @@ result of publication on the target device. If the scene is required,
 report the missing renderer to the player.
 
 ### Budgeting for mobile
+
+Android packaging checks the emitted objects for a reference to
+`stasis_jit_scene3d`. When present, the manifest requests ES 3.0 and the
+runtime selects an ES 3 context. The Android package receipt records
+`android_gles_version`. A 2D game retains its ES 2.0 minimum.
+
+On iOS, the first scene builds the Metal pipelines. Mesh uploads belong to
+their geometry sprite. Static atlas pages are copied on first use and after
+new uploads. SDL supplies the final render encoder, so the separate depth
+pass waits for GPU completion before compositing. The scene GPU timer
+excludes that copy. Measure frame time on the target device as well.
+
+To check retained geometry, record River Market at 960×640 on desktop and
+capture the same daylight scene on mobile after several seconds and again
+after a background/resume cycle. Leave system overlays hidden. From the
+repository root, run the following with Pillow installed.
+
+```sh
+python tools/ci/verify_river_market_capture.py desktop.png mobile.png resumed.png
+```
+
+The comparison ignores the HUD, which can remain visible even if a graphics
+driver has lost the mesh instance layout.
 
 - Keep static scenery cached when only the HUD changes. A change inside a
   depth-tested scene, including a billboard pose, requires a fresh scene pass.

@@ -38,6 +38,7 @@ $runtimeSourceFiles = @(
   "stasis_scene3d_software.c",
   "stasis_scene3d_d3d11.cpp",
   "stasis_scene3d_gles.c",
+  "stasis_scene3d_metal.m",
   "stasis_render_contract.h",
   "stasis_renderer_lifecycle.h",
   "stasis_performance_metrics.h",

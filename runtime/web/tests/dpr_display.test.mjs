@@ -51,6 +51,10 @@ async function loadRuntime({ logical = [640, 360], css = logical, dpr = 1, inclu
         pointer: [f32[0], f32[1]], normalized: [f32[4], f32[5]],
         pointerCount: i32[7], pointerState: [i32[544], i32[545], i32[546], i32[547]],
         pointerDelta: [f32[2], f32[3]],
+        slots: Array.from({length: 8}, (_, i) => ({
+          state: Array.from(i32.slice(544 + 4*i, 548 + 4*i)),
+          coords: Array.from(f32.slice(6*i, 6*i + 6)),
+        })),
       });
     },
     render: () => 0,
@@ -89,7 +93,7 @@ async function loadRuntime({ logical = [640, 360], css = logical, dpr = 1, inclu
   const frame = () => raf.shift()(0);
   frame();
   return {
-    body, canvas, ticks, transforms, frame, events,
+    body, canvas, ticks, transforms, frame, events, document,
     setDpr(value) { currentDpr = value; events.get("window:resize")?.(); },
     setCss(width, height, origin = [left, top]) {
       css[0] = width;
@@ -194,12 +198,12 @@ test("browser cancellation clears a held gesture without publishing a release", 
   });
   send("pointerdown");
   runtime.frame();
-  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.equal(runtime.ticks.at(-1).pointerCount, 2);
   assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 1, 1, 0]);
 
   send("pointercancel", 8);
   runtime.frame();
-  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.equal(runtime.ticks.at(-1).pointerCount, 2);
   assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 1, 0, 0]);
 
   send("pointercancel");
@@ -213,7 +217,7 @@ test("browser cancellation clears a held gesture without publishing a release", 
   send("pointerup");
   send("lostpointercapture");
   runtime.frame();
-  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.equal(runtime.ticks.at(-1).pointerCount, 2);
   assert.deepEqual(runtime.ticks.at(-1).pointerState, [7, 0, 0, 1]);
 });
 
@@ -256,7 +260,7 @@ test("cancellation reaches the guest before a press received in the same tick", 
   assert.deepEqual(runtime.ticks.at(-1).pointerState, [0, 0, 0, 0]);
 
   runtime.frame();
-  assert.equal(runtime.ticks.at(-1).pointerCount, 1);
+  assert.equal(runtime.ticks.at(-1).pointerCount, 2);
   assert.deepEqual(runtime.ticks.at(-1).pointerState, [8, 1, 1, 0]);
   assert.deepEqual(runtime.ticks.at(-1).pointer, [140, 100]);
   runtime.frame();
@@ -351,4 +355,67 @@ test("display backing still follows viewport changes when host_f32 is absent", a
   assert.equal(runtime.body.dataset.backingWidth, "2096");
   assert.equal(runtime.body.dataset.backingHeight, "1179");
   assert.equal(Number(runtime.body.dataset.displayGeneration), initialGeneration + 1);
+});
+
+function contact(runtime, type, pointerId, x, y, pointerType = "touch") {
+  runtime.canvas.listeners.get(type)({ pointerId, pointerType, clientX: x + 10, clientY: y + 20 });
+}
+
+test("touch slots keep independent identity through movement, resize, cancellation and reuse", async () => {
+  const r = await loadRuntime({ logical: [400, 200], css: [800, 400], dpr: 2 });
+  contact(r, "pointerdown", 7, 200, 200);
+  contact(r, "pointerdown", 13, 400, 100);
+  r.frame();
+  let { slots, pointerCount } = r.ticks.at(-1);
+  assert.equal(pointerCount, 3);
+  assert.deepEqual(slots[0], slots[1]);
+  assert.deepEqual(slots[1].state, [7, 1, 1, 0]);
+  assert.deepEqual(slots[2].state, [13, 1, 1, 0]);
+  assert.deepEqual(slots[2].coords, [200, 50, 0, 0, 0.5, 0.25]);
+  contact(r, "pointermove", 13, 500, 200);
+  r.frame();
+  slots = r.ticks.at(-1).slots;
+  assert.deepEqual(slots[1].coords, [100, 100, 0, 0, 0.25, 0.5]);
+  assert.deepEqual(slots[2].coords, [250, 100, 50, 50, 0.625, 0.5]);
+  r.setCss(1600, 800);
+  r.frame();
+  assert.deepEqual(r.ticks.at(-1).slots[2].coords, [125, 50, 0, 0, 0.3125, 0.25]);
+  contact(r, "lostpointercapture", 7, 200, 200);
+  r.frame();
+  ({slots, pointerCount} = r.ticks.at(-1));
+  assert.equal(pointerCount, 3);
+  assert.deepEqual(slots[0].state, [0, 0, 0, 0]);
+  assert.deepEqual(slots[1].state, [0, 0, 0, 0]);
+  assert.deepEqual(slots[2].state, [13, 1, 0, 0]);
+  contact(r, "pointerdown", 21, 100, 40);
+  contact(r, "pointerup", 21, 100, 40);
+  contact(r, "pointerup", 13, 500, 200);
+  r.frame();
+  slots = r.ticks.at(-1).slots;
+  assert.deepEqual(slots[1].state, [21, 0, 1, 1]);
+  assert.deepEqual(slots[2].state, [13, 0, 0, 1]);
+  r.frame();
+  assert.equal(r.ticks.at(-1).pointerCount, 0);
+});
+
+test("seven touch slots coexist with the mouse, ignore overflow, and reset on focus loss", async () => {
+  const r = await loadRuntime();
+  contact(r, "pointerdown", 1, 10, 20, "mouse");
+  for (let id = 2; id <= 9; ++id) contact(r, "pointerdown", id, 10*id, 20);
+  r.frame();
+  assert.equal(r.ticks.at(-1).pointerCount, 8);
+  assert.deepEqual(r.ticks.at(-1).slots.map(p => p.state[0]), [1,2,3,4,5,6,7,8]);
+  contact(r, "pointercancel", 5, 50, 20);
+  r.frame();
+  assert.equal(r.ticks.at(-1).pointerCount, 8);
+  assert.deepEqual(r.ticks.at(-1).slots[4].state, [0,0,0,0]);
+  r.events.get("window:blur")();
+  contact(r, "pointerup", 8, 80, 20);
+  r.frame();
+  assert.equal(r.ticks.at(-1).pointerCount, 0);
+  contact(r, "pointerdown", 7, 20, 10);
+  r.document.hidden = true;
+  r.events.get("document:visibilitychange")();
+  r.frame();
+  assert.equal(r.ticks.at(-1).pointerCount, 0);
 });

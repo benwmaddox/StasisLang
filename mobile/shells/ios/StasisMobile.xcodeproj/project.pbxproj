@@ -12,6 +12,10 @@
 		100000000000000000000003 /* stasis_mobile_runtime.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* stasis_mobile_runtime.c */; };
 		100000000000000000000004 /* stasis_mobile_aot_runtime.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004 /* stasis_mobile_aot_runtime.c */; };
 		100000000000000000000005 /* stasis_graphics.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000005 /* stasis_graphics.c */; };
+		100000000000000000000018 /* stasis_scene3d.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000018 /* stasis_scene3d.c */; };
+		100000000000000000000019 /* stasis_scene3d_metal.m in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000019 /* stasis_scene3d_metal.m */; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
+		100000000000000000000020 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 200000000000000000000020 /* Metal.framework */; };
+		100000000000000000000021 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 200000000000000000000021 /* QuartzCore.framework */; };
 		100000000000000000000012 /* stasis_image_writer.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000012 /* stasis_image_writer.c */; };
 		100000000000000000000008 /* stasis_audio_assets.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000010 /* stasis_audio_assets.c */; };
 		100000000000000000000013 /* stasis_platform_services.c in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000013 /* stasis_platform_services.c */; };
@@ -69,6 +73,8 @@
 				100000000000000000000003 /* stasis_mobile_runtime.c in Sources */,
 				100000000000000000000004 /* stasis_mobile_aot_runtime.c in Sources */,
 				100000000000000000000005 /* stasis_graphics.c in Sources */,
+				100000000000000000000018 /* stasis_scene3d.c in Sources */,
+				100000000000000000000019 /* stasis_scene3d_metal.m in Sources */,
 				100000000000000000000012 /* stasis_image_writer.c in Sources */,
 				100000000000000000000008 /* stasis_audio_assets.c in Sources */,
 				100000000000000000000013 /* stasis_platform_services.c in Sources */,
@@ -116,7 +122,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		300000000000000000000002 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		300000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100000000000000000000020 /* Metal.framework in Frameworks */,
+				100000000000000000000021 /* QuartzCore.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		300000000000000000000003 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -139,6 +153,10 @@
 		200000000000000000000003 /* stasis_mobile_runtime.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ../runtime/stasis_mobile_runtime.c; sourceTree = "<group>"; };
 		200000000000000000000004 /* stasis_mobile_aot_runtime.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ../runtime/stasis_mobile_aot_runtime.c; sourceTree = "<group>"; };
 		200000000000000000000005 /* stasis_graphics.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ../runtime/stasis_graphics.c; sourceTree = "<group>"; };
+		200000000000000000000018 /* stasis_scene3d.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ../runtime/stasis_scene3d.c; sourceTree = "<group>"; };
+		200000000000000000000019 /* stasis_scene3d_metal.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ../runtime/stasis_scene3d_metal.m; sourceTree = "<group>"; };
+		200000000000000000000020 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		200000000000000000000021 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
 		200000000000000000000012 /* stasis_image_writer.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ../runtime/stasis_image_writer.c; sourceTree = "<group>"; };
 		200000000000000000000006 /* published_aot_bindings.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ../aot/published_aot_bindings.c; sourceTree = "<group>"; };
 		200000000000000000000007 /* stasis_game */ = {isa = PBXFileReference; lastKnownFileType = folder; path = StasisMobile/stasis_game; sourceTree = "<group>"; };
@@ -199,6 +217,10 @@
 				200000000000000000000003 /* stasis_mobile_runtime.c */,
 				200000000000000000000004 /* stasis_mobile_aot_runtime.c */,
 				200000000000000000000005 /* stasis_graphics.c */,
+				200000000000000000000018 /* stasis_scene3d.c */,
+				200000000000000000000019 /* stasis_scene3d_metal.m */,
+				200000000000000000000020 /* Metal.framework */,
+				200000000000000000000021 /* QuartzCore.framework */,
 				200000000000000000000012 /* stasis_image_writer.c */,
 				200000000000000000000010 /* stasis_audio_assets.c */,
 				200000000000000000000013 /* stasis_platform_services.c */,

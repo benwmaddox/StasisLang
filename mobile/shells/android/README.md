@@ -7,6 +7,14 @@ objects and the small game shell. The manifest binds release/source identity,
 ABI, API floor, NDK, runtime ABIs, source hashes, compile contract, and every
 runtime file hash. Missing or mismatched artifacts fail deterministically.
 
+Games whose published AOT objects reference `stasis_jit_scene3d` require
+OpenGL ES 3.0. Packaging writes that requirement to the Android manifest and
+configures the shell to request an ES 3 context before creating the window.
+SDL calls its ES 2 and ES 3 driver `opengles2`. The renderer resolves ES 3
+functions from the active context, so both source and prebuilt packages
+keep the GLESv2 link interface. Other games retain the ES 2.0 minimum and
+leave the Scene3D backend out of the final link.
+
 Packages created with `--development-build` retain the source-build fallback.
 For those packages, set `ANDROID_HOME`, `STASIS_SDL3_SOURCE`, and
 `STASIS_SDL3_IMAGE_SOURCE` to local SDL3 and SDL3_image source checkouts. Then

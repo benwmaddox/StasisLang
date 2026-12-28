@@ -419,7 +419,7 @@ function integratedRuntime({
   vm.runInNewContext(fitter, context, { filename: "runtime/web/index.html" });
   vm.runInNewContext(runtime, context, { filename: "runtime/web/game.js" });
   return {
-    canvas, canvasStyle, shellStyle, rootStyle, visualViewport, request, ticks, mainFrames, raf, mutations, listeners, context, initialBacking,
+    memory, canvas, canvasStyle, shellStyle, rootStyle, visualViewport, request, ticks, mainFrames, raf, mutations, listeners, context, initialBacking,
     setDpr(value) { currentDpr = value; context.dispatchEvent(new context.Event("resize")); }
   };
 }
@@ -558,7 +558,9 @@ test("pointer and touch map through a fitted Sheep Herder viewport", async () =>
     clientY: bounds.top + bounds.height / 4
   });
   fixture.raf.shift()(32);
-  assert.deepEqual(fixture.ticks.at(-1).pointer, [400, 180]);
+  assert.deepEqual(fixture.ticks.at(-1).pointer, [800, 360], "a held mouse keeps slot zero");
+  const touch = new Float32Array(fixture.memory.buffer, (768 + 6) * 4, 2);
+  assert.deepEqual(Array.from(touch), [400, 180]);
 
   fixture.visualViewport.width = 844;
   fixture.visualViewport.height = 390;
@@ -572,9 +574,9 @@ test("pointer and touch map through a fitted Sheep Herder viewport", async () =>
     [resizedBounds.left + resizedBounds.width / 2, resizedBounds.top + resizedBounds.height / 2, [800, 360]],
     [resizedBounds.right, resizedBounds.bottom, [1600, 720]]
   ]) {
-    fixture.canvas.listeners.get("pointermove")({ pointerId: 11, pointerType: "mouse", clientX, clientY });
+    fixture.canvas.listeners.get("pointermove")({ pointerId: 11, pointerType: "touch", clientX, clientY });
     fixture.raf.shift()(64);
-    assert.deepEqual(fixture.ticks.at(-1).pointer, expected);
+    assert.deepEqual(Array.from(touch), expected);
   }
 });
 

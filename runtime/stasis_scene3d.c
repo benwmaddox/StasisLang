@@ -72,7 +72,7 @@ static bool decode_scene(StasisScene3D *s, const float *v, int vlen,
     return true;
 }
 
-#if defined(_WIN32) || defined(__ANDROID__)
+#if defined(_WIN32) || defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
 // The packed data stays in guest storage. Build an exact position/color index
 // only on upload, falling back to a triangle list when indexing saves no space.
 static bool upload_or_draw(StasisScene3D *s) {
@@ -202,9 +202,9 @@ int32_t stasis_jit_scene3d(int32_t target, int32_t atlas,
     StasisScene3D s = {0};
     if (!decode_scene(&s,vertices,vertex_capacity,frame,frame_capacity,width,height) ||
         (s.geometry_only && (target || atlas)) || (!target && !s.upload && !s.asset) || (s.billboard_count && (!atlas || atlas == target))) return 0;
-#if defined(_WIN32) || defined(__ANDROID__) || defined(STASIS_SCENE3D_SOFTWARE)
-#if defined(__ANDROID__)
-    // A default GLES framebuffer may lack depth. Never require it for 2D.
+#if defined(_WIN32) || defined(__ANDROID__) || defined(SDL_PLATFORM_IOS) || defined(STASIS_SCENE3D_SOFTWARE)
+#if defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
+    // Mobile backends attach private depth to a cached target and composite through SDL.
     s.direct = 0;
 #endif
 #ifdef _WIN32
@@ -225,7 +225,7 @@ int32_t stasis_jit_scene3d(int32_t target, int32_t atlas,
         return handle;
     }
 #endif
-#if defined(_WIN32) || defined(__ANDROID__)
+#if defined(_WIN32) || defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
 #ifdef _WIN32
     if (s.direct) {
         if (defer_view(&s,handle,atlas)) return handle;

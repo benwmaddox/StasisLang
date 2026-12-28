@@ -632,6 +632,11 @@ test("an audio-pruned portal build still handles adapter failure and disposes it
 
 test("blocked ad input neither accumulates nor replays held keys or pointers", async () => {
   const runtime = await createRuntime({ portalProvider: "gamedistribution" });
+  for (const pointerId of [2, 3]) {
+    runtime.dispatchCanvas("pointerdown", {
+      pointerId, pointerType: "touch", clientX: 100 * pointerId, clientY: 100, isTrusted: true,
+    });
+  }
   runtime.setAdBlocked(true);
   runtime.dispatchKey("keydown", { code: "ArrowRight", repeat: false });
   runtime.dispatchCanvas("pointerdown", {

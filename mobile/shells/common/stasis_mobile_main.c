@@ -902,6 +902,13 @@ static int stasis_desktop_adapter_failed(const char *hook, int32_t result) {
 #endif
 
 int SDL_main(int argc, char **argv) {
+#if defined(__ANDROID__) && defined(STASIS_ANDROID_SCENE3D)
+    if (!SDL_SetHintWithPriority("STASIS_ANDROID_SCENE3D", "1", SDL_HINT_OVERRIDE)) {
+        stasis_host_report_runtime_error("Stasis could not select the Android Scene3D renderer");
+        SDL_Log("Scene3D renderer selection failed: %s", SDL_GetError());
+        return STASIS_MOBILE_RUNTIME_INVALID_ARGUMENT;
+    }
+#endif
     /* Only the decoders this game's assets need are linked into the build. */
 #if defined(STASIS_LINK_IMAGE_JPG)
     stasis_image_register_decoder(STASIS_IMAGE_FORMAT_JPG, stasis_image_decode_jpg);
