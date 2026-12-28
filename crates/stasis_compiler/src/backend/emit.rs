@@ -6331,6 +6331,8 @@ pub(crate) fn try_emit_struct_view_value(
                         bounds_proven: struct_view.bounds_proven,
                     }));
                 }
+                // A scalar or array binding still shadows a global struct.
+                return Ok(None);
             }
             if let Some(binding) = foreach_bindings.get(name) {
                 if let Some(struct_type_id) = binding.struct_type_id {

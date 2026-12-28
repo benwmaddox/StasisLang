@@ -7478,6 +7478,34 @@ function main(): i32 {
     }
 
     #[test]
+    fn aot_array_parameter_shadows_global_struct_when_forwarded() {
+        let mut process = AotProcess::new();
+        process.upsert_file(
+            "shadow.stasis",
+            "struct Cursor { position: i32; }
+             global payload: Cursor;
+             global packet: i32[2];
+             function first(data: i32[]): i32 { return data[0]; }
+             function forward(payload: i32[]): i32 { return first(payload); }
+             function main(): i32 {
+                 payload.position = 7;
+                 packet[0] = 35;
+                 return forward(packet) + payload.position;
+             }",
+        );
+        process
+            .compile()
+            .expect("forward the local array parameter");
+        #[cfg(windows)]
+        if let Some(link_config) = resolve_link_config_for_smoke() {
+            assert_eq!(
+                run_linked_i32_noarg_fixture(&process, "main", "array_shadow", &link_config),
+                Some(42)
+            );
+        }
+    }
+
+    #[test]
     fn aot_process_compiles_nested_struct_receiver_call() {
         let mut process = AotProcess::new();
         process.upsert_file(
