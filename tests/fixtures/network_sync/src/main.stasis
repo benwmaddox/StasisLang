@@ -1,0 +1,104 @@
+import "guest.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/network_sync.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/network_client.stasis";
+
+const CONNECTED: i32 = 1;
+const MESSAGE: i32 = 3;
+const DISCONNECTED: i32 = 4;
+
+global authority: SyncHost;
+global host_fields: i32[3];
+global host_words: i32[65536];
+global host_packet: u8[65536];
+global host_total: i32;
+global peer: i32;
+global epoch: i32;
+
+function @internal @extern("stasis_jit_network_supported") fixture_host_selected(): i32;
+function @internal @extern("stasis_jit_network_host_poll") fixture_host_poll(
+    fields: i32[],
+    field_capacity: i32,
+    payload: i32[],
+    payload_capacity: i32
+): i32;
+function @internal @extern("stasis_jit_network_host_send") fixture_host_send(connection: i32, payload: i32[], length: i32): i32;
+
+function main(): i32 {
+    host_total = 7;
+    return 0;
+}
+
+function publish_total(): i32 {
+    host_packet[SYNC_HEADER_BYTES] = host_total;
+    let size: i32 = authority.write_snapshot(host_packet, 1);
+    if (size == 0 || !sync_to_host_words(host_packet, host_words, size)) {
+        return 41;
+    }
+    if (fixture_host_send(peer, host_words, size) != 0 || !authority.snapshot_sent()) {
+        return 42;
+    }
+    return 0;
+}
+
+function fixture_host_tick(): i32 {
+    let result: i32 = fixture_host_poll(host_fields, host_fields.max_length, host_words, host_words.max_length);
+    if (result < 0) {
+        return 40;
+    }
+    if (result == 0) {
+        return 0;
+    }
+    let connection: i32 = host_fields[1];
+    if (host_fields[0] == CONNECTED && peer == 0) {
+        epoch += 1;
+        if (!authority.begin_session(FIXTURE_PROTOCOL, connection, epoch)) {
+            return 43;
+        }
+        peer = connection;
+        return publish_total();
+    }
+    if (connection != peer || peer == 0) {
+        return 0;
+    }
+    if (host_fields[0] == DISCONNECTED) {
+        peer = 0;
+    } else if (host_fields[0] == MESSAGE) {
+        let size: i32 = host_fields[2];
+        if (
+            host_total != 7
+            || size != SYNC_HEADER_BYTES + 1
+            || !sync_from_host_words(host_words, host_packet, size)
+            || host_packet[SYNC_HEADER_BYTES] != 3
+        ) {
+            return 0;
+        }
+        if (authority.accept_input(connection, host_packet, size)) {
+            host_total += host_packet[SYNC_HEADER_BYTES];
+            return publish_total();
+        }
+    }
+    return 0;
+}
+
+function tick(): i32 {
+    if (fixture_host_selected() == 1) {
+        guest_connected = false;
+        guest_started = false;
+        return fixture_host_tick();
+    }
+    peer = 0;
+    if (network_client_supported() == 1) {
+        return fixture_guest_tick();
+    }
+    guest_connected = false;
+    guest_started = false;
+    return 0;
+}
+
+function render(): i32 {
+    return fixture_status((fixture_host_selected() == 1 && peer != 0 && host_total == 10) ||(guest_connected && guest_total == 10));
+}
+
+function on_code_swap(): void {
+    return;
+}

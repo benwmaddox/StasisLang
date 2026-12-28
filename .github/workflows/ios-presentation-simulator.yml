@@ -40,6 +40,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Validate LAN roles with the iOS SDK and native invite handling
+        run: python -m unittest tools.ci.test_ios_local_play
+
       - name: Verify exact source and available ARM64 simulator
         timeout-minutes: 15
         run: |

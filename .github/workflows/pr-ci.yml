@@ -169,6 +169,14 @@ jobs:
           --skip toolchain_cli::tests::release_provenance_rejects_substituted_renderer_sources
           --test-threads=1
 
+      - name: Test multiplayer snapshots and packaged Web guest
+        timeout-minutes: 15
+        run: |
+          python tools/cargo_cache.py run -- cargo run -p stasis --bin stasis -- --workspace tests/fixtures/network_sync prepare
+          python tools/cargo_cache.py run -- cargo run -p stasis --bin stasis -- --workspace tests/fixtures/network_sync test
+          python tools/cargo_cache.py run -- cargo run -p stasis --bin stasis -- --workspace tests/fixtures/network_sync package --target web --development-build --out dist/web
+          node tests/fixtures/network_sync/verify_guest.mjs
+
       - name: Run fast architecture characterization
         timeout-minutes: 15
         run: python tools/ci/run_architecture_characterization.py --run-fast

@@ -17,13 +17,12 @@ entry because the hosting path serves that bundle, even for a native pair.
   "capabilities": { "network": true, "network_client": true },
   "web": { "entry": "src/web_guest.stasis" },
   "libraries": {
-    "selections": { "stasis.network": { "features": ["host", "client"] } },
-    "targets": { "web": { "stasis.network": { "features": ["host"] } } }
+    "selections": { "stasis.network": { "features": ["host", "client"] } }
   }
 }
 ```
 
-The Web override follows the [target libraries example](../samples/target_libraries/stasis.json).
+Keep the client feature selected when the Web entry imports network_client.stasis.
 The browser uses the phone-served guest and its WebSocket mailbox. Only the
 native shells implement nearby discovery and listening. Keep host calls out of
 the Web entry. Use a fresh Android runtime kit containing the dual archive.
@@ -31,7 +30,7 @@ Build iOS from the source checkout on macOS with Xcode.
 
 ## Pair privately
 
-1. Choose Host on one device. Grant local network access when prompted.
+1. Choose Host on one device. If several private IPv4 addresses appear, select the one on the shared Wi-Fi network. Grant local network access when prompted.
 2. On the second device choose Join. Compare the displayed address and port
    with the host. Bonjour and Android NSD advertise the endpoint under
    `_stasis._tcp`. Discovery does not authenticate the host.
@@ -71,3 +70,5 @@ blocked, rejection of a wrong invite, two-way messages, background and resume,
 state recovery, stopping, and rejection of a previous session's invite.
 Also open the host invite in a browser on the same LAN and verify the guest
 can exchange messages. Record device and OS versions without recording secrets.
+
+See [Synchronizing game state](network_sync.md) for snapshots, actions and reconnects.

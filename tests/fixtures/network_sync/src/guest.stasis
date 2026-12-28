@@ -1,0 +1,59 @@
+import "/.stasis_cache/toolchain/src/stdlib/network_client.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/network_sync.stasis";
+import "/.stasis_cache/toolchain/src/stdlib/graphics.stasis";
+
+const FIXTURE_PROTOCOL: i32 = 101;
+
+global replica: SyncGuest;
+global guest_packet: u8[65536];
+global guest_connected: bool;
+global guest_total: i32;
+global guest_started: bool;
+
+function fixture_guest_tick(): i32 {
+    if (network_client_status() != 1) {
+        guest_connected = false;
+        return 0;
+    }
+    // Keep the previous epoch through transport retries. Only selecting a
+    // different authority should start a new relationship.
+    if (!guest_started) {
+        if (!replica.begin_join(FIXTURE_PROTOCOL)) {
+            return 60;
+        }
+        guest_started = true;
+    }
+    let size: i32 = network_client_poll(guest_packet);
+    if (size == 0) {
+        return 0;
+    }
+    if (size != SYNC_HEADER_BYTES + 1 ||(guest_packet[SYNC_HEADER_BYTES] != 7 && guest_packet[SYNC_HEADER_BYTES] != 10)) {
+        return 61;
+    }
+    if (!replica.accept_snapshot(guest_packet, size)) {
+        return 0;
+    }
+    guest_connected = true;
+    guest_total = guest_packet[SYNC_HEADER_BYTES];
+    // A fresh baseline of 10 means the host already applied the command.
+    if (guest_total == 7 && replica.sent == 0) {
+        guest_packet[SYNC_HEADER_BYTES] = 3;
+        let length: i32 = replica.write_input(guest_packet, 1);
+        if (length == 0 || network_client_send(guest_packet, length) != 0 || !replica.input_sent()) {
+            return 63;
+        }
+    }
+    if (guest_total == 10 && replica.acknowledged != replica.sent) {
+        return 64;
+    }
+    return 0;
+}
+
+function fixture_status(confirmed: bool): i32 {
+    if (confirmed) {
+        clear(0.0, 0.6, 0.15, 1.0);
+    } else {
+        clear(0.02, 0.04, 0.08, 1.0);
+    }
+    return 0;
+}
