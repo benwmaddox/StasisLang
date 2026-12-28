@@ -2,7 +2,16 @@ name: Network browser acceptance
 
 on:
   workflow_dispatch:
+    inputs:
+      include_ios:
+        description: Require iOS network artifacts
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      include_ios:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -104,12 +113,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Install iOS targets
+        if: inputs.include_ios
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - name: Test macOS dylib link and host/client lifecycle
         timeout-minutes: 15
         run: bash tools/ci/test_desktop_network_link.sh
       - name: Build iOS device and simulator static ABI artifacts
+        if: inputs.include_ios
         timeout-minutes: 15
         run: |
           python3 tools/cargo_cache.py run -- cargo build -p stasis_network --release --target aarch64-apple-ios

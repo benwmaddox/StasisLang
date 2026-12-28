@@ -1,6 +1,7 @@
 name: Nightly Release
 
 env:
+  INCLUDE_IOS: ${{ inputs.include_ios == true }}
   CARGO_INCREMENTAL: "0"
 
 permissions:
@@ -12,6 +13,11 @@ on:
   schedule:
     - cron: "15 3 * * *"
   workflow_dispatch:
+    inputs:
+      include_ios:
+        description: Require iOS packaging, networking and simulator acceptance
+        type: boolean
+        default: false
 
 concurrency:
   group: nightly-release
@@ -32,6 +38,8 @@ jobs:
     needs: detect
     if: needs.detect.outputs.should_release == 'true'
     uses: ./.github/workflows/network-browser-acceptance.yml
+    with:
+      include_ios: ${{ inputs.include_ios == true }}
 
   android_device_seams:
     needs: detect
@@ -581,10 +589,14 @@ jobs:
             if (-not (Test-Path "cli-smoke/dist/ci_smoke-desktop/app/stasis_provenance.json")) { throw "game package provenance missing" }
             if (Test-Path "cli-smoke/dist/ci_smoke-desktop/app/ci_smoke.dll") { throw "obsolete game package library present; monolithic Windows package must not contain app/ci_smoke.dll" }
             .\stasis.exe --workspace cli-smoke package-mobile --target android-arm64 --out dist/android
-            .\stasis.exe --workspace cli-smoke package-mobile --target ios-arm64 --out dist/ios
+            if ($env:INCLUDE_IOS -eq "true") {
+              .\stasis.exe --workspace cli-smoke package-mobile --target ios-arm64 --out dist/ios
+            }
             Move-Item $repoNetworkSource $repoNetworkBackup -Force
             if (-not (Test-Path "cli-smoke/dist/android/android/app/src/main/cpp/CMakeLists.txt")) { throw "Android mobile shell missing" }
-            if (-not (Test-Path "cli-smoke/dist/ios/ios/StasisMobile.xcodeproj/project.pbxproj")) { throw "iOS mobile shell missing" }
+            if ($env:INCLUDE_IOS -eq "true") {
+              if (-not (Test-Path "cli-smoke/dist/ios/ios/StasisMobile.xcodeproj/project.pbxproj")) { throw "iOS mobile shell missing" }
+            }
             $networkManifest = Get-Content "cli-smoke/stasis.json" -Raw | ConvertFrom-Json
             $networkManifest | Add-Member -Force -MemberType NoteProperty -Name capabilities -Value ([pscustomobject]@{ network = $true })
             $networkManifest | Add-Member -Force -MemberType NoteProperty -Name libraries -Value ([pscustomobject]@{ selections = [pscustomobject]@{ 'stasis.network' = [pscustomobject]@{ features = @('host') } } })
@@ -596,9 +608,11 @@ jobs:
             if (-not (Test-Path "cli-smoke/dist/network-android/android/app/src/main/cpp/network/libstasis_network_v1.so")) { throw "bundled Android network shared library missing" }
             if (-not (Test-Path "cli-smoke/dist/network-android/android/app/src/main/cpp/network/include/stasis_network.h")) { throw "bundled Android network header missing" }
             if (-not (Test-Path "cli-smoke/dist/network-android/android/app/src/main/assets/stasis_game/network_guest.bundle")) { throw "Android guest bundle missing" }
-            $networkIosError = .\stasis.exe --workspace cli-smoke package-mobile --target ios-arm64 --out dist/network-ios 2>&1
-            if ($LASTEXITCODE -eq 0) { throw "network-enabled iOS packaging unexpectedly succeeded without macOS/Xcode support" }
-            if (-not ($networkIosError -match "requires a macOS host with Xcode")) { throw "unexpected network iOS error: $networkIosError" }
+            if ($env:INCLUDE_IOS -eq "true") {
+              $networkIosError = .\stasis.exe --workspace cli-smoke package-mobile --target ios-arm64 --out dist/network-ios 2>&1
+              if ($LASTEXITCODE -eq 0) { throw "network-enabled iOS packaging unexpectedly succeeded without macOS/Xcode support" }
+              if (-not ($networkIosError -match "requires a macOS host with Xcode")) { throw "unexpected network iOS error: $networkIosError" }
+            }
           } finally {
             if (Test-Path $repoNetworkBackup) {
               Move-Item $repoNetworkBackup $repoNetworkSource -Force
@@ -607,7 +621,9 @@ jobs:
           }
           python tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/ci_smoke-desktop/app" --expect-desktop-package
           python tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/android" --expect-runtime-sources
-          python tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/ios" --expect-runtime-sources
+          if ($env:INCLUDE_IOS -eq "true") {
+            python tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/ios" --expect-runtime-sources
+          }
           python tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/network-android" --expect-runtime-sources
 
       - name: Qualify extracted Windows native client package
@@ -705,13 +721,15 @@ jobs:
           else
             ./bin/stasis --workspace cli-smoke package-mobile --target android-arm64 --out dist/android
           fi
-          if [[ "${RUNNER_OS}" == "macOS" ]]; then
-            python3 "${repo_root}/tools/ci/check_package_time.py" \
-              --label "macOS iOS arm64" --max-seconds 120 \
-              --expect-output "cli-smoke/dist/ios/ios/StasisMobile.xcodeproj/project.pbxproj" -- \
+          if [[ "$INCLUDE_IOS" == true ]]; then
+            if [[ "${RUNNER_OS}" == "macOS" ]]; then
+              python3 "${repo_root}/tools/ci/check_package_time.py" \
+                --label "macOS iOS arm64" --max-seconds 120 \
+                --expect-output "cli-smoke/dist/ios/ios/StasisMobile.xcodeproj/project.pbxproj" -- \
+                ./bin/stasis --workspace cli-smoke package-mobile --target ios-arm64 --out dist/ios
+            else
               ./bin/stasis --workspace cli-smoke package-mobile --target ios-arm64 --out dist/ios
-          else
-            ./bin/stasis --workspace cli-smoke package-mobile --target ios-arm64 --out dist/ios
+            fi
           fi
           mv "${repo_root}/crates/stasis_network" "${network_source_backup}/"
           python3 - <<'PY'
@@ -737,7 +755,7 @@ jobs:
           test -f cli-smoke/dist/network-android/android/app/src/main/cpp/network/libstasis_network_v1.so
           test -f cli-smoke/dist/network-android/android/app/src/main/cpp/network/include/stasis_network.h
           test -f cli-smoke/dist/network-android/android/app/src/main/assets/stasis_game/network_guest.bundle
-          if [[ "${RUNNER_OS}" != "macOS" ]]; then
+          if [[ "$INCLUDE_IOS" == true && "${RUNNER_OS}" != "macOS" ]]; then
             set +e
             network_ios_error="$(./bin/stasis --workspace cli-smoke package-mobile --target ios-arm64 --out dist/network-ios 2>&1)"
             network_ios_status=$?
@@ -751,7 +769,9 @@ jobs:
           popd
           python3 tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/ci_smoke-desktop" --expect-desktop-package
           python3 tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/android" --expect-runtime-sources
-          python3 tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/ios" --expect-runtime-sources
+          if [[ "$INCLUDE_IOS" == true ]]; then
+            python3 tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/ios" --expect-runtime-sources
+          fi
           python3 tools/verify_package_provenance.py --release-root "dist/${{ matrix.archive }}" --package-root "dist/${{ matrix.archive }}/cli-smoke/dist/network-android" --expect-runtime-sources
 
       - name: Upload packaged artifact
@@ -1469,7 +1489,7 @@ jobs:
 
   staged_ios_archive_acceptance:
     needs: [detect, build]
-    if: needs.detect.outputs.should_release == 'true'
+    if: needs.detect.outputs.should_release == 'true' && inputs.include_ios == true
     uses: ./.github/workflows/staged-ios-archive-acceptance.yml
     with:
       release_id: ${{ needs.detect.outputs.nightly_tag }}
@@ -1503,6 +1523,9 @@ jobs:
           set -euo pipefail
           failed=0
           for lane in ${REQUIRED_RESULTS}; do
+            if [[ "$INCLUDE_IOS" == false && "$lane" == staged_ios_archive_acceptance=skipped ]]; then
+              continue
+            fi
             result="${lane#*=}"
             if [[ "${result}" != "success" ]]; then
               echo "Release readiness lane did not succeed: ${lane}" >&2
@@ -1550,7 +1573,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python tools/ci/verify_staged_archive_receipts.py \
+          receipt_flags=()
+          if [[ "$INCLUDE_IOS" == false ]]; then receipt_flags+=(--skip-ios); fi
+          python tools/ci/verify_staged_archive_receipts.py "${receipt_flags[@]}" \
             --receipts target/staged-receipts \
             --archive-dir dist \
             --repository "${GITHUB_REPOSITORY}" \

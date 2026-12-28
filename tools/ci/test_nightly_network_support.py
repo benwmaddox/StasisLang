@@ -194,6 +194,9 @@ class NightlyNetworkSupportContractTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 if path.name == "network-browser-acceptance.yml":
                     self.assertIn("apple-network-artifacts:", workflow)
+                    self.assertIn("Install iOS targets\n        if: inputs.include_ios", workflow)
+                    self.assertIn("Build iOS device and simulator static ABI artifacts\n        if: inputs.include_ios", workflow)
+                    self.assertIn("Test macOS dylib link and host/client lifecycle\n        timeout-minutes:", workflow)
                     self.assertIn("runs-on: ${{ github.run_attempt > 1 && 'macos-26' || 'macos-15' }}", workflow)
                     self.assertIn("aarch64-apple-ios-sim", workflow)
                     package_script = (

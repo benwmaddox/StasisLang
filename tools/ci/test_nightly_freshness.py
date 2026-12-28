@@ -296,17 +296,30 @@ printf '%s\\n' "$actual"
         self.assertLess(release.index("verify_staged_archive_receipts.py"), release.index("gh release create"))
         self.assertEqual(self.release.count("runs-on: ${{ matrix.os == 'macos-15' && github.run_attempt > 1 && 'macos-26' || matrix.os }}"), 2)
 
+    def test_ios_is_explicitly_enabled_for_both_validation_and_publication(self):
+        self.assertIn("include_ios:\n        description:", self.release)
+        self.assertIn("type: boolean\n        default: false", self.release)
+        self.assertIn("include_ios: ${{ inputs.include_ios == true }}", self.release)
+        self.assertIn("&& inputs.include_ios == true\n    uses: ./.github/workflows/staged-ios", self.release)
+        self.assertIn('if [[ "$INCLUDE_IOS" == false ]]; then receipt_flags+=(--skip-ios); fi', self.release)
+        self.assertIn('verify_staged_archive_receipts.py "${receipt_flags[@]}"', self.release)
+
     def test_release_gate_reports_all_unsuccessful_jobs_before_downloads(self):
         release = self.release.split("  release:\n", 1)[1]
         gate = release.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
-        for results, expected in (
-            ("build=success windows_signing=success", 0),
-            ("build=cancelled windows_signing=skipped android_device_seams=failure", 1),
+        for results, enabled, expected in (
+            ("build=success windows_signing=success", "false", 0),
+            ("build=cancelled windows_signing=skipped android_device_seams=failure", "false", 1),
+            ("staged_ios_archive_acceptance=skipped", "false", 0),
+            ("staged_ios_archive_acceptance=skipped", "true", 1),
+            ("staged_ios_archive_acceptance=failure", "false", 1),
+            ("staged_ios_archive_acceptance=success", "true", 0),
+            ("staged_android_archive_acceptance=skipped", "false", 1),
         ):
             with self.subTest(results=results):
                 result = subprocess.run(
                     [self.workflow_bash(), "-c", textwrap.dedent(gate)],
-                    env=dict(os.environ, REQUIRED_RESULTS=results),
+                    env=dict(os.environ, REQUIRED_RESULTS=results, INCLUDE_IOS=enabled),
                     capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)
