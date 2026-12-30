@@ -1,0 +1,98 @@
+import "graphics3d.stasis";
+import "mesh3d.stasis";
+import "stdlib.stasis";
+
+// Slots are addressed by the caller's integer grid index. The cache owns
+// the tail of one scene's geometry, after all immutable game meshes.
+struct VoxelSlot3D {
+    mesh: Mesh3D;
+    capacity: i32;
+    dirty: bool;
+}
+
+struct VoxelCache3D<K: i32> {
+    slots: VoxelSlot3D[K];
+    base: i32;
+    changed: bool;
+    rebuilt: i32;
+}
+
+function reset_chunks(self: VoxelCache3D<K>, base: i32): void {
+    self.base = base;
+    self.changed = true;
+    self.rebuilt = 0;
+    for (let i: i32 = 0; i < K; i += 1) {
+        self.slots[i].mesh.first = base;
+        self.slots[i].mesh.count = 0;
+        self.slots[i].mesh.radius_squared = 0.0;
+        self.slots[i].capacity = 0;
+        self.slots[i].dirty = true;
+    }
+}
+
+// A shared face can change on either side of a seam. No diagonal joins.
+function dirty_chunk(self: VoxelCache3D<K>, id: i32, columns: i32, west: bool, east: bool, north: bool, south: bool): void {
+    if (id < 0 || id >= K || columns < 1 || columns > K) {
+        return;
+    }
+    self.slots[id].dirty = true;
+    if (west && id % columns > 0) {
+        self.slots[id - 1].dirty = true;
+    }
+    if (east && id % columns < columns - 1 && id + 1 < K) {
+        self.slots[id + 1].dirty = true;
+    }
+    if (north && id >= columns) {
+        self.slots[id - columns].dirty = true;
+    }
+    if (south && id < K - columns) {
+        self.slots[id + columns].dirty = true;
+    }
+}
+
+// Build beyond the live data so failure leaves the previous range intact.
+// Reuse an existing allocation if it fits. On exhaustion the caller can
+// reclaim abandoned ranges with reset_chunks and rebuild from the grid.
+function refresh_chunk(self: Scene3D<T, M, B>, slot: VoxelSlot3D, next: Mesh3D, builder: MeshBuilder3D, pose: Pose3D, chunk: VoxelChunk3D): bool {
+    if (self.pending || slot.mesh.first < 0 || slot.capacity < 0 || slot.mesh.first > self.vertex_count - slot.capacity) {
+        return false;
+    }
+    if (!slot.dirty) {
+        return true;
+    }
+    self.start_mesh(next);
+    if (!self.voxel_mesh(builder, next, pose, chunk)) {
+        return false;
+    }
+    if (next.count <= slot.capacity) {
+        let target: i32 = slot.mesh.first * 6;
+        let source: i32 = next.first * 6;
+        for (let i: i32 = 0; i < next.count * 6; i += 1) {
+            self.vertices[target + i] = self.vertices[source + i];
+        }
+        self.vertex_count = next.first;
+    } else {
+        slot.mesh.first = next.first;
+        slot.capacity = next.count;
+    }
+    slot.mesh.count = next.count;
+    slot.mesh.radius_squared = next.radius_squared;
+    slot.dirty = false;
+    return true;
+}
+
+// The D3D11 material pass recognizes exactly 100 complete turns. Other
+// backends retain the untextured base color and equivalent orientation.
+function draw_chunk(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32, detail_distance: f32): bool {
+    if (mesh.count == 0) {
+        return true;
+    }
+    let dx: f32 = x - self.frame[1];
+    let dy: f32 = y - self.frame[2];
+    let dz: f32 = z - self.frame[3];
+    let angle: f32 = 0.0;
+    if (detail_distance > 0.0 && dx * dx + dy * dy + dz * dz <= detail_distance * detail_distance) {
+        angle = 36000.0;
+    }
+    return self.draw_mesh(mesh, x, y, z, angle, 1.0);
+}

@@ -43,15 +43,24 @@ struct Face {
     float4 pos : SV_Position;
     float3 world : TEXCOORD0;
     float3 color : COLOR;
+    nointerpolation uint tile : TEXCOORD1;
 };
 Face meshVS(float3 pos:POSITION, float3 rgb:COLOR, float3 origin:ORIGIN,
             float angle:ANGLE, float size:SIZE) {
+    // A reserved whole-turn yaw opts in without changing the instance
+    // stride. The red channel contains 8 tint bits followed by 6 tile bits.
+    bool tiled = angle == 36000.0;
     float s,c;
-    sincos(radians(angle), s, c);
+    sincos(radians(tiled ? 0.0 : angle), s, c);
     Face o;
     o.world = origin + size*float3(pos.x*c-pos.z*s,pos.y,pos.x*s+pos.z*c);
     o.pos = project(o.world,0);
     o.color = rgb;
+    o.tile = 0;
+    if (tiled) {
+        o.tile = 1 + (uint)(frac(rgb.r * 256.0) * 64.0);
+        o.color.r = floor(rgb.r * 256.0) / 255.0;
+    }
     return o;
 }
 Face rotatedMeshVS(float3 pos:POSITION, float3 rgb:COLOR, float3 origin:ORIGIN,
@@ -62,12 +71,31 @@ Face rotatedMeshVS(float3 pos:POSITION, float3 rgb:COLOR, float3 origin:ORIGIN,
     pos.xy = float2(pos.x*c.y-pos.y*s.y, pos.x*s.y+pos.y*c.y);
     return meshVS(pos, rgb, origin, angle, size);
 }
+Texture2D<float4> tiles : register(t1);
+float3 voxelColor(Face i) {
+    // Use the dominant plane of each axis-aligned face. World-space
+    // projection repeats across greedy quads and aligns adjacent chunks.
+    float3 axis = abs(cross(ddx(i.world), ddy(i.world)));
+    bool cap = axis.y > max(axis.x, axis.z);
+    float2 uv = cap ? i.world.xz + 0.5 :
+        float2((axis.x > axis.z ? i.world.z : i.world.x) + 0.5, i.world.y);
+    uint tile = i.tile - 1 + (cap ? 64 : 0);
+    uint2 pixel = uint2(tile % 8, tile / 8) * 16 + uint2(frac(uv) * 16);
+    float4 sampleColor = tiles.Load(int3(pixel, 0));
+    // Fade subpixel patterns to the prelit base to avoid distant shimmer.
+    float2 footprint = max(abs(ddx(uv)), abs(ddy(uv)));
+    float detail = saturate(2.0 - 16.0 * max(footprint.x, footprint.y));
+    float3 color = i.color * sampleColor.rgb * (255.0 / 128.0) + sampleColor.a;
+    return lerp(i.color, color, detail);
+}
 float4 meshPS(Face i, bool front:SV_IsFrontFace):SV_Target {
-    if (prelit) return float4(i.color,1);
+    float3 color = i.color;
+    if (i.tile != 0) color = voxelColor(i);
+    if (prelit) return float4(color,1);
     // Screen y increases downwards. The rasterizer regards clockwise as front.
     float3 n = normalize(cross(ddx(i.world),ddy(i.world)));
     if (!front) n = -n;
-    return float4(i.color*(0.62+0.42*saturate(dot(n,float3(-0.48,0.84,0.25)))),1);
+    return float4(color*(0.62+0.42*saturate(dot(n,float3(-0.48,0.84,0.25)))),1);
 }
 struct Sprite {
     float4 pos : SV_Position;
@@ -270,16 +298,96 @@ struct GpuTimers {
     }
 };
 
+// RGB multiplies the baked face tint (128 is neutral). Alpha adds a
+// highlight. The lower bank contains the horizontal variants of each tile.
+struct TilePixel {
+    Uint8 r, g, b, light;
+};
+
+TilePixel tilePixel(unsigned id, int x, int y, bool cap) {
+    const TilePixel neutral{128, 128, 128, 0};
+    const TilePixel seam{102, 102, 102, 0};
+    const TilePixel bright{128, 128, 128, 16};
+    switch (id) {
+    case 0: // Turf
+        if (!cap && y < 11 + (x / 4) % 2)
+            return {162, 65, 129, 0};
+        return (x * 7 + y * 11) % 23 == 1 ? bright : neutral;
+    case 1: // Planks
+        if (y == 0 || y == 5 || y == 10)
+            return seam;
+        return y < 5 ? neutral : (y < 10 ? TilePixel{118, 118, 118, 0} : bright);
+    case 2: case 3: case 4: case 5: // Smooth colored blocks
+        if (cap)
+            return x == 0 || y == 0 ? TilePixel{121, 121, 121, 0} : neutral;
+        return y == 15 ? bright : neutral;
+    case 24: // Timber
+        if (cap)
+            return (x == 3 || x == 12 || y == 3 || y == 12) ? seam : neutral;
+        return (x % 5 == 1 && (x + y) % 7 != 0) ? seam : neutral;
+    case 32: case 33: // Masonry
+        if (y % 8 == 0 || x == (y < 8 ? 10 : 5))
+            return {82, 80, 90, 0};
+        return y < 8 ? (x < 10 ? bright : neutral) : (x < 5 ? neutral : bright);
+    case 34: // Faceted gem
+        if ((x == 10 && y >= 6 && y <= 12) || (y == 9 && x >= 8 && x <= 12))
+            return {128, 128, 128, 92};
+        if (cap || y > 13) return {128, 128, 128, 35};
+        return y < 2 ? seam : neutral;
+    case 35: // Glazed mosaic
+        if (x % 8 == 0 || y % 8 == 0) return {92, 92, 92, 116};
+        return (x / 8 == y / 8) ? bright : neutral;
+    case 36: // Stripes
+        if (!cap && (y * 5 / 16) % 2) return {36, 36, 36, 189};
+        return neutral;
+    case 37: // Framed panel
+        if (cap || y < 2 || y >= 14 || x < 2 || x >= 14)
+            return {56, 36, 48, 0};
+        return y == 2 || y == 13 ? TilePixel{128, 105, 56, 0} : bright;
+    default:
+        return neutral;
+    }
+}
+
 struct Pipeline {
     ID3D11Device *source;
     ComPtr<ID3D11DeviceContext1> context;
     ComPtr<ID3DDeviceContextState> sceneState;
     ComPtr<ID3D11RasterizerState> raster, cull;
     ComPtr<ID3D11Buffer> camera;
+    ComPtr<ID3D11ShaderResourceView> tiles;
     Program mesh, rotatedMesh, sprite;
     Stream meshes, billboards;
     std::unique_ptr<GpuTimers> timers;
     bool triedTimers = false;
+
+    bool prepareTiles(const StasisScene3D &s) {
+        if (tiles) return true;
+        int i = 0;
+        while (i < s.mesh_count && s.meshes[i * s.mesh_stride + 5] != 36000.0f)
+            ++i;
+        if (i == s.mesh_count) return true;
+        constexpr UINT width = 128, height = 256;
+        std::unique_ptr<TilePixel[]> pixels(new (std::nothrow) TilePixel[width * height]);
+        if (!pixels) return SDL_OutOfMemory();
+        for (UINT y = 0; y < height; ++y) {
+            for (UINT x = 0; x < width; ++x) {
+                const UINT tile = y / 16 * 8 + x / 16;
+                pixels[y * width + x] = tilePixel(tile % 64, x % 16, y % 16, tile >= 64);
+            }
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{pixels.get(), width * sizeof(TilePixel), 0};
+        ComPtr<ID3D11Texture2D> texture;
+        return !failed(source->CreateTexture2D(&desc, &data, &texture), "create material tiles") &&
+               !failed(source->CreateShaderResourceView(texture.Get(), nullptr, &tiles), "create material view");
+    }
 
     GpuTimers::Slot *profile(const StasisScene3D &s) {
         if (!triedTimers) {
@@ -545,7 +653,7 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
     // SDL can unload its driver before renderer-property cleanup. Keep COM state on the
     // target so the last reference is released while the D3D runtime is still loaded.
     auto *p = cached<Pipeline>(SDL_GetTextureProperties(s.target), pipelineKey, device);
-    if (!p)
+    if (!p || !p->prepareTiles(s))
         return false;
     auto *target = textureResource<Target>(s.target, targetKey);
     if (!target)
@@ -603,6 +711,8 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
     ctx->ClearDepthStencilView(target->depth.Get(), D3D11_CLEAR_DEPTH, 1, 0);
     if (s.mesh_count) {
         (stride == STASIS_ROTATED_MESH_WORDS ? p->rotatedMesh : p->mesh).bind(ctx);
+        if (p->tiles)
+            ctx->PSSetShaderResources(1, 1, p->tiles.GetAddressOf());
         ID3D11Buffer *buffers[] = {geometry->vertices.Get(), p->meshes.buffer.Get()};
         const UINT strides[] = {24, meshBytes}, offsets[] = {0, 0};
         ctx->IASetVertexBuffers(0, 2, buffers, strides, offsets);

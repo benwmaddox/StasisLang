@@ -1,0 +1,119 @@
+import "../../src/stdlib/batch3d.stasis";
+import "../../src/stdlib/graphics3d.stasis";
+import "../../src/stdlib/stdlib.stasis";
+
+global batch_scene: Scene3D<16, 5, 1>;
+global batch_camera: Camera3D;
+global batch_mesh: Mesh3D;
+global groups: MeshGroups3D<5>;
+global full_scene: Scene3D<4, 4096, 0>;
+global full_groups: MeshGroups3D<4096>;
+
+function start_batch(): void {
+    batch_camera.pixels_per_unit = 12.0;
+    batch_scene.vertex_count = 48;
+    batch_scene.begin_scene(batch_camera);
+}
+
+function submit_batch(first: i32, count: i32, x: f32): bool {
+    batch_mesh.first = first;
+    batch_mesh.count = count;
+    return batch_scene.draw_mesh(batch_mesh, x, x + 1.0, x + 2.0, x + 3.0, x + 4.0);
+}
+
+test `grouping resolves collisions and keeps stable ranges including different counts`(): bool {
+    start_batch();
+    // With five instances, vertex offsets 0 and 33 share a hash slot.
+    submit_batch(33, 3, 1.0);
+    submit_batch(0, 3, 2.0);
+    submit_batch(0, 6, 3.0);
+    submit_batch(33, 3, 4.0);
+    submit_batch(0, 3, 5.0);
+    if (!batch_scene.group_meshes(groups) || groups.count != 3 || batch_scene.meshes != 5 || batch_scene.triangles != 6) {
+        return false;
+    }
+    if (batch_scene.frame[0] != 3.0 || batch_scene.mesh_end() != 46 || batch_scene.frame[39] != 0.0 || batch_scene.frame[40] != 6.0) {
+        return false;
+    }
+    if (
+        batch_scene.frame[13] != 1.0
+        || batch_scene.frame[20] != 4.0
+        || batch_scene.frame[27] != 2.0
+        || batch_scene.frame[34] != 5.0
+        || batch_scene.frame[41] != 3.0
+    ) {
+        return false;
+    }
+    return batch_scene.group_meshes(groups) && groups.count == 3 && batch_scene.frame[24] == 8.0 && batch_scene.frame[45] == 7.0;
+}
+
+test `grouping an expanded rotation packet leaves the billboard tail in place`(): bool {
+    start_batch();
+    submit_batch(0, 3, 4.0);
+    submit_batch(3, 3, 5.0);
+    batch_mesh.first = 0;
+    batch_scene.draw_rotated_mesh(batch_mesh, 6.0, 7.0, 8.0, 19.0, 20.0, -21.0, 2.0);
+    // Guard both ends of a billboard record without a live graphics device.
+    batch_scene.billboards = 1;
+    batch_scene.frame[38] = 11.0;
+    batch_scene.frame[46] = 0.75;
+    if (!batch_scene.group_meshes(groups) || groups.count != 2 || batch_scene.frame[0] != 5.0 || batch_scene.mesh_end() != 38) {
+        return false;
+    }
+    if (
+        batch_scene.frame[22] != 6.0
+        || batch_scene.frame[25] != 20.0
+        || batch_scene.frame[27] != 19.0
+        || batch_scene.frame[28] != -21.0
+        || batch_scene.frame[31] != 5.0
+    ) {
+        return false;
+    }
+    return batch_scene.billboards == 1 && batch_scene.frame[38] == 11.0 && batch_scene.frame[46] == 0.75;
+}
+
+test `empty and singleton groups reset scratch while invalid packets reject grouping`(): bool {
+    start_batch();
+    if (!batch_scene.group_meshes(groups) || groups.count != 0) {
+        return false;
+    }
+    submit_batch(0, 3, 1.0);
+    if (!batch_scene.group_meshes(groups) || groups.count != 1) {
+        return false;
+    }
+    batch_scene.pending = false;
+    if (batch_scene.group_meshes(groups)) {
+        return false;
+    }
+    start_batch();
+    submit_batch(0, 3, 1.0);
+    submit_batch(3, 3, 2.0);
+    submit_batch(0, 3, 3.0);
+    submit_batch(0, 0, 4.0);
+    return batch_scene.failed && !batch_scene.group_meshes(groups) && batch_scene.frame[20] == 2.0 && batch_scene.frame[27] == 3.0;
+}
+
+test `full capacity interleaved instances retain all transforms in four runs`(): bool {
+    batch_camera.pixels_per_unit = 12.0;
+    full_scene.vertex_count = 12;
+    full_scene.begin_scene(batch_camera);
+    batch_mesh.count = 3;
+    for (let i: i32 = 0; i < 4096; i += 1) {
+        batch_mesh.first =(i % 4) * 3;
+        let x: f32 = i32_to_f32(i);
+        if (!full_scene.draw_mesh(batch_mesh, x, 0.0, 0.0, 0.0, 1.0)) {
+            return false;
+        }
+    }
+    if (!full_scene.group_meshes(full_groups) || full_groups.count != 4 || full_scene.meshes != 4096) {
+        return false;
+    }
+    for (let i: i32 = 0; i < 4096; i += 1) {
+        let base: i32 = 11 + i * 7;
+        let kind: i32 = i / 1024;
+        if (full_scene.frame[base] != i32_to_f32(kind * 3) || full_scene.frame[base + 2] != i32_to_f32((i % 1024) * 4 + kind)) {
+            return false;
+        }
+    }
+    return true;
+}
