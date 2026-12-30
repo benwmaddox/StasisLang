@@ -81,6 +81,28 @@ function refresh_chunk(self: Scene3D<T, M, B>, slot: VoxelSlot3D, next: Mesh3D, 
     return true;
 }
 
+// White unit cube with its origin at the center of the bottom face.
+function material_cube(self: Scene3D<T, M, B>, builder: MeshBuilder3D, mesh: Mesh3D, pose: Pose3D): bool {
+    pose.identity_pose();
+    pose.y = 0.5;
+    self.start_mesh(mesh);
+    let built: bool = self.box_mesh(builder, mesh, pose, 16777215, 1.0, 1.0, 1.0);
+    pose.y = 0.0;
+    return built;
+}
+
+// Reuse the extended instance layout for axis-aligned material draws.
+// A negative tile token distinguishes them from per-vertex chunk tiles.
+function draw_material_cube(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32, rgb: i32, material_id: i32): bool {
+    if (material_id < 0 || material_id > 63 || rgb < 0 || rgb > 16777215) {
+        self.failed = true;
+        return false;
+    }
+    let tile: f32 = i32_to_f32(-1 - material_id);
+    let tint: f32 = i32_to_f32(rgb);
+    return self.draw_rotated_mesh(mesh, x, y, z, tile, 36000.0, tint, 1.0);
+}
+
 // The D3D11 material pass recognizes exactly 100 complete turns. Other
 // backends retain the untextured base color and equivalent orientation.
 function draw_chunk(self: Scene3D<T, M, B>, mesh: Mesh3D, x: f32, y: f32, z: f32, detail_distance: f32): bool {

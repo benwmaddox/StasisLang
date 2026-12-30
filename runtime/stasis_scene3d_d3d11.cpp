@@ -65,6 +65,16 @@ Face meshVS(float3 pos:POSITION, float3 rgb:COLOR, float3 origin:ORIGIN,
 }
 Face rotatedMeshVS(float3 pos:POSITION, float3 rgb:COLOR, float3 origin:ORIGIN,
                    float angle:ANGLE, float size:SIZE, float2 pitchRoll:TILT) {
+    if (angle == 36000.0 && pitchRoll.x <= -1 && pitchRoll.x >= -64 &&
+        pitchRoll.y >= 0 && pitchRoll.y <= 16777215) {
+        uint tint = (uint)pitchRoll.y;
+        Face o;
+        o.world = origin + pos * size;
+        o.pos = project(o.world,0);
+        o.color = rgb * float3(tint >> 16, (tint >> 8) & 255, tint & 255) / 255.0;
+        o.tile = (uint)(-pitchRoll.x);
+        return o;
+    }
     float2 s,c;
     sincos(radians(pitchRoll), s, c);
     pos.yz = float2(pos.y*c.x-pos.z*s.x, pos.y*s.x+pos.z*c.x);
@@ -154,30 +164,62 @@ template <class T, class Source> T *cached(SDL_PropertiesID props, const char *k
 
 struct Stream {
     ComPtr<ID3D11Buffer> buffer;
-    UINT capacity = 0;
+    std::unique_ptr<Uint8[]> shadow;
+    UINT capacity = 0, initialized = 0;
+    UINT uploaded = 0, updates = 0;
 
-    bool write(ID3D11Device *device, ID3D11DeviceContext *ctx, const float *data, UINT bytes) {
-        if (!bytes)
+    bool write(ID3D11Device *device, ID3D11DeviceContext *ctx, const float *data, UINT count, UINT stride) {
+        uploaded = updates = 0;
+        const UINT bytes = count * stride;
+        const auto *src = reinterpret_cast<const Uint8 *>(data);
+        if (!bytes || (bytes <= initialized && std::memcmp(shadow.get(), src, bytes) == 0))
             return true;
         if (bytes > capacity) {
             D3D11_BUFFER_DESC desc{};
             desc.ByteWidth = 256;
             while (desc.ByteWidth < bytes)
                 desc.ByteWidth *= 2;
-            desc.Usage = D3D11_USAGE_DYNAMIC;
+            desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            std::unique_ptr<Uint8[]> nextShadow(new (std::nothrow) Uint8[desc.ByteWidth]);
+            if (!nextShadow)
+                return SDL_OutOfMemory();
             ComPtr<ID3D11Buffer> next;
             if (failed(device->CreateBuffer(&desc, nullptr, &next), "create instance stream"))
                 return false;
             buffer = next;
+            shadow.swap(nextShadow);
             capacity = desc.ByteWidth;
+            initialized = 0;
         }
-        D3D11_MAPPED_SUBRESOURCE dest{};
-        if (failed(ctx->Map(buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &dest), "map instance stream"))
-            return false;
-        std::memcpy(dest.pData, data, bytes);
-        ctx->Unmap(buffer.Get(), 0);
+
+        // Byte offsets remain valid when switching between normal and rotated
+        // records. Shrinking the draw count leaves the hidden tail intact.
+        const UINT known = (initialized < bytes ? initialized : bytes) / stride * stride;
+        struct Range { UINT start, end; };
+        Range ranges[4];
+        UINT runs = 0;
+        for (UINT i = 0; i < bytes; i += stride) {
+            if (i < known && std::memcmp(shadow.get() + i, src + i, stride) == 0)
+                continue;
+            // Keep isolated edits local but bound driver calls for scattered
+            // animation. The final range absorbs any additional dirty runs.
+            if (!runs || (runs < 4 && i != ranges[runs - 1].end))
+                ranges[runs++].start = i;
+            ranges[runs - 1].end = i < known ? i + stride : bytes;
+            if (i >= known)
+                break;
+        }
+        for (UINT j = 0; j < runs; ++j) {
+            const auto &r = ranges[j];
+            const D3D11_BOX box{r.start, 0, 0, r.end, 1, 1};
+            ctx->UpdateSubresource(buffer.Get(), 0, &box, src + r.start, 0, 0);
+            std::memcpy(shadow.get() + r.start, src + r.start, r.end - r.start);
+            uploaded += r.end - r.start;
+        }
+        updates = runs;
+        if (bytes > initialized)
+            initialized = bytes;
         return true;
     }
 };
@@ -358,6 +400,8 @@ struct Pipeline {
     ComPtr<ID3D11ShaderResourceView> tiles;
     Program mesh, rotatedMesh, sprite;
     Stream meshes, billboards;
+    // first/count drive CPU draw ranges only. Keep them off the GPU.
+    float transforms[4096 * (STASIS_ROTATED_MESH_WORDS - 2)];
     std::unique_ptr<GpuTimers> timers;
     bool triedTimers = false;
 
@@ -436,10 +480,10 @@ struct Pipeline {
         const D3D11_INPUT_ELEMENT_DESC meshInputs[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"ORIGIN", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 8, D3D11_INPUT_PER_INSTANCE_DATA, 1},
-            {"ANGLE", 0, DXGI_FORMAT_R32_FLOAT, 1, 20, D3D11_INPUT_PER_INSTANCE_DATA, 1},
-            {"SIZE", 0, DXGI_FORMAT_R32_FLOAT, 1, 24, D3D11_INPUT_PER_INSTANCE_DATA, 1},
-            {"TILT", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 28, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
+            {"ORIGIN", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"ANGLE", 0, DXGI_FORMAT_R32_FLOAT, 1, 12, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"SIZE", 0, DXGI_FORMAT_R32_FLOAT, 1, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"TILT", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 20, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
         const D3D11_INPUT_ELEMENT_DESC spriteInputs[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
             {"SIZE", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_INSTANCE_DATA, 1},
@@ -673,10 +717,17 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
         return false;
     auto *ctx = p->context.Get();
     const int stride = s.mesh_stride;
-    const UINT meshBytes = UINT(stride * sizeof(float));
-    if (!p->meshes.write(device, ctx, s.meshes, s.mesh_count * meshBytes) ||
-        !p->billboards.write(device, ctx, s.billboards, s.billboard_count * 9 * sizeof(float)))
+    const UINT meshBytes = UINT((stride - 2) * sizeof(float));
+    for (int i = 0; i < s.mesh_count; ++i)
+        std::memcpy(p->transforms + i * (stride - 2), s.meshes + i * stride + 2, meshBytes);
+    constexpr UINT billboardBytes = 9 * sizeof(float);
+    if (!p->meshes.write(device, ctx, p->transforms, s.mesh_count, meshBytes) ||
+        !p->billboards.write(device, ctx, s.billboards, s.billboard_count, billboardBytes))
         return false;
+    static const bool traceUploads = SDL_GetHintBoolean("STASIS_SCENE3D_UPLOAD_TRACE", false);
+    if (traceUploads)
+        SDL_Log("scene3d_upload %u %u %u", s.mesh_count * meshBytes + s.billboard_count * billboardBytes,
+                p->meshes.uploaded + p->billboards.uploaded, p->meshes.updates + p->billboards.updates);
 
     const float *c = s.camera;
     const float yaw = c[3] * radians, elevation = c[4] * radians;
@@ -755,7 +806,7 @@ extern "C" bool stasis_scene3d_render(const StasisScene3D *input) {
     ctx->ClearState();
     ctx->SwapDeviceContextState(saved.Get(), nullptr);
     if (s.stats) {
-        s.stats[2] += float(s.mesh_count * meshBytes + s.billboard_count * 36);
+        s.stats[2] += float(p->meshes.uploaded + p->billboards.uploaded);
         s.stats[3] = float(draws);
     }
     return true;

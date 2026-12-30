@@ -2,7 +2,10 @@ import "../../src/stdlib/voxel_cache3d.stasis";
 import "../../src/stdlib/graphics3d.stasis";
 import "../../src/stdlib/mesh3d.stasis";
 import "../../src/stdlib/math.stasis";
+import "../../src/stdlib/batch3d.stasis";
 
+global cube_groups: MeshGroups3D<4>;
+global unit_block: Mesh3D;
 global chunks: VoxelCache3D<9>;
 global cube: VoxelChunk3D;
 global stage: Scene3D<64, 4, 0>;
@@ -10,6 +13,26 @@ global draft_mesh: Mesh3D;
 global paint_cube: MeshBuilder3D;
 global origin_cube: Pose3D;
 global voxel_camera: Camera3D;
+
+test `two tints and tile extremes group around a regular mesh without losing instance data`(): bool {
+    start_cubes();
+    if (
+        !stage.material_cube(paint_cube, unit_block, origin_cube)
+        || unit_block.count != 36
+        || !stage.refresh_chunk(chunks.slots[0], draft_mesh, paint_cube, origin_cube, cube)
+    ) {
+        return false;
+    }
+    voxel_camera.pixels_per_unit = 10.0;
+    stage.begin_scene(voxel_camera);
+    stage.draw_material_cube(unit_block, 0.0, 0.0, 0.0, 16777215, 0);
+    stage.draw_mesh(chunks.slots[0].mesh, 1.0, 0.0, 0.0, 35.0, 1.0);
+    stage.draw_material_cube(unit_block, 2.0, 0.0, 0.0, 0, 63);
+    let ok: bool = stage.group_meshes(cube_groups) && cube_groups.count == 2 && stage.meshes == 3 && stage.frame[0] == 5.0 && stage.frame[16] == 36000.0 && stage.frame[18] == -1.0 && stage.frame[19] == 16777215.0 && stage.frame[22] == 2.0 && stage.frame[27] == -64.0 && stage.frame[28] == 0.0 && stage.frame[34] == 35.0;
+    ok = ok && !stage.draw_material_cube(unit_block, 0.0, 0.0, 0.0, 0, 64) && stage.failed && stage.meshes == 3;
+    stage.pending = false;
+    return ok;
+}
 
 function start_cubes(): void {
     stage.clear_meshes();

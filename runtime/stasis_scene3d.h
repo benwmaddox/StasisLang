@@ -24,7 +24,12 @@ typedef struct StasisScene3D {
     const float *vertices; // xyz rgb, linear 0..1, CCW outward, Y up
     int vertex_count, upload; // reuse resident buffer if upload == 0
     const float *camera; // center x,y,z, yaw degrees, elevation degrees, pixels per unit
-    const float *meshes; // first, count, x,y,z, yaw, uniform scale; v5 adds pitch, roll
+    // first, count, x,y,z, yaw, uniform scale; v5 adds pitch, roll.
+    // Reserved yaw 36000 selects voxel tiles. In v5, pitch -1..-64
+    // encodes -(tile+1) and roll holds an exact unsigned RGB24 tint.
+    // These cube instances are axis-aligned. Other tiled draws carry
+    // their material per vertex and have zero pitch and roll.
+    const float *meshes;
     int mesh_stride; // floats per instance, fixed for a given frame
     const float *billboards; // foot x,y,z, width,height, u0,v0,u1,v1 relative to sprite
     int mesh_count, billboard_count;

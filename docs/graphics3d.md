@@ -481,6 +481,25 @@ RGB-only geometry. The instance layout is unchanged. D3D11 reserves exact
 yaw 36000 degrees for tiled draws and decodes six material bits below
 the eight red tint bits. Normalize ordinary yaw before submission.
 
+For sparse blocks build one shared white unit cube with
+`scene.material_cube(builder, cube, scratchPose)`. Its origin is the center
+of its bottom face. Submit each block with
+`scene.draw_material_cube(cube, x, y, z, rgb, tile)`. Any combination of
+24-bit RGB colors and tile IDs 0 through 63 can share one draw after
+grouping. The extended v5 record uses the reserved yaw 36000 and stores
+`-(tile + 1)` and RGB in the two tilt words. The cube stays axis-aligned.
+D3D11 samples the same atlas as the merged surfaces. The other rendering
+paths use the base tint.
+
+D3D11 keeps mesh and billboard instance buffers across frames. It strips
+the two CPU draw-range fields from mesh records, compares the remaining
+data with a CPU copy, and updates at most four ranges per stream. The
+fourth range can include unchanged records between edits. Identical
+instance data requires no upload. Visibility or ordering changes can
+still shift many records. `uploaded_bytes` counts actual transfers.
+Set `STASIS_SCENE3D_UPLOAD_TRACE=1` to log submitted bytes, uploaded
+bytes and update count for the two streams combined.
+
 For opaque scenes, `batch3d.stasis` provides `scene.group_meshes(scratch)`
 with `MeshGroups3D<M>` scratch matching the scene capacity. Call once
 before closing the view. This changes mesh order, so avoid it for draws
