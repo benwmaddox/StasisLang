@@ -1,0 +1,88 @@
+import "graphics3d.stasis";
+import "stdlib.stasis";
+
+// Caller-owned, reusable scratch sized to the scene's mesh capacity.
+// The hash table stays below half full. Only active entries are cleared.
+struct MeshGroups3D<N: i32> {
+    slots: i32[N * 2 + 1];
+    first_word: i32[N];
+    offsets: i32[N];
+    group: i32[N];
+    records: f32[N * 9];
+    count: i32;
+}
+
+// Opt in for opaque, order-independent meshes just before end_view/end_scene.
+// Emit one consecutive run per (first, count), preserving first-seen group
+// order and instance order within each group. Billboards stay untouched.
+// Returns false for a closed or failed packet, leaving the view untouched.
+function group_meshes(self: Scene3D<T, M, B>, scratch: MeshGroups3D<M>): bool {
+    scratch.count = 0;
+    if (!self.pending || self.failed || self.meshes > M) {
+        return false;
+    }
+    if (self.meshes < 2) {
+        scratch.count = self.meshes;
+        return true;
+    }
+    let stride: i32 = 7;
+    if (self.frame[0] == 5.0) {
+        stride = 9;
+    }
+    let size: i32 = self.meshes * 2 + 1;
+    for (let i: i32 = 0; i < size; i += 1) {
+        scratch.slots[i] = -1;
+    }
+    let runs: i32 = 0;
+    let group: i32 = -1;
+    for (let i: i32 = 0; i < self.meshes; i += 1) {
+        let src: i32 = 11 + i * stride;
+        let first: f32 = self.frame[src];
+        let count: f32 = self.frame[src + 1];
+        if (i == 0 || first != self.frame[src - stride] || count != self.frame[src - stride + 1]) {
+            runs += 1;
+            let slot: i32 =(f32_to_i32(first) / 3 + f32_to_i32(count) * 31) % size;
+            group = scratch.slots[slot];
+            let found: bool = false;
+            for (let probe: i32 = 0; group >= 0 && !found && probe < size; probe += 1) {
+                let key: i32 = scratch.first_word[group];
+                found = self.frame[key] == first && self.frame[key + 1] == count;
+                if (!found) {
+                    slot =(slot + 1) % size;
+                    group = scratch.slots[slot];
+                }
+            }
+            if (group < 0) {
+                group = scratch.count;
+                scratch.count += 1;
+                scratch.slots[slot] = group;
+                scratch.first_word[group] = src;
+                scratch.offsets[group] = 0;
+            }
+        }
+        scratch.group[i] = group;
+        scratch.offsets[group] += stride;
+    }
+    if (runs == scratch.count) {
+        return true;
+    }
+    let words: i32 = 0;
+    for (let i: i32 = 0; i < scratch.count; i += 1) {
+        let length: i32 = scratch.offsets[i];
+        scratch.offsets[i] = words;
+        words += length;
+    }
+    for (let i: i32 = 0; i < self.meshes; i += 1) {
+        let src: i32 = 11 + i * stride;
+        let id: i32 = scratch.group[i];
+        let dst: i32 = scratch.offsets[id];
+        for (let j: i32 = 0; j < stride; j += 1) {
+            scratch.records[dst + j] = self.frame[src + j];
+        }
+        scratch.offsets[id] += stride;
+    }
+    for (let i: i32 = 0; i < words; i += 1) {
+        self.frame[11 + i] = scratch.records[i];
+    }
+    return true;
+}

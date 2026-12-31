@@ -4086,6 +4086,14 @@
             vec4 transform = vec4(poses[base+1].z, poses[base+2]);` : ""}
             vec3 p = pos;
             ${rotated ? `
+            if (transform.x == 36000.0 && transform.z <= -1.0 && transform.z >= -64.0 &&
+                transform.w >= 0.0 && transform.w <= 16777215.0) {
+              highp uint tint = uint(transform.w);
+              color = rgb * vec3(tint >> 16u, (tint >> 8u) & 255u, tint & 255u) / 255.0;
+              world = translate + transform.y * p;
+              gl_Position = project(world,vec2(0),0.0);
+              return;
+            }
             vec2 angles = radians(transform.zw);
             vec2 co = cos(angles), si = sin(angles);
             p.yz = vec2(co.x*p.y-si.x*p.z, si.x*p.y+co.x*p.z);

@@ -46,6 +46,12 @@ vertex Face meshVS(uint vid [[vertex_id]], uint iid [[instance_id]],
     device const float *m = records + uint(cam.units.z)*iid;
     float3 p = float3(v[0],v[1],v[2]);
     if (cam.units.z == 9.0) {
+        if (m[5] == 36000 && m[7] <= -1 && m[7] >= -64 && m[8] >= 0 && m[8] <= 16777215) {
+            uint tint = uint(m[8]);
+            float3 rgb = float3(tint >> 16, (tint >> 8) & 255u, tint & 255u) / 255.0;
+            float3 world = p*m[6] + float3(m[2],m[3],m[4]);
+            return {projectPoint(world,0.0,cam),world,float3(v[3],v[4],v[5])*rgb};
+        }
         p.yz = rotatePair(p.yz,m[7]);
         p.xy = rotatePair(p.xy,m[8]);
     }

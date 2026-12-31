@@ -158,3 +158,44 @@ test `a child inherits the local axis and scale at the south pole`(): bool {
     solids_child.child_pose(solids_pose, 0.0, 1.0, 0.0);
     return solids_child.y == -5.0 && solids_child.scale == 2.0 && !solids_pose.align_up(0.0, 0.0, 0.0);
 }
+
+global voxels: VoxelChunk3D;
+
+test `a solid chunk merges to six quads with scaled extents`(): bool {
+    reset_solids();
+    if (!voxels.reset_chunk(16, 2, 3)) {
+        return false;
+    }
+    voxels.unit[1] = 0.5;
+    for (let x: i32 = 0; x < 16; x += 1) {
+        for (let y: i32 = 0; y < 2; y += 1) {
+            for (let z: i32 = 0; z < 3; z += 1) {
+                voxels.set_voxel(x, y, z, 0);
+            }
+        }
+    }
+    return solids_scene.voxel_mesh(solids_builder, solids_mesh, solids_pose, voxels) && solids_mesh.count == 36 && solids_mesh.radius_squared == 266.0;
+}
+
+test `different materials hide shared faces and the border only occludes`(): bool {
+    reset_solids();
+    voxels.reset_chunk(2, 1, 1);
+    voxels.set_voxel(0, 0, 0, 0);
+    voxels.set_voxel(1, 0, 0, 16777215);
+    voxels.set_voxel(-1, 0, 0, 1);
+    if (!solids_scene.voxel_mesh(solids_builder, solids_mesh, solids_pose, voxels) || solids_mesh.count != 54) {
+        return false;
+    }
+    voxels.reset_chunk(1, 1, 1);
+    return !voxels.set_voxel(2, 0, 0, 0) && !voxels.reset_chunk(17, 1, 1) && solids_scene.voxel_mesh(solids_builder, solids_mesh, solids_pose, voxels) && solids_mesh.count == 54;
+}
+
+test `a chunk that cannot fit leaves prior geometry intact`(): bool {
+    reset_solids();
+    solids_scene.box_mesh(solids_builder, solids_mesh, solids_pose, 1, 1.0, 1.0, 1.0);
+    voxels.reset_chunk(10, 1, 1);
+    for (let i: i32 = 0; i < 10; i += 2) {
+        voxels.set_voxel(i, 0, 0, 1);
+    }
+    return !solids_scene.voxel_mesh(solids_builder, solids_mesh, solids_pose, voxels) && solids_scene.vertex_count == 36 && solids_mesh.count == 36 && solids_mesh.radius_squared == 0.75;
+}

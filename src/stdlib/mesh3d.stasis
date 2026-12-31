@@ -412,3 +412,195 @@ function torus(
     let kind: Solid3D = Solid3D.Torus;
     return self.build_solid(builder, mesh, pose, kind, rgb, radius, radius, radius, tube / radius, sides, bands);
 }
+
+// Reusable scratch for one chunk, including a one-cell neighbor border.
+// Zero is air. Store RGB + 1 so opaque black remains distinct from air.
+struct VoxelChunk3D {
+    cells: i32[5832];
+    mask: i32[256];
+    size: i32[3];
+    step: i32[3];
+    unit: f32[3];
+    textured: bool;
+}
+
+function reset_chunk(self: VoxelChunk3D, width: i32, height: i32, depth: i32): bool {
+    if (width < 1 || width > 16 || height < 1 || height > 16 || depth < 1 || depth > 16) {
+        return false;
+    }
+    self.textured = false;
+    self.size[0] = width;
+    self.size[1] = height;
+    self.size[2] = depth;
+    self.step[0] = 1;
+    self.step[1] = width + 2;
+    self.step[2] =(width + 2) *(height + 2);
+    for (let a: i32 = 0; a < 3; a += 1) {
+        self.unit[a] = 1.0;
+    }
+    for (let i: i32 = 0; i < self.step[2] *(depth + 2); i += 1) {
+        self.cells[i] = 0;
+    }
+    return true;
+}
+
+// Coordinates -1 and size describe adjacent chunks. RGB -1 clears a cell.
+function set_voxel(self: VoxelChunk3D, x: i32, y: i32, z: i32, rgb: i32): bool {
+    if (
+        self.step[0] != 1
+        || x < -1
+        || x > self.size[0]
+        || y < -1
+        || y > self.size[1]
+        || z < -1
+        || z > self.size[2]
+        || rgb < -1
+        || rgb > 16777215
+    ) {
+        return false;
+    }
+    self.cells[x + 1 +(y + 1) * self.step[1] +(z + 1) * self.step[2]] = rgb + 1;
+    return true;
+}
+
+// Keep material identity in the merge key, even for equal base colors.
+// The RGB fallback allows the same geometry to be drawn without textures.
+function set_material_voxel(self: VoxelChunk3D, x: i32, y: i32, z: i32, rgb: i32, material_id: i32): bool {
+    if (material_id < 0 || material_id > 63 || rgb < 0 || !self.set_voxel(x, y, z, rgb)) {
+        return false;
+    }
+    let offset: i32 = x + 1 +(y + 1) * self.step[1] +(z + 1) * self.step[2];
+    self.cells[offset] += material_id * 16777216;
+    self.textured = true;
+    return true;
+}
+
+function @internal voxel_plane(
+    self: Scene3D<T,
+    M,
+    B>,
+    builder: MeshBuilder3D,
+    mesh: Mesh3D,
+    pose: Pose3D,
+    chunk: VoxelChunk3D,
+    face: i32,
+    layer: i32
+): bool {
+    let a: i32 = face / 2;
+    let b: i32 =(a + 1) % 3;
+    let c: i32 =(a + 2) % 3;
+    let w: i32 = chunk.size[b];
+    let h: i32 = chunk.size[c];
+    let delta: i32 = chunk.step[a];
+    let plane: f32 = i32_to_f32(layer + 1) * chunk.unit[a];
+    let sign: f32 = 1.0;
+    if (face % 2 == 1) {
+        delta = -delta;
+        sign = -1.0;
+        plane = i32_to_f32(layer) * chunk.unit[a];
+    }
+    let base: i32 = 1 + chunk.step[1] + chunk.step[2] + layer * chunk.step[a];
+    for (let row: i32 = 0; row < h; row += 1) {
+        for (let col: i32 = 0; col < w; col += 1) {
+            let idx: i32 = base + row * chunk.step[c] + col * chunk.step[b];
+            let color: i32 = chunk.cells[idx];
+            if (chunk.cells[idx + delta] != 0) {
+                color = 0;
+            }
+            chunk.mask[row * w + col] = color;
+        }
+    }
+    // Grow a run across the row, then absorb complete matching rows.
+    for (let n: i32 = 0; n < w * h; n += 1) {
+        let key: i32 = chunk.mask[n];
+        if (key != 0) {
+            if (!self.prepare_solid(builder, mesh, pose, (key - 1) % 16777216, 2)) {
+                return false;
+            }
+            let x: i32 = n % w;
+            let y: i32 = n / w;
+            let dx: i32 = 1;
+            for (let run: i32 = 1; run < w - x && chunk.mask[n + run] == key; run += 1) {
+                dx += 1;
+            }
+            let dy: i32 = 0;
+            let match_row: bool = true;
+            for (let line: i32 = y; line < h && match_row; line += 1) {
+                let start: i32 = n + dy * w;
+                for (let j: i32 = 0; j < dx; j += 1) {
+                    if (chunk.mask[start + j] != key) {
+                        match_row = false;
+                    }
+                }
+                if (match_row) {
+                    for (let k: i32 = 0; k < dx; k += 1) {
+                        chunk.mask[start + k] = 0;
+                    }
+                    dy += 1;
+                }
+            }
+            for (let i: i32 = 0; i < 4; i += 1) {
+                let u: f32 = i32_to_f32(x) * chunk.unit[b];
+                let v: f32 = i32_to_f32(y) * chunk.unit[c];
+                if ((i == 1 || i == 2) !=(sign < 0.0)) {
+                    u = i32_to_f32(x + dx) * chunk.unit[b];
+                }
+                if (i >= 2) {
+                    v = i32_to_f32(y + dy) * chunk.unit[c];
+                }
+                if (a == 0) {
+                    builder.light_vertex(builder.ring[i], pose, plane, u, v, sign, 0.0, 0.0);
+                } else if (a == 1) {
+                    builder.light_vertex(builder.ring[i], pose, v, plane, u, 0.0, sign, 0.0);
+                } else {
+                    builder.light_vertex(builder.ring[i], pose, u, v, plane, 0.0, 0.0, sign);
+                }
+                if (chunk.textured) {
+                    let tile: f32 = i32_to_f32((key - 1) / 16777216);
+                    builder.ring[i].r =(math_floor(builder.ring[i].r * 255.0) + tile / 64.0) / 256.0;
+                }
+            }
+            if (
+                !self.color_triangle(mesh, builder.ring[0], builder.ring[1], builder.ring[2])
+                || !self.color_triangle(mesh, builder.ring[0], builder.ring[2], builder.ring[3])
+            ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Append atomically. The pose locates the minimum corner of cell (0,0,0).
+function voxel_mesh(self: Scene3D<T, M, B>, builder: MeshBuilder3D, mesh: Mesh3D, pose: Pose3D, chunk: VoxelChunk3D): bool {
+    if (
+        self.pending
+        || pose.scale <= 0.0
+        || mesh.first + mesh.count != self.vertex_count
+        || chunk.step[0] != 1
+        || chunk.step[1] != chunk.size[0] + 2
+        || chunk.step[2] != chunk.step[1] *(chunk.size[1] + 2)
+    ) {
+        return false;
+    }
+    for (let axis: i32 = 0; axis < 3; axis += 1) {
+        if (chunk.size[axis] < 1 || chunk.size[axis] > 16 || chunk.unit[axis] <= 0.0) {
+            return false;
+        }
+    }
+    let count: i32 = mesh.count;
+    let radius: f32 = mesh.radius_squared;
+    let dirty: bool = self.dirty;
+    for (let face: i32 = 0; face < 6; face += 1) {
+        for (let layer: i32 = 0; layer < chunk.size[face / 2]; layer += 1) {
+            if (!self.voxel_plane(builder, mesh, pose, chunk, face, layer)) {
+                mesh.count = count;
+                mesh.radius_squared = radius;
+                self.vertex_count = mesh.first + count;
+                self.dirty = dirty;
+                return false;
+            }
+        }
+    }
+    return true;
+}

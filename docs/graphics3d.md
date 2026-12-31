@@ -425,6 +425,89 @@ mode. `prelit` skips the usual per-face light and interpolates RGB directly
 on WebGL, D3D11 and GLES. The v3 view trailer uses bit 8 without changing
 record sizes. Rebuild with matching stdlib and runtime before enabling it.
 
+## Voxel terrain
+
+Use `VoxelChunk3D` from `mesh3d.stasis` to append opaque blocks to a
+prelit mesh. Reuse one scratch chunk across the world. Each dimension is
+1 to 16 cells. A reset clears the cells and restores unit spacing.
+
+```stasis
+global chunk: VoxelChunk3D;
+
+function build_step(): bool {
+    garden.start_mesh(island);
+    ground.identity_pose();
+    chunk.reset_chunk(2, 1, 1);
+    chunk.unit[1] = 0.5;
+    chunk.set_voxel(0, 0, 0, 16755200);
+    chunk.set_voxel(1, 0, 0, 16755200);
+    return garden.voxel_mesh(tools3d, island, ground, chunk);
+}
+```
+
+This uses the scene, mesh, builder and pose declared above. The pose locates
+the minimum corner. Cell coordinates start at zero. Use RGB 0 through
+16777215 for solids and -1 for air. Supply neighbors at -1 and at the
+dimension itself to hide shared faces along chunk boundaries. These border
+cells never emit geometry. Refresh both chunks when a boundary changes.
+
+The builder skips interior faces and greedily merges same-color rectangles
+on each exposed plane. The two cells above produce 12 triangles. An empty
+chunk succeeds without adding vertices. Skip drawing zero-length meshes.
+If capacity runs out, the previous mesh range and bounds remain usable.
+Build before publishing a mesh asset and republish after changing geometry.
+
+### Updating and drawing a voxel world
+
+Import `voxel_cache3d.stasis` and keep a `VoxelCache3D<K>` with one slot
+per grid region. After building fixed meshes, call
+`cache.reset_chunks(scene.vertex_count)`. Use the row-major region index
+with `cache.dirty_chunk(id, columns, west, east, north, south)`. The flags
+describe which boundaries the edit touches. Supply current border cells
+when remeshing each dirty slot with
+`scene.refresh_chunk(cache.slots[id], scratchMesh, builder, pose, chunk)`.
+Publish once after the batch. The cache needs scratch space at the end of
+the vertex array for one replacement mesh. If growth exhausts that space,
+rewind the scene to the saved base, reset and rebuild all slots before
+publishing. Keep game data separate so this rebuild is lossless.
+
+For patterned blocks use `set_material_voxel(x,y,z,rgb,material_id)` with
+IDs 0 through 63. Materials participate in face merging. Draw these meshes
+with `scene.draw_chunk(mesh,x,y,z,detail_distance)`. The distance is from
+the camera target to the chunk origin. Windows D3D11 repeats a 16-pixel
+tile per world unit and fades fine detail as it shrinks on screen. Distant
+chunks and other renderers use the base tint. Use plain `draw_mesh` for
+RGB-only geometry. The instance layout is unchanged. D3D11 reserves exact
+yaw 36000 degrees for tiled draws and decodes six material bits below
+the eight red tint bits. Normalize ordinary yaw before submission.
+
+For sparse blocks build one shared white unit cube with
+`scene.material_cube(builder, cube, scratchPose)`. Its origin is the center
+of its bottom face. Submit each block with
+`scene.draw_material_cube(cube, x, y, z, rgb, tile)`. Any combination of
+24-bit RGB colors and tile IDs 0 through 63 can share one draw after
+grouping. The extended v5 record uses the reserved yaw 36000 and stores
+`-(tile + 1)` and RGB in the two tilt words. The cube stays axis-aligned.
+D3D11 samples the same atlas as the merged surfaces. The other rendering
+paths use the base tint.
+
+D3D11 keeps mesh and billboard instance buffers across frames. It strips
+the two CPU draw-range fields from mesh records, compares the remaining
+data with a CPU copy, and updates at most four ranges per stream. The
+fourth range can include unchanged records between edits. Identical
+instance data requires no upload. Visibility or ordering changes can
+still shift many records. `uploaded_bytes` counts actual transfers.
+Set `STASIS_SCENE3D_UPLOAD_TRACE=1` to log submitted bytes, uploaded
+bytes and update count for the two streams combined.
+
+For opaque scenes, `batch3d.stasis` provides `scene.group_meshes(scratch)`
+with `MeshGroups3D<M>` scratch matching the scene capacity. Call once
+before closing the view. This changes mesh order, so avoid it for draws
+where submission order determines visibility. To reject hidden regions,
+import `occlusion3d.stasis`, call `begin_occlusion(camera)` each frame,
+and register solid boxes with `add_occluder`. Test enclosing bounds with
+`occluded`. Never register a hollow building or a cutaway as a solid box.
+
 ## How a scene fits into a frame
 
 A cached scene owns its storage and a `Sprite` named `image`. Draw the image

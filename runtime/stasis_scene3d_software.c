@@ -166,9 +166,12 @@ static int clip_near(const Vertex in[3], Vertex out[4]) {
 
 static void draw_mesh(CpuScene *out, const Camera *cam, const StasisScene3D *s,
                       const float *vertices, const float *m) {
-    Rotation yaw = rotation(m[5]);
-    Rotation pitch = rotation(s->mesh_stride == 9 ? m[7] : 0);
-    Rotation roll = rotation(s->mesh_stride == 9 ? m[8] : 0);
+    const bool cube = s->mesh_stride == 9 && m[5] == 36000 && m[7] <= -1 &&
+                      m[7] >= -64 && m[8] >= 0 && m[8] <= 16777215;
+    const unsigned tint = cube ? (unsigned)m[8] : 0;
+    Rotation yaw = rotation(cube ? 0 : m[5]);
+    Rotation pitch = rotation(s->mesh_stride == 9 && !cube ? m[7] : 0);
+    Rotation roll = rotation(s->mesh_stride == 9 && !cube ? m[8] : 0);
     const float *src = vertices + 6*(int)m[0];
     for (int i = 0; i < (int)m[1]; i += 3) {
         Vertex face[3];
@@ -184,6 +187,11 @@ static void draw_mesh(CpuScene *out, const Camera *cam, const StasisScene3D *s,
             world[j] = p;
             face[j] = project(cam, p, 0);
             memcpy(face[j].rgb, src+3, sizeof(face[j].rgb));
+            if (cube) {
+                face[j].rgb[0] *= (tint >> 16) / 255.0f;
+                face[j].rgb[1] *= ((tint >> 8) & 255) / 255.0f;
+                face[j].rgb[2] *= (tint & 255) / 255.0f;
+            }
         }
         float light = s->prelit ? 1 : face_light(world[0],world[1],world[2]);
         Vertex clipped[4], *v = face;

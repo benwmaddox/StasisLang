@@ -1,0 +1,110 @@
+import "../../src/stdlib/graphics3d.stasis";
+import "../../src/stdlib/occlusion3d.stasis";
+
+global blocker_view: Occlusion3D;
+global blocker_camera: Camera3D;
+
+function occlusion_camera(yaw: f32, elevation: f32): void {
+    blocker_camera.x = 0.0;
+    blocker_camera.y = 0.0;
+    blocker_camera.z = 0.0;
+    blocker_camera.distance = 10.0;
+    blocker_camera.yaw = yaw;
+    blocker_camera.elevation = elevation;
+    blocker_view.begin_occlusion(blocker_camera);
+}
+
+test `a box wholly behind an opaque face is hidden but its exposed edges are visible`(): bool {
+    occlusion_camera(0.0, 0.0);
+    if (!blocker_view.add_occluder(-1.0, -1.0, 4.0, 1.0, 1.0, 6.0)) {
+        return false;
+    }
+    return blocker_view.occluded(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0) && !blocker_view.occluded(-1.0, -1.0, 1.0, 2.0, 1.0, 2.0) && !blocker_view.occluded(
+        -1.0,
+        -2.1,
+        1.0,
+        1.0,
+        1.0,
+        2.0
+    ) && !blocker_view.occluded(-0.1, -0.1, 2.0, 0.1, 0.1, 4.0) && !blocker_view.occluded(-0.1, -0.1, 6.5, 0.1, 0.1, 8.0);
+}
+
+test `an offset face tests both depth extrema and never joins separate blockers across a gap`(): bool {
+    occlusion_camera(0.0, 0.0);
+    blocker_view.add_occluder(1.0, -2.0, 4.0, 3.0, 2.0, 6.0);
+    blocker_view.add_occluder(-3.0, -2.0, 4.0, -1.0, 2.0, 6.0);
+    return blocker_view.occluded(3.2, -1.0, -2.0, 4.0, 1.0, 1.0) && !blocker_view.occluded(2.5, -1.0, -2.0, 4.0, 1.0, 1.0) && !blocker_view.occluded(
+        -4.0,
+        -1.0,
+        -2.0,
+        4.0,
+        1.0,
+        1.0
+    );
+}
+
+test `rotated views clear prior blockers and support a translated eye`(): bool {
+    occlusion_camera(90.0, 0.0);
+    if (!blocker_view.add_occluder(4.0, -1.0, -1.0, 6.0, 1.0, 1.0) || !blocker_view.occluded(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0)) {
+        return false;
+    }
+    occlusion_camera(-90.0, 0.0);
+    if (blocker_view.occluded(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0)) {
+        return false;
+    }
+    if (!blocker_view.add_occluder(-6.0, -1.0, -1.0, -4.0, 1.0, 1.0) || !blocker_view.occluded(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0)) {
+        return false;
+    }
+    occlusion_camera(0.0, 90.0);
+    blocker_camera.x = 24.0;
+    blocker_camera.z = -9.0;
+    blocker_view.begin_occlusion(blocker_camera);
+    return blocker_view.add_occluder(23.0, 4.0, -10.0, 25.0, 6.0, -8.0) && blocker_view.occluded(23.0, -1.0, -10.0, 25.0, 1.0, -8.0);
+}
+
+test `clipped empty and orthographic blockers fail open`(): bool {
+    occlusion_camera(0.0, 0.0);
+    if (
+        blocker_view.add_occluder(-1.0, -1.0, 4.0, 1.0, 1.0, 9.95)
+        || blocker_view.add_occluder(-1.0, -1.0, 4.0, 1.0, 1.0, 11.0)
+        || blocker_view.add_occluder(-1.0, -1.0, 4.0, -1.0, 1.0, 6.0)
+    ) {
+        return false;
+    }
+    blocker_camera.distance = 0.0;
+    blocker_view.begin_occlusion(blocker_camera);
+    return !blocker_view.add_occluder(-1.0, -1.0, 4.0, 1.0, 1.0, 6.0) && !blocker_view.occluded(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0);
+}
+
+test `an oblique camera looking toward a solid chunk sees the exposed neighbor`(): bool {
+    occlusion_camera(24.0, 26.0);
+    blocker_camera.y = 2.4;
+    blocker_camera.z = 1.0;
+    blocker_camera.distance = 23.0;
+    blocker_view.begin_occlusion(blocker_camera);
+    return blocker_view.add_occluder(-0.5, 0.0, 3.5, 7.5, 10.0, 11.5) && blocker_view.occluded(-1.0, 1.0, -1.0, 1.0, 3.0, 1.0) && !blocker_view.occluded(
+        -13.0,
+        1.0,
+        -1.0,
+        -5.0,
+        3.0,
+        1.0
+    ) && !blocker_view.occluded(-0.5, 0.0, 3.5, 7.5, 10.0, 11.5);
+}
+
+test `blocker budget keeps a later large face over smaller candidates`(): bool {
+    occlusion_camera(0.0, 0.0);
+    for (let i: i32 = 0; i < 16; i += 1) {
+        if (!blocker_view.add_occluder(2.0, -0.2, 4.0, 2.2, 0.2, 6.0)) {
+            return false;
+        }
+    }
+    return !blocker_view.add_occluder(1.0, -0.05, 4.0, 1.1, 0.05, 6.0) && blocker_view.add_occluder(-1.0, -1.0, 4.0, 1.0, 1.0, 6.0) && blocker_view.count == 16 && blocker_view.occluded(
+        -1.0,
+        -1.0,
+        -1.0,
+        1.0,
+        1.0,
+        1.0
+    );
+}

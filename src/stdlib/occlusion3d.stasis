@@ -1,0 +1,151 @@
+import "graphics3d.stasis";
+import "math.stasis";
+
+// A cone from the eye through a single opaque rectangular face. Coordinates
+// are relative to the eye, with the dominant axis pointing into the box.
+struct Occluder3D {
+    axis: i32;
+    reversed: bool;
+    far_depth: f32;
+    u0: f32;
+    u1: f32;
+    v0: f32;
+    v1: f32;
+    score: f32;
+}
+
+// Rebuild for each camera and register only solid boxes that will be drawn.
+// A fixed budget bounds query cost independently of world size.
+struct Occlusion3D {
+    count: i32;
+    faces: Occluder3D[16];
+    eye_x: f32;
+    eye_y: f32;
+    eye_z: f32;
+    forward_x: f32;
+    forward_y: f32;
+    forward_z: f32;
+    near_clip: f32;
+}
+
+function begin_occlusion(self: Occlusion3D, camera: Camera3D): void {
+    self.count = 0;
+    self.near_clip = 0.0;
+    if (camera.distance < 0.01) {
+        return;
+    }
+    let ce: f32 = math_cos_degrees(camera.elevation);
+    self.forward_x = -math_sin_degrees(camera.yaw) * ce;
+    self.forward_y = -math_sin_degrees(camera.elevation);
+    self.forward_z = -math_cos_degrees(camera.yaw) * ce;
+    self.eye_x = camera.x - self.forward_x * camera.distance;
+    self.eye_y = camera.y - self.forward_y * camera.distance;
+    self.eye_z = camera.z - self.forward_z * camera.distance;
+    self.near_clip = camera.distance * 0.01 + 0.001;
+}
+
+// All arguments are world-space bounds. Skip boxes that intersect the
+// perspective near plane, including any that contain the eye.
+function add_occluder(self: Occlusion3D, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32): bool {
+    if (self.near_clip <= 0.0 || x0 >= x1 || y0 >= y1 || z0 >= z1) {
+        return false;
+    }
+    x0 -= self.eye_x;
+    x1 -= self.eye_x;
+    y0 -= self.eye_y;
+    y1 -= self.eye_y;
+    z0 -= self.eye_z;
+    z1 -= self.eye_z;
+    let depth: f32 = math_min(x0 * self.forward_x, x1 * self.forward_x) + math_min(y0 * self.forward_y, y1 * self.forward_y) + math_min(
+        z0 * self.forward_z,
+        z1 * self.forward_z
+    );
+    if (depth <= self.near_clip) {
+        return false;
+    }
+    let dx: f32 = math_max(x0, -x1);
+    let dy: f32 = math_max(y0, -y1);
+    let dz: f32 = math_max(z0, -z1);
+    if (dx >= dy && dx >= dz) {
+        return self.keep_face(0, x0, x1, y0, y1, z0, z1);
+    }
+    if (dy >= dz) {
+        return self.keep_face(1, y0, y1, z0, z1, x0, x1);
+    }
+    return self.keep_face(2, z0, z1, x0, x1, y0, y1);
+}
+
+function @internal keep_face(self: Occlusion3D, axis: i32, a0: f32, a1: f32, u0: f32, u1: f32, v0: f32, v1: f32): bool {
+    let near: f32 = math_max(a0, -a1);
+    let far: f32 = math_max(a1, -a0);
+    let inset: f32 = 0.001 + near * 0.00001;
+    let span: f32 = math_min(u1 - u0, v1 - v0);
+    if (near <= 0.0 || span <= 2.0 * inset) {
+        return false;
+    }
+    let score: f32 = span / near;
+    let slot: i32 = self.count;
+    if (slot == 16) {
+        slot = 0;
+        for (let i: i32 = 1; i < 16; i += 1) {
+            if (self.faces[i].score < self.faces[slot].score) {
+                slot = i;
+            }
+        }
+        if (score <= self.faces[slot].score) {
+            return false;
+        }
+    } else {
+        self.count += 1;
+    }
+    self.faces[slot].axis = axis;
+    self.faces[slot].reversed = a1 < 0.0;
+    self.faces[slot].far_depth = far + inset;
+    self.faces[slot].u0 =(u0 + inset) / near;
+    self.faces[slot].u1 =(u1 - inset) / near;
+    self.faces[slot].v0 =(v0 + inset) / near;
+    self.faces[slot].v1 =(v1 - inset) / near;
+    self.faces[slot].score = score;
+    return true;
+}
+
+// Each side of the cone is linear in depth. Checking both depth extrema
+// covers all eight corners and hence every point in the target box.
+function @internal covers_box(self: Occluder3D, a0: f32, a1: f32, u0: f32, u1: f32, v0: f32, v1: f32): bool {
+    let near: f32 = a0;
+    let far: f32 = a1;
+    if (self.reversed) {
+        near = -a1;
+        far = -a0;
+    }
+    return near > self.far_depth && u0 > math_max(self.u0 * near, self.u0 * far) && u1 < math_min(self.u1 * near, self.u1 * far) && v0 > math_max(
+        self.v0 * near,
+        self.v0 * far
+    ) && v1 < math_min(self.v1 * near, self.v1 * far);
+}
+
+function occluded(self: Occlusion3D, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32): bool {
+    if (self.count == 0 || x0 > x1 || y0 > y1 || z0 > z1) {
+        return false;
+    }
+    x0 -= self.eye_x;
+    x1 -= self.eye_x;
+    y0 -= self.eye_y;
+    y1 -= self.eye_y;
+    z0 -= self.eye_z;
+    z1 -= self.eye_z;
+    for (let i: i32 = 0; i < self.count; i += 1) {
+        if (self.faces[i].axis == 0) {
+            if (self.faces[i].covers_box(x0, x1, y0, y1, z0, z1)) {
+                return true;
+            }
+        } else if (self.faces[i].axis == 1) {
+            if (self.faces[i].covers_box(y0, y1, z0, z1, x0, x1)) {
+                return true;
+            }
+        } else if (self.faces[i].covers_box(z0, z1, x0, x1, y0, y1)) {
+            return true;
+        }
+    }
+    return false;
+}
