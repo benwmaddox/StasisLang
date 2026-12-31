@@ -1241,6 +1241,47 @@ if ($cleanupCalls -notmatch 'shell rm -f /sdcard/Movies/stasis-present-only-' -o
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("lifecycle video process contract passed", result.stdout)
 
+    def test_rotation_restore_retries_mismatch_but_rejects_stuck_setting(self):
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("PowerShell is unavailable for rotation restoration checks")
+        start = self.workshop_script.index("function Restore-AndroidRotationSetting(")
+        end = self.workshop_script.index("function Assert-PresentationBaselineMatrix(", start)
+        script = self.workshop_script[start:end] + r"""
+$ErrorActionPreference = "Stop"
+function Start-Sleep([int]$Milliseconds) { }
+function Invoke-AdbQuiet([string[]]$Arguments) {
+    if (($Arguments -join " ") -ne "shell settings put system $setting 1") { throw "bad write" }
+    $script:writes++
+}
+function Invoke-Adb([string[]]$Arguments) {
+    if (($Arguments -join " ") -ne "shell settings get system $setting") { throw "bad read" }
+    if ($writes -lt $ready) { return "0" }
+    return "1"
+}
+$setting = "accelerometer_rotation"
+$writes = 0
+$ready = 2
+Restore-AndroidRotationSetting $setting "1"
+if ($writes -ne 2) { throw "expected exactly one retry" }
+$setting = "user_rotation"
+$writes = 0
+$ready = 99
+try {
+    Restore-AndroidRotationSetting $setting "1"
+    throw "accepted stuck setting"
+} catch {
+    if ($writes -ne 5 -or $_.Exception.Message -notlike "user_rotation restored as 0*") { throw }
+}
+Write-Output "rotation checks passed"
+"""
+        result = subprocess.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("rotation checks passed", result.stdout)
+
     def test_resize_receipt_waits_for_later_exact_settled_surface(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:

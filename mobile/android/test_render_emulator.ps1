@@ -1373,6 +1373,17 @@ function Assert-NoBackgroundPresentationReceipt(
     }
 }
 
+function Restore-AndroidRotationSetting([string]$Name, [string]$Expected) {
+    # A pending orientation change can overwrite the first settings write.
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        Invoke-AdbQuiet @("shell", "settings", "put", "system", $Name, $Expected)
+        Start-Sleep -Milliseconds 500
+        $actual = (Invoke-Adb @("shell", "settings", "get", "system", $Name) | Select-Object -First 1).Trim()
+        if ($actual -eq $Expected) { return }
+    }
+    throw "$Name restored as $actual after 5 attempts (expected $Expected)"
+}
+
 function Assert-PresentationBaselineMatrix(
     [string]$Package,
     [string]$SurfaceDescription,
@@ -1846,18 +1857,14 @@ function Assert-PresentationBaselineMatrix(
         }
         if ($originalRotation -match '^\d+$') {
             try {
-                Invoke-AdbQuiet @("shell", "settings", "put", "system", "user_rotation", $originalRotation)
-                $restoredRotation = (Invoke-Adb @("shell", "settings", "get", "system", "user_rotation") | Select-Object -First 1).Trim()
-                if ($restoredRotation -ne $originalRotation) { throw "user rotation restored as $restoredRotation" }
+                Restore-AndroidRotationSetting "user_rotation" $originalRotation
             } catch {
                 $matrix.restore_errors.Add("user rotation: $($_.Exception.Message)")
             }
         }
         if ($originalAutoRotation -match '^\d+$') {
             try {
-                Invoke-AdbQuiet @("shell", "settings", "put", "system", "accelerometer_rotation", $originalAutoRotation)
-                $restoredAutoRotation = (Invoke-Adb @("shell", "settings", "get", "system", "accelerometer_rotation") | Select-Object -First 1).Trim()
-                if ($restoredAutoRotation -ne $originalAutoRotation) { throw "accelerometer rotation restored as $restoredAutoRotation" }
+                Restore-AndroidRotationSetting "accelerometer_rotation" $originalAutoRotation
             } catch {
                 $matrix.restore_errors.Add("accelerometer rotation: $($_.Exception.Message)")
             }
