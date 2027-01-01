@@ -32,6 +32,42 @@ def write_rgb_png(
 
 
 class AndroidReleaseShellSeamTests(unittest.TestCase):
+    def test_bounds_dialog_setting_is_scoped_to_expected_traps(self):
+        adb = Path("adb")
+        for original in ("null", "0", "1"):
+            value = original
+
+            def settings(*args, timeout):
+                nonlocal value
+                self.assertEqual(args[:4], (adb, "device", "shell", "settings"))
+                self.assertEqual(args[5:7], ("global", "hide_error_dialogs"))
+                if args[4] == "get":
+                    return value + "\n"
+                if args[4] == "delete":
+                    value = "null"
+                else:
+                    self.assertEqual(args[4], "put")
+                    value = args[7]
+                return ""
+
+            with self.subTest(original=original), mock.patch.object(
+                seam, "_run", side_effect=settings
+            ):
+                with seam.suppress_bounds_crash_dialogs(adb, "device"):
+                    self.assertEqual(value, "1")
+                self.assertEqual(value, original)
+                with self.assertRaisesRegex(seam.SeamError, "missing native trap"):
+                    with seam.suppress_bounds_crash_dialogs(adb, "device"):
+                        self.assertEqual(value, "1")
+                        raise seam.SeamError("missing native trap")
+                self.assertEqual(value, original)
+
+    def test_bounds_dialog_restore_mismatch_fails_acceptance(self):
+        with mock.patch.object(seam, "_run", side_effect=["0", "", "1", "", "1"]):
+            with self.assertRaisesRegex(seam.SeamError, "Could not restore"):
+                with seam.suppress_bounds_crash_dialogs(Path("adb"), None):
+                    pass
+
     def test_android_numeric_text_receipt_compares_literal_ordered_cases(self):
         expectations = {
             "numeric_text": {
