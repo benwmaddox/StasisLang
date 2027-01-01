@@ -13,6 +13,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -2497,6 +2498,43 @@ def restore_device_state(
     return errors
 
 
+@contextmanager
+def suppress_bounds_crash_dialogs(adb: Path, serial: str | None):
+    """Keep expected native traps from leaving a modal over the next APK."""
+
+    def setting(action: str, *values: str) -> str:
+        return _run(
+            adb,
+            serial,
+            "shell",
+            "settings",
+            action,
+            "global",
+            "hide_error_dialogs",
+            *values,
+            timeout=10,
+        ).strip()
+
+    original = setting("get")
+    if original == "1":
+        yield
+        return
+    if original not in ("null", "0"):
+        raise SeamError(f"Unexpected hide_error_dialogs value: {original!r}")
+    try:
+        setting("put", "1")
+        if setting("get") != "1":
+            raise SeamError("Could not suppress expected bounds crash dialogs")
+        yield
+    finally:
+        if original == "null":
+            setting("delete")
+        else:
+            setting("put", original)
+        if setting("get") != original:
+            raise SeamError("Could not restore hide_error_dialogs after bounds probes")
+
+
 def run_android_generics_bounds_probe(
     adb: Path,
     serial: str | None,
@@ -3407,23 +3445,22 @@ def main() -> int:
             log_bounds = validate_android_generics_clean_log(device_log)
             device_log_path.write_text(device_log, encoding="utf-8")
             bounds_probes = []
-            for label in ("low", "high"):
-                index = generics_contract["bounds_indices"][label]
-                raw_probe_path = args.output / f"bounds-{label}-logcat.txt"
-                process_probe_path = args.output / f"bounds-{label}-process-logcat.txt"
-                bounds_probes.append(
-                    run_android_generics_bounds_probe(
-                        args.adb,
-                        args.serial,
-                        package_id,
-                        component,
-                        index,
-                        label,
-                        generics_contract["bounds_signal"],
-                        raw_probe_path,
-                        process_output_path=process_probe_path,
+            with suppress_bounds_crash_dialogs(args.adb, args.serial):
+                for label in ("low", "high"):
+                    bounds_probes.append(
+                        run_android_generics_bounds_probe(
+                            args.adb,
+                            args.serial,
+                            package_id,
+                            component,
+                            generics_contract["bounds_indices"][label],
+                            label,
+                            generics_contract["bounds_signal"],
+                            args.output / f"bounds-{label}-logcat.txt",
+                            process_output_path=args.output
+                            / f"bounds-{label}-process-logcat.txt",
+                        )
                     )
-                )
             if bounds_probes[0]["pid"] == bounds_probes[1]["pid"]:
                 raise SeamError(
                     "ANDROID-GENERICS low/high bounds probes reused one process id"
