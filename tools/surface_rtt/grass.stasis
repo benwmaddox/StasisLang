@@ -1,0 +1,92 @@
+import "surface2d.stasis";
+import "surface_compose.stasis";
+
+// Reusable tiles from the first ground block in ground_blocks.svg.
+global grass_block: Surface2D<76048>;
+global grass_plain: Surface2D<5304>;
+global grass_flower: Surface2D<5304>;
+
+function paint_grass(): void {
+    let color0: i32 = surface_rgba(132, 210, 104, 255);
+    let color1: i32 = surface_rgba(122, 203, 94, 255);
+    let color2: i32 = surface_rgba(148, 220, 118, 255);
+    let color3: i32 = surface_rgba(105, 189, 80, 255);
+    let color4: i32 = surface_rgba(95, 179, 73, 255);
+    let color5: i32 = surface_rgba(255, 255, 255, 255);
+    let color6: i32 = surface_rgba(255, 210, 60, 255);
+    grass_plain.resize(102, 52);
+    grass_flower.resize(102, 52);
+    grass_block.resize(388, 196);
+    grass_plain.diamond(51.0, 26.0, 50.88, 25.44, color0);
+    grass_flower.diamond(51.0, 26.0, 50.88, 25.44, color1);
+    grass_plain.stroke(53.01, 8.31, 51.51, 3.81, 1.4, color2);
+    grass_plain.stroke(56.01, 8.31, 56.61, 4.71, 1.4, color2);
+    grass_plain.stroke(65.39, 14.58, 63.89, 10.08, 1.4, color3);
+    grass_plain.stroke(68.39, 14.58, 68.99, 10.98, 1.4, color3);
+    grass_plain.stroke(51.96, 16.28, 50.46, 11.78, 1.4, color4);
+    grass_plain.stroke(54.96, 16.28, 55.56, 12.68, 1.4, color4);
+    grass_plain.stroke(39.24, 21.82, 37.74, 17.32, 1.4, color2);
+    grass_plain.stroke(42.24, 21.82, 42.84, 18.22, 1.4, color2);
+    grass_plain.stroke(20.35, 28.24, 18.85, 23.74, 1.4, color3);
+    grass_plain.stroke(23.35, 28.24, 23.95, 24.64, 1.4, color3);
+    grass_plain.stroke(33.19, 30.96, 31.69, 26.46, 1.4, color3);
+    grass_plain.stroke(36.19, 30.96, 36.79, 27.36, 1.4, color3);
+    grass_plain.stroke(36.94, 31.89, 35.44, 27.39, 1.4, color2);
+    grass_plain.stroke(39.94, 31.89, 40.54, 28.29, 1.4, color2);
+    grass_plain.stroke(67.97, 33.49, 66.47, 28.99, 1.4, color4);
+    grass_plain.stroke(70.97, 33.49, 71.57, 29.89, 1.4, color4);
+    grass_plain.stroke(42.05, 35.66, 40.55, 31.16, 1.4, color4);
+    grass_plain.stroke(45.05, 35.66, 45.65, 32.06, 1.4, color4);
+    grass_flower.stroke(54.37, 15.19, 52.87, 10.69, 1.4, color2);
+    grass_flower.stroke(57.37, 15.19, 57.97, 11.59, 1.4, color2);
+    grass_flower.stroke(33.81, 15.97, 32.31, 11.47, 1.4, color2);
+    grass_flower.stroke(36.81, 15.97, 37.41, 12.37, 1.4, color2);
+    grass_flower.stroke(33.50, 16.87, 32.00, 12.37, 1.4, color3);
+    grass_flower.stroke(36.50, 16.87, 37.10, 13.27, 1.4, color3);
+    grass_flower.stroke(48.46, 21.71, 46.96, 17.21, 1.4, color4);
+    grass_flower.stroke(51.46, 21.71, 52.06, 18.11, 1.4, color4);
+    grass_flower.stroke(71.31, 22.06, 69.81, 17.56, 1.4, color3);
+    grass_flower.stroke(74.31, 22.06, 74.91, 18.46, 1.4, color3);
+    grass_flower.stroke(19.68, 24.17, 18.18, 19.67, 1.4, color4);
+    grass_flower.stroke(22.68, 24.17, 23.28, 20.57, 1.4, color4);
+    grass_flower.stroke(56.47, 26.01, 54.97, 21.51, 1.4, color4);
+    grass_flower.stroke(59.47, 26.01, 60.07, 22.41, 1.4, color4);
+    grass_flower.stroke(24.01, 29.89, 22.51, 25.39, 1.4, color2);
+    grass_flower.stroke(27.01, 29.89, 27.61, 26.29, 1.4, color2);
+    grass_flower.stroke(57.53, 35.16, 56.03, 30.66, 1.4, color3);
+    grass_flower.stroke(60.53, 35.16, 61.13, 31.56, 1.4, color3);
+    grass_flower.disc(67.80, 27.20, 2.0, color5);
+    grass_flower.disc(67.80, 27.20, 0.8, color6);
+    for (let y: i32 = 0; y < 4; y += 1) {
+        for (let x: i32 = 0; x < 4; x += 1) {
+            let px: i32 = 143 +(x - y) * 48;
+            let py: i32 =(x + y) * 24;
+            if ((x + y + x * y) % 2 == 0) {
+                surface_blit(grass_block, grass_plain.pixels, grass_plain.width, grass_plain.height, px, py, 255);
+            } else {
+                surface_blit(grass_block, grass_flower.pixels, grass_flower.width, grass_flower.height, px, py, 255);
+            }
+        }
+    }
+}
+
+function main(): i32 {
+    paint_grass();
+    print_string("PIXELS_PLAIN\n");
+    for (let i: i32 = 0; i < 5304; i += 1) {
+        print_int(grass_plain.pixels[i]);
+        print_string("\n");
+    }
+    print_string("PIXELS_FLOWER\n");
+    for (let i: i32 = 0; i < 5304; i += 1) {
+        print_int(grass_flower.pixels[i]);
+        print_string("\n");
+    }
+    print_string("PIXELS_BLOCK\n");
+    for (let i: i32 = 0; i < 76048; i += 1) {
+        print_int(grass_block.pixels[i]);
+        print_string("\n");
+    }
+    print_string("PIXELS_END\n");
+    return 0;
+}
